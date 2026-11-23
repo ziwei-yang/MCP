@@ -78,8 +78,12 @@ def _validate_task_id(tid: str) -> str:
 def _cmd_tmux_status(ns: argparse.Namespace, svc: BrokerService | None) -> int:
     """`agent-broker tmux-status`: render (and optionally cache) the tmux status segment."""
     from agent_broker.tmux_status import (
+        ACTIVE_QUERY_LIMIT,
+        MAX_SUBAGENT_LINES,
         collect_active_subagents,
+        count_active_subagents,
         load_claude_passive_cache,
+        render_subagent_rows,
         render_tmux_pair,
         write_tmux_cache_files,
     )
@@ -100,18 +104,42 @@ def _cmd_tmux_status(ns: argparse.Namespace, svc: BrokerService | None) -> int:
 
     passive = load_claude_passive_cache(Path(ns.claude_cache) if ns.claude_cache else None)
     active: list[dict] = []
+    total_active = 0
     if not ns.no_active:
         if ns.state_dir:
             state_dir = Path(ns.state_dir).expanduser()
         else:
             svc_state_dir = getattr(svc, "state_dir", None) if svc is not None else None
             state_dir = Path(svc_state_dir) if svc_state_dir else default_state_dir()
-        active = collect_active_subagents(state_dir)
-    wide, narrow = render_tmux_pair(payload, now=time.time(), claude_passive=passive, active_subagents=active)
+        total_active = count_active_subagents(state_dir)
+        if total_active > 0:
+            query_limit = ACTIVE_QUERY_LIMIT if getattr(ns, "inline_active", False) else MAX_SUBAGENT_LINES
+            active = collect_active_subagents(state_dir, limit=query_limit)
+
+    inline_active = active if getattr(ns, "inline_active", False) else None
+    wide, narrow = render_tmux_pair(
+        payload,
+        now=time.time(),
+        claude_passive=passive,
+        active_subagents=inline_active,
+    )
+    sub_wide = render_subagent_rows(active, narrow=False, total_active=total_active)
+    sub_narrow = render_subagent_rows(active, narrow=True, total_active=total_active)
     if ns.write_cache_dir:
-        write_tmux_cache_files(Path(ns.write_cache_dir), wide, narrow, has_active=bool(active))
+        write_tmux_cache_files(
+            Path(ns.write_cache_dir),
+            wide,
+            narrow,
+            has_active=bool(active),
+            subagent_rows_wide=sub_wide,
+            subagent_rows_narrow=sub_narrow,
+        )
     if not ns.quiet:
-        print(narrow if ns.narrow else wide)
+        if getattr(ns, "show_subagents", False):
+            for row in (sub_narrow if ns.narrow else sub_wide):
+                print(row)
+        else:
+            print(narrow if ns.narrow else wide)
     return 0
 
 
@@ -207,7 +235,19 @@ def main(argv: list[str] | None = None) -> int:
         "--no-active",
         dest="no_active",
         action="store_true",
-        help="Do not show the active subagent (model / title / progress) pill",
+        help="Do not collect or render active subagents",
+    )
+    p_tmux.add_argument(
+        "--inline-active",
+        dest="inline_active",
+        action="store_true",
+        help="Append compact active subagent pill inline to the AI quota row (legacy)",
+    )
+    p_tmux.add_argument(
+        "--show-subagents",
+        dest="show_subagents",
+        action="store_true",
+        help="Print active subagent rows one per line instead of the AI quota row",
     )
 
     ns = parser.parse_args(args_list)

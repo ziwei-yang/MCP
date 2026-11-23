@@ -76,11 +76,11 @@ def create_mcp_server(service: BrokerService | None = None) -> _MCPServer:
         task_id: str,
         action: str,
         expected_patch_sha256: str | None = None,
-        require_review_match: bool = True,
+        require_review_match: bool = False,
         resolution: str | None = None,
         note: str = "",
     ) -> str:
-        """Perform diff, apply, discard, or resolve_conflict on a write task."""
+        """Perform diff, apply, discard, or resolve_conflict on a write task (code_review gate is opt-in via require_review_match=True)."""
         return _safe(
             lambda: svc.worktree_action(
                 task_id,

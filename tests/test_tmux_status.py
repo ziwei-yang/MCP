@@ -18,20 +18,31 @@ import pytest
 
 from agent_broker import cli
 from agent_broker.tmux_status import (
+    ACTIVE_ACCENT_FG,
+    ACTIVE_BG,
+    BASE_FG,
     EMPTY_BG,
     FALLBACK_BG,
+    MAX_SUBAGENT_LINES,
     PILL_END,
     PILL_GAP,
+    SUBTLE_FG,
     _apply_dual_bg,
+    _char_width,
+    _clip_display_width,
+    _display_width,
     _fmt_windows,
     _remaining_ratio,
     _to_float,
     collect_active_subagents,
+    count_active_subagents,
     escape_tmux,
     fmt_left,
     has_active_5h,
     load_claude_passive_cache,
     pct_style,
+    render_subagent_row,
+    render_subagent_rows,
     render_tmux_pair,
     render_tmux_status,
     strip_tmux_tags,
@@ -133,15 +144,15 @@ def test_wide_renders_distinct_background_pills_without_pipe_separator() -> None
     pills = _pills(line)
     assert len(pills) == 4  # deduplicated by quota_key
     expected = [
-        ("colour30", "colour87", "AGY-G", True),   # 45% used -> 55% remaining (split)
-        ("colour31", "colour117", "AGY-3P", False),  # 0% used -> 100% remaining (full)
-        ("colour90", "colour213", "Claude", True),  # 97% used -> 3% remaining (split)
-        ("colour25", "colour75", "Codex", True),   # 60% used -> 40% remaining (split)
+        ("colour116", "colour23", "AGY-G", True),   # 45% used -> 55% remaining (split)
+        ("colour117", "colour24", "AGY-3P", False),  # 0% used -> 100% remaining (full)
+        ("colour218", "colour89", "Claude", True),  # 97% used -> 3% remaining (split)
+        ("colour111", "colour18", "Codex", True),   # 60% used -> 40% remaining (split)
     ]
     for pill, (bg, label_fg, label, has_split) in zip(pills, expected):
-        assert pill.startswith(f"#[bg={bg}]#[fg=colour255] ")
+        assert pill.startswith(f"#[bg={bg}]#[fg=colour235] ")
         no_bg = re.sub(r"#\[bg=[^\]]*\]", "", pill)
-        assert f"#[fg={label_fg}]#[bright]{label}#[nobright]#[fg=colour255]" in no_bg
+        assert f"#[fg={label_fg}]#[bright]{label}#[nobright]#[fg=colour235]" in no_bg
         assert pill.endswith(f" {PILL_END}")
         # Background is never reset to default mid-pill.
         assert pill.count("#[bg=default]") == 1
@@ -173,7 +184,7 @@ def test_every_pill_terminates_with_default_background() -> None:
 def test_unknown_driver_uses_fallback_palette() -> None:
     payload = {"workers": [_worker("x", "grok", "grok_acc01", "default", w7=(10, NOW + 3 * H))]}
     line = render_tmux_status(payload, now=NOW)
-    assert line.startswith(f"#[bg={FALLBACK_BG}]#[fg=colour255] #[fg=colour255]#[bright]GROK#[nobright]")
+    assert line.startswith(f"#[bg={FALLBACK_BG}]#[fg=colour235] #[fg=colour235]#[bright]GROK#[nobright]")
     assert f"#[bg={EMPTY_BG}]" in line
     assert strip_tmux_tags(line) == " GROK 3H10% "
     narrow = render_tmux_status(payload, now=NOW, narrow=True)
@@ -255,25 +266,25 @@ def test_missing_windows_render_question_mark() -> None:
 
 
 def test_percentage_color_thresholds() -> None:
-    assert pct_style(0) == "#[fg=colour82]0%#[fg=colour255]"
-    assert pct_style(50) == "#[fg=colour82]50%#[fg=colour255]"
-    assert pct_style(51) == "#[fg=colour226]51%#[fg=colour255]"
-    assert pct_style(80) == "#[fg=colour226]80%#[fg=colour255]"
-    assert pct_style(81) == "#[fg=colour203]#[bright]81%#[nobright]#[fg=colour255]"
-    assert pct_style(97.4) == "#[fg=colour203]#[bright]97%#[nobright]#[fg=colour255]"
+    assert pct_style(0) == "#[fg=colour22]0%#[fg=colour235]"
+    assert pct_style(50) == "#[fg=colour22]50%#[fg=colour235]"
+    assert pct_style(51) == "#[fg=colour130]51%#[fg=colour235]"
+    assert pct_style(80) == "#[fg=colour130]80%#[fg=colour235]"
+    assert pct_style(81) == "#[fg=colour160]#[bright]81%#[nobright]#[fg=colour235]"
+    assert pct_style(97.4) == "#[fg=colour160]#[bright]97%#[nobright]#[fg=colour235]"
     for p in (0, 50, 51, 80, 81, 100):
         assert "bg=" not in pct_style(p)
-        assert pct_style(p).endswith("#[fg=colour255]")
+        assert pct_style(p).endswith("#[fg=colour235]")
 
     line = render_tmux_status(_payload(), now=NOW)
     no_bg = re.sub(r"#\[bg=[^\]]*\]", "", line)
-    assert "#[fg=colour203]#[bright]97%#[nobright]#[fg=colour255]" in no_bg
-    assert "#[fg=colour226]60%#[fg=colour255]" in no_bg
-    assert "#[fg=colour82]12%#[fg=colour255]" in no_bg
+    assert "#[fg=colour160]#[bright]97%#[nobright]#[fg=colour235]" in no_bg
+    assert "#[fg=colour130]60%#[fg=colour235]" in no_bg
+    assert "#[fg=colour22]12%#[fg=colour235]" in no_bg
 
 
 def test_stale_indicator_for_non_fresh_or_probe_error() -> None:
-    stale = "#[fg=colour246]~#[fg=colour255]"
+    stale = "#[fg=colour243]~#[fg=colour235]"
     payload = {
         "workers": [
             _worker("a", "codex", "codex_acc01", "default", w7=(1, None), freshness="fresh"),
@@ -284,8 +295,8 @@ def test_stale_indicator_for_non_fresh_or_probe_error() -> None:
     }
     pills = _pills(render_tmux_status(payload, now=NOW))
     assert stale not in pills[0]
-    assert f"Claude#[nobright]#[fg=colour255]{stale} " in pills[1]
-    assert f"AGY-G#[nobright]#[fg=colour255]{stale} " in pills[2]
+    assert f"Claude#[nobright]#[fg=colour235]{stale} " in pills[1]
+    assert f"AGY-G#[nobright]#[fg=colour235]{stale} " in pills[2]
     assert stale not in pills[3]
     assert strip_tmux_tags(pills[1]).startswith(" Claude~ 7D")
 
@@ -351,9 +362,10 @@ def test_narrow_folds_agy_3p_inline() -> None:
         " CX 5H5% 5D60% "
     )
     pills = _pills(line)
-    assert pills[0].startswith("#[bg=colour30]")
-    assert pills[1].startswith("#[bg=colour90]")
-    assert pills[2].startswith("#[bg=colour25]")
+    assert pills[0].startswith("#[bg=colour116]")
+    assert "#[fg=colour24]3P#[fg=colour235]" in re.sub(r"#\[bg=[^\]]*\]", "", pills[0])
+    assert pills[1].startswith("#[bg=colour218]")
+    assert pills[2].startswith("#[bg=colour111]")
 
     payload = _payload()
     payload["workers"][1]["windows"]["5h"] = {"used_pct": 3, "resets_at": NOW + H}
@@ -364,7 +376,7 @@ def test_narrow_folds_agy_3p_inline() -> None:
 def test_narrow_keeps_orphan_3p_bucket_as_own_pill() -> None:
     payload = {"workers": [_worker("p", "agy", "agy_acc01", "3p", w7=(5, None))]}
     line = render_tmux_status(payload, now=NOW, narrow=True)
-    assert line.startswith("#[bg=colour31]")
+    assert line.startswith("#[bg=colour117]")
     assert strip_tmux_tags(line) == " AGY-3P 7D5% "
 
 
@@ -472,9 +484,14 @@ def test_write_tmux_cache_files_atomic(tmp_path: Path) -> None:
     assert narrow_p == cache_dir / "rendered_narrow.txt"
     assert wide_p.read_text(encoding="utf-8") == "WIDE\n"
     assert narrow_p.read_text(encoding="utf-8") == "NARROW\n"
+    assert (cache_dir / "active_count.txt").read_text(encoding="utf-8") == "0\n"
     write_tmux_cache_files(cache_dir, "W2", "N2")
     assert wide_p.read_text(encoding="utf-8") == "W2\n"
-    assert sorted(x.name for x in cache_dir.iterdir()) == ["rendered_narrow.txt", "rendered_wide.txt"]
+    assert sorted(x.name for x in cache_dir.iterdir()) == [
+        "active_count.txt",
+        "rendered_narrow.txt",
+        "rendered_wide.txt",
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -704,14 +721,14 @@ def test_agy_argon_has_distinct_background_palette() -> None:
     }
     pills = _pills(render_tmux_status(payload, now=NOW))
     assert len(pills) == 3
-    assert pills[0].startswith("#[bg=colour30]")
-    assert pills[1].startswith("#[bg=colour31]")
-    assert pills[2].startswith("#[bg=colour28]#[fg=colour255] #[fg=colour120]#[bright]AGY-A#[nobright]")
+    assert pills[0].startswith("#[bg=colour116]")
+    assert pills[1].startswith("#[bg=colour117]")
+    assert pills[2].startswith("#[bg=colour114]#[fg=colour235] #[fg=colour22]#[bright]AGY-A#[nobright]")
     assert strip_tmux_tags(pills[2]) == " AGY-A 2H30% "
 
     narrow_pills = _pills(render_tmux_status(payload, now=NOW, narrow=True))
     assert len(narrow_pills) == 2
-    assert narrow_pills[1].startswith("#[bg=colour28]#[fg=colour255] #[fg=colour120]#[bright]AGY-A#[nobright]")
+    assert narrow_pills[1].startswith("#[bg=colour114]#[fg=colour235] #[fg=colour22]#[bright]AGY-A#[nobright]")
     assert strip_tmux_tags(narrow_pills[1]) == " AGY-A 2H30% "
 
 
@@ -725,19 +742,19 @@ def test_dual_bg_full_remaining_and_full_used() -> None:
     p_full = {"workers": [_worker("c", "codex", "codex_acc01", "default", w7=(0, NOW + 2 * H))]}
     pill_full = render_tmux_status(p_full, now=NOW)
     assert strip_tmux_tags(pill_full) == " Codex 2H0% "
-    assert pill_full.startswith("#[bg=colour25]#[fg=colour255] ")
+    assert pill_full.startswith("#[bg=colour111]#[fg=colour235] ")
     assert f"#[bg={EMPTY_BG}]" not in pill_full
     assert pill_full.count("#[bg=") == 2  # start + PILL_END
     cols_full = _pill_bg_per_col(pill_full)
     assert "".join(c for c, _ in cols_full) == " Codex 2H0% "
-    assert all(bg == "colour25" for _, bg in cols_full)
+    assert all(bg == "colour111" for _, bg in cols_full)
 
     # 100% used -> 0% remaining: uniform empty_bg, no filled_bg.
     p_empty = {"workers": [_worker("c", "codex", "codex_acc01", "default", w7=(100, NOW + 2 * H))]}
     pill_empty = render_tmux_status(p_empty, now=NOW)
     assert strip_tmux_tags(pill_empty) == " Codex 2H100% "
-    assert pill_empty.startswith(f"#[bg={EMPTY_BG}]#[fg=colour255] ")
-    assert "#[bg=colour25]" not in pill_empty
+    assert pill_empty.startswith(f"#[bg={EMPTY_BG}]#[fg=colour235] ")
+    assert "#[bg=colour111]" not in pill_empty
     assert pill_empty.count("#[bg=") == 2  # start + PILL_END
     cols_empty = _pill_bg_per_col(pill_empty)
     assert "".join(c for c, _ in cols_empty) == " Codex 2H100% "
@@ -766,7 +783,7 @@ def test_dual_bg_partial_usage_exact_split_and_clamping() -> None:
         assert "".join(c for c, _ in cols) == expected_text
         bgs = [bg for _, bg in cols]
         assert 1 <= expected_fill <= len(cols) - 1
-        assert bgs[:expected_fill] == ["colour25"] * expected_fill
+        assert bgs[:expected_fill] == ["colour111"] * expected_fill
         assert bgs[expected_fill:] == [EMPTY_BG] * (len(cols) - expected_fill)
 
 
@@ -786,7 +803,7 @@ def test_dual_bg_binding_window_selection() -> None:
     cols_5h = _pill_bg_per_col(pill_5h)
     expected_fill_5h = int(round(0.40 * len(expected_5h_text)))  # round(7.6) = 8
     assert [bg for _, bg in cols_5h] == (
-        ["colour25"] * expected_fill_5h + [EMPTY_BG] * (len(expected_5h_text) - expected_fill_5h)
+        ["colour111"] * expected_fill_5h + [EMPTY_BG] * (len(expected_5h_text) - expected_fill_5h)
     )
 
     # Inactive 5h (0% with expired/missing resets_at) -> ignored; bar reflects 7d remaining (90%).
@@ -803,7 +820,7 @@ def test_dual_bg_binding_window_selection() -> None:
     cols_7d = _pill_bg_per_col(pill_7d)
     expected_fill_7d = int(round(0.90 * len(expected_7d_text)))  # round(11.7) = 12
     assert [bg for _, bg in cols_7d] == (
-        ["colour25"] * expected_fill_7d + [EMPTY_BG] * (len(expected_7d_text) - expected_fill_7d)
+        ["colour111"] * expected_fill_7d + [EMPTY_BG] * (len(expected_7d_text) - expected_fill_7d)
     )
 
     # Active 5h-only window (no 7d) and clamping of out-of-range / non-finite values.
@@ -843,20 +860,20 @@ def test_dual_bg_unknown_windows_uniform_empty_bg() -> None:
     p = {"workers": [_worker("c", "codex", "codex_acc01", "default")]}
     pill = render_tmux_status(p, now=NOW)
     assert strip_tmux_tags(pill) == " Codex ? "
-    assert pill.startswith(f"#[bg={EMPTY_BG}]#[fg=colour255] ")
-    assert "#[bg=colour25]" not in pill
+    assert pill.startswith(f"#[bg={EMPTY_BG}]#[fg=colour235] ")
+    assert "#[bg=colour111]" not in pill
     assert pill.count("#[bg=") == 2
     cols = _pill_bg_per_col(pill)
     assert all(bg == EMPTY_BG for _, bg in cols)
 
 
 def test_dual_bg_never_splits_escaped_double_hash() -> None:
-    inner = " #[fg=colour87]#[bright]A##B#[nobright]#[fg=colour255] 50% "
+    inner = " #[fg=colour23]#[bright]A##B#[nobright]#[fg=colour235] 50% "
     # Visible columns: " A#B 50% " -> length 9 (index 2 is the atomic "##" pair).
     total = 9
     for fill_cols in range(1, total):
         ratio = fill_cols / total
-        rendered = _apply_dual_bg(inner, "colour30", EMPTY_BG, ratio)
+        rendered = _apply_dual_bg(inner, "colour116", EMPTY_BG, ratio)
         # Escaped pair "##" must remain intact (never "# #[bg=...] #" or "#[bg=...]" inside it).
         assert "##" in rendered
         assert f"#[bg={EMPTY_BG}]#" not in rendered or f"#[bg={EMPTY_BG}]##" in rendered
@@ -864,11 +881,11 @@ def test_dual_bg_never_splits_escaped_double_hash() -> None:
         directives, visible = _tmux_tokens(rendered)
         assert visible == " A#B 50% "
         assert f"bg={EMPTY_BG}" in directives
-        assert directives[0] == "bg=colour30"
+        assert directives[0] == "bg=colour116"
         assert directives[-3:] == ["bg=default", "fg=default", "nobright"]
         cols = _pill_bg_per_col(rendered)
         assert "".join(c for c, _ in cols) == " A#B 50% "
-        assert [bg for _, bg in cols] == ["colour30"] * fill_cols + [EMPTY_BG] * (total - fill_cols)
+        assert [bg for _, bg in cols] == ["colour116"] * fill_cols + [EMPTY_BG] * (total - fill_cols)
 
 
 def test_dual_bg_distinct_palette_across_all_ai_pills_and_clean_reset() -> None:
@@ -883,14 +900,18 @@ def test_dual_bg_distinct_palette_across_all_ai_pills_and_clean_reset() -> None:
     }
     pills = _pills(render_tmux_status(payload, now=NOW))
     assert len(pills) == 5
-    expected_bgs = ["colour30", "colour31", "colour28", "colour90", "colour25"]
+    expected_bgs = ["colour116", "colour117", "colour114", "colour218", "colour111"]
     assert len(set(expected_bgs)) == 5
-    assert EMPTY_BG == "colour235"
-    assert FALLBACK_BG == "colour240"
+    assert BASE_FG == "colour235"
+    assert SUBTLE_FG == "colour243"
+    assert EMPTY_BG == "colour253"
+    assert FALLBACK_BG == "colour250"
+    assert ACTIVE_BG == "colour223"
+    assert ACTIVE_ACCENT_FG == "colour130"
     assert EMPTY_BG not in expected_bgs
     assert FALLBACK_BG not in expected_bgs
     for pill, expected_bg in zip(pills, expected_bgs):
-        assert pill.startswith(f"#[bg={expected_bg}]#[fg=colour255] ")
+        assert pill.startswith(f"#[bg={expected_bg}]#[fg=colour235] ")
         assert f"#[bg={EMPTY_BG}]" in pill
         assert pill.endswith(PILL_END)
         assert pill.count("#[bg=default]") == 1
@@ -939,6 +960,7 @@ def test_script_flock_locking_and_fast_path(tmp_path: Path) -> None:
         "XDG_CACHE_HOME": str(cache_root),
         "XDG_STATE_HOME": str(tmp_path / "xdg_state"),
         "FLOCK_PYTHON": "/usr/bin/python3",
+        "TMUX_AI_SYNC_LAYOUT": "0",
         "MOCK_EVENTS_LOG": str(events_log),
     }
 
@@ -1073,7 +1095,7 @@ def test_script_flock_locking_and_fast_path(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 _ACTIVE_DIRECTIVES = {
-    "bg=colour94", "fg=colour255", "fg=colour220", "fg=colour246",
+    "bg=colour223", "fg=colour235", "fg=colour130", "fg=colour243",
     "bright", "nobright", "bg=default", "fg=default",
 }
 
@@ -1121,7 +1143,7 @@ def test_active_pill_wide_single_subagent() -> None:
     base = render_tmux_status(_payload(), now=NOW)
     line = render_tmux_status(_payload(), now=NOW, active_subagents=[_active()])
     pill = _split_active(line, base)
-    assert pill.startswith("#[bg=colour94]#[fg=colour255] #[fg=colour220]#[bright]> gpt-6.2-sol#[nobright]")
+    assert pill.startswith("#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]> gpt-6.2-sol#[nobright]")
     assert pill.endswith(" " + PILL_END)
     assert pill.endswith("#[bg=default]#[fg=default]#[nobright]")
     directives, visible = _tmux_tokens(pill)
@@ -1159,7 +1181,7 @@ def test_active_pill_multiple_subagents_wide_and_narrow() -> None:
     base_w, base_n = render_tmux_pair(_payload(), now=NOW)
     pill_w = _split_active(wide, base_w)
     pill_n = _split_active(narrow, base_n)
-    assert pill_w.startswith("#[bg=colour94]#[fg=colour255] #[fg=colour220]#[bright]>2 claude-opus-5-5-high#[nobright]")
+    assert pill_w.startswith("#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]>2 claude-opus-5-5-high#[nobright]")
     assert _tmux_tokens(pill_w)[1] == " >2 claude-opus-5-5-high | Review patch: tool: Bash pytest "
     # Narrow keeps title (<=14) and compact progress (<=14) even when n > 1.
     assert _tmux_tokens(pill_n)[1] == " >2 claude-opus-5-5-high Review patch: tool: Bash p.. "
@@ -1178,7 +1200,7 @@ def test_active_pill_narrow_single_subagent() -> None:
         active_subagents=[_active(model="gemini-4-neon-high", title="Refactor the router module")],
     )
     pill = _split_active(line, base_n)
-    assert pill.startswith("#[bg=colour94]#[fg=colour255] #[fg=colour220]#[bright]> gemini-4-neon-high#[nobright]")
+    assert pill.startswith("#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]> gemini-4-neon-high#[nobright]")
     visible = _tmux_tokens(pill)[1]
     assert visible == " > gemini-4-neon-high Refactor the..: tool: read_f.. "
     title_part, prog_part = visible[len(" > gemini-4-neon-high "):-1].split(": ", 1)
@@ -1229,11 +1251,11 @@ def test_active_pill_omitted_when_empty_or_none() -> None:
         base = render_tmux_status(_payload(), narrow=narrow, now=NOW)
         assert render_tmux_status(_payload(), narrow=narrow, now=NOW, active_subagents=None) == base
         assert render_tmux_status(_payload(), narrow=narrow, now=NOW, active_subagents=[]) == base
-        assert "colour94" not in base
+        assert "colour223" not in base
     assert render_tmux_pair(_payload(), now=NOW, active_subagents=[]) == render_tmux_pair(_payload(), now=NOW)
     # Empty payload + active subagent still renders the pill after the placeholder.
     line = render_tmux_status({}, now=NOW, active_subagents=[_active()])
-    assert line.startswith("#[fg=colour246]AI usage: no workers#[fg=default]" + PILL_GAP + "#[bg=colour94]")
+    assert line.startswith("#[fg=colour243]AI usage: no workers#[fg=default]" + PILL_GAP + "#[bg=colour223]")
 
 
 # --- collect_active_subagents ----------------------------------------------
@@ -1381,7 +1403,8 @@ def test_collect_active_subagents_cancelling_and_title_length(tmp_path: Path) ->
     assert len(active) == 1
     assert active[0]["status"] == "cancelling"
     assert active[0]["latest_progress"] is None  # no log at all
-    assert len(active[0]["title"]) <= 24
+    assert 24 < len(active[0]["title"]) <= 48
+    assert active[0]["title"].endswith("..")
 
 
 def test_collect_active_subagents_safe_when_missing_or_corrupt(tmp_path: Path) -> None:
@@ -1414,10 +1437,14 @@ def test_write_tmux_cache_files_has_active_marker(tmp_path: Path) -> None:
     assert not marker.exists()
     write_tmux_cache_files(cache_dir, "W", "N")
     assert not marker.exists()
-    assert sorted(x.name for x in cache_dir.iterdir()) == ["rendered_narrow.txt", "rendered_wide.txt"]
+    assert sorted(x.name for x in cache_dir.iterdir()) == [
+        "active_count.txt",
+        "rendered_narrow.txt",
+        "rendered_wide.txt",
+    ]
 
 
-def test_cli_tmux_status_with_state_dir_shows_active_pill(
+def test_cli_tmux_status_with_state_dir_writes_separate_subagent_rows(
     cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(cli, "BrokerService", _no_service)
@@ -1428,25 +1455,51 @@ def test_cli_tmux_status_with_state_dir_shows_active_pill(
     common = ["tmux-status", "--from-json", str(cli_env), "--claude-cache", missing_claude,
               "--write-cache-dir", str(cache_dir)]
 
+    # Default: quota row stays clean (dedicated to AI quota pills) while per-subagent rows are cached separately.
     assert cli.main([*common, "--state-dir", str(state_dir)]) == 0
     out = capsys.readouterr().out
-    wide, narrow = render_tmux_pair(_payload(), now=NOW, active_subagents=collect_active_subagents(state_dir))
+    active = collect_active_subagents(state_dir)
+    wide, narrow = render_tmux_pair(_payload(), now=NOW)
+    sub_wide = render_subagent_rows(active, narrow=False)
+    sub_narrow = render_subagent_rows(active, narrow=True)
     assert out == wide + "\n"
-    assert "#[bg=colour94]" in out
-    assert "gemini-4-neon-high" in out
+    assert "colour223" not in out
     assert (cache_dir / "rendered_wide.txt").read_text(encoding="utf-8") == wide + "\n"
     assert (cache_dir / "rendered_narrow.txt").read_text(encoding="utf-8") == narrow + "\n"
+    assert (cache_dir / "active_count.txt").read_text(encoding="utf-8") == "2\n"
     assert (cache_dir / "has_active").is_file()
+    for idx in range(2):
+        assert (cache_dir / f"subagent_{idx}_wide.txt").read_text(encoding="utf-8") == sub_wide[idx] + "\n"
+        assert (cache_dir / f"subagent_{idx}_narrow.txt").read_text(encoding="utf-8") == sub_narrow[idx] + "\n"
+
+    # --show-subagents prints active subagent rows one per line (wide and narrow).
+    assert cli.main([*common, "--state-dir", str(state_dir), "--show-subagents"]) == 0
+    assert capsys.readouterr().out == "\n".join(sub_wide) + "\n"
+    assert cli.main([*common, "--state-dir", str(state_dir), "--show-subagents", "--narrow"]) == 0
+    assert capsys.readouterr().out == "\n".join(sub_narrow) + "\n"
+
+    # --inline-active preserves legacy inline pill behavior on the quota row.
+    assert cli.main([*common, "--state-dir", str(state_dir), "--inline-active"]) == 0
+    inline_out = capsys.readouterr().out
+    inline_wide, _ = render_tmux_pair(_payload(), now=NOW, active_subagents=active)
+    assert inline_out == inline_wide + "\n"
+    assert "#[bg=colour223]" in inline_out
+    assert "gemini-4-neon-high" in inline_out
 
     assert cli.main([*common, "--state-dir", str(state_dir), "--narrow", "--quiet"]) == 0
     assert capsys.readouterr().out == ""
 
-    # --no-active: identical to the quota-only rendering and the marker is removed.
+    # --no-active: quota-only rendering, marker removed, active_count reset to 0, subagent files cleaned.
     assert cli.main([*common, "--state-dir", str(state_dir), "--no-active"]) == 0
-    assert capsys.readouterr().out == render_tmux_pair(_payload(), now=NOW)[0] + "\n"
+    assert capsys.readouterr().out == wide + "\n"
     assert not (cache_dir / "has_active").exists()
+    assert (cache_dir / "active_count.txt").read_text(encoding="utf-8") == "0\n"
+    assert list(cache_dir.glob("subagent_*_*.txt")) == []
 
-    # Subagents complete -> pill disappears.
+    # Subagents complete -> subagent rows disappear and active_count resets to 0.
+    assert cli.main([*common, "--state-dir", str(state_dir), "--quiet"]) == 0
+    assert (cache_dir / "active_count.txt").read_text(encoding="utf-8") == "2\n"
+
     import sqlite3
 
     conn = sqlite3.connect(str(state_dir / "state.db"))
@@ -1455,9 +1508,11 @@ def test_cli_tmux_status_with_state_dir_shows_active_pill(
     conn.close()
     assert cli.main([*common, "--state-dir", str(state_dir)]) == 0
     out = capsys.readouterr().out
-    assert out == render_tmux_pair(_payload(), now=NOW)[0] + "\n"
-    assert "colour94" not in out
+    assert out == wide + "\n"
+    assert "colour223" not in out
     assert not (cache_dir / "has_active").exists()
+    assert (cache_dir / "active_count.txt").read_text(encoding="utf-8") == "0\n"
+    assert list(cache_dir.glob("subagent_*_*.txt")) == []
 
 
 def test_cli_tmux_status_default_state_dir_from_env(
@@ -1467,7 +1522,17 @@ def test_cli_tmux_status_default_state_dir_from_env(
     state_dir = tmp_path / "env_state"
     _seed_two_active(state_dir)
     monkeypatch.setenv("AGENT_BROKER_STATE_DIR", str(state_dir))
-    assert cli.main(["tmux-status", "--from-json", str(cli_env), "--claude-cache", str(tmp_path / "x.json")]) == 0
+    assert (
+        cli.main(["tmux-status", "--from-json", str(cli_env), "--claude-cache", str(tmp_path / "x.json"), "--show-subagents"])
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "> gemini-4-neon-high" in out
+    assert "> claude-opus-5-5-high" in out
+    assert (
+        cli.main(["tmux-status", "--from-json", str(cli_env), "--claude-cache", str(tmp_path / "x.json"), "--inline-active"])
+        == 0
+    )
     assert ">2 gemini-4-neon-high" in capsys.readouterr().out
 
 
@@ -1499,6 +1564,7 @@ def test_script_active_marker_shortens_render_ttl(tmp_path: Path) -> None:
         "XDG_CACHE_HOME": str(tmp_path / "xdg_cache"),
         "XDG_STATE_HOME": str(tmp_path / "xdg_state"),
         "FLOCK_PYTHON": "/usr/bin/python3",
+        "TMUX_AI_SYNC_LAYOUT": "0",
         "MOCK_EVENTS_LOG": str(events_log),
         "MOCK_CACHE": str(cache),
     }
@@ -1551,3 +1617,539 @@ def test_script_active_marker_shortens_render_ttl(tmp_path: Path) -> None:
         assert f"--state-dir {expected_state} " in tmux_call
         assert "xdg_state" not in tmux_call
         assert f"--write-cache-dir {cache}" in tmux_call
+
+
+# ---------------------------------------------------------------------------
+# Dedicated per-subagent rows & dynamic tmux layout
+# ---------------------------------------------------------------------------
+
+
+def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
+    sub = _active(
+        model="gemini-4-neon-high",
+        role="reviewer",
+        title="Upgrade tmux status bar to multi-row layout",
+        progress="tool: run_command pytest -q tests/test_tmux_status.py --maxfail=1",
+    )
+
+    wide = render_subagent_row(sub, narrow=False)
+    assert wide.startswith("#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]> gemini-4-neon-high#[nobright]")
+    assert wide.endswith(" " + PILL_END)
+    directives_w, vis_w = _tmux_tokens(wide)
+    assert set(directives_w) <= _ACTIVE_DIRECTIVES
+    assert vis_w.startswith(" > gemini-4-neon-high | reviewer | ")
+    after_role = vis_w[len(" > gemini-4-neon-high | reviewer | ") : -1]
+    title_w, prog_w = after_role.split(": ", 1)
+    assert len(title_w) <= 36 and title_w.endswith("..")
+    assert len(prog_w) <= 52 and prog_w.endswith("..")
+    assert vis_w.isascii()
+
+    # Narrow omits role, clips title <= 20 and progress <= 24, and fits <= 88 columns.
+    narrow = render_subagent_row(sub, narrow=True)
+    assert narrow.startswith("#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]> gemini-4-neon-high#[nobright]")
+    assert narrow.endswith(" " + PILL_END)
+    directives_n, vis_n = _tmux_tokens(narrow)
+    assert set(directives_n) <= _ACTIVE_DIRECTIVES
+    assert "reviewer" not in vis_n
+    assert vis_n.startswith(" > gemini-4-neon-high | ")
+    after_model = vis_n[len(" > gemini-4-neon-high | ") : -1]
+    title_n, prog_n = after_model.split(": ", 1)
+    assert len(title_n) <= 20 and title_n.endswith("..")
+    assert len(prog_n) <= 24 and prog_n.endswith("..")
+    assert visible_width(narrow) <= 88
+
+    # Worst-case narrow row (very long model/title/progress + overflow count) still fits <= 88 columns.
+    huge = _active(
+        model="m" * 60,
+        role="r" * 40,
+        title="T" * 80,
+        progress="P" * 120,
+    )
+    narrow_huge = render_subagent_row(huge, narrow=True, extra_count=12)
+    assert visible_width(narrow_huge) <= 88
+    assert "#[fg=colour130](+12)#[fg=colour235]" in narrow_huge
+    assert narrow_huge.endswith(" " + PILL_END)
+
+    # Progress omitted cleanly when None or empty.
+    for prog in (None, ""):
+        w_no = render_subagent_row(_active(role="coder", progress=prog), narrow=False)
+        assert _tmux_tokens(w_no)[1] == " > gpt-6.2-sol | coder | Fix tmux bar "
+        n_no = render_subagent_row(_active(role="coder", progress=prog), narrow=True)
+        assert _tmux_tokens(n_no)[1] == " > gpt-6.2-sol | Fix tmux bar "
+
+    # Overflow badge (+N) rendered in colour130 when extra_count > 0.
+    w_extra = render_subagent_row(_active(role="coder", progress=None), narrow=False, extra_count=2)
+    assert "#[fg=colour130](+2)#[fg=colour235]" in w_extra
+    assert _tmux_tokens(w_extra)[1] == " > gpt-6.2-sol | coder | Fix tmux bar (+2) "
+
+
+def test_render_subagent_row_escapes_tmux_and_strips_ansi() -> None:
+    evil = _active(
+        model="\x1b[31mevil#[fg=red]\x1b[0m",
+        role="code\x1b]0;pwn\x07r#1",
+        title="#(rm -rf ~)\nnextline",
+        progress="x #{pane_id} ##[bg=red] ###[ \x1b[1mbold\x1b[0m",
+    )
+    for narrow in (False, True):
+        row = render_subagent_row(evil, narrow=narrow)
+        directives, vis = _tmux_tokens(row)  # raises on any unescaped '#'
+        assert set(directives) <= _ACTIVE_DIRECTIVES
+        assert "\x1b" not in row and "\n" not in row and "\x07" not in row
+        assert "fg=red" not in directives and "bg=red" not in directives
+        assert "evil##[fg=red]" in row
+        assert "##(rm -rf ~)" in row
+        assert vis.startswith(" > evil#[fg=red] | ")
+        assert row.endswith(" " + PILL_END)
+
+
+def test_render_subagent_rows_counts_and_overflow() -> None:
+    assert MAX_SUBAGENT_LINES == 3
+    assert render_subagent_rows(None) == []
+    assert render_subagent_rows([]) == []
+
+    subs = [
+        _active(model=f"model-{i}", role=f"role{i}", title=f"Task {i}", progress=f"step {i}")
+        for i in range(5)
+    ]
+
+    for count in (1, 2, 3):
+        rows_w = render_subagent_rows(subs[:count], narrow=False)
+        rows_n = render_subagent_rows(subs[:count], narrow=True)
+        assert len(rows_w) == count
+        assert len(rows_n) == count
+        for idx in range(count):
+            assert _tmux_tokens(rows_w[idx])[1] == f" > model-{idx} | role{idx} | Task {idx}: step {idx} "
+            assert _tmux_tokens(rows_n[idx])[1] == f" > model-{idx} | Task {idx}: step {idx} "
+            assert "(+" not in rows_w[idx]
+            assert "(+" not in rows_n[idx]
+
+    # 5 active subagents -> 3 rows with (+2) overflow badge on the last row only.
+    rows5_w = render_subagent_rows(subs, narrow=False)
+    rows5_n = render_subagent_rows(subs, narrow=True)
+    assert len(rows5_w) == 3
+    assert len(rows5_n) == 3
+    assert "(+" not in rows5_w[0] and "(+" not in rows5_w[1]
+    assert "(+" not in rows5_n[0] and "(+" not in rows5_n[1]
+    assert "#[fg=colour130](+2)#[fg=colour235]" in rows5_w[2]
+    assert "#[fg=colour130](+2)#[fg=colour235]" in rows5_n[2]
+    assert _tmux_tokens(rows5_w[2])[1] == " > model-2 | role2 | Task 2: step 2 (+2) "
+    assert _tmux_tokens(rows5_n[2])[1] == " > model-2 | Task 2: step 2 (+2) "
+    assert "model-3" not in "".join(rows5_w)
+    assert "model-4" not in "".join(rows5_w)
+
+
+def test_write_tmux_cache_files_subagent_rows_and_stale_cleanup(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    # Seed a stray stale file to ensure glob cleanup removes it too.
+    (cache_dir / "subagent_9_wide.txt").write_text("STALE\n", encoding="utf-8")
+
+    # 2 active subagents
+    write_tmux_cache_files(
+        cache_dir,
+        "QW",
+        "QN",
+        subagent_rows_wide=["W0", "W1"],
+        subagent_rows_narrow=["N0", "N1"],
+    )
+    assert (cache_dir / "active_count.txt").read_text(encoding="utf-8") == "2\n"
+    assert (cache_dir / "has_active").is_file()
+    assert (cache_dir / "subagent_0_wide.txt").read_text(encoding="utf-8") == "W0\n"
+    assert (cache_dir / "subagent_0_narrow.txt").read_text(encoding="utf-8") == "N0\n"
+    assert (cache_dir / "subagent_1_wide.txt").read_text(encoding="utf-8") == "W1\n"
+    assert (cache_dir / "subagent_1_narrow.txt").read_text(encoding="utf-8") == "N1\n"
+    assert not (cache_dir / "subagent_9_wide.txt").exists()
+
+    # Shrink 2 -> 1: subagent_1_* removed
+    write_tmux_cache_files(
+        cache_dir,
+        "QW",
+        "QN",
+        subagent_rows_wide=["W0-new"],
+        subagent_rows_narrow=["N0-new"],
+    )
+    assert (cache_dir / "active_count.txt").read_text(encoding="utf-8") == "1\n"
+    assert (cache_dir / "has_active").is_file()
+    assert (cache_dir / "subagent_0_wide.txt").read_text(encoding="utf-8") == "W0-new\n"
+    assert (cache_dir / "subagent_0_narrow.txt").read_text(encoding="utf-8") == "N0-new\n"
+    assert not (cache_dir / "subagent_1_wide.txt").exists()
+    assert not (cache_dir / "subagent_1_narrow.txt").exists()
+
+    # Shrink 1 -> 0: all subagent files and has_active marker removed
+    write_tmux_cache_files(cache_dir, "QW", "QN", subagent_rows_wide=[], subagent_rows_narrow=[])
+    assert (cache_dir / "active_count.txt").read_text(encoding="utf-8") == "0\n"
+    assert not (cache_dir / "has_active").exists()
+    assert list(cache_dir.glob("subagent_*_*.txt")) == []
+
+
+def test_script_subagent_fast_path(tmp_path: Path) -> None:
+    script = Path(__file__).resolve().parent.parent / "scripts" / "tmux-ai-usage"
+    cache = tmp_path / "xdg_cache" / "agent-broker-tmux"
+    cache.mkdir(parents=True)
+    (cache / "rendered_wide.txt").write_text("QUOTA-WIDE\n", encoding="utf-8")
+    (cache / "subagent_0_wide.txt").write_text("SUB0-WIDE\n", encoding="utf-8")
+    (cache / "subagent_0_narrow.txt").write_text("SUB0-NARROW\n", encoding="utf-8")
+    (cache / "subagent_1_narrow.txt").write_text("SUB1-NARROW\n", encoding="utf-8")
+    (cache / "subagent_2_wide.txt").write_text("SUB2-WIDE\n", encoding="utf-8")
+
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "XDG_CACHE_HOME": str(tmp_path / "xdg_cache"),
+        "FLOCK_PYTHON": "/nonexistent/python",
+    }
+
+    def _run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["/usr/bin/env", "bash", str(script), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+
+    assert _run("subagent", "0", "wide").stdout == "SUB0-WIDE\n"
+    assert _run("subagent", "0", "narrow").stdout == "SUB0-NARROW\n"
+    assert _run("subagent", "0").stdout == "SUB0-WIDE\n"
+    assert _run("subagent", "0", "80").stdout == "SUB0-NARROW\n"
+    assert _run("subagent", "0", "140").stdout == "SUB0-WIDE\n"
+    assert _run("subagent", "1", "narrow").stdout == "SUB1-NARROW\n"
+    assert _run("subagent", "2", "wide").stdout == "SUB2-WIDE\n"
+
+    # Missing file for valid index exits 0 cleanly with empty output.
+    res_missing = _run("subagent", "2", "narrow")
+    assert res_missing.returncode == 0 and res_missing.stdout == ""
+
+    # Invalid indices (out of range / non-numeric / traversal) exit 0 with empty output.
+    for bad in ("3", "-1", "abc", "", "../rendered_wide"):
+        res_bad = _run("subagent", bad, "wide")
+        assert res_bad.returncode == 0, res_bad.stderr
+        assert res_bad.stdout == ""
+
+
+def test_script_sync_tmux_layout(tmp_path: Path) -> None:
+    script = Path(__file__).resolve().parent.parent / "scripts" / "tmux-ai-usage"
+    bin_dir = tmp_path / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    mock_bin = tmp_path / "mock_bin"
+    mock_bin.mkdir()
+    cache = tmp_path / "xdg_cache" / "agent-broker-tmux"
+    cache.mkdir(parents=True)
+    tmux_state = tmp_path / "tmux_state"
+    tmux_state.mkdir()
+    tmux_log = tmp_path / "tmux_set.log"
+    tmux_log.write_text("", encoding="utf-8")
+    desired_count_file = tmp_path / "desired_active_count.txt"
+
+    # Mock agent-broker writes rendered files + active_count.txt from desired_count_file.
+    broker = bin_dir / "agent-broker"
+    broker.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'if [ "$1" = "status" ]; then\n'
+        '  echo \'{"workers":[]}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        'cache_dir=""\n'
+        'while [ $# -gt 0 ]; do\n'
+        '  if [ "$1" = "--write-cache-dir" ]; then cache_dir="$2"; shift 2; continue; fi\n'
+        '  shift\n'
+        "done\n"
+        'printf "QUOTA-W\\n" > "$cache_dir/rendered_wide.txt"\n'
+        'printf "QUOTA-N\\n" > "$cache_dir/rendered_narrow.txt"\n'
+        'cat "$MOCK_DESIRED_COUNT" > "$cache_dir/active_count.txt"\n',
+        encoding="utf-8",
+    )
+    broker.chmod(broker.stat().st_mode | stat.S_IXUSR)
+
+    # Mock tmux binary supporting `show -gv <opt>` and atomic chained `set -g <opt> <val> ; ...`.
+    mock_tmux = mock_bin / "tmux"
+    mock_tmux.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'if [ "${1:-}" = "show" ] && [ "${2:-}" = "-gv" ]; then\n'
+        '  key="${3:-}"\n'
+        '  if [ -f "$MOCK_TMUX_STATE/$key" ]; then\n'
+        '    cat "$MOCK_TMUX_STATE/$key"\n'
+        "    exit 0\n"
+        "  fi\n"
+        "  exit 1\n"
+        "fi\n"
+        "# Record full argv as JSON array on one line and apply each `set -g <k> <v>`.\n"
+        '/usr/bin/python3 -B -c \'\n'
+        "import json, os, sys\n"
+        "args = sys.argv[1:]\n"
+        'with open(os.environ["MOCK_TMUX_LOG"], "a", encoding="utf-8") as f:\n'
+        '    f.write(json.dumps(args) + "\\n")\n'
+        "state_dir = os.environ[\"MOCK_TMUX_STATE\"]\n"
+        "i = 0\n"
+        "while i < len(args):\n"
+        '    if args[i] == ";":\n'
+        "        i += 1\n"
+        "        continue\n"
+        '    assert args[i] == "set" and args[i + 1] == "-g", f"unexpected args: {args[i:]}"\n'
+        "    k, v = args[i + 2], args[i + 3]\n"
+        '    with open(os.path.join(state_dir, k), "w", encoding="utf-8") as f:\n'
+        '        f.write(v + "\\n")\n'
+        "    i += 4\n"
+        '\' "$@"\n',
+        encoding="utf-8",
+    )
+    mock_tmux.chmod(mock_tmux.stat().st_mode | stat.S_IXUSR)
+
+    base_env = {
+        "PATH": f"{mock_bin}:/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "XDG_CACHE_HOME": str(tmp_path / "xdg_cache"),
+        "FLOCK_PYTHON": "/usr/bin/python3",
+        "MOCK_TMUX_STATE": str(tmux_state),
+        "MOCK_TMUX_LOG": str(tmux_log),
+        "MOCK_DESIRED_COUNT": str(desired_count_file),
+    }
+
+    def _run_update(count: int, extra_env: dict[str, str] | None = None) -> list[list[str]]:
+        desired_count_file.write_text(f"{count}\n", encoding="utf-8")
+        tmux_log.write_text("", encoding="utf-8")
+        env = {**base_env, **(extra_env or {})}
+        res = subprocess.run(
+            ["/usr/bin/env", "bash", str(script), "--do-update", "1"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert res.returncode == 0, res.stderr
+        lines = [ln for ln in tmux_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        return [json.loads(ln) for ln in lines]
+
+    def _sub_fmt(i: int, cmd: str = str(script)) -> str:
+        return (
+            "#[align=left]#{?#{e|<:#{client_width},105},"
+            f"#({cmd} subagent {i} narrow),"
+            f"#({cmd} subagent {i} wide)"
+            "}"
+        )
+
+    quota_fmt = "#[align=left]#(~/.local/bin/tmux-ai-usage #{client_width})"
+    bottom_fmt = "#[align=left]#{T:status-left}#[align=right]#{T:status-right}"
+
+    # 1. Gracefully skips when @ai_quota_format / @ai_bottom_format are unset.
+    (tmux_state / "status").write_text("2\n", encoding="utf-8")
+    assert _run_update(1) == []
+    assert not (cache / "applied_tmux_count.txt").exists()
+
+    # Only one option set -> still skips cleanly.
+    (tmux_state / "@ai_quota_format").write_text(quota_fmt + "\n", encoding="utf-8")
+    assert _run_update(1) == []
+    assert not (cache / "applied_tmux_count.txt").exists()
+
+    # Configure both user options.
+    (tmux_state / "@ai_bottom_format").write_text(bottom_fmt + "\n", encoding="utf-8")
+
+    # 2. TMUX_AI_SYNC_LAYOUT=0 disables layout mutation.
+    assert _run_update(2, extra_env={"TMUX_AI_SYNC_LAYOUT": "0"}) == []
+    assert not (cache / "applied_tmux_count.txt").exists()
+
+    # 3. k=0 -> single atomic command setting status-format[0]=quota, [1]=bottom, status=2.
+    calls = _run_update(0)
+    assert calls == [
+        [
+            "set", "-g", "status-format[0]", quota_fmt,
+            ";", "set", "-g", "status-format[1]", bottom_fmt,
+            ";", "set", "-g", "status", "2",
+        ]
+    ]
+    assert (cache / "applied_tmux_count.txt").read_text(encoding="utf-8") == "0\n"
+    assert (tmux_state / "status").read_text(encoding="utf-8").strip() == "2"
+
+    # 4. Repeating k=0 with status=2 is a no-op (no tmux set invoked).
+    assert _run_update(0) == []
+
+    # 5. k=1 -> status 3
+    calls = _run_update(1)
+    assert calls == [
+        [
+            "set", "-g", "status-format[0]", _sub_fmt(0),
+            ";", "set", "-g", "status-format[1]", quota_fmt,
+            ";", "set", "-g", "status-format[2]", bottom_fmt,
+            ";", "set", "-g", "status", "3",
+        ]
+    ]
+    assert (cache / "applied_tmux_count.txt").read_text(encoding="utf-8") == "1\n"
+    assert (tmux_state / "status").read_text(encoding="utf-8").strip() == "3"
+
+    # 6. k=2 -> status 4
+    calls = _run_update(2)
+    assert calls == [
+        [
+            "set", "-g", "status-format[0]", _sub_fmt(0),
+            ";", "set", "-g", "status-format[1]", _sub_fmt(1),
+            ";", "set", "-g", "status-format[2]", quota_fmt,
+            ";", "set", "-g", "status-format[3]", bottom_fmt,
+            ";", "set", "-g", "status", "4",
+        ]
+    ]
+    assert (cache / "applied_tmux_count.txt").read_text(encoding="utf-8") == "2\n"
+    assert _run_update(2) == []  # unchanged -> no-op
+
+    # Simulate tmux reload resetting status to 2 while applied_count is still 2 -> re-syncs!
+    (tmux_state / "status").write_text("2\n", encoding="utf-8")
+    calls = _run_update(2)
+    assert len(calls) == 1
+    assert calls[0][-4:] == ["set", "-g", "status", "4"]
+
+    # 7. k=3 -> status 5
+    calls = _run_update(3)
+    assert calls == [
+        [
+            "set", "-g", "status-format[0]", _sub_fmt(0),
+            ";", "set", "-g", "status-format[1]", _sub_fmt(1),
+            ";", "set", "-g", "status-format[2]", _sub_fmt(2),
+            ";", "set", "-g", "status-format[3]", quota_fmt,
+            ";", "set", "-g", "status-format[4]", bottom_fmt,
+            ";", "set", "-g", "status", "5",
+        ]
+    ]
+    assert (cache / "applied_tmux_count.txt").read_text(encoding="utf-8") == "3\n"
+
+    # Values > 3 are clamped to 3 (status 5 -> no-op since already at 3/status 5).
+    assert _run_update(5) == []
+
+    # 8. Collapse 3 -> 2 -> 0 -> status 2
+    calls = _run_update(2)
+    assert len(calls) == 1 and calls[0][-1] == "4"
+    calls = _run_update(0)
+    assert calls == [
+        [
+            "set", "-g", "status-format[0]", quota_fmt,
+            ";", "set", "-g", "status-format[1]", bottom_fmt,
+            ";", "set", "-g", "status", "2",
+        ]
+    ]
+    assert (cache / "applied_tmux_count.txt").read_text(encoding="utf-8") == "0\n"
+    assert (tmux_state / "status").read_text(encoding="utf-8").strip() == "2"
+
+    # 9. Invoking wrapper from a custom install path (including spaces) uses that path, never hardcoded ~/.local/bin.
+    custom_dir = tmp_path / "custom dir"
+    custom_dir.mkdir()
+    custom_script = custom_dir / "my-tmux-usage"
+    custom_script.write_text(script.read_text(encoding="utf-8"), encoding="utf-8")
+    custom_script.chmod(0o755)
+    desired_count_file.write_text("1\n", encoding="utf-8")
+    tmux_log.write_text("", encoding="utf-8")
+    res_custom = subprocess.run(
+        ["/usr/bin/env", "bash", str(custom_script), "--do-update", "1"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_custom.returncode == 0, res_custom.stderr
+    custom_calls = [json.loads(ln) for ln in tmux_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    expected_quoted = f"'{custom_script}'"
+    assert custom_calls == [
+        [
+            "set", "-g", "status-format[0]", _sub_fmt(0, expected_quoted),
+            ";", "set", "-g", "status-format[1]", quota_fmt,
+            ";", "set", "-g", "status-format[2]", bottom_fmt,
+            ";", "set", "-g", "status", "3",
+        ]
+    ]
+    assert "~/.local/bin/tmux-ai-usage" not in custom_calls[0][3]
+
+
+def test_render_subagent_row_cjk_display_width_budget() -> None:
+    assert _char_width("中") == 2
+    assert _char_width("Ａ") == 2
+    assert _char_width("a") == 1
+    assert _char_width("\u0301") == 0
+    assert _display_width("中文a\u0301") == 5
+    clipped = _clip_display_width("升级状态栏为多行显示架构", 10)
+    assert _display_width(clipped) <= 10 and clipped.endswith("..")
+
+    cjk_sub = _active(
+        model="claude-opus-5-5-high",
+        role="代码审查员",
+        title="升级状态栏为多行显示架构并支持中文字符显示宽度精确截断",
+        progress="工具: 正在读取核心配置文件并运行全部回归单元测试验证结果",
+    )
+    row_n = render_subagent_row(cjk_sub, narrow=True, extra_count=14)
+    directives, vis = _tmux_tokens(row_n)
+    assert set(directives) <= _ACTIVE_DIRECTIVES
+    assert _display_width(strip_tmux_tags(row_n)) <= 88
+    assert _display_width(vis) <= 88
+    assert visible_width(row_n) <= 88
+    assert "#[fg=colour130](+14)#[fg=colour235]" in row_n
+    assert vis.endswith(" (+14) ")
+    assert row_n.endswith(" " + PILL_END)
+
+    # Even with an ultra-long CJK model, CJK title, CJK progress, and large overflow count, narrow stays <= 88 cols.
+    extreme_cjk = _active(
+        model="超级无敌长的中文模型名称测试二十八列限制",
+        title="中文标题测试非常长非常长非常长非常长",
+        progress="中文进度测试非常长非常长非常长非常长非常长",
+    )
+    row_ext = render_subagent_row(extreme_cjk, narrow=True, extra_count=1234)
+    assert _display_width(strip_tmux_tags(row_ext)) <= 88
+    assert visible_width(row_ext) <= 88
+    assert "#[fg=colour130](+1234)#[fg=colour235]" in row_ext
+
+
+def test_seventeen_active_attempts_exact_overflow_badge(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "BrokerService", _no_service)
+    state_dir = tmp_path / "state17"
+    db_path = _make_state(state_dir)
+    for i in range(17):
+        _insert_attempt(
+            db_path,
+            task_id=f"t-act{i:02d}",
+            attempt_id=f"a-act{i:02d}",
+            status="running",
+            model_id=f"model-{i:02d}",
+            started_at=100.0 + i,
+            prompt=f"Task number {i:02d}",
+            role="coder",
+        )
+    # Also insert a completed attempt to confirm it is excluded from the count.
+    _insert_attempt(
+        db_path,
+        task_id="t-done",
+        attempt_id="a-done",
+        status="completed",
+        model_id="model-done",
+        started_at=50.0,
+        prompt="Completed task",
+    )
+
+    assert count_active_subagents(state_dir) == 17
+    active_default = collect_active_subagents(state_dir)
+    assert len(active_default) == 16  # bounded by ACTIVE_QUERY_LIMIT
+    active_top3 = collect_active_subagents(state_dir, limit=MAX_SUBAGENT_LINES)
+    assert len(active_top3) == 3
+
+    rows_direct = render_subagent_rows(active_top3, narrow=False, total_active=count_active_subagents(state_dir))
+    assert len(rows_direct) == 3
+    assert "(+14)" in rows_direct[2]
+    assert "(+13)" not in rows_direct[2]
+
+    cache_dir = tmp_path / "cache17"
+    rc = cli.main(
+        [
+            "tmux-status",
+            "--from-json", str(cli_env),
+            "--claude-cache", str(tmp_path / "missing.json"),
+            "--state-dir", str(state_dir),
+            "--write-cache-dir", str(cache_dir),
+            "--show-subagents",
+        ]
+    )
+    assert rc == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 3
+    assert "(+14)" in lines[2]
+    assert "(+13)" not in lines[2]
+    assert (cache_dir / "active_count.txt").read_text(encoding="utf-8") == "3\n"
+    assert "(+14)" in (cache_dir / "subagent_2_wide.txt").read_text(encoding="utf-8")
+    assert "(+14)" in (cache_dir / "subagent_2_narrow.txt").read_text(encoding="utf-8")

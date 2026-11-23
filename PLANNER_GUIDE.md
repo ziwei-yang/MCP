@@ -16,10 +16,11 @@ Use `agent-broker` MCP to delegate subagent work across engines/accounts with re
    - Call `get_result(task_id)` for structured summary (`conclusion`, `worker_id`, `changed_files`, `patch_sha256`, `review_verdict`, `log_path`).
    - Call `reply_task(task_id, expected_turn_id, prompt)` to continue the same worker session, then run the returned `agent-broker run <task_id> <next_turn_id>` in the background.
    - Call `cancel_task(task_id)` to abort a stuck or unneeded task.
-5. **Merge write tasks via Review Gate**:
+5. **Merge write tasks (Plan Review First, Optional Code Review)**:
    - Write tasks never modify the user's main working tree directly.
-   - Run a `code_review` task bound to `source_task_id` and wait for `review_verdict == "approved"`.
-   - Then call `worktree_action(task_id, action="apply")` to apply to the main repo (or `action="discard"` to drop it).
+   - For non-trivial / multi-step tasks, run a `plan_review` task (`Codex`) during planning to lock down goals, architecture, and deterministic steps.
+   - After `implement` / `test` completes and tests pass, `code_review` is **optional and OFF by default** — call `worktree_action(task_id, action="apply", require_review_match=False)` to merge to the main repo (or `action="discard"` to drop it).
+   - For critical / HFT production code or whenever the user explicitly asks for code review, run a `code_review` task bound to `source_task_id`, wait for `review_verdict == "approved"`, and enforce `worktree_action(task_id, action="apply", require_review_match=True)`.
    - If `apply` reports a conflict, inspect and resolve it, then call `worktree_action(task_id, action="resolve_conflict", resolution="applied" | "aborted")`.
 
 ## Quota, Safety & Hygiene

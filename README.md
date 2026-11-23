@@ -53,28 +53,38 @@ AGENT_BROKER_ALLOW_NATIVE_SUBAGENT=1 agy
 
 Show every registered AI's compact 5h (only while active, e.g. `5H11%`) and 7d quota (reset countdown glued directly to usage: whole days `6D12%` when >48h, hours `48H98%` / `<1H98%` when ≤48h, or `7D12%` when reset time is absent) as distinct colored pills in tmux, e.g. `AGY-G 5H11% 6D12%` · `AGY-3P 6D0%` · `Claude 5H34% 48H98%` · `Codex 5H5% 5D60%`.
 
-- Each quota scope gets its own dual-layer background progress-bar pill whose left-to-right filled portion reflects the binding remaining quota (`100% − max(active 5h, 7d)`) in a distinct color (AGY-G teal, AGY-3P steel-blue, AGY-A forest green, Claude plum, Codex royal blue, unknown drivers slate) over a uniform dark charcoal drained background (`colour235`) without adding extra width; percentages are green (≤50%), yellow (51–80%) or bold coral-red (>80%); a subtle `~` after the label marks stale data or a failed probe; `#2`, `#3`… are appended only when a driver has multiple accounts.
+- Each quota scope gets its own dual-layer background progress-bar pill styled in a light-terminal soft pastel palette whose left-to-right filled portion reflects the binding remaining quota (`100% − max(active 5h, 7d)`) in a distinct pastel hue (AGY-G soft aqua `colour116`/deep teal `colour23`, AGY-3P soft sky blue `colour117`/deep steel-blue `colour24`, AGY-A soft sage `colour114`/deep forest `colour22`, Claude soft rose-pink `colour218`/deep plum `colour89`, Codex soft periwinkle `colour111`/deep navy `colour18`, unknown drivers `colour250`) over a uniform soft light cool gray drained background (`colour253`) with deep charcoal text (`colour235`) and no extra width; percentages are deep forest green (≤50%, `colour22`), deep amber-ochre (51–80%, `colour130`) or bold crimson red (>80%, `colour160`); a subtle `~` (`colour243`) after the label marks stale data or a failed probe; `#2`, `#3`… are appended only when a driver has multiple accounts.
 - `--narrow` uses short labels (`AGY`, `CL`, `CX`) and folds AGY's 3P bucket inline as `(3P 5h%/7d%)` to fit ~88 columns.
 - Fresher passive Claude Code data from `~/.cache/claude_usage/rate_limits.json` is merged into the planner-shared Claude account.
-- While one or more agent-broker subagents are running (`starting`/`running`/`cancelling` attempts in `state.db`), a dark-amber pill is appended showing the primary subagent's **model**, task title and latest activity from its own attempt's NDJSON log (never a prior attempt's), e.g. `> gpt-6.2-sol | Fix tmux bar: tool: read_file src/app.py` (`>2 …` when several are active; `--narrow` shows model + short title + compact progress, each ≤14 chars). It disappears once no subagent is active; worker text is sanitized and `#` is escaped as `##` so it can never inject tmux directives. Use `--state-dir DIR` to point at another broker state dir (default `$AGENT_BROKER_STATE_DIR` or `~/.local/state/agent-broker`, same as the wrapper) or `--no-active` to hide it.
+- While one or more agent-broker subagents are running (`starting`/`running`/`cancelling` attempts in `state.db`), each active subagent gets its own dedicated soft warm apricot (`colour223`, deep amber-ochre accent `colour130`) status row (up to 3 rows above the AI quota row and original bottom row, scaling tmux `status` dynamically between `2` and `5`), keeping the AI quota row clean and strictly dedicated to quota pills. Wide rows render `> {model} | {role} | {title}: {latest_progress}` (title ≤36, progress ≤52); narrow rows render `> {model} | {title}: {latest_progress}` (title ≤20, progress ≤24, fits ≤88 cols). When >3 subagents are active, `(+N)` is appended to the 3rd row. Worker text is terminal-sanitized and `#` is escaped as `##` so untrusted text can never inject tmux directives. Use `--show-subagents` to print active subagent rows one per line, `--state-dir DIR` to point at another broker state dir (default `$AGENT_BROKER_STATE_DIR` or `~/.local/state/agent-broker`), `--inline-active` for the legacy inline pill on the quota row, or `--no-active` to hide active subagents.
 - Formatting lives in `src/agent_broker/tmux_status.py` (single source of truth).
 
 ```bash
-# Render directly (wide by default; --narrow for small screens)
+# Render quota row directly (wide by default; --narrow for small screens)
 agent-broker tmux-status [--wide|--narrow] [--refresh]
 
+# Inspect dedicated per-subagent rows one per line
+agent-broker tmux-status --show-subagents [--wide|--narrow]
+
 # Render from a pre-fetched `agent-broker status` JSON and atomically write
-# rendered_wide.txt / rendered_narrow.txt (what the wrapper does in the background)
+# rendered_{wide,narrow}.txt, subagent_{0..2}_{wide,narrow}.txt, and active_count.txt
 agent-broker tmux-status --from-json status.json --write-cache-dir ~/.cache/agent-broker-tmux --quiet
 ```
 
-The cached wrapper [`scripts/tmux-ai-usage`](./scripts/tmux-ai-usage) prints the pre-rendered line with plain `cat` (~2 ms, no Python per tick) and refreshes in the background under a lock (quota probe every 180 s, re-render every 60 s or when `state.db` / Claude's `rate_limits.json` changes; while a subagent is active — marker `~/.cache/agent-broker-tmux/has_active` — it re-renders every 3 s locally, without extra quota probes, so model/progress stay live). `~/.tmux.conf` snippet:
+The cached wrapper [`scripts/tmux-ai-usage`](./scripts/tmux-ai-usage) prints pre-rendered lines with plain `cat` (~2 ms, no Python per tick — including `tmux-ai-usage subagent <0|1|2> <wide|narrow>`) and refreshes in the background under a lock (quota probe every 180 s, re-render every 60 s or when `state.db` / Claude's `rate_limits.json` changes; while a subagent is active — marker `~/.cache/agent-broker-tmux/has_active` — it re-renders every 3 s locally without extra quota probes). When both `@ai_quota_format` and `@ai_bottom_format` are configured in `~/.tmux.conf`, it atomically scales tmux `status` between `2` (0 active subagents) and `5` (3+ active subagents), placing subagents in `status-format[0..k-1]`, `@ai_quota_format` in `status-format[k]` (2nd-to-last row), and `@ai_bottom_format` in `status-format[k+1]` (last row). Set `TMUX_AI_SYNC_LAYOUT=0` to disable dynamic row syncing.
+
+`~/.tmux.conf` snippet:
 
 ```tmux
 set -g status 2
 set -g status-interval 1
-# Picks narrow (<105 cols) or wide automatically from the client width
-set -g status-format[1] '#(/path/to/agent-broker/scripts/tmux-ai-usage #{client_width})'
+
+# Dynamic 2..5 status rows (0..3 active subagent rows + AI quota row + bottom row).
+# Substitute your existing status-format[0] into @ai_bottom_format if customized.
+set -g @ai_quota_format '#[align=left]#{?#{e|<:#{client_width},105},#(~/.local/bin/tmux-ai-usage narrow),#(~/.local/bin/tmux-ai-usage wide)}'
+set -g @ai_bottom_format '#[align=left]#{T:status-left}#[align=centre]#{W:#{T:window-status-format},#{T:window-status-current-format}}#[align=right]#{T:status-right}'
+set -g status-format[0] '#[align=left]#{?#{e|<:#{client_width},105},#(~/.local/bin/tmux-ai-usage narrow),#(~/.local/bin/tmux-ai-usage wide)}'
+set -g status-format[1] '#[align=left]#{T:status-left}#[align=centre]#{W:#{T:window-status-format},#{T:window-status-current-format}}#[align=right]#{T:status-right}'
 ```
 
 Force an immediate quota probe and print the result: `scripts/tmux-ai-usage --refresh [wide|narrow|<width>]`.

@@ -1,27 +1,59 @@
 #!/usr/bin/env bash
-# tmux second status line: show 5h (if active) and 7d quota + reset countdown
-# for all AI accounts registered in agent-broker (AGY, Claude, Codex).
+# tmux dynamic multi-row status bar integration for agent-broker:
+#   - 0..3 dedicated top rows for active subagents (model | role | title: progress)
+#   - 2nd-to-last row: 5h (if active) and 7d quota + reset countdown pills
+#   - last row: original tmux status bar
 #
 # Fast path (~2ms): prints pre-rendered cache immediately so tmux status-interval=1
-# never blocks or spawns Python every second. Background refresh probes quotas
-# (0 tokens via `agent-broker status --refresh`) every REFRESH_TTL seconds and
-# re-renders countdowns every RENDER_TTL seconds (or immediately when broker
-# state.db / Claude passive rate_limits.json updates). While an agent-broker
-# subagent is active (marker file $CACHE_DIR/has_active, maintained by
-# `agent-broker tmux-status --write-cache-dir`), the line is re-rendered every
-# ACTIVE_RENDER_TTL seconds so the model / title / latest-progress pill stays
-# live -- still local-only, cloud probes keep the REFRESH_TTL cadence.
+# never blocks or spawns Python every second (`tmux-ai-usage [wide|narrow|<width>]`
+# for the quota row and `tmux-ai-usage subagent <0|1|2> <wide|narrow>` for each
+# subagent row). Background refresh probes quotas (0 tokens via
+# `agent-broker status --refresh`) every REFRESH_TTL seconds and re-renders
+# countdowns every RENDER_TTL seconds (or immediately when broker state.db /
+# Claude passive rate_limits.json updates). While an agent-broker subagent is
+# active (marker file $CACHE_DIR/has_active), rows re-render every
+# ACTIVE_RENDER_TTL seconds locally without extra cloud probes, and
+# `sync_tmux_layout` atomically scales tmux `status` between 2 and 5 when both
+# `@ai_quota_format` and `@ai_bottom_format` are configured.
 set -euo pipefail
 
-export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
-
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/agent-broker-tmux"
+NARROW_BREAKPOINT=105
+
+# Pure-bash zero-Python fast path for per-subagent status rows:
+#   tmux-ai-usage subagent <0|1|2> [wide|narrow|<width>]
+if [ "${1:-}" = "subagent" ]; then
+    idx="${2:-}"
+    mode="${3:-wide}"
+    case "$idx" in
+        0|1|2) ;;
+        *) exit 0 ;;
+    esac
+    case "$mode" in
+        narrow|wide) ;;
+        *)
+            if [ "$mode" -lt "$NARROW_BREAKPOINT" ] 2>/dev/null; then
+                mode="narrow"
+            else
+                mode="wide"
+            fi
+            ;;
+    esac
+    sub_file="$CACHE_DIR/subagent_${idx}_${mode}.txt"
+    [ -s "$sub_file" ] && cat "$sub_file"
+    exit 0
+fi
+
+export PATH="${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+
 STATUS_JSON="$CACHE_DIR/status.json"
 WIDE_FILE="$CACHE_DIR/rendered_wide.txt"
 NARROW_FILE="$CACHE_DIR/rendered_narrow.txt"
 LAST_REFRESH="$CACHE_DIR/last_refresh"
 LOCK_FILE="$CACHE_DIR/refresh.lockfile"
 ACTIVE_MARKER="$CACHE_DIR/has_active"
+ACTIVE_COUNT_FILE="$CACHE_DIR/active_count.txt"
+APPLIED_COUNT_FILE="$CACHE_DIR/applied_tmux_count.txt"
 
 STATE_DIR="${AGENT_BROKER_STATE_DIR:-$HOME/.local/state/agent-broker}"
 STATE_DB="$STATE_DIR/state.db"
@@ -37,7 +69,6 @@ FLOCK_PYTHON="${FLOCK_PYTHON:-/usr/bin/python3}"
 REFRESH_TTL=180
 RENDER_TTL=60
 ACTIVE_RENDER_TTL=3
-NARROW_BREAKPOINT=105
 
 mkdir -p "$CACHE_DIR" 2>/dev/null || true
 
@@ -86,6 +117,80 @@ render_cache() {
         --write-cache-dir "$CACHE_DIR" --claude-cache "$CLAUDE_CACHE" --quiet
 }
 
+sync_tmux_layout() {
+    [ "${TMUX_AI_SYNC_LAYOUT:-1}" = "0" ] && return 0
+    command -v tmux >/dev/null 2>&1 || return 0
+
+    local raw_count count target_status applied_count current_status
+    raw_count=""
+    if [ -r "$ACTIVE_COUNT_FILE" ]; then
+        IFS= read -r raw_count < "$ACTIVE_COUNT_FILE" || true
+    fi
+    raw_count="${raw_count//[[:space:]]/}"
+    case "$raw_count" in
+        ''|*[!0-9]*) count=0 ;;
+        *) count=$((10#$raw_count)) ;;
+    esac
+    if [ "$count" -lt 0 ]; then
+        count=0
+    elif [ "$count" -gt 3 ]; then
+        count=3
+    fi
+    target_status=$((count + 2))
+
+    applied_count=""
+    if [ -r "$APPLIED_COUNT_FILE" ]; then
+        IFS= read -r applied_count < "$APPLIED_COUNT_FILE" || true
+        applied_count="${applied_count//[[:space:]]/}"
+    fi
+    current_status="$(tmux show -gv status 2>/dev/null || true)"
+    current_status="${current_status//[[:space:]]/}"
+    if [ "$applied_count" = "$count" ] && [ "$current_status" = "$target_status" ]; then
+        return 0
+    fi
+
+    local quota_fmt bottom_fmt
+    quota_fmt="$(tmux show -gv @ai_quota_format 2>/dev/null || true)"
+    bottom_fmt="$(tmux show -gv @ai_bottom_format 2>/dev/null || true)"
+    if [ -z "$quota_fmt" ] || [ -z "$bottom_fmt" ]; then
+        return 0
+    fi
+
+    local self_dir self_cmd self_cmd_q
+    self_dir="$(cd "$(dirname "$0")" && pwd)"
+    self_cmd="${self_dir}/$(basename "$0")"
+    if [[ "$self_cmd" =~ ^[A-Za-z0-9._/@:+-]+$ ]]; then
+        self_cmd_q="$self_cmd"
+    else
+        self_cmd_q="'${self_cmd//\'/\'\\\'\'}'"
+    fi
+
+    local i sub_fmt has_args=0
+    local -a args=()
+    for ((i = 0; i < count; i++)); do
+        sub_fmt="#[align=left]#{?#{e|<:#{client_width},${NARROW_BREAKPOINT}},#(${self_cmd_q} subagent ${i} narrow),#(${self_cmd_q} subagent ${i} wide)}"
+        if [ "$has_args" -eq 1 ]; then
+            args+=(";")
+        fi
+        args+=(set -g "status-format[${i}]" "$sub_fmt")
+        has_args=1
+    done
+    if [ "$has_args" -eq 1 ]; then
+        args+=(";")
+    fi
+    args+=(set -g "status-format[${count}]" "$quota_fmt")
+    args+=(";" set -g "status-format[$((count + 1))]" "$bottom_fmt")
+    args+=(";" set -g status "$target_status")
+
+    if tmux "${args[@]}" >/dev/null 2>&1; then
+        if printf '%s\n' "$count" > "${APPLIED_COUNT_FILE}.tmp.$$" 2>/dev/null; then
+            mv -f "${APPLIED_COUNT_FILE}.tmp.$$" "$APPLIED_COUNT_FILE" 2>/dev/null || rm -f "${APPLIED_COUNT_FILE}.tmp.$$"
+        else
+            rm -f "${APPLIED_COUNT_FILE}.tmp.$$"
+        fi
+    fi
+}
+
 do_update() {
     local force_refresh="${1:-0}"
     local now last_ref_mtime db_mtime json_mtime
@@ -111,6 +216,7 @@ do_update() {
 
     if [ -s "$STATUS_JSON" ]; then
         render_cache || true
+        sync_tmux_layout || true
     fi
 }
 

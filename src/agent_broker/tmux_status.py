@@ -21,6 +21,7 @@ import sqlite3
 import tempfile
 import time
 from typing import Any
+import unicodedata
 
 from agent_broker.progress import _sanitize_terminal_text, derive_task_title, extract_latest_progress
 
@@ -28,8 +29,8 @@ from agent_broker.progress import _sanitize_terminal_text, derive_task_title, ex
 # Styling
 # ---------------------------------------------------------------------------
 
-BASE_FG = "colour255"
-SUBTLE_FG = "colour246"
+BASE_FG = "colour235"
+SUBTLE_FG = "colour243"
 
 #: Gap inserted between two pills (1 visible space on the default background).
 PILL_GAP = "#[bg=default]#[fg=default] "
@@ -39,34 +40,44 @@ PILL_END = "#[bg=default]#[fg=default]#[nobright]"
 STALE_MARK = f"#[fg={SUBTLE_FG}]~#[fg={BASE_FG}]"
 UNKNOWN_MARK = f"#[fg={SUBTLE_FG}]?#[fg={BASE_FG}]"
 
-#: Uniform dark charcoal background for the drained/used portion of every AI pill.
-EMPTY_BG = "colour235"
+#: Uniform soft light cool gray background for the drained/used portion of every AI pill.
+EMPTY_BG = "colour253"
 
 # (driver, bucket) -> (wide label, narrow label, filled bg, empty bg, label fg)
 _PALETTE: dict[tuple[str, str], tuple[str, str, str, str, str]] = {
-    ("agy", "gemini"): ("AGY-G", "AGY", "colour30", EMPTY_BG, "colour87"),
-    ("agy", "3p"): ("AGY-3P", "AGY-3P", "colour31", EMPTY_BG, "colour117"),
-    ("agy", "argon"): ("AGY-A", "AGY-A", "colour28", EMPTY_BG, "colour120"),
-    ("claude", "default"): ("Claude", "CL", "colour90", EMPTY_BG, "colour213"),
-    ("codex", "default"): ("Codex", "CX", "colour25", EMPTY_BG, "colour75"),
+    ("agy", "gemini"): ("AGY-G", "AGY", "colour116", EMPTY_BG, "colour23"),
+    ("agy", "3p"): ("AGY-3P", "AGY-3P", "colour117", EMPTY_BG, "colour24"),
+    ("agy", "argon"): ("AGY-A", "AGY-A", "colour114", EMPTY_BG, "colour22"),
+    ("claude", "default"): ("Claude", "CL", "colour218", EMPTY_BG, "colour89"),
+    ("codex", "default"): ("Codex", "CX", "colour111", EMPTY_BG, "colour18"),
 }
 # Driver-level defaults for known drivers with an unlisted bucket.
 _DRIVER_DEFAULT: dict[str, tuple[str, str, str, str, str]] = {
-    "agy": ("AGY", "AGY", "colour30", EMPTY_BG, "colour87"),
-    "claude": ("Claude", "CL", "colour90", EMPTY_BG, "colour213"),
-    "codex": ("Codex", "CX", "colour25", EMPTY_BG, "colour75"),
+    "agy": ("AGY", "AGY", "colour116", EMPTY_BG, "colour23"),
+    "claude": ("Claude", "CL", "colour218", EMPTY_BG, "colour89"),
+    "codex": ("Codex", "CX", "colour111", EMPTY_BG, "colour18"),
 }
-FALLBACK_BG = "colour240"
-FALLBACK_LABEL_FG = "colour255"
+FALLBACK_BG = "colour250"
+FALLBACK_LABEL_FG = "colour235"
 
-#: Active subagent pill: dark amber background, bright yellow accent.
-ACTIVE_BG = "colour94"
-ACTIVE_ACCENT_FG = "colour220"
+#: Active subagent pill / per-subagent rows: soft warm apricot background, deep amber-ochre accent.
+ACTIVE_BG = "colour223"
+ACTIVE_ACCENT_FG = "colour130"
 ACTIVE_TITLE_MAX = 20
 ACTIVE_PROGRESS_MAX = 24
 ACTIVE_NARROW_TITLE_MAX = 14
 ACTIVE_NARROW_PROGRESS_MAX = 14
 ACTIVE_MODEL_MAX = 32
+#: Maximum number of dedicated subagent rows (tmux max `status` is 5: 3 subagents + 1 quota + 1 bottom).
+MAX_SUBAGENT_LINES = 3
+SUBAGENT_ROW_WIDE_TITLE_MAX = 36
+SUBAGENT_ROW_WIDE_PROGRESS_MAX = 52
+SUBAGENT_ROW_NARROW_TITLE_MAX = 20
+SUBAGENT_ROW_NARROW_PROGRESS_MAX = 24
+SUBAGENT_ROW_NARROW_MODEL_MAX = 28
+SUBAGENT_ROW_NARROW_MAX_COLS = 88
+SUBAGENT_ROW_ROLE_MAX = 20
+ACTIVE_COLLECT_TITLE_MAX = 48
 ACTIVE_STATUSES = ("starting", "running", "cancelling")
 #: Upper bound on rows (and log tails) inspected per render.
 ACTIVE_QUERY_LIMIT = 16
@@ -85,8 +96,52 @@ def strip_tmux_tags(s: str) -> str:
     return _TMUX_TAG_RE.sub("", s)
 
 
+def _char_width(ch: str) -> int:
+    """Return terminal display column width of a single Unicode character."""
+    if not ch or unicodedata.combining(ch):
+        return 0
+    if unicodedata.category(ch) in ("Cc", "Cf"):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def _display_width(s: str) -> int:
+    """Return terminal display column width of *s* (wide/fullwidth CJK = 2, combining = 0)."""
+    return sum(_char_width(ch) for ch in s)
+
+
+def _clip_display_width(text: str, max_cols: int) -> str:
+    """Clip *text* to at most *max_cols* terminal display columns, appending ``..`` if clipped."""
+    if max_cols <= 0:
+        return ""
+    if _display_width(text) <= max_cols:
+        return text
+    if max_cols <= 2:
+        out: list[str] = []
+        w = 0
+        for ch in text:
+            cw = _char_width(ch)
+            if w + cw > max_cols:
+                break
+            out.append(ch)
+            w += cw
+        return "".join(out)
+    budget = max_cols - 2
+    out = []
+    w = 0
+    for ch in text:
+        cw = _char_width(ch)
+        if w + cw > budget:
+            break
+        out.append(ch)
+        w += cw
+    return "".join(out).rstrip() + ".."
+
+
 def visible_width(s: str) -> int:
-    return len(strip_tmux_tags(s).rstrip("\n"))
+    return _display_width(strip_tmux_tags(s).rstrip("\n").replace("##", "#"))
 
 
 # ---------------------------------------------------------------------------
@@ -136,13 +191,13 @@ def _parse_timestamp(v: Any) -> float | None:
 
 
 def pct_style(pct: float) -> str:
-    """Colour a percentage for a dark pill without touching the background."""
+    """Colour a percentage for a light pastel pill without touching the background."""
     p = int(round(pct))
     if p > 80:
-        return f"#[fg=colour203]#[bright]{p}%#[nobright]#[fg={BASE_FG}]"
+        return f"#[fg=colour160]#[bright]{p}%#[nobright]#[fg={BASE_FG}]"
     if p > 50:
-        return f"#[fg=colour226]{p}%#[fg={BASE_FG}]"
-    return f"#[fg=colour82]{p}%#[fg={BASE_FG}]"
+        return f"#[fg=colour130]{p}%#[fg={BASE_FG}]"
+    return f"#[fg=colour22]{p}%#[fg={BASE_FG}]"
 
 
 def fmt_left(resets_at: Any, now: float) -> str:
@@ -330,7 +385,7 @@ def _fmt_3p_inline(windows: dict, now: float) -> str:
     p7 = _window_pct(windows.get("7d"))
     if p7 is None:
         return ""
-    open_ = f"#[fg={SUBTLE_FG}](#[fg=colour117]3P#[fg={BASE_FG}] "
+    open_ = f"#[fg={SUBTLE_FG}](#[fg=colour24]3P#[fg={BASE_FG}] "
     close = f"#[fg={SUBTLE_FG}])#[fg={BASE_FG}]"
     w5 = windows.get("5h")
     if has_active_5h(w5, now):
@@ -449,13 +504,15 @@ def _clip(text: str, max_len: int) -> str:
     return text[: max_len - 2].rstrip() + ".."
 
 
-def _active_field(text: Any, max_len: int) -> str:
-    """Sanitize, clip (on unescaped text) and finally tmux-escape a display field."""
-    raw = _clean_text(text)
-    # Undo a prior ``##`` escape (e.g. from collect_active_subagents) before
-    # clipping so a pair is never split and lengths reflect visible width.
-    raw = raw.replace("##", "#")
-    return escape_tmux(_clip(raw, max_len))
+def _clean_unescaped(text: Any) -> str:
+    """Sanitize and undo a prior ``##`` escape so clipping measures true visible width."""
+    return _clean_text(text).replace("##", "#")
+
+
+def _active_field(text: Any, max_cols: int) -> str:
+    """Sanitize, clip by display width (on unescaped text) and finally tmux-escape a display field."""
+    raw = _clean_unescaped(text)
+    return escape_tmux(_clip_display_width(raw, max_cols))
 
 
 def _render_active_pill(active_subagents: list[dict[str, Any]], narrow: bool) -> str:
@@ -486,6 +543,100 @@ def _render_active_pill(active_subagents: list[dict[str, Any]], narrow: bool) ->
     return f"{head}{body} {PILL_END}"
 
 
+def render_subagent_row(
+    subagent: dict[str, Any],
+    *,
+    narrow: bool = False,
+    extra_count: int = 0,
+) -> str:
+    """Render one active subagent as a dedicated full-row tmux status badge.
+
+    Wide:   `` > {model} | {role} | {title}: {latest_progress} `` (+ `` (+N)`` if overflow).
+    Narrow: `` > {model} | {title}: {latest_progress} `` (+ `` (+N)`` if overflow), <= 88 display cols.
+    """
+    if not isinstance(subagent, dict):
+        return ""
+    model_max = SUBAGENT_ROW_NARROW_MODEL_MAX if narrow else ACTIVE_MODEL_MAX
+    raw_model = _clean_unescaped(subagent.get("model_id") or subagent.get("model") or subagent.get("worker_id")) or "?"
+    clipped_model = _clip_display_width(raw_model, model_max) or "?"
+    model = escape_tmux(clipped_model)
+    sep = f" #[fg={SUBTLE_FG}]|#[fg={BASE_FG}] "
+    head = (
+        f"#[bg={ACTIVE_BG}]#[fg={BASE_FG}] "
+        f"#[fg={ACTIVE_ACCENT_FG}]#[bright]> {model}#[nobright]#[fg={BASE_FG}]"
+    )
+    has_extra = isinstance(extra_count, int) and not isinstance(extra_count, bool) and extra_count > 0
+    extra_text = f" (+{extra_count})" if has_extra else ""
+    if narrow:
+        # Dynamically budget remaining columns against 88 total display columns
+        # (fixed: " > " (3) + model + " | " (3) + optional " (+N)" + trailing " " (1)).
+        fixed_cols = 3 + _display_width(clipped_model) + 3 + len(extra_text) + 1
+        remaining = max(0, SUBAGENT_ROW_NARROW_MAX_COLS - fixed_cols)
+        raw_title = _clean_unescaped(subagent.get("title")) or "(untitled)"
+        raw_progress = _clean_unescaped(subagent.get("latest_progress"))
+        if raw_progress:
+            if remaining >= SUBAGENT_ROW_NARROW_TITLE_MAX + 2 + 6:
+                title_budget = SUBAGENT_ROW_NARROW_TITLE_MAX
+            elif remaining >= 10:
+                title_budget = min(SUBAGENT_ROW_NARROW_TITLE_MAX, remaining // 2)
+            else:
+                title_budget = min(SUBAGENT_ROW_NARROW_TITLE_MAX, remaining)
+            clipped_title = _clip_display_width(raw_title, title_budget)
+            prog_remaining = remaining - _display_width(clipped_title) - 2
+            if prog_remaining >= 3:
+                clipped_progress = _clip_display_width(
+                    raw_progress, min(SUBAGENT_ROW_NARROW_PROGRESS_MAX, prog_remaining)
+                )
+            else:
+                clipped_title = _clip_display_width(raw_title, min(SUBAGENT_ROW_NARROW_TITLE_MAX, remaining))
+                clipped_progress = ""
+        else:
+            clipped_title = _clip_display_width(raw_title, min(SUBAGENT_ROW_NARROW_TITLE_MAX, remaining))
+            clipped_progress = ""
+        title = escape_tmux(clipped_title)
+        progress = escape_tmux(clipped_progress)
+        body = f"{sep}{title}"
+    else:
+        role = _active_field(subagent.get("role"), SUBAGENT_ROW_ROLE_MAX) or "-"
+        title = _active_field(subagent.get("title"), SUBAGENT_ROW_WIDE_TITLE_MAX) or "(untitled)"
+        progress = _active_field(subagent.get("latest_progress"), SUBAGENT_ROW_WIDE_PROGRESS_MAX)
+        body = f"{sep}{role}{sep}{title}"
+    if progress:
+        body += f"#[fg={SUBTLE_FG}]:#[fg={BASE_FG}] {progress}"
+    tail = f" #[fg={ACTIVE_ACCENT_FG}](+{extra_count})#[fg={BASE_FG}]" if has_extra else ""
+    return f"{head}{body}{tail} {PILL_END}"
+
+
+def render_subagent_rows(
+    active_subagents: list[dict[str, Any]] | None,
+    *,
+    narrow: bool = False,
+    max_lines: int = MAX_SUBAGENT_LINES,
+    total_active: int | None = None,
+) -> list[str]:
+    """Render up to ``max_lines`` dedicated per-subagent tmux status rows.
+
+    When more than ``max_lines`` subagents are active (using ``total_active``
+    when provided and larger than ``len(active_subagents)``), attaches
+    ``(+extra)`` to the last returned row.
+    """
+    if not active_subagents or max_lines <= 0:
+        return []
+    items = [a for a in active_subagents if isinstance(a, dict)]
+    if not items:
+        return []
+    visible = items[:max_lines]
+    effective_total = len(items)
+    if isinstance(total_active, int) and not isinstance(total_active, bool) and total_active > effective_total:
+        effective_total = total_active
+    extra = max(0, effective_total - len(visible))
+    rows: list[str] = []
+    for idx, item in enumerate(visible):
+        row_extra = extra if idx == len(visible) - 1 else 0
+        rows.append(render_subagent_row(item, narrow=narrow, extra_count=row_extra))
+    return rows
+
+
 def _find_attempt_log(state_dir: Path, task_id: str, turn_id: Any, attempt_id: str) -> Path | None:
     """Return the exact stdout log of this attempt, or ``None`` if it does not exist yet.
 
@@ -503,7 +654,27 @@ def _find_attempt_log(state_dir: Path, task_id: str, turn_id: Any, attempt_id: s
         return None
 
 
-def collect_active_subagents(state_dir: Path) -> list[dict[str, Any]]:
+def count_active_subagents(state_dir: Path) -> int:
+    """Return total count of currently active broker attempts (never raises)."""
+    try:
+        state_dir = Path(state_dir).expanduser()
+        db_path = state_dir / "state.db"
+        if not db_path.is_file():
+            return 0
+        placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
+        sql = f"SELECT COUNT(*) FROM attempts WHERE status IN ({placeholders})"
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
+        try:
+            conn.execute("PRAGMA busy_timeout=1000;")
+            row = conn.execute(sql, ACTIVE_STATUSES).fetchone()
+            return int(row[0]) if row and row[0] is not None else 0
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        return 0
+
+
+def collect_active_subagents(state_dir: Path, *, limit: int = ACTIVE_QUERY_LIMIT) -> list[dict[str, Any]]:
     """Return currently active broker attempts (oldest first) for the tmux pill.
 
     Opens ``state_dir / "state.db"`` strictly read-only and never raises: a
@@ -511,6 +682,8 @@ def collect_active_subagents(state_dir: Path) -> list[dict[str, Any]]:
     terminal-sanitized and tmux-escaped (``#`` -> ``##``).
     """
     try:
+        if limit <= 0:
+            return []
         state_dir = Path(state_dir).expanduser()
         db_path = state_dir / "state.db"
         if not db_path.is_file():
@@ -531,7 +704,7 @@ def collect_active_subagents(state_dir: Path) -> list[dict[str, Any]]:
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout=1000;")
-            rows = conn.execute(sql, (*ACTIVE_STATUSES, ACTIVE_QUERY_LIMIT)).fetchall()
+            rows = conn.execute(sql, (*ACTIVE_STATUSES, limit)).fetchall()
         finally:
             conn.close()
     except (sqlite3.Error, OSError, ValueError):
@@ -546,7 +719,7 @@ def collect_active_subagents(state_dir: Path) -> list[dict[str, Any]]:
             log_path = _find_attempt_log(state_dir, task_id, turn_id, attempt_id)
             progress = extract_latest_progress(log_path) if log_path is not None else None
             prompt = row["prompt"]
-            title = derive_task_title(prompt if isinstance(prompt, str) else None, max_len=24)
+            title = derive_task_title(prompt if isinstance(prompt, str) else None, max_len=ACTIVE_COLLECT_TITLE_MAX)
             out.append(
                 {
                     "task_id": escape_tmux(_clean_text(task_id)),
@@ -557,7 +730,7 @@ def collect_active_subagents(state_dir: Path) -> list[dict[str, Any]]:
                     "model_id": escape_tmux(_clean_text(row["model_id"])) or "-",
                     "status": escape_tmux(_clean_text(row["status"])),
                     "started_at": _to_float(row["started_at"]),
-                    "title": escape_tmux(_clip(_clean_text(title), 24)),
+                    "title": escape_tmux(_clip(_clean_text(title), ACTIVE_COLLECT_TITLE_MAX)),
                     "latest_progress": escape_tmux(_clean_text(progress)) or None,
                 }
             )
@@ -654,11 +827,22 @@ def _atomic_write_text(path: Path, content: str) -> None:
         raise
 
 
-def write_tmux_cache_files(cache_dir: Path, wide: str, narrow: str, *, has_active: bool = False) -> tuple[Path, Path]:
-    """Atomically write ``rendered_wide.txt`` / ``rendered_narrow.txt`` in ``cache_dir``.
+def write_tmux_cache_files(
+    cache_dir: Path,
+    wide: str,
+    narrow: str,
+    *,
+    has_active: bool = False,
+    subagent_rows_wide: list[str] | None = None,
+    subagent_rows_narrow: list[str] | None = None,
+) -> tuple[Path, Path]:
+    """Atomically write quota and per-subagent cache files in ``cache_dir``.
 
-    Also creates (``has_active=True``) or removes the empty ``has_active`` marker
-    so ``scripts/tmux-ai-usage`` can switch to the fast re-render cadence in bash.
+    Writes ``rendered_wide.txt`` and ``rendered_narrow.txt`` for the AI quota row,
+    ``subagent_{i}_{wide,narrow}.txt`` for each active subagent row,
+    ``active_count.txt`` with the row count, removes stale ``subagent_*_*.txt``
+    files when the active count shrinks, and maintains the empty ``has_active``
+    marker so ``scripts/tmux-ai-usage`` can switch to the fast re-render cadence.
     """
     cache_dir = Path(cache_dir).expanduser()
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -666,8 +850,32 @@ def write_tmux_cache_files(cache_dir: Path, wide: str, narrow: str, *, has_activ
     narrow_path = cache_dir / "rendered_narrow.txt"
     _atomic_write_text(wide_path, wide + "\n")
     _atomic_write_text(narrow_path, narrow + "\n")
+
+    rows_w = list(subagent_rows_wide) if subagent_rows_wide is not None else []
+    rows_n = list(subagent_rows_narrow) if subagent_rows_narrow is not None else []
+    count = max(len(rows_w), len(rows_n))
+
+    written_subagent_names: set[str] = set()
+    for idx, row in enumerate(rows_w):
+        name = f"subagent_{idx}_wide.txt"
+        _atomic_write_text(cache_dir / name, row + "\n")
+        written_subagent_names.add(name)
+    for idx, row in enumerate(rows_n):
+        name = f"subagent_{idx}_narrow.txt"
+        _atomic_write_text(cache_dir / name, row + "\n")
+        written_subagent_names.add(name)
+
+    for stale in cache_dir.glob("subagent_*_*.txt"):
+        if stale.name not in written_subagent_names:
+            try:
+                stale.unlink()
+            except FileNotFoundError:
+                pass
+
+    _atomic_write_text(cache_dir / "active_count.txt", f"{count}\n")
+
     marker = cache_dir / "has_active"
-    if has_active:
+    if has_active or count > 0:
         marker.touch(mode=0o644, exist_ok=True)
     else:
         try:
