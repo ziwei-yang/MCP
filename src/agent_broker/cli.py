@@ -13,10 +13,53 @@ import time
 from agent_broker.db import BrokerDBError
 from agent_broker.models import ErrorCode, TASK_ID_PATTERN
 from agent_broker.proc import run_exec_gate
+from agent_broker.progress import IncrementalLogTailer, derive_task_title, extract_latest_progress
 from agent_broker.runner import BrokerService
 
 
 _TASK_ID_RE = re.compile(TASK_ID_PATTERN)
+
+
+def _latest_log(state_dir: Path, task_id: str, *, prefer_stdout: bool = False) -> Path | None:
+    log_dir = state_dir / "logs"
+    if not log_dir.is_dir():
+        return None
+    all_matches = list(log_dir.glob(f"{task_id}_t*.log"))
+    if not all_matches:
+        return None
+
+    def _mtime(p: Path) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    if prefer_stdout:
+        stdout_matches = [p for p in all_matches if not p.name.endswith(".err.log")]
+        if stdout_matches:
+            stdout_matches.sort(key=_mtime)
+            return stdout_matches[-1]
+    all_matches.sort(key=_mtime)
+    return all_matches[-1]
+
+
+def _resolve_task_worker_model(svc: BrokerService, task: dict, turn: dict) -> tuple[str, str]:
+    worker_id = task.get("worker_id")
+    model_id = task.get("model_id")
+    active_aid = turn.get("active_attempt_id")
+    if (not worker_id or not model_id) and active_aid and hasattr(svc.db, "readonly"):
+        try:
+            with svc.db.readonly() as conn:
+                row = conn.execute(
+                    "SELECT worker_id, model_id FROM attempts WHERE attempt_id=?",
+                    (active_aid,),
+                ).fetchone()
+                if row is not None:
+                    worker_id = worker_id or row["worker_id"]
+                    model_id = model_id or row["model_id"]
+        except Exception:
+            pass
+    return str(worker_id or "-"), str(model_id or "-")
 
 
 def _validate_task_id(tid: str) -> str:
@@ -72,6 +115,7 @@ def main(argv: list[str] | None = None) -> int:
     p_tail = sub.add_parser("tail", help="Tail logs for a task")
     p_tail.add_argument("task_id", type=str)
     p_tail.add_argument("-f", "--follow", action="store_true")
+    p_tail.add_argument("-p", "--pretty", action="store_true", help="Format NDJSON events into human-readable progress")
 
     p_cancel = sub.add_parser("cancel", help="Cancel a task")
     p_cancel.add_argument("task_id", type=str)
@@ -151,22 +195,64 @@ def main(argv: list[str] | None = None) -> int:
                     print("\033[2J\033[H", end="")
                     print(f"agent-broker watch ({time.strftime('%H:%M:%S')}) - {len(tasks)} recent tasks")
                     for t in tasks:
+                        title = "(untitled)"
+                        worker_disp = str(t.get("worker_id") or "-")
+                        model_disp = str(t.get("model_id") or "-")
+                        try:
+                            task_row, turn_row = svc.db.get_task_and_turn(t["task_id"])
+                            title = derive_task_title(turn_row.get("prompt"))
+                            worker_disp, model_disp = _resolve_task_worker_model(svc, task_row, turn_row)
+                        except BrokerDBError:
+                            pass
+                        log_path = _latest_log(svc.state_dir, t["task_id"], prefer_stdout=True)
+                        latest_activity = extract_latest_progress(log_path) if log_path is not None else None
                         print(
                             f"  {t['task_id']}  t{t['latest_turn_id']}  {t['role']:<11} "
                             f"{str(t['latest_turn_status']):<10} apply={t['apply_status']:<10} "
-                            f"worker={t['worker_id'] or '-'}"
+                            f"worker={worker_disp:<14} model={model_disp:<22} {title}"
                         )
+                        if latest_activity:
+                            print(f"      -> {latest_activity}")
                     time.sleep(ns.interval)
             except KeyboardInterrupt:
                 return 0
         if ns.cmd == "tail":
             tid = _validate_task_id(ns.task_id)
-            log_dir = svc.state_dir / "logs"
-            matches = sorted(log_dir.glob(f"{tid}_t*.log"), key=lambda p: p.stat().st_mtime) if log_dir.is_dir() else []
-            if not matches:
+            log_path = _latest_log(svc.state_dir, tid, prefer_stdout=ns.pretty)
+            if log_path is None:
                 print(f"No logs found for {tid}", file=sys.stderr)
                 return 1
-            log_path: Path = matches[-1]
+            if ns.pretty:
+                role = "-"
+                worker_id = "-"
+                model_id = "-"
+                title = "(untitled)"
+                try:
+                    task_row, turn_row = svc.db.get_task_and_turn(tid)
+                    role = str(task_row.get("role") or "-")
+                    worker_id, model_id = _resolve_task_worker_model(svc, task_row, turn_row)
+                    title = derive_task_title(turn_row.get("prompt"))
+                except BrokerDBError:
+                    pass
+                print(
+                    f"=== {tid} | role={role} | worker={worker_id} ({model_id}) | {title} ===",
+                    flush=True,
+                )
+                tailer = IncrementalLogTailer(log_path)
+                for ev in tailer.drain(flush_partial=not ns.follow):
+                    print(ev, flush=True)
+                if ns.follow:
+                    try:
+                        while True:
+                            events = tailer.poll()
+                            if events:
+                                for ev in events:
+                                    print(ev, flush=True)
+                            elif not tailer._has_more:
+                                time.sleep(0.3)
+                    except KeyboardInterrupt:
+                        pass
+                return 0
             with open(log_path, "r", encoding="utf-8", errors="replace") as f:
                 print(f.read(), end="")
                 if ns.follow:

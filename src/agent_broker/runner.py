@@ -43,6 +43,7 @@ from agent_broker.proc import (
     terminate_pgid,
     terminate_runner,
 )
+from agent_broker.progress import IncrementalLogTailer, derive_task_title
 from agent_broker.router import (
     _evaluate_worker_base,
     aggregate_planner_shared_scopes,
@@ -64,6 +65,15 @@ def default_state_dir() -> Path:
     if env:
         return Path(os.path.expanduser(env)).resolve()
     return (Path.home() / ".local" / "state" / "agent-broker").resolve()
+
+
+def _emit_progress(task_id: str, title: str, message: str) -> None:
+    try:
+        ts = time.strftime("%H:%M:%S")
+        sys.stderr.write(f"[{ts}] [{task_id}] {title} | {message}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
 
 
 class BrokerService:
@@ -466,8 +476,18 @@ class BrokerService:
             stderr_log = log_dir / f"{task_id}_t{turn_id}_{attempt_id}.err.log"
 
             full_prompt = self._build_full_prompt(task, turn, exec_workdir, att["driver"])
+            title = derive_task_title(turn.get("prompt"))
             session_id = task["session_id"] if turn_id > 1 else None
             cred_paths_to_clean: list[str] = []
+            attempt_started_mono: float | None = None
+            attempt_finished_emitted = False
+
+            def _emit_finished(status_label: str) -> None:
+                nonlocal attempt_finished_emitted
+                if attempt_started_mono is not None and not attempt_finished_emitted:
+                    attempt_finished_emitted = True
+                    elapsed = time.monotonic() - attempt_started_mono
+                    _emit_progress(task_id, title, f"finished status={status_label} ({elapsed:.1f}s)")
 
             try:
                 plan = adapter.prepare_pinned_execution(
@@ -490,6 +510,7 @@ class BrokerService:
                         "expected_cred_fingerprint": plan.expected_cred_fingerprint,
                     }
                 )
+                tailer = IncrementalLogTailer(stdout_log)
                 with open(stdout_log, "wb") as out_f, open(stderr_log, "wb") as err_f:
                     os.chmod(stdout_log, 0o600)
                     os.chmod(stderr_log, 0o600)
@@ -531,6 +552,9 @@ class BrokerService:
                     helper.stdin.flush()
                     helper.stdin.close()
 
+                    attempt_started_mono = time.monotonic()
+                    _emit_progress(task_id, title, f"worker={att['worker_id']} ({wcfg.model}) started")
+
                     # Supervise until completion, turn_deadline_at, or cancel_task
                     timed_out = False
                     while helper.poll() is None:
@@ -555,9 +579,20 @@ class BrokerService:
                                 float(config.execution_defaults.kill_grace_seconds),
                             )
                             break
+                        try:
+                            for ev_msg in tailer.poll():
+                                _emit_progress(task_id, title, ev_msg)
+                        except Exception:
+                            pass
                         time.sleep(0.25)
 
                     exit_code = helper.wait(timeout=5)
+
+                try:
+                    for ev_msg in tailer.drain(max_chunks=32, flush_partial=True):
+                        _emit_progress(task_id, title, ev_msg)
+                except Exception:
+                    pass
 
                 # Drain entire -worker_pgid process group before capturing patch or releasing slots (§3.2 item 3)
                 pg_state = inspect_pgid(worker_pgid, worker_start, attempt_id)
@@ -570,6 +605,7 @@ class BrokerService:
                         float(config.execution_defaults.kill_grace_seconds),
                     )
                 if pg_state == ProcessState.UNVERIFIABLE:
+                    _emit_finished("unverifiable")
                     return {
                         "task_id": task_id,
                         "turn_id": turn_id,
@@ -592,6 +628,7 @@ class BrokerService:
                         summary={"error": "Pinned credential fingerprint changed mid-run"},
                         error_code=ErrorCode.AUTH_IDENTITY_MISMATCH,
                     )
+                    _emit_finished("failed")
                     return {
                         "task_id": task_id,
                         "turn_id": turn_id,
@@ -606,6 +643,7 @@ class BrokerService:
                         summary={"error": "Turn deadline exceeded"},
                         error_code=ErrorCode.TIMEOUT,
                     )
+                    _emit_finished("timeout")
                     return {"task_id": task_id, "turn_id": turn_id, "status": "failed", "error_code": "timeout"}
 
                 parsed = adapter.parse_turn_output(
@@ -631,8 +669,10 @@ class BrokerService:
                         runner_start_time=runner_start,
                     )
                     if won and next_att is not None:
+                        _emit_finished("retrying")
                         attempt_id = next_att
                         continue
+                    _emit_finished("failed")
                     return {
                         "task_id": task_id,
                         "turn_id": turn_id,
@@ -697,15 +737,18 @@ class BrokerService:
                     error_code=final_err,
                     review_verdict=parsed.review_verdict,
                 )
+                out_status = final_status.value if won else "superseded"
+                _emit_finished(out_status)
                 last_output = {
                     "task_id": task_id,
                     "turn_id": turn_id,
                     "attempt_id": attempt_id,
-                    "status": final_status.value if won else "superseded",
+                    "status": out_status,
                     "summary": summary_obj,
                 }
                 attempt_id = None
             finally:
+                _emit_finished("error")
                 for cp in cred_paths_to_clean:
                     try:
                         Path(cp).unlink(missing_ok=True)
