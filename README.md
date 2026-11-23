@@ -47,6 +47,37 @@ AGENT_BROKER_ALLOW_NATIVE_SUBAGENT=1 agy
   - Claude Code: `~/.claude/CLAUDE.md`
   - Antigravity (`agy`): `~/.gemini/config/GEMINI.md`
 
+## Use Cases
+
+### Use Case 1: tmux Status Bar
+
+Show every registered AI's 5h (only while active) and 7d quota plus the 7d reset countdown as distinct colored pills in tmux, e.g. `AGY-G 5h 12% 7d 45% 2D20H` · `AGY-3P 7d 0% 6D1H` · `Claude 5h 34% 7d 97% 2D20H` · `Codex 5h 5% 7d 60% 5D3H`.
+
+- Each quota scope gets its own dark background pill (AGY-G teal, AGY-3P blue, Claude purple, Codex navy, unknown drivers grey); percentages are green (≤50%), yellow (51–80%) or bold coral-red (>80%); a subtle `~` after the label marks stale data or a failed probe; `#2`, `#3`… are appended only when a driver has multiple accounts.
+- `--narrow` uses short labels (`AGY`, `CL`, `CX`) and folds AGY's 3P bucket inline as `(3P 5h%/7d%)` to fit ~88 columns.
+- Fresher passive Claude Code data from `~/.cache/claude_usage/rate_limits.json` is merged into the planner-shared Claude account.
+- Formatting lives in `src/agent_broker/tmux_status.py` (single source of truth).
+
+```bash
+# Render directly (wide by default; --narrow for small screens)
+agent-broker tmux-status [--wide|--narrow] [--refresh]
+
+# Render from a pre-fetched `agent-broker status` JSON and atomically write
+# rendered_wide.txt / rendered_narrow.txt (what the wrapper does in the background)
+agent-broker tmux-status --from-json status.json --write-cache-dir ~/.cache/agent-broker-tmux --quiet
+```
+
+The cached wrapper [`scripts/tmux-ai-usage`](./scripts/tmux-ai-usage) prints the pre-rendered line with plain `cat` (~2 ms, no Python per tick) and refreshes in the background under a lock (quota probe every 180 s, re-render every 60 s or when `state.db` / Claude's `rate_limits.json` changes). `~/.tmux.conf` snippet:
+
+```tmux
+set -g status 2
+set -g status-interval 1
+# Picks narrow (<105 cols) or wide automatically from the client width
+set -g status-format[1] '#(/path/to/agent-broker/scripts/tmux-ai-usage #{client_width})'
+```
+
+Force an immediate quota probe and print the result: `scripts/tmux-ai-usage --refresh [wide|narrow|<width>]`.
+
 ## Extending: Adding Another Account (`acc02`) or New Engine
 
 ### Add a second account (config-only, zero code changes)

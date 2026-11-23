@@ -75,6 +75,33 @@ def _validate_task_id(tid: str) -> str:
     return tid
 
 
+def _cmd_tmux_status(ns: argparse.Namespace, svc: BrokerService | None) -> int:
+    """`agent-broker tmux-status`: render (and optionally cache) the tmux status segment."""
+    from agent_broker.tmux_status import load_claude_passive_cache, render_tmux_pair, write_tmux_cache_files
+
+    if ns.from_json:
+        try:
+            with open(Path(ns.from_json).expanduser(), "r", encoding="utf-8") as f:
+                payload = json.load(f)
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"error": f"cannot read status JSON {ns.from_json!r}: {exc}"}), file=sys.stderr)
+            return 1
+        if not isinstance(payload, dict):
+            print(json.dumps({"error": f"status JSON {ns.from_json!r} is not an object"}), file=sys.stderr)
+            return 1
+    else:
+        assert svc is not None
+        payload = svc.engine_status(refresh=ns.refresh)
+
+    passive = load_claude_passive_cache(Path(ns.claude_cache) if ns.claude_cache else None)
+    wide, narrow = render_tmux_pair(payload, now=time.time(), claude_passive=passive)
+    if ns.write_cache_dir:
+        write_tmux_cache_files(Path(ns.write_cache_dir), wide, narrow)
+    if not ns.quiet:
+        print(narrow if ns.narrow else wide)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args_list = sys.argv[1:] if argv is None else argv
 
@@ -136,10 +163,37 @@ def main(argv: list[str] | None = None) -> int:
     p_cc = sub.add_parser("clear-cooldown", help="Clear worker cooldowns and sticky blocks")
     p_cc.add_argument("--scope", default=None, help="Optional quota_scope_id to clear (default: all)")
 
+    p_tmux = sub.add_parser("tmux-status", help="Render quota status as a tmux status-line segment")
+    g_width = p_tmux.add_mutually_exclusive_group()
+    g_width.add_argument("--narrow", dest="narrow", action="store_true", help="Compact line for <=88 columns")
+    g_width.add_argument("--wide", dest="narrow", action="store_false", help="Full line (default)")
+    p_tmux.set_defaults(narrow=False)
+    p_tmux.add_argument("--refresh", action="store_true", help="Probe live quotas (ignored with --from-json)")
+    p_tmux.add_argument("--from-json", dest="from_json", default=None, help="Read a pre-fetched `status` JSON file")
+    p_tmux.add_argument(
+        "--write-cache-dir",
+        dest="write_cache_dir",
+        default=None,
+        help="Atomically write rendered_wide.txt and rendered_narrow.txt into DIR",
+    )
+    p_tmux.add_argument(
+        "--claude-cache",
+        dest="claude_cache",
+        default=None,
+        help="Claude passive rate_limits.json (default: ~/.cache/claude_usage/rate_limits.json)",
+    )
+    p_tmux.add_argument("--quiet", action="store_true", help="Do not print the rendered line")
+
     ns = parser.parse_args(args_list)
+
+    if ns.cmd == "tmux-status" and ns.from_json:
+        return _cmd_tmux_status(ns, None)
+
     svc = BrokerService()
 
     try:
+        if ns.cmd == "tmux-status":
+            return _cmd_tmux_status(ns, svc)
         if ns.cmd == "init-config":
             p = svc.ensure_default_config()
             print(json.dumps({"config_path": str(p)}, ensure_ascii=False))

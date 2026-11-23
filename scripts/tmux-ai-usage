@@ -16,13 +16,16 @@ STATUS_JSON="$CACHE_DIR/status.json"
 WIDE_FILE="$CACHE_DIR/rendered_wide.txt"
 NARROW_FILE="$CACHE_DIR/rendered_narrow.txt"
 LAST_REFRESH="$CACHE_DIR/last_refresh"
-LOCK_DIR="$CACHE_DIR/refresh.lock"
+LOCK_FILE="$CACHE_DIR/refresh.lockfile"
 
 STATE_DB="${XDG_STATE_HOME:-$HOME/.local/state}/agent-broker/state.db"
 CLAUDE_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/claude_usage/rate_limits.json"
 BROKER_BIN="$HOME/.local/bin/agent-broker"
+[ -x "$BROKER_BIN" ] || BROKER_BIN="$(command -v agent-broker 2>/dev/null || echo "$BROKER_BIN")"
 PYTHON_BIN="/Users/hft/Proj/mcp/.venv/bin/python"
-[ -x "$PYTHON_BIN" ] || PYTHON_BIN="$(command -v python3)"
+[ -x "$PYTHON_BIN" ] || PYTHON_BIN="$(command -v python3 2>/dev/null || true)"
+FLOCK_PYTHON="${FLOCK_PYTHON:-/usr/bin/python3}"
+[ -x "$FLOCK_PYTHON" ] || FLOCK_PYTHON="$(command -v python3 2>/dev/null || echo "$PYTHON_BIN")"
 
 REFRESH_TTL=180
 RENDER_TTL=60
@@ -34,215 +37,37 @@ file_mtime() {
     [ -e "$1" ] && stat -f %m "$1" 2>/dev/null || echo 0
 }
 
-render_cache() {
-    "$PYTHON_BIN" - "$STATUS_JSON" "$CLAUDE_CACHE" "$WIDE_FILE" "$NARROW_FILE" <<'PY'
-import json
-import os
-import sys
-import time
-
-status_path, claude_cache_path, wide_out, narrow_out = sys.argv[1:5]
-now = time.time()
-
+with_flock() {
+    local mode="$1"
+    shift
+    exec "$FLOCK_PYTHON" -B -c '
+import errno, fcntl, os, sys
+mode, lock_path, cmd = sys.argv[1], sys.argv[2], sys.argv[3:]
+os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if mode == "nonblock" else 0)
 try:
-    with open(status_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-except Exception:
-    sys.exit(1)
-
-workers = data.get("workers") or []
-
-# Optionally merge fresher passive Claude rate_limits.json
-claude_passive = None
-if os.path.isfile(claude_cache_path):
-    try:
-        with open(claude_cache_path, "r", encoding="utf-8") as f:
-            cdata = json.load(f)
-        cts = float(cdata.get("ts") or 0)
-        rlim = cdata.get("rate_limits") or {}
-        if cts > 0 and rlim:
-            claude_passive = (cts, rlim)
-    except Exception:
-        pass
-
-
-def pct_style(pct: float) -> str:
-    p = int(round(pct))
-    if p > 80:
-        return f"#[fg=red]#[bright]{p}%#[fg=default]#[nobright]"
-    if p > 50:
-        return f"#[fg=yellow]{p}%#[fg=default]"
-    return f"#[fg=green]{p}%#[fg=default]"
-
-
-def fmt_left(resets_at) -> str:
-    if resets_at is None:
-        return ""
-    try:
-        secs = int(float(resets_at) - now)
-    except Exception:
-        return ""
-    if secs <= 0:
-        return ""
-    d = secs // 86400
-    h = (secs % 86400) // 3600
-    if d > 0:
-        return f"{d}D{h}H"
-    if h > 0:
-        return f"{h}H"
-    return "<1H"
-
-
-def has_active_5h(win5) -> bool:
-    if not isinstance(win5, dict):
-        return False
-    used = win5.get("used_pct")
-    resets = win5.get("resets_at")
-    if used is None:
-        return False
-    if float(used) > 0:
-        return True
-    if resets is not None:
-        try:
-            return float(resets) > now
-        except Exception:
-            return True
-    return False
-
-
-# Deduplicate workers by quota_key (preserve config order)
-entries = []
-seen_keys = set()
-driver_accounts = {}
-for w in workers:
-    qkey = w.get("quota_key") or w.get("worker_id")
-    if qkey in seen_keys:
-        continue
-    seen_keys.add(qkey)
-
-    driver = str(w.get("driver") or "")
-    account = str(w.get("account") or "")
-    bucket = qkey.split(":", 1)[1] if ":" in qkey else "default"
-    driver_accounts.setdefault(driver, [])
-    if account not in driver_accounts[driver]:
-        driver_accounts[driver].append(account)
-
-    windows = dict(w.get("windows") or {})
-    observed_at = float(w.get("observed_at") or 0)
-    freshness = str(w.get("freshness") or "")
-
-    # Merge fresher passive Claude cache for planner-shared Claude account
-    if driver == "claude" and w.get("planner_shared") and claude_passive is not None:
-        cts, rlim = claude_passive
-        if cts > observed_at:
-            if "seven_day" in rlim and rlim["seven_day"].get("used_percentage") is not None:
-                windows["7d"] = {
-                    "used_pct": float(rlim["seven_day"]["used_percentage"]),
-                    "resets_at": rlim["seven_day"].get("resets_at"),
-                }
-            if "five_hour" in rlim and rlim["five_hour"].get("used_percentage") is not None:
-                windows["5h"] = {
-                    "used_pct": float(rlim["five_hour"]["used_percentage"]),
-                    "resets_at": rlim["five_hour"].get("resets_at"),
-                }
-            observed_at = cts
-
-    entries.append(
-        {
-            "driver": driver,
-            "account": account,
-            "bucket": bucket,
-            "windows": windows,
-            "freshness": freshness,
-            "last_probe_error": w.get("last_probe_error"),
-        }
-    )
-
-
-DRIVER_META = {
-    "agy": ("AGY", "AGY", "cyan"),
-    "claude": ("Claude", "CL", "magenta"),
-    "codex": ("Codex", "CX", "blue"),
-}
-BUCKET_SHORT = {
-    "gemini": "G",
-    "3p": "3P",
-    "argon": "A",
+    fcntl.flock(fd, flags)
+except OSError as exc:
+    os.close(fd)
+    if isinstance(exc, BlockingIOError) or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+        sys.exit(0)
+    raise
+os.set_inheritable(fd, True)
+os.execvp(cmd[0], cmd)
+' "$mode" "$LOCK_FILE" "$@"
 }
 
-
-def acct_suffix(driver: str, account: str) -> str:
-    accts = driver_accounts.get(driver) or []
-    if len(accts) <= 1:
-        return ""
-    return f"#{accts.index(account) + 1}"
-
-
-def fmt_windows(windows: dict, include_7d_left: bool = True) -> str:
-    parts = []
-    w5 = windows.get("5h")
-    if has_active_5h(w5):
-        parts.append(f"5h {pct_style(float(w5['used_pct']))}")
-    w7 = windows.get("7d")
-    if isinstance(w7, dict) and w7.get("used_pct") is not None:
-        s = f"7d {pct_style(float(w7['used_pct']))}"
-        if include_7d_left:
-            left = fmt_left(w7.get("resets_at"))
-            if left:
-                s += f" {left}"
-        parts.append(s)
-    if not parts:
-        return "#[fg=colour244]?#[fg=default]"
-    return " ".join(parts)
-
-
-sep = " #[fg=colour240]|#[fg=default] "
-
-# --- Wide format ---
-wide_segs = []
-for e in entries:
-    d = e["driver"]
-    wide_name, _, color = DRIVER_META.get(d, (d.upper(), d[:2].upper(), "white"))
-    suf = acct_suffix(d, e["account"])
-    bs = BUCKET_SHORT.get(e["bucket"], e["bucket"].upper()) if e["bucket"] != "default" else ""
-    label = f"{wide_name}{suf}" + (f"-{bs}" if bs else "")
-    stale = "#[fg=colour244]~#[fg=default]" if e["freshness"] not in ("fresh", "") or e["last_probe_error"] else ""
-    wide_segs.append(f"#[fg={color}]#[bright]{label}#[fg=default]#[nobright]{stale} {fmt_windows(e['windows'])}")
-
-# --- Narrow format (folds AGY's 3P bucket inline as "(3P 5h%/7d%)" to fit 88-col screens) ---
-narrow_segs = []
-agy_3p_by_acct = {
-    e["account"]: e for e in entries if e["driver"] == "agy" and e["bucket"] == "3p"
-}
-for e in entries:
-    d = e["driver"]
-    if d == "agy" and e["bucket"] == "3p":
-        continue
-    _, short_name, color = DRIVER_META.get(d, (d.upper(), d[:2].upper(), "white"))
-    suf = acct_suffix(d, e["account"])
-    label = f"{short_name}{suf}"
-    stale = "#[fg=colour244]~#[fg=default]" if e["freshness"] not in ("fresh", "") or e["last_probe_error"] else ""
-    seg = f"#[fg={color}]#[bright]{label}#[fg=default]#[nobright]{stale} {fmt_windows(e['windows'])}"
-    if d == "agy" and e["bucket"] == "gemini" and e["account"] in agy_3p_by_acct:
-        e3 = agy_3p_by_acct[e["account"]]
-        w3 = e3["windows"]
-        p5 = pct_style(float(w3["5h"]["used_pct"])) if has_active_5h(w3.get("5h")) else None
-        p7 = pct_style(float(w3["7d"]["used_pct"])) if isinstance(w3.get("7d"), dict) and w3["7d"].get("used_pct") is not None else None
-        if p5 and p7:
-            seg += f" #[fg=colour244](3P #[fg=default]{p5}#[fg=colour244]/#[fg=default]{p7}#[fg=colour244])#[fg=default]"
-        elif p7:
-            seg += f" #[fg=colour244](3P #[fg=default]{p7}#[fg=colour244])#[fg=default]"
-    narrow_segs.append(seg)
-
-wide_line = sep.join(wide_segs) + "#[fg=default]#[nobright]"
-narrow_line = sep.join(narrow_segs) + "#[fg=default]#[nobright]"
-
-for path, content in ((wide_out, wide_line), (narrow_out, narrow_line)):
-    tmp = f"{path}.tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(content + "\n")
-    os.replace(tmp, path)
-PY
+render_cache() {
+    # Single source of truth: src/agent_broker/tmux_status.py (via `agent-broker tmux-status`).
+    if [ -x "$BROKER_BIN" ] && "$BROKER_BIN" tmux-status --from-json "$STATUS_JSON" \
+            --write-cache-dir "$CACHE_DIR" --claude-cache "$CLAUDE_CACHE" --quiet; then
+        return 0
+    fi
+    # Fallback: run the module directly with the project venv's Python.
+    [ -n "$PYTHON_BIN" ] || return 1
+    "$PYTHON_BIN" -m agent_broker.cli tmux-status --from-json "$STATUS_JSON" \
+        --write-cache-dir "$CACHE_DIR" --claude-cache "$CLAUDE_CACHE" --quiet
 }
 
 do_update() {
@@ -287,12 +112,24 @@ pick_file() {
     esac
 }
 
-# Manual CLI mode: `tmux-ai-usage --refresh [wide|narrow|width]`
+# Internal: invoked under flock via execvp by --refresh / --bg-update
+if [ "${1:-}" = "--do-update" ]; then
+    do_update "${2:-0}"
+    if [ -n "${3:-}" ]; then
+        cat "$(pick_file "$3")"
+    fi
+    exit 0
+fi
+
+# Internal background worker mode: non-blocking flock; exits 0 immediately if locked
+if [ "${1:-}" = "--bg-update" ]; then
+    with_flock nonblock "$BASH" "$0" --do-update 0
+fi
+
+# Manual CLI mode: `tmux-ai-usage --refresh [wide|narrow|width]` (blocking flock)
 if [ "${1:-}" = "--refresh" ]; then
     shift || true
-    do_update 1
-    cat "$(pick_file "${1:-wide}")"
-    exit 0
+    with_flock block "$BASH" "$0" --do-update 1 "${1:-wide}"
 fi
 
 OUT_FILE="$(pick_file "${1:-wide}")"
@@ -303,7 +140,7 @@ LAST_REF_MTIME="$(file_mtime "$LAST_REFRESH")"
 DB_MTIME="$(file_mtime "$STATE_DB")"
 CLAUDE_MTIME="$(file_mtime "$CLAUDE_CACHE")"
 
-# Print cached line immediately (never block tmux!)
+# Print cached line immediately (never block tmux or invoke Python!)
 if [ -s "$OUT_FILE" ]; then
     cat "$OUT_FILE"
 else
@@ -317,17 +154,5 @@ if [ ! -s "$OUT_FILE" ] || [ $((NOW - OUT_MTIME)) -ge "$RENDER_TTL" ] || [ $((NO
 fi
 
 if [ "$NEED_UPDATE" = "1" ]; then
-    # Reap stale lock older than 45s
-    if [ -d "$LOCK_DIR" ]; then
-        LOCK_MTIME="$(file_mtime "$LOCK_DIR")"
-        if [ $((NOW - LOCK_MTIME)) -gt 45 ]; then
-            rmdir "$LOCK_DIR" 2>/dev/null || true
-        fi
-    fi
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-        (
-            trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
-            do_update 0
-        ) >/dev/null 2>&1 </dev/null &
-    fi
+    "$BASH" "$0" --bg-update >/dev/null 2>&1 </dev/null &
 fi
