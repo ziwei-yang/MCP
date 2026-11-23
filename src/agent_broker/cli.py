@@ -89,6 +89,9 @@ def main(argv: list[str] | None = None) -> int:
     p_disc = sub.add_parser("discard", help="Discard an unapplied task")
     p_disc.add_argument("task_id", type=str)
 
+    p_cc = sub.add_parser("clear-cooldown", help="Clear worker cooldowns and sticky blocks")
+    p_cc.add_argument("--scope", default=None, help="Optional quota_scope_id to clear (default: all)")
+
     ns = parser.parse_args(args_list)
     svc = BrokerService()
 
@@ -135,6 +138,10 @@ def main(argv: list[str] | None = None) -> int:
         if ns.cmd == "discard":
             tid = _validate_task_id(ns.task_id)
             res = svc.worktree_action(tid, "discard")
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if ns.cmd == "clear-cooldown":
+            res = svc.db.clear_cooldowns(ns.scope)
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
         if ns.cmd == "watch":

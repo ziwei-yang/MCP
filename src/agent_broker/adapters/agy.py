@@ -17,6 +17,7 @@ from agent_broker.adapters.base import (
     ParsedTurnResult,
     build_isolated_env,
     classify_common_error,
+    classify_error_message,
     parse_review_verdict_from_text,
     run_probe_subprocess,
 )
@@ -228,14 +229,22 @@ class AgyAdapter:
             encoding="utf-8",
         )
 
+        extra_dir_args: list[str] = []
         if role_mode == RoleMode.READ_ONLY:
             mode_args = ["--mode", "plan"]
             settings_obj = {
                 "toolPermission": "request-review",
                 "enableTerminalSandbox": True,
                 "allowNonWorkspaceAccess": False,
-                "permissions": {"deny": ["write_file(*)", "command(*)", "mcp(*)"]},
+                "permissions": {
+                    "allow": ["read_file(*)"],
+                    "deny": ["write_file(*)", "command(*)", "mcp(*)"],
+                },
             }
+            if len(pin_dir.parents) >= 3:
+                artifacts_dir = pin_dir.parents[2] / "artifacts"
+                if artifacts_dir.is_dir():
+                    extra_dir_args = ["--add-dir", str(artifacts_dir)]
         else:
             mode_args = ["--mode", "accept-edits", "--sandbox"]
             settings_obj = {
@@ -250,6 +259,7 @@ class AgyAdapter:
         cmd = [
             driver.binary,
             *mode_args,
+            *extra_dir_args,
             "--model",
             worker.model,
             "--settings",
@@ -331,6 +341,8 @@ class AgyAdapter:
             )
 
         err_code, retry_after = classify_common_error(exit_code, stderr_text, stdout_text)
+        if err_code is None and status_str and status_str.upper() != "SUCCESS":
+            err_code, retry_after = classify_error_message(f"{stderr_text}\n{response_text}")
         if err_code is not None or (status_str and status_str.upper() != "SUCCESS"):
             return ParsedTurnResult(
                 ok=False,

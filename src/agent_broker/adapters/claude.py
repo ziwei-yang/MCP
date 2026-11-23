@@ -15,6 +15,7 @@ from agent_broker.adapters.base import (
     ParsedTurnResult,
     build_isolated_env,
     classify_common_error,
+    classify_error_message,
     parse_review_verdict_from_text,
     run_probe_subprocess,
 )
@@ -418,7 +419,9 @@ class ClaudeAdapter:
                     error_code=ErrorCode.SAFETY_VIOLATION,
                 )
 
-        err_code, retry_after = classify_common_error(exit_code, stderr_text, result_text + "\n" + stdout_text)
+        err_code, retry_after = classify_common_error(exit_code, stderr_text, stdout_text)
+        if err_code is None and is_error:
+            err_code, retry_after = classify_error_message(f"{stderr_text}\n{result_text}")
         if err_code is not None or is_error:
             return ParsedTurnResult(
                 ok=False,

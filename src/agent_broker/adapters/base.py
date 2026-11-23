@@ -100,20 +100,48 @@ def parse_review_verdict_from_text(text: str) -> ReviewVerdict | None:
     return None
 
 
-def classify_common_error(exit_code: int, stderr: str, stdout: str) -> tuple[ErrorCode | None, float | None]:
-    """Classify common 429/quota/auth errors from CLI stderr/stdout."""
-    blob = f"{stderr}\n{stdout}".lower()
-    if any(tok in blob for tok in ("429", "rate limit", "rate_limit", "quota exceeded", "usage limit", "limit reached")):
+_QUOTA_ERR_RE = re.compile(
+    r"\b429\b|too many requests|rate limit(?!s\b)|rate_limit_(?:exceeded|error)|"
+    r"quota exceeded|usage limit|limit reached",
+    re.IGNORECASE,
+)
+_AUTH_ERR_RE = re.compile(
+    r"\b401\b|unauthorized|not logged in|authentication required|invalid_api_key",
+    re.IGNORECASE,
+)
+_PERM_ERR_RE = re.compile(
+    r"auto-denied|permission check failed|permission denied",
+    re.IGNORECASE,
+)
+
+
+def classify_error_message(text: str) -> tuple[ErrorCode | None, float | None]:
+    """Classify structured error messages (stderr or CLI error envelopes) without scanning code diffs."""
+    if not text or not text.strip():
+        return None, None
+    if _PERM_ERR_RE.search(text):
+        return ErrorCode.PERMISSION_ERROR, None
+    if _QUOTA_ERR_RE.search(text):
         return ErrorCode.QUOTA_EXCEEDED, None
-    if any(tok in blob for tok in ("401", "unauthorized", "not logged in", "authentication required", "invalid_api_key")):
+    if _AUTH_ERR_RE.search(text):
         return ErrorCode.AUTH_ERROR, None
+    return None, None
+
+
+def classify_common_error(exit_code: int, stderr: str, stdout: str) -> tuple[ErrorCode | None, float | None]:
+    """Classify common 429/quota/auth/permission errors from CLI exit status and stderr."""
+    if exit_code == 0:
+        return None, None
+    # Prefer stderr to avoid false positives from code diffs/JSON fields (e.g. `rate_limits`) in stdout.
+    primary = stderr if (stderr and stderr.strip()) else stdout
+    code, retry_after = classify_error_message(primary)
+    if code is not None:
+        return code, retry_after
     if exit_code == 124:
         return ErrorCode.TIMEOUT, None
     if exit_code == 126:
         return ErrorCode.AUTH_IDENTITY_MISMATCH, None
-    if exit_code != 0:
-        return ErrorCode.TASK_FAILED, None
-    return None, None
+    return ErrorCode.TASK_FAILED, None
 
 
 @dataclass(frozen=True)

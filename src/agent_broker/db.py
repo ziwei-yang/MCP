@@ -1530,3 +1530,14 @@ class BrokerDB:
                 (limit,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def clear_cooldowns(self, quota_scope_id: str | None = None) -> dict[str, int]:
+        """Manually clear cooldowns and sticky blocks (admin recovery after false positives)."""
+        with self.immediate() as conn:
+            if quota_scope_id:
+                c1 = conn.execute("DELETE FROM cooldowns WHERE quota_scope_id=?", (quota_scope_id,)).rowcount
+                c2 = conn.execute("DELETE FROM sticky_blocks WHERE quota_scope_id=?", (quota_scope_id,)).rowcount
+            else:
+                c1 = conn.execute("DELETE FROM cooldowns").rowcount
+                c2 = conn.execute("DELETE FROM sticky_blocks").rowcount
+            return {"cleared_cooldowns": int(c1), "cleared_sticky_blocks": int(c2)}

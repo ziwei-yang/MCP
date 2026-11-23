@@ -16,6 +16,7 @@ from agent_broker.adapters.base import (
     ParsedTurnResult,
     build_isolated_env,
     classify_common_error,
+    classify_error_message,
     parse_review_verdict_from_text,
 )
 from agent_broker.models import (
@@ -344,9 +345,9 @@ class CodexAdapter:
             )
 
         final_text = "\n\n".join(messages).strip()
-        err_code, retry_after = classify_common_error(
-            exit_code, f"{stderr_text}\n{turn_failed_msg}", stdout_text
-        )
+        err_code, retry_after = classify_common_error(exit_code, stderr_text, stdout_text)
+        if err_code is None and turn_failed_msg:
+            err_code, retry_after = classify_error_message(f"{stderr_text}\n{turn_failed_msg}")
         if err_code is not None or turn_failed_msg:
             return ParsedTurnResult(
                 ok=False,
