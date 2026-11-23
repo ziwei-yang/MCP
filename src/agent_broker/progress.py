@@ -97,16 +97,46 @@ def _safe_duration_seconds(val: Any, *, divisor: float = 1.0) -> float | None:
     return dur
 
 
+_BOILERPLATE_PREFIXES = (
+    "注意：",
+    "注意:",
+    "note:",
+    "warning:",
+    "important:",
+    "reminder:",
+    "rules:",
+    "規則：",
+    "規則:",
+    "system:",
+    "do not ",
+    "---",
+    "===",
+)
+
+
+def _is_boilerplate_line(raw_line: str, cleaned: str) -> bool:
+    raw_lower = raw_line.strip().lower()
+    cleaned_lower = cleaned.lower()
+    return raw_lower.startswith(_BOILERPLATE_PREFIXES) or cleaned_lower.startswith(_BOILERPLATE_PREFIXES)
+
+
 def derive_task_title(prompt: str | None, max_len: int = 44) -> str:
-    """Extract a concise single-line, terminal-safe title from the first non-empty line of a prompt."""
+    """Extract a concise single-line, terminal-safe title from the first meaningful line of a prompt."""
     if not prompt or not isinstance(prompt, str):
         return "(untitled)"
     sanitized = _strip_terminal_controls(prompt, preserve_newlines=True)
+    first_non_empty: str | None = None
     for line in _NEWLINE_SPLIT_RE.split(sanitized):
         cleaned = _LEADING_TITLE_CHARS_RE.sub("", line).strip()
         cleaned = " ".join(cleaned.split())
-        if cleaned:
+        if not cleaned:
+            continue
+        if first_non_empty is None:
+            first_non_empty = cleaned
+        if not _is_boilerplate_line(line, cleaned):
             return _truncate(cleaned, max_len)
+    if first_non_empty is not None:
+        return _truncate(first_non_empty, max_len)
     return "(untitled)"
 
 
@@ -159,13 +189,18 @@ def _format_agy_event(ev: dict[str, Any]) -> str | None:
         state = str(payload.get("state") or ev.get("state") or "").strip().upper()
 
         if step_type == "tool" and state == "ACTIVE":
+            tool_info = payload.get("tool_info") if isinstance(payload.get("tool_info"), dict) else {}
+            if not tool_info and isinstance(ev.get("tool_info"), dict):
+                tool_info = ev["tool_info"]
             tool_obj = payload.get("tool")
             if not isinstance(tool_obj, dict):
-                tool_obj = payload.get("tool_call") if isinstance(payload.get("tool_call"), dict) else {}
+                tool_obj = payload.get("tool_call") if isinstance(payload.get("tool_call"), dict) else tool_info
             tool_name = (
                 payload.get("tool_name")
                 or tool_obj.get("name")
                 or tool_obj.get("tool_name")
+                or tool_info.get("name")
+                or tool_info.get("tool_name")
                 or payload.get("name")
                 or (payload.get("tool") if isinstance(payload.get("tool"), str) else None)
                 or ev.get("tool_name")
@@ -174,7 +209,7 @@ def _format_agy_event(ev: dict[str, Any]) -> str | None:
             tool_name_str = _sanitize_terminal_text(str(tool_name)) or "unknown"
 
             raw_args: Any = None
-            for src in (payload, tool_obj, ev):
+            for src in (payload, tool_obj, tool_info, ev):
                 for key in ("tool_args", "args", "arguments", "input", "parameters"):
                     if key in src and src[key] is not None:
                         raw_args = src[key]

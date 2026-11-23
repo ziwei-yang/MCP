@@ -7,7 +7,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -43,7 +45,7 @@ from agent_broker.proc import (
     terminate_pgid,
     terminate_runner,
 )
-from agent_broker.progress import IncrementalLogTailer, derive_task_title
+from agent_broker.progress import IncrementalLogTailer, _sanitize_terminal_text, derive_task_title
 from agent_broker.router import (
     _evaluate_worker_base,
     aggregate_planner_shared_scopes,
@@ -65,6 +67,154 @@ def default_state_dir() -> Path:
     if env:
         return Path(os.path.expanduser(env)).resolve()
     return (Path.home() / ".local" / "state" / "agent-broker").resolve()
+
+
+_CLAUDE_VER_RE = re.compile(r"^\d+\.\d+\.\d+")
+_WIN_PREFIX_RE = re.compile(r"^W\d")
+_AGY_PARENS_RE = re.compile(r"\s*\([^)]*\)")
+_AGY_SKIP_TOKENS = frozenset({"gemini", "claude", "gpt", "openai", "anthropic", "high", "low", "medium", "med", "thinking", "fast"})
+_VERSION_TOKEN_RE = re.compile(r"^\d+(?:\.\d+)*$")
+_CLAUDE_BRACKET_RE = re.compile(r"\[[^\]]*\]")
+_SPINNER_GLYPHS = "✳✶✻✽✢· "
+
+
+def _shorten_agy_model(raw_model: str) -> str:
+    cleaned = _AGY_PARENS_RE.sub("", _sanitize_terminal_text(raw_model)).strip()
+    if not cleaned:
+        return "agy"
+    tokens = [t for t in re.split(r"[\s\-_]+", cleaned) if t]
+    meaningful = [
+        t for t in tokens
+        if t.lower() not in _AGY_SKIP_TOKENS and not _VERSION_TOKEN_RE.match(t)
+    ]
+    if meaningful:
+        pick = meaningful[-1]
+        return pick[:1].upper() + pick[1:] if pick.islower() else pick
+    return cleaned
+
+
+def _read_agy_planner_name() -> str:
+    try:
+        settings_path = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+        if settings_path.is_file():
+            data = json.loads(settings_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("model"):
+                return _shorten_agy_model(str(data["model"]))
+    except Exception:
+        pass
+    return "agy"
+
+
+def _read_claude_planner_name() -> str:
+    try:
+        settings_path = Path.home() / ".claude" / "settings.json"
+        if settings_path.is_file():
+            data = json.loads(settings_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("model"):
+                raw_m = _CLAUDE_BRACKET_RE.sub("", _sanitize_terminal_text(str(data["model"]))).strip()
+                if raw_m:
+                    if "-" in raw_m and raw_m.lower().startswith("claude-"):
+                        parts = [
+                            p for p in raw_m.split("-")
+                            if p and p.lower() != "claude" and not _VERSION_TOKEN_RE.match(p)
+                        ]
+                        if parts:
+                            return parts[0].capitalize()
+                    return raw_m[:1].upper() + raw_m[1:]
+    except Exception:
+        pass
+    return "Claude"
+
+
+def _planner_from_command(cmd: str) -> str:
+    base = Path(cmd.strip()).name.lower() if cmd and cmd.strip() else ""
+    if not base:
+        return ""
+    if base == "agy" or base.startswith("agy-") or base == "antigravity":
+        return _read_agy_planner_name()
+    if base == "claude" or base.startswith("claude-") or _CLAUDE_VER_RE.match(base):
+        return _read_claude_planner_name()
+    if base == "codex" or base.startswith("codex-"):
+        return "Codex"
+    return ""
+
+
+def _detect_caller(workdir: Path, explicit_caller: str | None) -> str:
+    """Detect a concise caller label (e.g. ``W5:mcp(Neon)``) from tmux/ppid/workdir."""
+    project = _sanitize_terminal_text(workdir.name)
+    win_prefix = ""
+    pane_title = ""
+    pane_cmd = ""
+
+    tmux_pane = os.environ.get("TMUX_PANE", "").strip()
+    if tmux_pane:
+        try:
+            proc = subprocess.run(
+                [
+                    "tmux",
+                    "display-message",
+                    "-p",
+                    "-t",
+                    tmux_pane,
+                    "#I\t#{pane_title}\t#{pane_current_command}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=0.3,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                parts = proc.stdout.rstrip("\r\n").split("\t")
+                if len(parts) >= 1 and parts[0].strip().isdigit():
+                    win_prefix = f"W{parts[0].strip()}:"
+                if len(parts) >= 2:
+                    raw_title = parts[1].strip().lstrip(_SPINNER_GLYPHS)
+                    cleaned_title = _sanitize_terminal_text(raw_title)
+                    if cleaned_title:
+                        try:
+                            host_full = socket.gethostname().strip()
+                        except Exception:
+                            host_full = ""
+                        host_short = host_full.split(".", 1)[0] if host_full else ""
+                        ignored_hosts = {h.lower() for h in (host_full, host_short) if h}
+                        if cleaned_title.lower() not in ignored_hosts:
+                            pane_title = cleaned_title
+                if len(parts) >= 3:
+                    pane_cmd = parts[2].strip()
+        except Exception:
+            pass
+
+    cleaned_explicit = _sanitize_terminal_text(explicit_caller) if isinstance(explicit_caller, str) else ""
+    if cleaned_explicit:
+        if win_prefix and not _WIN_PREFIX_RE.match(cleaned_explicit):
+            return f"{win_prefix}{cleaned_explicit}"
+        return cleaned_explicit
+
+    ppid_cmd = ""
+    try:
+        ps_proc = subprocess.run(
+            ["ps", "-o", "comm=", "-p", str(os.getppid())],
+            capture_output=True,
+            text=True,
+            timeout=0.2,
+        )
+        if ps_proc.returncode == 0 and ps_proc.stdout:
+            ppid_cmd = ps_proc.stdout.strip()
+    except Exception:
+        pass
+
+    planner = ""
+    for candidate_cmd in (ppid_cmd, pane_cmd):
+        planner = _planner_from_command(candidate_cmd)
+        if planner:
+            break
+
+    if pane_title:
+        base = f"{win_prefix}{project}/{pane_title}" if project else f"{win_prefix}{pane_title}"
+    else:
+        base = f"{win_prefix}{project}"
+    if planner:
+        return f"{base}({planner})" if base else planner
+    return base
 
 
 def _emit_progress(task_id: str, title: str, message: str) -> None:
@@ -253,6 +403,8 @@ class BrokerService:
         workdir: str,
         source_task_id: str | None = None,
         source_turn_id: int | None = None,
+        title: str | None = None,
+        caller: str | None = None,
     ) -> dict[str, Any]:
         config, warnings = self.load_config()
         if role not in config.roles:
@@ -273,6 +425,9 @@ class BrokerService:
             src_turn = int(sturn["turn_id"])
             src_sha = str(sturn["patch_sha256"])
 
+        clean_title = _sanitize_terminal_text(title) or None if isinstance(title, str) else None
+        resolved_caller = _detect_caller(wd, caller) or None
+
         task_id, turn_id = self.db.create_task(
             role=role,
             mode=rcfg.mode.value,
@@ -284,12 +439,16 @@ class BrokerService:
             source_task_id=source_task_id,
             source_turn_id=src_turn,
             source_patch_sha256=src_sha,
+            title=clean_title,
+            caller=resolved_caller,
         )
         return {
             "task_id": task_id,
             "turn_id": turn_id,
             "role": role,
             "mode": rcfg.mode.value,
+            "title": clean_title,
+            "caller": resolved_caller,
             "run_command": f"agent-broker run {task_id} {turn_id}",
             "base_oid": baseline.base_oid,
             "source_binding": (
@@ -476,7 +635,7 @@ class BrokerService:
             stderr_log = log_dir / f"{task_id}_t{turn_id}_{attempt_id}.err.log"
 
             full_prompt = self._build_full_prompt(task, turn, exec_workdir, att["driver"])
-            title = derive_task_title(turn.get("prompt"))
+            title = (task.get("title") or "").strip() or derive_task_title(turn.get("prompt"))
             session_id = task["session_id"] if turn_id > 1 else None
             cred_paths_to_clean: list[str] = []
             attempt_started_mono: float | None = None

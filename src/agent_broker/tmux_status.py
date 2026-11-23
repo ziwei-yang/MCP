@@ -63,6 +63,9 @@ FALLBACK_LABEL_FG = "colour235"
 #: Active subagent pill / per-subagent rows: soft warm apricot background, deep amber-ochre accent.
 ACTIVE_BG = "colour223"
 ACTIVE_ACCENT_FG = "colour130"
+SUBAGENT_CALLER_FG = "colour24"
+SUBAGENT_MODEL_FG = "colour89"
+SUBAGENT_PROGRESS_FG = "colour23"
 ACTIVE_TITLE_MAX = 20
 ACTIVE_PROGRESS_MAX = 24
 ACTIVE_NARROW_TITLE_MAX = 14
@@ -70,17 +73,27 @@ ACTIVE_NARROW_PROGRESS_MAX = 14
 ACTIVE_MODEL_MAX = 32
 #: Maximum number of dedicated subagent rows (tmux max `status` is 5: 3 subagents + 1 quota + 1 bottom).
 MAX_SUBAGENT_LINES = 3
+SUBAGENT_ROW_WIDE_CALLER_MAX = 32
 SUBAGENT_ROW_WIDE_TITLE_MAX = 36
 SUBAGENT_ROW_WIDE_PROGRESS_MAX = 52
+SUBAGENT_ROW_NARROW_CALLER_MAX = 14
 SUBAGENT_ROW_NARROW_TITLE_MAX = 20
 SUBAGENT_ROW_NARROW_PROGRESS_MAX = 24
-SUBAGENT_ROW_NARROW_MODEL_MAX = 28
+SUBAGENT_ROW_NARROW_MODEL_MAX = 20
 SUBAGENT_ROW_NARROW_MAX_COLS = 88
 SUBAGENT_ROW_ROLE_MAX = 20
 ACTIVE_COLLECT_TITLE_MAX = 48
 ACTIVE_STATUSES = ("starting", "running", "cancelling")
 #: Upper bound on rows (and log tails) inspected per render.
 ACTIVE_QUERY_LIMIT = 16
+
+ROLE_SHORT: dict[str, str] = {
+    "implement": "impl",
+    "explore": "expl",
+    "code_review": "crev",
+    "plan_review": "prev",
+    "test": "test",
+}
 
 _BUCKET_SHORT = {"gemini": "G", "3p": "3P", "argon": "A"}
 
@@ -543,6 +556,26 @@ def _render_active_pill(active_subagents: list[dict[str, Any]], narrow: bool) ->
     return f"{head}{body} {PILL_END}"
 
 
+def _short_role(role: Any) -> str:
+    """Map a broker role to its compact abbreviation (fallback: first 4 chars)."""
+    raw = _clean_unescaped(role)
+    if not raw or raw == "-":
+        return ""
+    key = raw.lower()
+    if key in ROLE_SHORT:
+        return ROLE_SHORT[key]
+    return raw[:4]
+
+
+def _strip_tool_prefix(progress: str) -> str:
+    """Strip redundant leading ``tool: `` prefix for compact subagent row display."""
+    if progress == "tool:":
+        return ""
+    if progress.startswith("tool: "):
+        return progress[6:].strip()
+    return progress
+
+
 def render_subagent_row(
     subagent: dict[str, Any],
     *,
@@ -551,59 +584,102 @@ def render_subagent_row(
 ) -> str:
     """Render one active subagent as a dedicated full-row tmux status badge.
 
-    Wide:   `` > {model} | {role} | {title}: {latest_progress} `` (+ `` (+N)`` if overflow).
-    Narrow: `` > {model} | {title}: {latest_progress} `` (+ `` (+N)`` if overflow), <= 88 display cols.
+    Format:
+      `` subagt {model}({role_short}) {caller}-{title} {progress} `` (+ `` (+N)`` if overflow)
+      or `` subagt {model}({role_short}) {title} {progress} `` when ``caller`` is empty.
+    Narrow mode budgets all fields by terminal display width (CJK = 2 cols) within ``<= 88`` cols.
     """
     if not isinstance(subagent, dict):
         return ""
-    model_max = SUBAGENT_ROW_NARROW_MODEL_MAX if narrow else ACTIVE_MODEL_MAX
+    raw_caller = _clean_unescaped(subagent.get("caller"))
     raw_model = _clean_unescaped(subagent.get("model_id") or subagent.get("model") or subagent.get("worker_id")) or "?"
-    clipped_model = _clip_display_width(raw_model, model_max) or "?"
-    model = escape_tmux(clipped_model)
-    sep = f" #[fg={SUBTLE_FG}]|#[fg={BASE_FG}] "
-    head = (
-        f"#[bg={ACTIVE_BG}]#[fg={BASE_FG}] "
-        f"#[fg={ACTIVE_ACCENT_FG}]#[bright]> {model}#[nobright]#[fg={BASE_FG}]"
-    )
+    role_short = _short_role(subagent.get("role"))
+    raw_title = _clean_unescaped(subagent.get("title")) or "(untitled)"
+    raw_progress = _strip_tool_prefix(_clean_unescaped(subagent.get("latest_progress")))
+
     has_extra = isinstance(extra_count, int) and not isinstance(extra_count, bool) and extra_count > 0
     extra_text = f" (+{extra_count})" if has_extra else ""
+
     if narrow:
-        # Dynamically budget remaining columns against 88 total display columns
-        # (fixed: " > " (3) + model + " | " (3) + optional " (+N)" + trailing " " (1)).
-        fixed_cols = 3 + _display_width(clipped_model) + 3 + len(extra_text) + 1
+        clipped_caller = _clip_display_width(raw_caller, SUBAGENT_ROW_NARROW_CALLER_MAX) if raw_caller else ""
+        clipped_model = _clip_display_width(raw_model, SUBAGENT_ROW_NARROW_MODEL_MAX) or "?"
+        model_role_raw = f"{clipped_model}({role_short})" if role_short else clipped_model
+
+        def _fixed_width(c_str: str) -> int:
+            # When caller is present: " {caller}-" adds (display_width(caller) + 1) cols before title.
+            c_cols = (_display_width(c_str) + 1) if c_str else 0
+            # " " (1) + "subagt" (6) + " " (1) + model(role) + caller- + optional " (+N)" + trailing " " (1)
+            return 1 + 6 + 1 + _display_width(model_role_raw) + c_cols + _display_width(extra_text) + 1
+
+        fixed_cols = _fixed_width(clipped_caller)
+        if fixed_cols > SUBAGENT_ROW_NARROW_MAX_COLS and clipped_caller:
+            base_without_caller = _fixed_width("")
+            caller_avail = SUBAGENT_ROW_NARROW_MAX_COLS - base_without_caller - 1
+            clipped_caller = _clip_display_width(raw_caller, caller_avail) if caller_avail >= 3 else ""
+            fixed_cols = _fixed_width(clipped_caller)
+
         remaining = max(0, SUBAGENT_ROW_NARROW_MAX_COLS - fixed_cols)
-        raw_title = _clean_unescaped(subagent.get("title")) or "(untitled)"
-        raw_progress = _clean_unescaped(subagent.get("latest_progress"))
-        if raw_progress:
-            if remaining >= SUBAGENT_ROW_NARROW_TITLE_MAX + 2 + 6:
-                title_budget = SUBAGENT_ROW_NARROW_TITLE_MAX
-            elif remaining >= 10:
-                title_budget = min(SUBAGENT_ROW_NARROW_TITLE_MAX, remaining // 2)
-            else:
-                title_budget = min(SUBAGENT_ROW_NARROW_TITLE_MAX, remaining)
-            clipped_title = _clip_display_width(raw_title, title_budget)
-            prog_remaining = remaining - _display_width(clipped_title) - 2
-            if prog_remaining >= 3:
-                clipped_progress = _clip_display_width(
-                    raw_progress, min(SUBAGENT_ROW_NARROW_PROGRESS_MAX, prog_remaining)
-                )
-            else:
-                clipped_title = _clip_display_width(raw_title, min(SUBAGENT_ROW_NARROW_TITLE_MAX, remaining))
-                clipped_progress = ""
-        else:
-            clipped_title = _clip_display_width(raw_title, min(SUBAGENT_ROW_NARROW_TITLE_MAX, remaining))
+        if remaining < 2:
+            clipped_title = ""
             clipped_progress = ""
-        title = escape_tmux(clipped_title)
-        progress = escape_tmux(clipped_progress)
-        body = f"{sep}{title}"
+            if clipped_caller and remaining < 1:
+                clipped_caller = ""
+        else:
+            avail = remaining - 1  # 1 col for the space before caller-title / title
+            if raw_progress:
+                if avail >= SUBAGENT_ROW_NARROW_TITLE_MAX + 1 + 6:
+                    title_budget = SUBAGENT_ROW_NARROW_TITLE_MAX
+                elif avail >= 8:
+                    title_budget = min(SUBAGENT_ROW_NARROW_TITLE_MAX, max(4, (avail - 1) // 2))
+                else:
+                    title_budget = min(SUBAGENT_ROW_NARROW_TITLE_MAX, avail)
+                clipped_title = _clip_display_width(raw_title, title_budget)
+                prog_remaining = avail - _display_width(clipped_title) - 1  # 1 col for space before progress
+                if prog_remaining >= 3:
+                    clipped_progress = _clip_display_width(
+                        raw_progress, min(SUBAGENT_ROW_NARROW_PROGRESS_MAX, prog_remaining)
+                    )
+                else:
+                    clipped_title = _clip_display_width(raw_title, min(SUBAGENT_ROW_NARROW_TITLE_MAX, avail))
+                    clipped_progress = ""
+            else:
+                clipped_title = _clip_display_width(raw_title, min(SUBAGENT_ROW_NARROW_TITLE_MAX, avail))
+                clipped_progress = ""
     else:
-        role = _active_field(subagent.get("role"), SUBAGENT_ROW_ROLE_MAX) or "-"
-        title = _active_field(subagent.get("title"), SUBAGENT_ROW_WIDE_TITLE_MAX) or "(untitled)"
-        progress = _active_field(subagent.get("latest_progress"), SUBAGENT_ROW_WIDE_PROGRESS_MAX)
-        body = f"{sep}{role}{sep}{title}"
+        clipped_caller = _clip_display_width(raw_caller, SUBAGENT_ROW_WIDE_CALLER_MAX) if raw_caller else ""
+        clipped_model = _clip_display_width(raw_model, ACTIVE_MODEL_MAX) or "?"
+        model_role_raw = f"{clipped_model}({role_short})" if role_short else clipped_model
+        clipped_title = _clip_display_width(raw_title, SUBAGENT_ROW_WIDE_TITLE_MAX)
+        clipped_progress = (
+            _clip_display_width(raw_progress, SUBAGENT_ROW_WIDE_PROGRESS_MAX) if raw_progress else ""
+        )
+
+    caller = escape_tmux(clipped_caller)
+    model_role = escape_tmux(model_role_raw)
+    title = escape_tmux(clipped_title)
+    progress = escape_tmux(clipped_progress)
+
+    head = (
+        f"#[bg={ACTIVE_BG}]#[fg={BASE_FG}] "
+        f"#[fg={ACTIVE_ACCENT_FG}]#[bright]subagt#[nobright] "
+        f"#[fg={SUBAGENT_MODEL_FG}]#[bright]{model_role}#[nobright]#[fg={BASE_FG}]"
+    )
+    if caller and title:
+        topic_part = f" #[fg={SUBAGENT_CALLER_FG}]{caller}#[fg={SUBTLE_FG}]-#[fg={BASE_FG}]{title}"
+    elif title:
+        topic_part = f" {title}"
+    elif caller:
+        topic_part = f" #[fg={SUBAGENT_CALLER_FG}]{caller}#[fg={BASE_FG}]"
+    else:
+        topic_part = ""
+    body = topic_part
     if progress:
-        body += f"#[fg={SUBTLE_FG}]:#[fg={BASE_FG}] {progress}"
-    tail = f" #[fg={ACTIVE_ACCENT_FG}](+{extra_count})#[fg={BASE_FG}]" if has_extra else ""
+        body += f" #[fg={SUBAGENT_PROGRESS_FG}]{progress}#[fg={BASE_FG}]"
+    tail = (
+        f" #[fg={ACTIVE_ACCENT_FG}]#[bright](+{extra_count})#[nobright]#[fg={BASE_FG}]"
+        if has_extra
+        else ""
+    )
     return f"{head}{body}{tail} {PILL_END}"
 
 
@@ -689,21 +765,26 @@ def collect_active_subagents(state_dir: Path, *, limit: int = ACTIVE_QUERY_LIMIT
         if not db_path.is_file():
             return []
         placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
-        sql = (
-            "SELECT a.attempt_id AS attempt_id, a.task_id AS task_id, a.turn_id AS turn_id, "
-            "a.status AS status, a.worker_id AS worker_id, a.model_id AS model_id, "
-            "a.started_at AS started_at, t.role AS role, tu.prompt AS prompt "
-            "FROM attempts a "
-            "LEFT JOIN tasks t ON t.task_id = a.task_id "
-            "LEFT JOIN turns tu ON tu.task_id = a.task_id AND tu.turn_id = a.turn_id "
-            f"WHERE a.status IN ({placeholders}) "
-            "ORDER BY a.started_at ASC, a.attempt_id ASC "
-            "LIMIT ?"
-        )
         conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout=1000;")
+            task_cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+            title_sel = "t.title AS task_title" if "title" in task_cols else "NULL AS task_title"
+            caller_sel = "t.caller AS task_caller" if "caller" in task_cols else "NULL AS task_caller"
+            workdir_sel = "t.workdir AS workdir" if "workdir" in task_cols else "NULL AS workdir"
+            sql = (
+                "SELECT a.attempt_id AS attempt_id, a.task_id AS task_id, a.turn_id AS turn_id, "
+                "a.status AS status, a.worker_id AS worker_id, a.model_id AS model_id, "
+                f"a.started_at AS started_at, t.role AS role, tu.prompt AS prompt, "
+                f"{title_sel}, {caller_sel}, {workdir_sel} "
+                "FROM attempts a "
+                "LEFT JOIN tasks t ON t.task_id = a.task_id "
+                "LEFT JOIN turns tu ON tu.task_id = a.task_id AND tu.turn_id = a.turn_id "
+                f"WHERE a.status IN ({placeholders}) "
+                "ORDER BY a.started_at ASC, a.attempt_id ASC "
+                "LIMIT ?"
+            )
             rows = conn.execute(sql, (*ACTIVE_STATUSES, limit)).fetchall()
         finally:
             conn.close()
@@ -719,7 +800,21 @@ def collect_active_subagents(state_dir: Path, *, limit: int = ACTIVE_QUERY_LIMIT
             log_path = _find_attempt_log(state_dir, task_id, turn_id, attempt_id)
             progress = extract_latest_progress(log_path) if log_path is not None else None
             prompt = row["prompt"]
-            title = derive_task_title(prompt if isinstance(prompt, str) else None, max_len=ACTIVE_COLLECT_TITLE_MAX)
+            explicit_title = _clean_text(row["task_title"]) if row["task_title"] else ""
+            if explicit_title:
+                title = explicit_title
+            else:
+                title = derive_task_title(
+                    prompt if isinstance(prompt, str) else None,
+                    max_len=ACTIVE_COLLECT_TITLE_MAX,
+                )
+            explicit_caller = _clean_text(row["task_caller"]) if row["task_caller"] else ""
+            if explicit_caller:
+                caller = explicit_caller
+            elif row["workdir"]:
+                caller = _clean_text(Path(str(row["workdir"])).name)
+            else:
+                caller = ""
             out.append(
                 {
                     "task_id": escape_tmux(_clean_text(task_id)),
@@ -730,6 +825,7 @@ def collect_active_subagents(state_dir: Path, *, limit: int = ACTIVE_QUERY_LIMIT
                     "model_id": escape_tmux(_clean_text(row["model_id"])) or "-",
                     "status": escape_tmux(_clean_text(row["status"])),
                     "started_at": _to_float(row["started_at"]),
+                    "caller": escape_tmux(caller),
                     "title": escape_tmux(_clip(_clean_text(title), ACTIVE_COLLECT_TITLE_MAX)),
                     "latest_progress": escape_tmux(_clean_text(progress)) or None,
                 }

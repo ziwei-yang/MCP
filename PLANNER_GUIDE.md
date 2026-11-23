@@ -5,9 +5,11 @@ Use `agent-broker` MCP to delegate subagent work across engines/accounts with re
 ## Core Protocol (Scheme B+)
 
 1. **Do NOT use native subagent tools** (`Agent`, `Task`, `invoke_subagent`, `define_subagent`) when delegating work — they are blocked by PreToolUse hooks. Use `agent-broker` instead.
-2. **Create a task** via MCP `create_task(role, prompt, workdir, ...)`:
+2. **Create a task** via MCP `create_task(role, prompt, workdir, title=..., caller=..., ...)`:
    - Read-only roles: `explore` (execution pool), `plan_review` (review pool), `code_review` (review pool)
    - Write roles (isolated git worktree): `implement`, `test`
+   - Optional `title`: concise human-readable goal/topic displayed in tmux subagent rows and progress logs (recommended whenever the prompt starts with context or instructions; otherwise derived from the first non-boilerplate prompt line).
+   - Optional `caller`: override the auto-detected caller label (by default auto-detected from `$TMUX_PANE` window index/title, `workdir` project name, and parent planner process/model, e.g. `W5:mcp(Neon)`).
    - For `code_review` of a write task, pass `source_task_id` (and optional `source_turn_id`) so the review binds to the immutable patch artifact.
 3. **Run asynchronously in background shell (NO polling)**:
    - Execute the returned `run_command` (`agent-broker run <task_id> <turn_id>`) using your native background shell / task runner.

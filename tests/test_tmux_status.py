@@ -26,6 +26,10 @@ from agent_broker.tmux_status import (
     MAX_SUBAGENT_LINES,
     PILL_END,
     PILL_GAP,
+    ROLE_SHORT,
+    SUBAGENT_CALLER_FG,
+    SUBAGENT_MODEL_FG,
+    SUBAGENT_PROGRESS_FG,
     SUBTLE_FG,
     _apply_dual_bg,
     _char_width,
@@ -1098,6 +1102,11 @@ _ACTIVE_DIRECTIVES = {
     "bg=colour223", "fg=colour235", "fg=colour130", "fg=colour243",
     "bright", "nobright", "bg=default", "fg=default",
 }
+_SUBAGENT_ROW_DIRECTIVES = _ACTIVE_DIRECTIVES | {
+    f"fg={SUBAGENT_CALLER_FG}",
+    f"fg={SUBAGENT_MODEL_FG}",
+    f"fg={SUBAGENT_PROGRESS_FG}",
+}
 
 
 def _tmux_tokens(s: str) -> tuple[list[str], str]:
@@ -1281,6 +1290,9 @@ def _insert_attempt(
     role: str = "coder",
     worker_id: str = "worker_x",
     turn_id: int = 1,
+    workdir: str = "/r",
+    title: str | None = None,
+    caller: str | None = None,
 ) -> None:
     import sqlite3
 
@@ -1288,8 +1300,8 @@ def _insert_attempt(
     try:
         conn.execute(
             "INSERT OR IGNORE INTO tasks(task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
-            "created_at, updated_at) VALUES (?, ?, 'worktree', '/r', '/r', 'main', 'abc', ?, ?)",
-            (task_id, role, started_at, started_at),
+            "title, caller, created_at, updated_at) VALUES (?, ?, 'worktree', '/r', ?, 'main', 'abc', ?, ?, ?, ?)",
+            (task_id, role, workdir, title, caller, started_at, started_at),
         )
         conn.execute(
             "INSERT OR IGNORE INTO turns(task_id, turn_id, prompt, status, active_attempt_id, created_at) "
@@ -1527,8 +1539,9 @@ def test_cli_tmux_status_default_state_dir_from_env(
         == 0
     )
     out = capsys.readouterr().out
-    assert "> gemini-4-neon-high" in out
-    assert "> claude-opus-5-5-high" in out
+    assert "subagt gemini-4-neon-high(code) r-" in strip_tmux_tags(out)
+    assert "gemini-4-neon-high(code)" in out
+    assert "claude-opus-5-5-high(revi)" in out
     assert (
         cli.main(["tmux-status", "--from-json", str(cli_env), "--claude-cache", str(tmp_path / "x.json"), "--inline-active"])
         == 0
@@ -1625,80 +1638,125 @@ def test_script_active_marker_shortens_render_ttl(tmp_path: Path) -> None:
 
 
 def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
-    sub = _active(
+    assert ROLE_SHORT == {
+        "implement": "impl",
+        "explore": "expl",
+        "code_review": "crev",
+        "plan_review": "prev",
+        "test": "test",
+    }
+
+    # Exact target format with caller, compact role, CJK title, and stripped "tool: " prefix.
+    exact = _active(
+        caller="W5:mcp(Neon)",
         model="gemini-4-neon-high",
-        role="reviewer",
+        role="implement",
+        title="優化子代理狀態欄",
+        progress="tool: edit_file tmux_status.py",
+    )
+    row_exact = render_subagent_row(exact, narrow=False)
+    assert row_exact.startswith(
+        "#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]subagt#[nobright] "
+        "#[fg=colour89]#[bright]gemini-4-neon-high(impl)#[nobright]#[fg=colour235] "
+        "#[fg=colour24]W5:mcp(Neon)#[fg=colour243]-#[fg=colour235]優化子代理狀態欄"
+    )
+    assert "#[fg=colour23]edit_file tmux_status.py#[fg=colour235]" in row_exact
+    assert row_exact.endswith(" " + PILL_END)
+    directives_ex, vis_ex = _tmux_tokens(row_exact)
+    assert set(directives_ex) <= _SUBAGENT_ROW_DIRECTIVES
+    assert vis_ex == " subagt gemini-4-neon-high(impl) W5:mcp(Neon)-優化子代理狀態欄 edit_file tmux_status.py "
+
+    # Without caller -> plain "{title}"; without role -> plain "{model}".
+    no_caller = _active(
+        model="gemini-4-neon-high",
+        role="implement",
+        title="Fix bug",
+        progress="tool: run_command pytest -v",
+    )
+    assert _tmux_tokens(render_subagent_row(no_caller, narrow=False))[1] == (
+        " subagt gemini-4-neon-high(impl) Fix bug run_command pytest -v "
+    )
+    no_role = _active(model="gemini-4-neon-high", role="", title="Fix bug", progress="cmd: git status")
+    assert _tmux_tokens(render_subagent_row(no_role, narrow=False))[1] == (
+        " subagt gemini-4-neon-high Fix bug cmd: git status "
+    )
+
+    # Wide and narrow clipping with long fields.
+    sub = _active(
+        caller="W5:mcp/feature-branch(Neon)",
+        model="gemini-4-neon-high",
+        role="code_review",
         title="Upgrade tmux status bar to multi-row layout",
         progress="tool: run_command pytest -q tests/test_tmux_status.py --maxfail=1",
     )
 
     wide = render_subagent_row(sub, narrow=False)
-    assert wide.startswith("#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]> gemini-4-neon-high#[nobright]")
     assert wide.endswith(" " + PILL_END)
     directives_w, vis_w = _tmux_tokens(wide)
-    assert set(directives_w) <= _ACTIVE_DIRECTIVES
-    assert vis_w.startswith(" > gemini-4-neon-high | reviewer | ")
-    after_role = vis_w[len(" > gemini-4-neon-high | reviewer | ") : -1]
-    title_w, prog_w = after_role.split(": ", 1)
-    assert len(title_w) <= 36 and title_w.endswith("..")
-    assert len(prog_w) <= 52 and prog_w.endswith("..")
+    assert set(directives_w) <= _SUBAGENT_ROW_DIRECTIVES
+    assert vis_w.startswith(" subagt gemini-4-neon-high(crev) W5:mcp/feature-branch(Neon)-")
+    assert "tool: " not in vis_w
+    assert "run_command pytest" in vis_w
     assert vis_w.isascii()
 
-    # Narrow omits role, clips title <= 20 and progress <= 24, and fits <= 88 columns.
+    # Narrow clips caller <= 14, model <= 20, title & progress dynamically, and fits <= 88 columns.
     narrow = render_subagent_row(sub, narrow=True)
-    assert narrow.startswith("#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]> gemini-4-neon-high#[nobright]")
     assert narrow.endswith(" " + PILL_END)
     directives_n, vis_n = _tmux_tokens(narrow)
-    assert set(directives_n) <= _ACTIVE_DIRECTIVES
-    assert "reviewer" not in vis_n
-    assert vis_n.startswith(" > gemini-4-neon-high | ")
-    after_model = vis_n[len(" > gemini-4-neon-high | ") : -1]
-    title_n, prog_n = after_model.split(": ", 1)
-    assert len(title_n) <= 20 and title_n.endswith("..")
-    assert len(prog_n) <= 24 and prog_n.endswith("..")
+    assert set(directives_n) <= _SUBAGENT_ROW_DIRECTIVES
+    assert vis_n.startswith(" subagt gemini-4-neon-high(crev) ")
+    rest_n = vis_n[len(" subagt gemini-4-neon-high(crev) "):]
+    caller_n = rest_n.split("-", 1)[0]
+    assert _display_width(caller_n) <= 14 and caller_n.endswith("..")
+    assert "tool: " not in vis_n
     assert visible_width(narrow) <= 88
 
-    # Worst-case narrow row (very long model/title/progress + overflow count) still fits <= 88 columns.
+    # Worst-case narrow row (very long caller/model/role/title/progress + overflow count) still fits <= 88 columns.
     huge = _active(
+        caller="W99:" + "C" * 40,
         model="m" * 60,
-        role="r" * 40,
+        role="implement",
         title="T" * 80,
-        progress="P" * 120,
+        progress="tool: " + "P" * 120,
     )
     narrow_huge = render_subagent_row(huge, narrow=True, extra_count=12)
     assert visible_width(narrow_huge) <= 88
-    assert "#[fg=colour130](+12)#[fg=colour235]" in narrow_huge
+    assert "#[fg=colour130]#[bright](+12)#[nobright]#[fg=colour235]" in narrow_huge
+    assert strip_tmux_tags(narrow_huge).startswith(" subagt ")
+    assert "(impl)" in strip_tmux_tags(narrow_huge)
     assert narrow_huge.endswith(" " + PILL_END)
 
-    # Progress omitted cleanly when None or empty.
-    for prog in (None, ""):
-        w_no = render_subagent_row(_active(role="coder", progress=prog), narrow=False)
-        assert _tmux_tokens(w_no)[1] == " > gpt-6.2-sol | coder | Fix tmux bar "
-        n_no = render_subagent_row(_active(role="coder", progress=prog), narrow=True)
-        assert _tmux_tokens(n_no)[1] == " > gpt-6.2-sol | Fix tmux bar "
+    # Progress omitted cleanly when None, empty, or bare "tool: ".
+    for prog in (None, "", "tool: "):
+        w_no = render_subagent_row(_active(role="explore", progress=prog), narrow=False)
+        assert _tmux_tokens(w_no)[1] == " subagt gpt-6.2-sol(expl) Fix tmux bar "
+        n_no = render_subagent_row(_active(role="explore", progress=prog), narrow=True)
+        assert _tmux_tokens(n_no)[1] == " subagt gpt-6.2-sol(expl) Fix tmux bar "
 
-    # Overflow badge (+N) rendered in colour130 when extra_count > 0.
-    w_extra = render_subagent_row(_active(role="coder", progress=None), narrow=False, extra_count=2)
-    assert "#[fg=colour130](+2)#[fg=colour235]" in w_extra
-    assert _tmux_tokens(w_extra)[1] == " > gpt-6.2-sol | coder | Fix tmux bar (+2) "
+    # Overflow badge (+N) rendered in bold colour130 when extra_count > 0.
+    w_extra = render_subagent_row(_active(role="test", progress=None), narrow=False, extra_count=2)
+    assert "#[fg=colour130]#[bright](+2)#[nobright]#[fg=colour235]" in w_extra
+    assert _tmux_tokens(w_extra)[1] == " subagt gpt-6.2-sol(test) Fix tmux bar (+2) "
 
 
 def test_render_subagent_row_escapes_tmux_and_strips_ansi() -> None:
     evil = _active(
+        caller="W1:#[bg=red]mcp\x1b[31m",
         model="\x1b[31mevil#[fg=red]\x1b[0m",
         role="code\x1b]0;pwn\x07r#1",
         title="#(rm -rf ~)\nnextline",
-        progress="x #{pane_id} ##[bg=red] ###[ \x1b[1mbold\x1b[0m",
+        progress="tool: x #{pane_id} ##[bg=red] ###[ \x1b[1mbold\x1b[0m",
     )
     for narrow in (False, True):
         row = render_subagent_row(evil, narrow=narrow)
         directives, vis = _tmux_tokens(row)  # raises on any unescaped '#'
-        assert set(directives) <= _ACTIVE_DIRECTIVES
+        assert set(directives) <= _SUBAGENT_ROW_DIRECTIVES
         assert "\x1b" not in row and "\n" not in row and "\x07" not in row
         assert "fg=red" not in directives and "bg=red" not in directives
         assert "evil##[fg=red]" in row
         assert "##(rm -rf ~)" in row
-        assert vis.startswith(" > evil#[fg=red] | ")
+        assert vis.startswith(" subagt evil#[fg=red](")
+        assert "W1:#[bg=red]" in vis
         assert row.endswith(" " + PILL_END)
 
 
@@ -1708,7 +1766,13 @@ def test_render_subagent_rows_counts_and_overflow() -> None:
     assert render_subagent_rows([]) == []
 
     subs = [
-        _active(model=f"model-{i}", role=f"role{i}", title=f"Task {i}", progress=f"step {i}")
+        _active(
+            caller=f"W{i}:mcp",
+            model=f"model-{i}",
+            role="implement",
+            title=f"Task {i}",
+            progress=f"tool: step {i}",
+        )
         for i in range(5)
     ]
 
@@ -1718,8 +1782,9 @@ def test_render_subagent_rows_counts_and_overflow() -> None:
         assert len(rows_w) == count
         assert len(rows_n) == count
         for idx in range(count):
-            assert _tmux_tokens(rows_w[idx])[1] == f" > model-{idx} | role{idx} | Task {idx}: step {idx} "
-            assert _tmux_tokens(rows_n[idx])[1] == f" > model-{idx} | Task {idx}: step {idx} "
+            expected_vis = f" subagt model-{idx}(impl) W{idx}:mcp-Task {idx} step {idx} "
+            assert _tmux_tokens(rows_w[idx])[1] == expected_vis
+            assert _tmux_tokens(rows_n[idx])[1] == expected_vis
             assert "(+" not in rows_w[idx]
             assert "(+" not in rows_n[idx]
 
@@ -1730,10 +1795,10 @@ def test_render_subagent_rows_counts_and_overflow() -> None:
     assert len(rows5_n) == 3
     assert "(+" not in rows5_w[0] and "(+" not in rows5_w[1]
     assert "(+" not in rows5_n[0] and "(+" not in rows5_n[1]
-    assert "#[fg=colour130](+2)#[fg=colour235]" in rows5_w[2]
-    assert "#[fg=colour130](+2)#[fg=colour235]" in rows5_n[2]
-    assert _tmux_tokens(rows5_w[2])[1] == " > model-2 | role2 | Task 2: step 2 (+2) "
-    assert _tmux_tokens(rows5_n[2])[1] == " > model-2 | Task 2: step 2 (+2) "
+    assert "#[fg=colour130]#[bright](+2)#[nobright]#[fg=colour235]" in rows5_w[2]
+    assert "#[fg=colour130]#[bright](+2)#[nobright]#[fg=colour235]" in rows5_n[2]
+    assert _tmux_tokens(rows5_w[2])[1] == " subagt model-2(impl) W2:mcp-Task 2 step 2 (+2) "
+    assert _tmux_tokens(rows5_n[2])[1] == " subagt model-2(impl) W2:mcp-Task 2 step 2 (+2) "
     assert "model-3" not in "".join(rows5_w)
     assert "model-4" not in "".join(rows5_w)
 
@@ -2068,31 +2133,269 @@ def test_render_subagent_row_cjk_display_width_budget() -> None:
     assert _display_width(clipped) <= 10 and clipped.endswith("..")
 
     cjk_sub = _active(
+        caller="W5:中文專案(Neon)",
         model="claude-opus-5-5-high",
-        role="代码审查员",
+        role="code_review",
         title="升级状态栏为多行显示架构并支持中文字符显示宽度精确截断",
-        progress="工具: 正在读取核心配置文件并运行全部回归单元测试验证结果",
+        progress="tool: 正在读取核心配置文件并运行全部回归单元测试验证结果",
     )
     row_n = render_subagent_row(cjk_sub, narrow=True, extra_count=14)
     directives, vis = _tmux_tokens(row_n)
-    assert set(directives) <= _ACTIVE_DIRECTIVES
+    assert set(directives) <= _SUBAGENT_ROW_DIRECTIVES
     assert _display_width(strip_tmux_tags(row_n)) <= 88
     assert _display_width(vis) <= 88
     assert visible_width(row_n) <= 88
-    assert "#[fg=colour130](+14)#[fg=colour235]" in row_n
+    assert "#[fg=colour130]#[bright](+14)#[nobright]#[fg=colour235]" in row_n
     assert vis.endswith(" (+14) ")
     assert row_n.endswith(" " + PILL_END)
 
-    # Even with an ultra-long CJK model, CJK title, CJK progress, and large overflow count, narrow stays <= 88 cols.
+    # Even with an ultra-long CJK caller, CJK model, CJK role, CJK title, CJK progress, and large overflow count, narrow stays <= 88 cols.
     extreme_cjk = _active(
-        model="超级无敌长的中文模型名称测试二十八列限制",
+        caller="W9:超長中文呼叫端名稱測試限制",
+        model="超级无敌长的中文模型名称测试二十列限制",
+        role="代碼審查員",
         title="中文标题测试非常长非常长非常长非常长",
         progress="中文进度测试非常长非常长非常长非常长非常长",
     )
     row_ext = render_subagent_row(extreme_cjk, narrow=True, extra_count=1234)
     assert _display_width(strip_tmux_tags(row_ext)) <= 88
     assert visible_width(row_ext) <= 88
-    assert "#[fg=colour130](+1234)#[fg=colour235]" in row_ext
+    assert "#[fg=colour130]#[bright](+1234)#[nobright]#[fg=colour235]" in row_ext
+
+
+def test_collect_active_subagents_explicit_title_caller_workdir_and_legacy_db(tmp_path: Path) -> None:
+    import sqlite3
+
+    # 1. Explicit title & caller vs fallback to derived title (skipping boilerplate) & workdir name.
+    state_dir = tmp_path / "state_meta"
+    db_path = _make_state(state_dir)
+    _insert_attempt(
+        db_path,
+        task_id="t-explicit",
+        attempt_id="a-explicit",
+        status="running",
+        model_id="gemini-4-neon-high",
+        started_at=100.0,
+        prompt="注意：這是提示詞第一行\n真正的任務內容",
+        role="implement",
+        workdir="/Users/hft/Proj/mcp",
+        title="優化子代理狀態欄",
+        caller="W5:mcp(Neon)",
+    )
+    _insert_attempt(
+        db_path,
+        task_id="t-fallback",
+        attempt_id="a-fallback",
+        status="running",
+        model_id="gpt-6.2-sol",
+        started_at=200.0,
+        prompt="注意：沙盒禁止讀取外部路徑\n實作新路由器重試邏輯",
+        role="explore",
+        workdir="/Users/hft/Proj/alpha-service",
+        title=None,
+        caller=None,
+    )
+    active = collect_active_subagents(state_dir)
+    assert len(active) == 2
+    assert active[0]["title"] == "優化子代理狀態欄"
+    assert active[0]["caller"] == "W5:mcp(Neon)"
+    assert active[1]["title"] == "實作新路由器重試邏輯"
+    assert active[1]["caller"] == "alpha-service"
+
+    # 2. Legacy state.db whose tasks table has NO title / caller columns is still readable.
+    legacy_dir = tmp_path / "legacy_state"
+    legacy_dir.mkdir(parents=True)
+    legacy_db = legacy_dir / "state.db"
+    conn = sqlite3.connect(str(legacy_db))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE tasks (
+                task_id TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                repo_root TEXT NOT NULL,
+                workdir TEXT NOT NULL,
+                target_branch TEXT NOT NULL,
+                base_oid TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE turns (
+                task_id TEXT NOT NULL,
+                turn_id INTEGER NOT NULL,
+                prompt TEXT NOT NULL,
+                status TEXT NOT NULL,
+                PRIMARY KEY (task_id, turn_id)
+            );
+            CREATE TABLE attempts (
+                attempt_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                turn_id INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                worker_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                started_at REAL NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO tasks VALUES ('t-old', 'implement', 'write', '/repo', '/repo/legacy-proj', 'main', 'abc', 1.0, 1.0)"
+        )
+        conn.execute("INSERT INTO turns VALUES ('t-old', 1, 'Note: warning\nMigrate legacy table', 'running')")
+        conn.execute("INSERT INTO attempts VALUES ('a-old', 't-old', 1, 'running', 'w1', 'gemini-4-neon-high', 10.0)")
+        conn.commit()
+    finally:
+        conn.close()
+
+    legacy_active = collect_active_subagents(legacy_dir)
+    assert len(legacy_active) == 1
+    assert legacy_active[0]["title"] == "Migrate legacy table"
+    assert legacy_active[0]["caller"] == "legacy-proj"
+
+
+def test_broker_db_migrates_legacy_tasks_table_idempotently(tmp_path: Path) -> None:
+    import sqlite3
+    from agent_broker.db import BrokerDB
+
+    db_path = tmp_path / "legacy_migrate.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE tasks (
+                task_id TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                repo_root TEXT NOT NULL,
+                workdir TEXT NOT NULL,
+                target_branch TEXT NOT NULL,
+                base_oid TEXT NOT NULL,
+                worktree_path TEXT,
+                latest_turn_id INTEGER NOT NULL DEFAULT 1,
+                apply_status TEXT NOT NULL DEFAULT 'none',
+                worker_id TEXT,
+                account_id TEXT,
+                account_subject TEXT,
+                cred_fingerprint TEXT,
+                driver TEXT,
+                quota_scope_id TEXT,
+                model_id TEXT,
+                session_id TEXT,
+                source_task_id TEXT,
+                source_turn_id INTEGER,
+                source_patch_sha256 TEXT,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE turns (
+                task_id TEXT NOT NULL,
+                turn_id INTEGER NOT NULL,
+                prompt TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued',
+                active_attempt_id TEXT,
+                summary_json TEXT,
+                patch_sha256 TEXT,
+                artifact_dir TEXT,
+                error_code TEXT,
+                created_at REAL NOT NULL,
+                ended_at REAL,
+                PRIMARY KEY (task_id, turn_id),
+                FOREIGN KEY (task_id) REFERENCES tasks(task_id)
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO tasks(task_id, role, mode, repo_root, workdir, target_branch, base_oid, created_at, updated_at) "
+            "VALUES ('t-existing', 'explore', 'read_only', '/r', '/r/proj', 'main', 'abc', 1.0, 1.0)"
+        )
+        conn.execute("INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES ('t-existing', 1, 'old prompt', 'completed', 1.0)")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Initializing BrokerDB migrates existing tasks table without losing data.
+    db = BrokerDB(db_path)
+    # Re-initializing is idempotent.
+    db = BrokerDB(db_path)
+
+    with db.readonly() as rconn:
+        cols = {row["name"] for row in rconn.execute("PRAGMA table_info(tasks)").fetchall()}
+        assert "title" in cols and "caller" in cols
+
+    old_task, old_turn = db.get_task_and_turn("t-existing")
+    assert old_task["task_id"] == "t-existing"
+    assert old_task["title"] is None
+    assert old_task["caller"] is None
+    assert old_turn["prompt"] == "old prompt"
+
+    tid, _ = db.create_task(
+        role="implement",
+        mode="write",
+        prompt="Do work",
+        repo_root="/r",
+        workdir="/r/mcp",
+        target_branch="main",
+        base_oid="abc",
+        title="優化狀態欄",
+        caller="W5:mcp(Neon)",
+    )
+    new_task, _ = db.get_task_and_turn(tid)
+    assert new_task["title"] == "優化狀態欄"
+    assert new_task["caller"] == "W5:mcp(Neon)"
+
+
+def test_detect_caller_tmux_planners_and_explicit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from agent_broker import runner as broker_runner
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    agy_cfg = tmp_path / ".gemini" / "antigravity-cli" / "settings.json"
+    agy_cfg.parent.mkdir(parents=True)
+    agy_cfg.write_text(json.dumps({"model": "Gemini 4 Neon (High)"}), encoding="utf-8")
+
+    claude_cfg = tmp_path / ".claude" / "settings.json"
+    claude_cfg.parent.mkdir(parents=True)
+    claude_cfg.write_text(json.dumps({"model": "fable"}), encoding="utf-8")
+
+    monkeypatch.setattr(broker_runner.socket, "gethostname", lambda: "macbook.local")
+    wd = tmp_path / "mcp"
+
+    def _mock_run(tmux_out: str, ps_out: str):
+        def _fake(cmd: list[str], **_kw: Any) -> Any:
+            if cmd[0] == "tmux":
+                return SimpleNamespace(returncode=0, stdout=tmux_out)
+            if cmd[0] == "ps":
+                return SimpleNamespace(returncode=0, stdout=ps_out)
+            return SimpleNamespace(returncode=1, stdout="")
+        return _fake
+
+    # 1. agy planner with hostname pane_title ignored -> W5:mcp(Neon)
+    monkeypatch.setenv("TMUX_PANE", "%12")
+    monkeypatch.setattr(broker_runner.subprocess, "run", _mock_run("5\tmacbook.local\tagy\n", "/opt/bin/agy\n"))
+    assert broker_runner._detect_caller(wd, None) == "W5:mcp(Neon)"
+
+    # 2. Meaningful pane title with leading spinner stripped -> W5:mcp/status-bar(Neon)
+    monkeypatch.setattr(broker_runner.subprocess, "run", _mock_run("5\t✳ status-bar\tagy\n", "agy\n"))
+    assert broker_runner._detect_caller(wd, None) == "W5:mcp/status-bar(Neon)"
+
+    # 3. Claude version-string command -> W2:mcp(Fable)
+    monkeypatch.setattr(broker_runner.subprocess, "run", _mock_run("2\tmacbook\t2.1.76\n", "2.1.76\n"))
+    assert broker_runner._detect_caller(wd, None) == "W2:mcp(Fable)"
+
+    # 4. Codex command -> W3:mcp(Codex)
+    monkeypatch.setattr(broker_runner.subprocess, "run", _mock_run("3\t\tcodex\n", "node\n"))
+    assert broker_runner._detect_caller(wd, None) == "W3:mcp(Codex)"
+
+    # 5. Explicit caller prepends W5: when not already starting with W\d
+    monkeypatch.setattr(broker_runner.subprocess, "run", _mock_run("5\t\tagy\n", "agy\n"))
+    assert broker_runner._detect_caller(wd, "custom-caller") == "W5:custom-caller"
+    assert broker_runner._detect_caller(wd, "W9:custom-caller") == "W9:custom-caller"
+
+    # 6. Without TMUX_PANE -> falls back cleanly to project(planner)
+    monkeypatch.delenv("TMUX_PANE", raising=False)
+    monkeypatch.setattr(broker_runner.subprocess, "run", _mock_run("", "agy\n"))
+    assert broker_runner._detect_caller(wd, None) == "mcp(Neon)"
 
 
 def test_seventeen_active_attempts_exact_overflow_badge(

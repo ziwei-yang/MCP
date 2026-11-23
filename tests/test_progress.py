@@ -39,6 +39,30 @@ def test_derive_task_title_truncates_with_ellipsis() -> None:
     assert title.startswith("Implement a very")
 
 
+def test_derive_task_title_skips_boilerplate_lines() -> None:
+    prompt_zh = (
+        "注意：沙盒禁止讀取工作目錄以外的路徑，請勿修改外部檔案\n"
+        "優化子代理 tmux 狀態列格式\n"
+        "更多細節..."
+    )
+    assert derive_task_title(prompt_zh) == "優化子代理 tmux 狀態列格式"
+
+    prompt_en = (
+        "Note: Do not touch production configs.\n"
+        "WARNING: sandbox enabled\n"
+        "IMPORTANT: read carefully\n"
+        "Do not run git push\n"
+        "===\n"
+        "### Fix agy tool_info argument parsing\n"
+        "Extra details"
+    )
+    assert derive_task_title(prompt_en) == "Fix agy tool_info argument parsing"
+
+    # All lines match boilerplate -> fall back to line 1
+    only_boilerplate = "Note: single boilerplate line only\nWarning: another warning"
+    assert derive_task_title(only_boilerplate) == "Note: single boilerplate line only"
+
+
 # --- format_event_pretty: agy ---
 
 
@@ -150,6 +174,62 @@ def test_format_event_pretty_agy_events() -> None:
     assert (
         format_event_pretty(json.dumps({"event": "result", "result": {"status": "SUCCESS"}}))
         == "result status=SUCCESS"
+    )
+
+
+def test_format_event_pretty_agy_tool_info_parameters() -> None:
+    assert (
+        format_event_pretty(
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_type": "tool",
+                        "state": "ACTIVE",
+                        "tool_name": "edit_file",
+                        "tool_info": {
+                            "name": "edit_file",
+                            "parameters": {"Path": "/repo/src/agent_broker/tmux_status.py"},
+                        },
+                    },
+                }
+            )
+        )
+        == "tool: edit_file agent_broker/tmux_status.py"
+    )
+    assert (
+        format_event_pretty(
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_type": "tool",
+                    "state": "ACTIVE",
+                    "tool_info": {
+                        "name": "run_command",
+                        "parameters": {"CommandLine": "pytest -v"},
+                    },
+                }
+            )
+        )
+        == "tool: run_command pytest -v"
+    )
+    assert (
+        format_event_pretty(
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_type": "tool",
+                        "state": "ACTIVE",
+                        "tool_name": "edit_file",
+                        "tool_info": {
+                            "parameters": {"Path": "tmux_status.py"},
+                        },
+                    },
+                }
+            )
+        )
+        == "tool: edit_file tmux_status.py"
     )
 
 

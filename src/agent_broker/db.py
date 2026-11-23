@@ -116,6 +116,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     source_task_id TEXT,
     source_turn_id INTEGER,
     source_patch_sha256 TEXT,
+    title TEXT,
+    caller TEXT,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
@@ -251,6 +253,11 @@ class BrokerDB:
         try:
             conn.executescript(SCHEMA_SQL)
             with self._immediate_on(conn):
+                task_cols = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+                if "title" not in task_cols:
+                    conn.execute("ALTER TABLE tasks ADD COLUMN title TEXT")
+                if "caller" not in task_cols:
+                    conn.execute("ALTER TABLE tasks ADD COLUMN caller TEXT")
                 conn.execute("INSERT OR IGNORE INTO sequences(name, val) VALUES ('quota_seq', 0)")
                 conn.execute("INSERT OR IGNORE INTO sequences(name, val) VALUES ('review_seq', 0)")
         finally:
@@ -652,17 +659,21 @@ class BrokerDB:
         source_task_id: str | None = None,
         source_turn_id: int | None = None,
         source_patch_sha256: str | None = None,
+        title: str | None = None,
+        caller: str | None = None,
         now: float | None = None,
     ) -> tuple[str, int]:
         ts = time.time() if now is None else now
         tid = task_id or f"t-{uuid.uuid4().hex[:10]}"
+        title_val = title.strip() or None if isinstance(title, str) else None
+        caller_val = caller.strip() or None if isinstance(caller, str) else None
         with self.immediate() as conn:
             conn.execute(
                 "INSERT INTO tasks("
                 "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
                 "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
-                "created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'none', ?, ?, ?, ?, ?)",
+                "title, caller, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'none', ?, ?, ?, ?, ?, ?, ?)",
                 (
                     tid,
                     role,
@@ -674,6 +685,8 @@ class BrokerDB:
                     source_task_id,
                     source_turn_id,
                     source_patch_sha256,
+                    title_val,
+                    caller_val,
                     ts,
                     ts,
                 ),
