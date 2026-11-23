@@ -6,7 +6,11 @@
 # never blocks or spawns Python every second. Background refresh probes quotas
 # (0 tokens via `agent-broker status --refresh`) every REFRESH_TTL seconds and
 # re-renders countdowns every RENDER_TTL seconds (or immediately when broker
-# state.db / Claude passive rate_limits.json updates).
+# state.db / Claude passive rate_limits.json updates). While an agent-broker
+# subagent is active (marker file $CACHE_DIR/has_active, maintained by
+# `agent-broker tmux-status --write-cache-dir`), the line is re-rendered every
+# ACTIVE_RENDER_TTL seconds so the model / title / latest-progress pill stays
+# live -- still local-only, cloud probes keep the REFRESH_TTL cadence.
 set -euo pipefail
 
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
@@ -17,8 +21,11 @@ WIDE_FILE="$CACHE_DIR/rendered_wide.txt"
 NARROW_FILE="$CACHE_DIR/rendered_narrow.txt"
 LAST_REFRESH="$CACHE_DIR/last_refresh"
 LOCK_FILE="$CACHE_DIR/refresh.lockfile"
+ACTIVE_MARKER="$CACHE_DIR/has_active"
 
-STATE_DB="${XDG_STATE_HOME:-$HOME/.local/state}/agent-broker/state.db"
+STATE_DIR="${AGENT_BROKER_STATE_DIR:-$HOME/.local/state/agent-broker}"
+STATE_DB="$STATE_DIR/state.db"
+STATE_WAL="$STATE_DB-wal"
 CLAUDE_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/claude_usage/rate_limits.json"
 BROKER_BIN="$HOME/.local/bin/agent-broker"
 [ -x "$BROKER_BIN" ] || BROKER_BIN="$(command -v agent-broker 2>/dev/null || echo "$BROKER_BIN")"
@@ -29,6 +36,7 @@ FLOCK_PYTHON="${FLOCK_PYTHON:-/usr/bin/python3}"
 
 REFRESH_TTL=180
 RENDER_TTL=60
+ACTIVE_RENDER_TTL=3
 NARROW_BREAKPOINT=105
 
 mkdir -p "$CACHE_DIR" 2>/dev/null || true
@@ -61,12 +69,20 @@ os.execvp(cmd[0], cmd)
 render_cache() {
     # Single source of truth: src/agent_broker/tmux_status.py (via `agent-broker tmux-status`).
     if [ -x "$BROKER_BIN" ] && "$BROKER_BIN" tmux-status --from-json "$STATUS_JSON" \
-            --write-cache-dir "$CACHE_DIR" --claude-cache "$CLAUDE_CACHE" --quiet; then
+            --write-cache-dir "$CACHE_DIR" --claude-cache "$CLAUDE_CACHE" \
+            --state-dir "$STATE_DIR" --quiet 2>/dev/null; then
         return 0
     fi
     # Fallback: run the module directly with the project venv's Python.
-    [ -n "$PYTHON_BIN" ] || return 1
-    "$PYTHON_BIN" -m agent_broker.cli tmux-status --from-json "$STATUS_JSON" \
+    if [ -n "$PYTHON_BIN" ] && "$PYTHON_BIN" -m agent_broker.cli tmux-status --from-json "$STATUS_JSON" \
+            --write-cache-dir "$CACHE_DIR" --claude-cache "$CLAUDE_CACHE" \
+            --state-dir "$STATE_DIR" --quiet 2>/dev/null; then
+        return 0
+    fi
+    # Legacy broker without --state-dir: quota pills only (no active subagent pill).
+    rm -f "$ACTIVE_MARKER"
+    [ -x "$BROKER_BIN" ] || return 1
+    "$BROKER_BIN" tmux-status --from-json "$STATUS_JSON" \
         --write-cache-dir "$CACHE_DIR" --claude-cache "$CLAUDE_CACHE" --quiet
 }
 
@@ -138,7 +154,13 @@ NOW="$(date +%s)"
 OUT_MTIME="$(file_mtime "$OUT_FILE")"
 LAST_REF_MTIME="$(file_mtime "$LAST_REFRESH")"
 DB_MTIME="$(file_mtime "$STATE_DB")"
+WAL_MTIME="$(file_mtime "$STATE_WAL")"
+[ "$WAL_MTIME" -gt "$DB_MTIME" ] && DB_MTIME="$WAL_MTIME"
 CLAUDE_MTIME="$(file_mtime "$CLAUDE_CACHE")"
+
+# A subagent is running: re-render every ACTIVE_RENDER_TTL seconds (local only).
+EFFECTIVE_RENDER_TTL="$RENDER_TTL"
+[ -e "$ACTIVE_MARKER" ] && EFFECTIVE_RENDER_TTL="$ACTIVE_RENDER_TTL"
 
 # Print cached line immediately (never block tmux or invoke Python!)
 if [ -s "$OUT_FILE" ]; then
@@ -149,7 +171,7 @@ fi
 
 # Check if we need a background update
 NEED_UPDATE=0
-if [ ! -s "$OUT_FILE" ] || [ $((NOW - OUT_MTIME)) -ge "$RENDER_TTL" ] || [ $((NOW - LAST_REF_MTIME)) -ge "$REFRESH_TTL" ] || [ "$DB_MTIME" -gt "$OUT_MTIME" ] || [ "$CLAUDE_MTIME" -gt "$OUT_MTIME" ]; then
+if [ ! -s "$OUT_FILE" ] || [ $((NOW - OUT_MTIME)) -ge "$EFFECTIVE_RENDER_TTL" ] || [ $((NOW - LAST_REF_MTIME)) -ge "$REFRESH_TTL" ] || [ "$DB_MTIME" -gt "$OUT_MTIME" ] || [ "$CLAUDE_MTIME" -gt "$OUT_MTIME" ]; then
     NEED_UPDATE=1
 fi
 

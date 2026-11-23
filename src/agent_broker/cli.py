@@ -14,7 +14,7 @@ from agent_broker.db import BrokerDBError
 from agent_broker.models import ErrorCode, TASK_ID_PATTERN
 from agent_broker.proc import run_exec_gate
 from agent_broker.progress import IncrementalLogTailer, derive_task_title, extract_latest_progress
-from agent_broker.runner import BrokerService
+from agent_broker.runner import BrokerService, default_state_dir
 
 
 _TASK_ID_RE = re.compile(TASK_ID_PATTERN)
@@ -77,7 +77,12 @@ def _validate_task_id(tid: str) -> str:
 
 def _cmd_tmux_status(ns: argparse.Namespace, svc: BrokerService | None) -> int:
     """`agent-broker tmux-status`: render (and optionally cache) the tmux status segment."""
-    from agent_broker.tmux_status import load_claude_passive_cache, render_tmux_pair, write_tmux_cache_files
+    from agent_broker.tmux_status import (
+        collect_active_subagents,
+        load_claude_passive_cache,
+        render_tmux_pair,
+        write_tmux_cache_files,
+    )
 
     if ns.from_json:
         try:
@@ -94,9 +99,17 @@ def _cmd_tmux_status(ns: argparse.Namespace, svc: BrokerService | None) -> int:
         payload = svc.engine_status(refresh=ns.refresh)
 
     passive = load_claude_passive_cache(Path(ns.claude_cache) if ns.claude_cache else None)
-    wide, narrow = render_tmux_pair(payload, now=time.time(), claude_passive=passive)
+    active: list[dict] = []
+    if not ns.no_active:
+        if ns.state_dir:
+            state_dir = Path(ns.state_dir).expanduser()
+        else:
+            svc_state_dir = getattr(svc, "state_dir", None) if svc is not None else None
+            state_dir = Path(svc_state_dir) if svc_state_dir else default_state_dir()
+        active = collect_active_subagents(state_dir)
+    wide, narrow = render_tmux_pair(payload, now=time.time(), claude_passive=passive, active_subagents=active)
     if ns.write_cache_dir:
-        write_tmux_cache_files(Path(ns.write_cache_dir), wide, narrow)
+        write_tmux_cache_files(Path(ns.write_cache_dir), wide, narrow, has_active=bool(active))
     if not ns.quiet:
         print(narrow if ns.narrow else wide)
     return 0
@@ -183,6 +196,19 @@ def main(argv: list[str] | None = None) -> int:
         help="Claude passive rate_limits.json (default: ~/.cache/claude_usage/rate_limits.json)",
     )
     p_tmux.add_argument("--quiet", action="store_true", help="Do not print the rendered line")
+    p_tmux.add_argument(
+        "--state-dir",
+        dest="state_dir",
+        default=None,
+        help="Broker state dir holding state.db/logs for the active subagent pill "
+        "(default: $AGENT_BROKER_STATE_DIR or ~/.local/state/agent-broker)",
+    )
+    p_tmux.add_argument(
+        "--no-active",
+        dest="no_active",
+        action="store_true",
+        help="Do not show the active subagent (model / title / progress) pill",
+    )
 
     ns = parser.parse_args(args_list)
 

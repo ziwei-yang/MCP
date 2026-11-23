@@ -56,6 +56,7 @@ Show every registered AI's 5h (only while active) and 7d quota plus the 7d reset
 - Each quota scope gets its own dark background pill (AGY-G teal, AGY-3P blue, Claude purple, Codex navy, unknown drivers grey); percentages are green (≤50%), yellow (51–80%) or bold coral-red (>80%); a subtle `~` after the label marks stale data or a failed probe; `#2`, `#3`… are appended only when a driver has multiple accounts.
 - `--narrow` uses short labels (`AGY`, `CL`, `CX`) and folds AGY's 3P bucket inline as `(3P 5h%/7d%)` to fit ~88 columns.
 - Fresher passive Claude Code data from `~/.cache/claude_usage/rate_limits.json` is merged into the planner-shared Claude account.
+- While one or more agent-broker subagents are running (`starting`/`running`/`cancelling` attempts in `state.db`), a dark-amber pill is appended showing the primary subagent's **model**, task title and latest activity from its own attempt's NDJSON log (never a prior attempt's), e.g. `> gpt-6.2-sol | Fix tmux bar: tool: read_file src/app.py` (`>2 …` when several are active; `--narrow` shows model + short title + compact progress, each ≤14 chars). It disappears once no subagent is active; worker text is sanitized and `#` is escaped as `##` so it can never inject tmux directives. Use `--state-dir DIR` to point at another broker state dir (default `$AGENT_BROKER_STATE_DIR` or `~/.local/state/agent-broker`, same as the wrapper) or `--no-active` to hide it.
 - Formatting lives in `src/agent_broker/tmux_status.py` (single source of truth).
 
 ```bash
@@ -67,7 +68,7 @@ agent-broker tmux-status [--wide|--narrow] [--refresh]
 agent-broker tmux-status --from-json status.json --write-cache-dir ~/.cache/agent-broker-tmux --quiet
 ```
 
-The cached wrapper [`scripts/tmux-ai-usage`](./scripts/tmux-ai-usage) prints the pre-rendered line with plain `cat` (~2 ms, no Python per tick) and refreshes in the background under a lock (quota probe every 180 s, re-render every 60 s or when `state.db` / Claude's `rate_limits.json` changes). `~/.tmux.conf` snippet:
+The cached wrapper [`scripts/tmux-ai-usage`](./scripts/tmux-ai-usage) prints the pre-rendered line with plain `cat` (~2 ms, no Python per tick) and refreshes in the background under a lock (quota probe every 180 s, re-render every 60 s or when `state.db` / Claude's `rate_limits.json` changes; while a subagent is active — marker `~/.cache/agent-broker-tmux/has_active` — it re-renders every 3 s locally, without extra quota probes, so model/progress stay live). `~/.tmux.conf` snippet:
 
 ```tmux
 set -g status 2

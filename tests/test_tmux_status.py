@@ -21,6 +21,8 @@ from agent_broker.tmux_status import (
     PILL_END,
     PILL_GAP,
     _to_float,
+    collect_active_subagents,
+    escape_tmux,
     fmt_left,
     has_active_5h,
     load_claude_passive_cache,
@@ -420,6 +422,8 @@ def test_write_tmux_cache_files_atomic(tmp_path: Path) -> None:
 @pytest.fixture
 def cli_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.delenv("AGENT_BROKER_WORKER", raising=False)
+    # Isolate from the real ~/.local/state/agent-broker (live subagents would add a pill).
+    monkeypatch.setenv("AGENT_BROKER_STATE_DIR", str(tmp_path / "empty_state"))
     monkeypatch.setattr(cli.time, "time", lambda: NOW)
     status_json = tmp_path / "status.json"
     status_json.write_text(json.dumps(_payload()), encoding="utf-8")
@@ -507,6 +511,8 @@ def test_cli_tmux_status_live_uses_engine_status(
     calls: list[bool] = []
 
     class FakeService:
+        state_dir = tmp_path / "fake_state"
+
         def engine_status(self, *, refresh: bool = False) -> dict[str, Any]:
             calls.append(refresh)
             return _payload()
@@ -813,3 +819,488 @@ def test_script_flock_locking_and_fast_path(tmp_path: Path) -> None:
     go_file.write_text("go\n", encoding="utf-8")
     time.sleep(0.15)
     assert events_log.read_text(encoding="utf-8") == ""
+
+
+# ---------------------------------------------------------------------------
+# Active subagent pill
+# ---------------------------------------------------------------------------
+
+_ACTIVE_DIRECTIVES = {
+    "bg=colour94", "fg=colour255", "fg=colour220", "fg=colour246",
+    "bright", "nobright", "bg=default", "fg=default",
+}
+
+
+def _tmux_tokens(s: str) -> tuple[list[str], str]:
+    """Tokenize like tmux: return (directives, visible text); fail on any other ``#x`` sequence."""
+    directives: list[str] = []
+    visible: list[str] = []
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if ch != "#":
+            visible.append(ch)
+            i += 1
+            continue
+        nxt = s[i + 1] if i + 1 < len(s) else ""
+        if nxt == "#":
+            visible.append("#")
+            i += 2
+        elif nxt == "[":
+            end = s.index("]", i)
+            directives.append(s[i + 2 : end])
+            i = end + 1
+        else:
+            raise AssertionError(f"unescaped tmux '#{nxt}' at {i} in {s!r}")
+    return directives, "".join(visible)
+
+
+def _active(
+    model: str = "gpt-6.2-sol",
+    title: str = "Fix tmux bar",
+    progress: str | None = "tool: read_file a/b.py",
+    **extra: Any,
+) -> dict[str, Any]:
+    return {"task_id": "t-1", "role": "coder", "worker_id": "w", "model_id": model,
+            "status": "running", "title": title, "latest_progress": progress, **extra}
+
+
+def _split_active(line: str, base: str) -> str:
+    assert line.startswith(base + PILL_GAP), line
+    return line[len(base) + len(PILL_GAP):]
+
+
+def test_active_pill_wide_single_subagent() -> None:
+    base = render_tmux_status(_payload(), now=NOW)
+    line = render_tmux_status(_payload(), now=NOW, active_subagents=[_active()])
+    pill = _split_active(line, base)
+    assert pill.startswith("#[bg=colour94]#[fg=colour255] #[fg=colour220]#[bright]> gpt-6.2-sol#[nobright]")
+    assert pill.endswith(" " + PILL_END)
+    assert pill.endswith("#[bg=default]#[fg=default]#[nobright]")
+    directives, visible = _tmux_tokens(pill)
+    assert set(directives) <= _ACTIVE_DIRECTIVES
+    assert visible == " > gpt-6.2-sol | Fix tmux bar: tool: read_file a/b.py "
+    assert strip_tmux_tags(pill) == visible
+    # The quota pills before it are untouched.
+    assert _pills(line)[:-1] == _pills(base)
+
+
+def test_active_pill_wide_truncates_and_omits_missing_progress() -> None:
+    a = _active(title="Implement the brand new router quota fallback", progress="tool: run_command pytest -q tests/test_tmux_status.py")
+    pill = _split_active(render_tmux_status(_payload(), now=NOW, active_subagents=[a]), render_tmux_status(_payload(), now=NOW))
+    _, visible = _tmux_tokens(pill)
+    assert visible.startswith(" > gpt-6.2-sol | ")
+    title_part, prog_part = visible[len(" > gpt-6.2-sol | "):-1].split(": ", 1)
+    assert len(title_part) <= 20 and title_part.endswith("..")
+    assert len(prog_part) <= 24 and prog_part.endswith("..")
+    assert visible.isascii()
+
+    for prog in (None, ""):
+        pill = _split_active(
+            render_tmux_status(_payload(), now=NOW, active_subagents=[_active(progress=prog)]),
+            render_tmux_status(_payload(), now=NOW),
+        )
+        assert _tmux_tokens(pill)[1] == " > gpt-6.2-sol | Fix tmux bar "
+
+
+def test_active_pill_multiple_subagents_wide_and_narrow() -> None:
+    actives = [
+        _active(model="claude-opus-5-5-high", title="Review patch", progress="tool: Bash pytest"),
+        _active(model="gemini-4-neon-high", title="Other task", progress="cmd: ls"),
+    ]
+    wide, narrow = render_tmux_pair(_payload(), now=NOW, active_subagents=actives)
+    base_w, base_n = render_tmux_pair(_payload(), now=NOW)
+    pill_w = _split_active(wide, base_w)
+    pill_n = _split_active(narrow, base_n)
+    assert pill_w.startswith("#[bg=colour94]#[fg=colour255] #[fg=colour220]#[bright]>2 claude-opus-5-5-high#[nobright]")
+    assert _tmux_tokens(pill_w)[1] == " >2 claude-opus-5-5-high | Review patch: tool: Bash pytest "
+    # Narrow keeps title (<=14) and compact progress (<=14) even when n > 1.
+    assert _tmux_tokens(pill_n)[1] == " >2 claude-opus-5-5-high Review patch: tool: Bash p.. "
+    assert pill_n.endswith(PILL_END)
+    assert "gemini-4-neon-high" not in wide
+    actives.append(_active(model="m3"))
+    assert _tmux_tokens(_split_active(render_tmux_status(_payload(), narrow=True, now=NOW, active_subagents=actives), base_n))[1] == " >3 claude-opus-5-5-high Review patch: tool: Bash p.. "
+    actives[0] = _active(model="claude-opus-5-5-high", title="Review patch", progress=None)
+    assert _tmux_tokens(_split_active(render_tmux_status(_payload(), narrow=True, now=NOW, active_subagents=actives), base_n))[1] == " >3 claude-opus-5-5-high Review patch "
+
+
+def test_active_pill_narrow_single_subagent() -> None:
+    base_n = render_tmux_status(_payload(), narrow=True, now=NOW)
+    line = render_tmux_status(
+        _payload(), narrow=True, now=NOW,
+        active_subagents=[_active(model="gemini-4-neon-high", title="Refactor the router module")],
+    )
+    pill = _split_active(line, base_n)
+    assert pill.startswith("#[bg=colour94]#[fg=colour255] #[fg=colour220]#[bright]> gemini-4-neon-high#[nobright]")
+    visible = _tmux_tokens(pill)[1]
+    assert visible == " > gemini-4-neon-high Refactor the..: tool: read_f.. "
+    title_part, prog_part = visible[len(" > gemini-4-neon-high "):-1].split(": ", 1)
+    assert len(title_part) <= 14 and len(prog_part) <= 14
+    # Progress omitted cleanly when absent.
+    for prog in (None, ""):
+        no_prog = render_tmux_status(
+            _payload(), narrow=True, now=NOW,
+            active_subagents=[_active(model="gemini-4-neon-high", title="Short", progress=prog)],
+        )
+        assert _tmux_tokens(_split_active(no_prog, base_n))[1] == " > gemini-4-neon-high Short "
+
+
+def test_active_pill_escapes_tmux_directives_in_untrusted_text() -> None:
+    evil = _active(
+        model="evil#[fg=red]",
+        title="#(rm -rf ~)",
+        progress="x #{pane_id} ##[bg=red] ###[",
+    )
+    for narrow in (False, True):
+        base = render_tmux_status(_payload(), narrow=narrow, now=NOW)
+        pill = _split_active(render_tmux_status(_payload(), narrow=narrow, now=NOW, active_subagents=[evil]), base)
+        directives, visible = _tmux_tokens(pill)  # raises on any unescaped '#'
+        assert set(directives) <= _ACTIVE_DIRECTIVES
+        assert "evil##[fg=red]" in pill
+        assert "fg=red" not in directives and "bg=red" not in directives
+        assert visible.startswith(" > evil#[fg=red]")
+    wide_pill = _split_active(
+        render_tmux_status(_payload(), now=NOW, active_subagents=[evil]), render_tmux_status(_payload(), now=NOW)
+    )
+    assert "##(rm -rf ~)" in wide_pill
+    assert "##{pane_id}" in wide_pill
+
+
+def test_escape_tmux_is_idempotent_and_even() -> None:
+    assert escape_tmux("a#[b]") == "a##[b]"
+    assert escape_tmux("##") == "##"
+    assert escape_tmux("###{x}") == "####{x}"
+    assert escape_tmux(None) == ""
+    for s in ("#[fg=red]", "##[x", "a#b##c###d", "#"):
+        once = escape_tmux(s)
+        assert escape_tmux(once) == once
+        assert all(len(run) % 2 == 0 for run in re.findall(r"#+", once))
+
+
+def test_active_pill_omitted_when_empty_or_none() -> None:
+    for narrow in (False, True):
+        base = render_tmux_status(_payload(), narrow=narrow, now=NOW)
+        assert render_tmux_status(_payload(), narrow=narrow, now=NOW, active_subagents=None) == base
+        assert render_tmux_status(_payload(), narrow=narrow, now=NOW, active_subagents=[]) == base
+        assert "colour94" not in base
+    assert render_tmux_pair(_payload(), now=NOW, active_subagents=[]) == render_tmux_pair(_payload(), now=NOW)
+    # Empty payload + active subagent still renders the pill after the placeholder.
+    line = render_tmux_status({}, now=NOW, active_subagents=[_active()])
+    assert line.startswith("#[fg=colour246]AI usage: no workers#[fg=default]" + PILL_GAP + "#[bg=colour94]")
+
+
+# --- collect_active_subagents ----------------------------------------------
+
+
+def _make_state(state_dir: Path) -> Path:
+    from agent_broker.db import BrokerDB
+
+    BrokerDB(state_dir / "state.db")
+    (state_dir / "logs").mkdir(parents=True, exist_ok=True)
+    return state_dir / "state.db"
+
+
+def _insert_attempt(
+    db_path: Path,
+    *,
+    task_id: str,
+    attempt_id: str,
+    status: str,
+    model_id: str,
+    started_at: float,
+    prompt: str,
+    role: str = "coder",
+    worker_id: str = "worker_x",
+    turn_id: int = 1,
+) -> None:
+    import sqlite3
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO tasks(task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
+            "created_at, updated_at) VALUES (?, ?, 'worktree', '/r', '/r', 'main', 'abc', ?, ?)",
+            (task_id, role, started_at, started_at),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO turns(task_id, turn_id, prompt, status, active_attempt_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (task_id, turn_id, prompt, status, attempt_id, started_at),
+        )
+        conn.execute(
+            "INSERT INTO attempts(attempt_id, task_id, turn_id, status, worker_id, account_id, driver, "
+            "quota_scope_id, model_id, pool_name, tier_name, config_generation, runner_pid, runner_start_time, "
+            "lease_expires_at, started_at) VALUES (?, ?, ?, ?, ?, 'acc', 'agy', 'scope', ?, 'pool', 'tier', 1, 1, "
+            "'0', ?, ?)",
+            (attempt_id, task_id, turn_id, status, worker_id, model_id, started_at + 600, started_at),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _seed_two_active(state_dir: Path) -> None:
+    db_path = _make_state(state_dir)
+    logs = state_dir / "logs"
+    _insert_attempt(db_path, task_id="t-run1", attempt_id="a-run1", status="running",
+                    model_id="gemini-4-neon-high", started_at=100.0, prompt="# Fix #42 tmux status\nmore details")
+    (logs / "t-run1_t1_a-run1.log").write_text(
+        json.dumps({"event": "init", "init": {"model": "gemini-4-neon-high"}}) + "\n"
+        + json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "ACTIVE",
+                                                              "tool_name": "read_file",
+                                                              "tool_args": {"Path": "/repo/src/app.py"}}}) + "\n",
+        encoding="utf-8",
+    )
+    (logs / "t-run1_t1_a-run1.err.log").write_text("noise\n", encoding="utf-8")
+
+    _insert_attempt(db_path, task_id="t-start2", attempt_id="a-start2", status="starting",
+                    model_id="claude-opus-5-5-high", started_at=200.0, prompt="Review #[fg=red] patch",
+                    role="reviewer")
+    # Only logs of an *older* attempt / turn exist for this starting attempt: they must be ignored.
+    (logs / "t-start2_t1_a-older.log").write_text(
+        json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": "echo stale"}}]}}) + "\n",
+        encoding="utf-8",
+    )
+    (logs / "t-start2_t0_a-turn0.log").write_text(json.dumps({"type": "thread.started"}) + "\n", encoding="utf-8")
+    err = logs / "t-start2_t1_a-older.err.log"
+    err.write_text(json.dumps({"type": "result", "is_error": True}) + "\n", encoding="utf-8")
+    os.utime(err, (time.time() + 60, time.time() + 60))
+
+    _insert_attempt(db_path, task_id="t-done3", attempt_id="a-done3", status="completed",
+                    model_id="gpt-6.2-sol", started_at=50.0, prompt="Finished task")
+
+
+def test_collect_active_subagents_reads_db_and_logs(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    _seed_two_active(state_dir)
+    active = collect_active_subagents(state_dir)
+    assert [a["task_id"] for a in active] == ["t-run1", "t-start2"]  # started_at ASC, completed excluded
+
+    first, second = active
+    assert first["model_id"] == "gemini-4-neon-high"
+    assert first["role"] == "coder"
+    assert first["worker_id"] == "worker_x"
+    assert first["status"] == "running"
+    assert first["title"] == "Fix ##42 tmux status"  # '#' escaped for tmux
+    assert first["latest_progress"] == "tool: read_file src/app.py"
+
+    assert second["model_id"] == "claude-opus-5-5-high"
+    assert second["role"] == "reviewer"
+    assert second["status"] == "starting"
+    assert second["title"] == "Review ##[fg=red] patch"
+    assert second["latest_progress"] is None  # never a prior attempt's stale progress
+
+    wide = render_tmux_status(_payload(), now=NOW, active_subagents=active)
+    pill = _split_active(wide, render_tmux_status(_payload(), now=NOW))
+    directives, visible = _tmux_tokens(pill)
+    assert set(directives) <= _ACTIVE_DIRECTIVES
+    # latest_progress is clipped to 24 visible chars with an ASCII ".." in the pill.
+    assert visible == " >2 gemini-4-neon-high | Fix #42 tmux status: tool: read_file src/ap.. "
+
+
+def test_collect_active_subagents_reads_only_exact_attempt_log(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    db_path = _make_state(state_dir)
+    logs = state_dir / "logs"
+    # Retry on turn 2: previous turn's / attempt's logs exist (newer mtime), current one not yet.
+    _insert_attempt(db_path, task_id="t-retry", attempt_id="a-new", status="starting",
+                    model_id="gpt-6.2-sol", started_at=10.0, prompt="Retry task", turn_id=2)
+    prior = json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Bash", "input": {"command": "echo old"}}]}}) + "\n"
+    future = time.time() + 120
+    for name in ("t-retry_t1_a-prev.log", "t-retry_t2_a-failed.log", "t-retry_t2_a-new.err.log"):
+        (logs / name).write_text(prior, encoding="utf-8")
+        os.utime(logs / name, (future, future))
+    active = collect_active_subagents(state_dir)
+    assert len(active) == 1 and active[0]["latest_progress"] is None
+    assert active[0]["turn_id"] == 2
+
+    # Once the attempt's own stdout log appears it is used (and tmux-escaped).
+    (logs / "t-retry_t2_a-new.log").write_text(
+        json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": "echo #[bg=red]"}}]}}) + "\n",
+        encoding="utf-8",
+    )
+    assert collect_active_subagents(state_dir)[0]["latest_progress"] == "tool: Bash echo ##[bg=red]"
+
+
+def test_collect_active_subagents_cancelling_and_title_length(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    db_path = _make_state(state_dir)
+    _insert_attempt(db_path, task_id="t-can1", attempt_id="a-can1", status="cancelling",
+                    model_id="gpt-6.2-sol", started_at=10.0, prompt="A" * 80)
+    active = collect_active_subagents(state_dir)
+    assert len(active) == 1
+    assert active[0]["status"] == "cancelling"
+    assert active[0]["latest_progress"] is None  # no log at all
+    assert len(active[0]["title"]) <= 24
+
+
+def test_collect_active_subagents_safe_when_missing_or_corrupt(tmp_path: Path) -> None:
+    assert collect_active_subagents(tmp_path / "does-not-exist") == []
+    assert not (tmp_path / "does-not-exist").exists()
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert collect_active_subagents(empty) == []
+    assert not (empty / "state.db").exists()
+    corrupt = tmp_path / "corrupt"
+    corrupt.mkdir()
+    (corrupt / "state.db").write_bytes(b"this is not a sqlite database at all" * 10)
+    assert collect_active_subagents(corrupt) == []
+    nodb_schema = tmp_path / "noschema"
+    nodb_schema.mkdir()
+    import sqlite3
+
+    sqlite3.connect(str(nodb_schema / "state.db")).close()
+    assert collect_active_subagents(nodb_schema) == []
+
+
+def test_write_tmux_cache_files_has_active_marker(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "cache"
+    write_tmux_cache_files(cache_dir, "W", "N", has_active=True)
+    marker = cache_dir / "has_active"
+    assert marker.is_file() and marker.read_bytes() == b""
+    write_tmux_cache_files(cache_dir, "W", "N", has_active=True)
+    assert marker.is_file()
+    write_tmux_cache_files(cache_dir, "W", "N", has_active=False)
+    assert not marker.exists()
+    write_tmux_cache_files(cache_dir, "W", "N")
+    assert not marker.exists()
+    assert sorted(x.name for x in cache_dir.iterdir()) == ["rendered_narrow.txt", "rendered_wide.txt"]
+
+
+def test_cli_tmux_status_with_state_dir_shows_active_pill(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "BrokerService", _no_service)
+    state_dir = tmp_path / "state"
+    _seed_two_active(state_dir)
+    cache_dir = tmp_path / "cache"
+    missing_claude = str(tmp_path / "no_such_rate_limits.json")
+    common = ["tmux-status", "--from-json", str(cli_env), "--claude-cache", missing_claude,
+              "--write-cache-dir", str(cache_dir)]
+
+    assert cli.main([*common, "--state-dir", str(state_dir)]) == 0
+    out = capsys.readouterr().out
+    wide, narrow = render_tmux_pair(_payload(), now=NOW, active_subagents=collect_active_subagents(state_dir))
+    assert out == wide + "\n"
+    assert "#[bg=colour94]" in out
+    assert "gemini-4-neon-high" in out
+    assert (cache_dir / "rendered_wide.txt").read_text(encoding="utf-8") == wide + "\n"
+    assert (cache_dir / "rendered_narrow.txt").read_text(encoding="utf-8") == narrow + "\n"
+    assert (cache_dir / "has_active").is_file()
+
+    assert cli.main([*common, "--state-dir", str(state_dir), "--narrow", "--quiet"]) == 0
+    assert capsys.readouterr().out == ""
+
+    # --no-active: identical to the quota-only rendering and the marker is removed.
+    assert cli.main([*common, "--state-dir", str(state_dir), "--no-active"]) == 0
+    assert capsys.readouterr().out == render_tmux_pair(_payload(), now=NOW)[0] + "\n"
+    assert not (cache_dir / "has_active").exists()
+
+    # Subagents complete -> pill disappears.
+    import sqlite3
+
+    conn = sqlite3.connect(str(state_dir / "state.db"))
+    conn.execute("UPDATE attempts SET status='completed'")
+    conn.commit()
+    conn.close()
+    assert cli.main([*common, "--state-dir", str(state_dir)]) == 0
+    out = capsys.readouterr().out
+    assert out == render_tmux_pair(_payload(), now=NOW)[0] + "\n"
+    assert "colour94" not in out
+    assert not (cache_dir / "has_active").exists()
+
+
+def test_cli_tmux_status_default_state_dir_from_env(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "BrokerService", _no_service)
+    state_dir = tmp_path / "env_state"
+    _seed_two_active(state_dir)
+    monkeypatch.setenv("AGENT_BROKER_STATE_DIR", str(state_dir))
+    assert cli.main(["tmux-status", "--from-json", str(cli_env), "--claude-cache", str(tmp_path / "x.json")]) == 0
+    assert ">2 gemini-4-neon-high" in capsys.readouterr().out
+
+
+def test_script_active_marker_shortens_render_ttl(tmp_path: Path) -> None:
+    script = Path(__file__).resolve().parent.parent / "scripts" / "tmux-ai-usage"
+    text = script.read_text(encoding="utf-8")
+    assert "ACTIVE_RENDER_TTL=3" in text
+    assert "REFRESH_TTL=180" in text
+
+    bin_dir = tmp_path / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    cache = tmp_path / "xdg_cache" / "agent-broker-tmux"
+    cache.mkdir(parents=True)
+    events_log = tmp_path / "events.log"
+    events_log.write_text("", encoding="utf-8")
+    broker = bin_dir / "agent-broker"
+    broker.write_text(
+        "#!/usr/bin/env bash\n"
+        'printf "%s\\n" "$*" >> "${MOCK_EVENTS_LOG}"\n'
+        'if [ "$1" = "status" ]; then echo \'{"workers":[]}\'; exit 0; fi\n'
+        'printf "NEW-WIDE\\n" > "$MOCK_CACHE/rendered_wide.txt"\n'
+        'printf "NEW-NARROW\\n" > "$MOCK_CACHE/rendered_narrow.txt"\n',
+        encoding="utf-8",
+    )
+    broker.chmod(broker.stat().st_mode | stat.S_IXUSR)
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "XDG_CACHE_HOME": str(tmp_path / "xdg_cache"),
+        "XDG_STATE_HOME": str(tmp_path / "xdg_state"),
+        "FLOCK_PYTHON": "/usr/bin/python3",
+        "MOCK_EVENTS_LOG": str(events_log),
+        "MOCK_CACHE": str(cache),
+    }
+
+    def _prime(active: bool) -> None:
+        now = time.time()
+        (cache / "status.json").write_text('{"workers":[]}\n', encoding="utf-8")
+        (cache / "last_refresh").write_text("", encoding="utf-8")
+        for name in ("rendered_wide.txt", "rendered_narrow.txt"):
+            (cache / name).write_text("OLD\n", encoding="utf-8")
+            os.utime(cache / name, (now - 5, now - 5))  # older than 3s, younger than 60s
+        marker = cache / "has_active"
+        if active:
+            marker.write_text("", encoding="utf-8")
+        elif marker.exists():
+            marker.unlink()
+        events_log.write_text("", encoding="utf-8")
+
+    # No active subagent: a 5s-old render is still fresh (RENDER_TTL=60) -> no update.
+    _prime(active=False)
+    res = subprocess.run(["/usr/bin/env", "bash", str(script), "wide"], env=env, capture_output=True, text=True, timeout=5)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "OLD\n"
+    time.sleep(0.5)
+    assert events_log.read_text(encoding="utf-8") == ""
+
+    # Active subagent marker: same 5s-old render is stale (ACTIVE_RENDER_TTL=3) -> local re-render only.
+    # STATE_DIR matches BrokerService: $AGENT_BROKER_STATE_DIR, else $HOME/.local/state/agent-broker
+    # (XDG_STATE_HOME is deliberately ignored).
+    custom_state = tmp_path / "custom_state"
+    for extra_env, expected_state in (
+        ({}, tmp_path / ".local" / "state" / "agent-broker"),
+        ({"AGENT_BROKER_STATE_DIR": str(custom_state)}, custom_state),
+    ):
+        _prime(active=True)
+        res = subprocess.run(
+            ["/usr/bin/env", "bash", str(script), "wide"],
+            env={**env, **extra_env}, capture_output=True, text=True, timeout=5,
+        )
+        assert res.returncode == 0, res.stderr
+        assert res.stdout == "OLD\n"  # fast path still prints the cache immediately
+        deadline = time.monotonic() + 5.0
+        while "tmux-status" not in events_log.read_text(encoding="utf-8"):
+            assert time.monotonic() < deadline, "background re-render did not run"
+            time.sleep(0.05)
+        time.sleep(0.3)  # let the background updater finish and release its lock
+        calls = events_log.read_text(encoding="utf-8").splitlines()
+        assert not any(c.startswith("status") for c in calls)  # no quota probe / status call
+        tmux_call = next(c for c in calls if c.startswith("tmux-status"))
+        assert f"--state-dir {expected_state} " in tmux_call
+        assert "xdg_state" not in tmux_call
+        assert f"--write-cache-dir {cache}" in tmux_call

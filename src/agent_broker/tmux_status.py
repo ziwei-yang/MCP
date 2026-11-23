@@ -16,9 +16,12 @@ import math
 import os
 from pathlib import Path
 import re
+import sqlite3
 import tempfile
 import time
 from typing import Any
+
+from agent_broker.progress import _sanitize_terminal_text, derive_task_title, extract_latest_progress
 
 # ---------------------------------------------------------------------------
 # Styling
@@ -51,6 +54,18 @@ _DRIVER_DEFAULT: dict[str, tuple[str, str, str, str]] = {
 }
 FALLBACK_BG = "colour236"
 FALLBACK_LABEL_FG = "colour255"
+
+#: Active subagent pill: dark amber background, bright yellow accent.
+ACTIVE_BG = "colour94"
+ACTIVE_ACCENT_FG = "colour220"
+ACTIVE_TITLE_MAX = 20
+ACTIVE_PROGRESS_MAX = 24
+ACTIVE_NARROW_TITLE_MAX = 14
+ACTIVE_NARROW_PROGRESS_MAX = 14
+ACTIVE_MODEL_MAX = 32
+ACTIVE_STATUSES = ("starting", "running", "cancelling")
+#: Upper bound on rows (and log tails) inspected per render.
+ACTIVE_QUERY_LIMIT = 16
 
 _BUCKET_SHORT = {"gemini": "G", "3p": "3P", "argon": "A"}
 
@@ -308,6 +323,159 @@ def _pill(bg: str, label_fg: str, label: str, stale: bool, body: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Active subagent pill
+# ---------------------------------------------------------------------------
+
+_HASH_RUN_RE = re.compile(r"#+")
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def escape_tmux(text: Any) -> str:
+    """Neutralise tmux format directives in untrusted text.
+
+    Every run of ``#`` is padded to an even length, so tmux only ever sees the
+    ``##`` (literal ``#``) escape and can never parse ``#[``, ``#(`` or ``#{``.
+    The transform is idempotent, so already-escaped text is left unchanged.
+    """
+    s = "" if text is None else str(text)
+    return _HASH_RUN_RE.sub(lambda m: m.group(0) + ("#" if len(m.group(0)) % 2 else ""), s)
+
+
+def _clean_text(text: Any) -> str:
+    """Single-line, terminal-safe, ASCII-ellipsis text (no tmux escaping)."""
+    if text is None:
+        return ""
+    return _sanitize_terminal_text(str(text)).replace("\u2026", "..").strip()
+
+
+def _clip(text: str, max_len: int) -> str:
+    if max_len <= 0:
+        return ""
+    if len(text) <= max_len:
+        return text
+    if max_len <= 2:
+        return text[:max_len]
+    return text[: max_len - 2].rstrip() + ".."
+
+
+def _active_field(text: Any, max_len: int) -> str:
+    """Sanitize, clip (on unescaped text) and finally tmux-escape a display field."""
+    raw = _clean_text(text)
+    # Undo a prior ``##`` escape (e.g. from collect_active_subagents) before
+    # clipping so a pair is never split and lengths reflect visible width.
+    raw = raw.replace("##", "#")
+    return escape_tmux(_clip(raw, max_len))
+
+
+def _render_active_pill(active_subagents: list[dict[str, Any]], narrow: bool) -> str:
+    items = [a for a in active_subagents if isinstance(a, dict)]
+    if not items:
+        return ""
+    primary = items[0]
+    n = len(items)
+    prefix = ">" if n == 1 else f">{n}"
+    model = _active_field(primary.get("model_id") or primary.get("model") or primary.get("worker_id"), ACTIVE_MODEL_MAX)
+    model = model or "?"
+    head = (
+        f"#[bg={ACTIVE_BG}]#[fg={BASE_FG}] "
+        f"#[fg={ACTIVE_ACCENT_FG}]#[bright]{prefix} {model}#[nobright]#[fg={BASE_FG}]"
+    )
+    if narrow:
+        title = _active_field(primary.get("title"), ACTIVE_NARROW_TITLE_MAX) or "(untitled)"
+        progress = _active_field(primary.get("latest_progress"), ACTIVE_NARROW_PROGRESS_MAX)
+        body = f" {title}"
+        if progress:
+            body += f"#[fg={SUBTLE_FG}]:#[fg={BASE_FG}] {progress}"
+    else:
+        title = _active_field(primary.get("title"), ACTIVE_TITLE_MAX) or "(untitled)"
+        progress = _active_field(primary.get("latest_progress"), ACTIVE_PROGRESS_MAX)
+        body = f" #[fg={SUBTLE_FG}]|#[fg={BASE_FG}] {title}"
+        if progress:
+            body += f"#[fg={SUBTLE_FG}]:#[fg={BASE_FG}] {progress}"
+    return f"{head}{body} {PILL_END}"
+
+
+def _find_attempt_log(state_dir: Path, task_id: str, turn_id: Any, attempt_id: str) -> Path | None:
+    """Return the exact stdout log of this attempt, or ``None`` if it does not exist yet.
+
+    Deliberately no fallback to other turns/attempts of the same task: a new turn
+    or retry (e.g. still ``starting``) must never show a prior attempt's progress.
+    """
+    if not (_SAFE_ID_RE.match(task_id or "") and _SAFE_ID_RE.match(attempt_id or "")):
+        return None
+    if isinstance(turn_id, bool) or not isinstance(turn_id, int):
+        return None
+    exact = state_dir / "logs" / f"{task_id}_t{turn_id}_{attempt_id}.log"
+    try:
+        return exact if exact.is_file() else None
+    except OSError:
+        return None
+
+
+def collect_active_subagents(state_dir: Path) -> list[dict[str, Any]]:
+    """Return currently active broker attempts (oldest first) for the tmux pill.
+
+    Opens ``state_dir / "state.db"`` strictly read-only and never raises: a
+    missing, locked or malformed database yields ``[]``. Every string field is
+    terminal-sanitized and tmux-escaped (``#`` -> ``##``).
+    """
+    try:
+        state_dir = Path(state_dir).expanduser()
+        db_path = state_dir / "state.db"
+        if not db_path.is_file():
+            return []
+        placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
+        sql = (
+            "SELECT a.attempt_id AS attempt_id, a.task_id AS task_id, a.turn_id AS turn_id, "
+            "a.status AS status, a.worker_id AS worker_id, a.model_id AS model_id, "
+            "a.started_at AS started_at, t.role AS role, tu.prompt AS prompt "
+            "FROM attempts a "
+            "LEFT JOIN tasks t ON t.task_id = a.task_id "
+            "LEFT JOIN turns tu ON tu.task_id = a.task_id AND tu.turn_id = a.turn_id "
+            f"WHERE a.status IN ({placeholders}) "
+            "ORDER BY a.started_at ASC, a.attempt_id ASC "
+            "LIMIT ?"
+        )
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=1000;")
+            rows = conn.execute(sql, (*ACTIVE_STATUSES, ACTIVE_QUERY_LIMIT)).fetchall()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError, ValueError):
+        return []
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            task_id = str(row["task_id"] or "")
+            attempt_id = str(row["attempt_id"] or "")
+            turn_id = row["turn_id"]
+            log_path = _find_attempt_log(state_dir, task_id, turn_id, attempt_id)
+            progress = extract_latest_progress(log_path) if log_path is not None else None
+            prompt = row["prompt"]
+            title = derive_task_title(prompt if isinstance(prompt, str) else None, max_len=24)
+            out.append(
+                {
+                    "task_id": escape_tmux(_clean_text(task_id)),
+                    "turn_id": turn_id if isinstance(turn_id, int) else None,
+                    "attempt_id": escape_tmux(_clean_text(attempt_id)),
+                    "role": escape_tmux(_clean_text(row["role"])) or "-",
+                    "worker_id": escape_tmux(_clean_text(row["worker_id"])) or "-",
+                    "model_id": escape_tmux(_clean_text(row["model_id"])) or "-",
+                    "status": escape_tmux(_clean_text(row["status"])),
+                    "started_at": _to_float(row["started_at"]),
+                    "title": escape_tmux(_clip(_clean_text(title), 24)),
+                    "latest_progress": escape_tmux(_clean_text(progress)) or None,
+                }
+            )
+        except Exception:
+            continue
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
@@ -318,8 +486,14 @@ def render_tmux_status(
     narrow: bool = False,
     now: float | None = None,
     claude_passive: tuple[float, dict] | None = None,
+    active_subagents: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Render one tmux status segment (no trailing newline)."""
+    """Render one tmux status segment (no trailing newline).
+
+    When ``active_subagents`` (see :func:`collect_active_subagents`) is non-empty,
+    a dark-amber pill showing the primary subagent's model / title / progress is
+    appended; otherwise the output is identical to the quota-only rendering.
+    """
     now = time.time() if now is None else float(now)
     entries, driver_accounts = _build_entries(status_payload, now, claude_passive)
 
@@ -345,8 +519,14 @@ def render_tmux_status(
         pills.append(_pill(bg, label_fg, _label(d, b, suffix(e), narrow), stale, body))
 
     if not pills:
-        return f"#[fg={SUBTLE_FG}]AI usage: no workers#[fg=default]"
-    return PILL_GAP.join(pills)
+        line = f"#[fg={SUBTLE_FG}]AI usage: no workers#[fg=default]"
+    else:
+        line = PILL_GAP.join(pills)
+    if active_subagents:
+        active = _render_active_pill(active_subagents, narrow)
+        if active:
+            line = f"{line}{PILL_GAP}{active}"
+    return line
 
 
 def render_tmux_pair(
@@ -354,11 +534,16 @@ def render_tmux_pair(
     *,
     now: float | None = None,
     claude_passive: tuple[float, dict] | None = None,
+    active_subagents: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str]:
     """Return ``(wide, narrow)`` renderings computed against the same ``now``."""
     now = time.time() if now is None else float(now)
-    wide = render_tmux_status(status_payload, narrow=False, now=now, claude_passive=claude_passive)
-    narrow = render_tmux_status(status_payload, narrow=True, now=now, claude_passive=claude_passive)
+    wide = render_tmux_status(
+        status_payload, narrow=False, now=now, claude_passive=claude_passive, active_subagents=active_subagents
+    )
+    narrow = render_tmux_status(
+        status_payload, narrow=True, now=now, claude_passive=claude_passive, active_subagents=active_subagents
+    )
     return wide, narrow
 
 
@@ -377,12 +562,24 @@ def _atomic_write_text(path: Path, content: str) -> None:
         raise
 
 
-def write_tmux_cache_files(cache_dir: Path, wide: str, narrow: str) -> tuple[Path, Path]:
-    """Atomically write ``rendered_wide.txt`` / ``rendered_narrow.txt`` in ``cache_dir``."""
+def write_tmux_cache_files(cache_dir: Path, wide: str, narrow: str, *, has_active: bool = False) -> tuple[Path, Path]:
+    """Atomically write ``rendered_wide.txt`` / ``rendered_narrow.txt`` in ``cache_dir``.
+
+    Also creates (``has_active=True``) or removes the empty ``has_active`` marker
+    so ``scripts/tmux-ai-usage`` can switch to the fast re-render cadence in bash.
+    """
     cache_dir = Path(cache_dir).expanduser()
     cache_dir.mkdir(parents=True, exist_ok=True)
     wide_path = cache_dir / "rendered_wide.txt"
     narrow_path = cache_dir / "rendered_narrow.txt"
     _atomic_write_text(wide_path, wide + "\n")
     _atomic_write_text(narrow_path, narrow + "\n")
+    marker = cache_dir / "has_active"
+    if has_active:
+        marker.touch(mode=0o644, exist_ok=True)
+    else:
+        try:
+            marker.unlink()
+        except FileNotFoundError:
+            pass
     return wide_path, narrow_path
