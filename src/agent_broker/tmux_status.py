@@ -1,8 +1,9 @@
 """Render agent-broker quota status as a tmux status-line segment.
 
 Use Case 1 (tmux status bar): every registered AI quota scope is rendered as a
-distinct dark background "pill" (badge) instead of being separated by faint
-``|`` dividers. This module is the single source of truth for the formatting;
+distinct dual-layer background progress-bar "pill" (badge) showing remaining
+quota ratio left-to-right instead of being separated by faint ``|`` dividers.
+This module is the single source of truth for the formatting;
 ``agent-broker tmux-status`` and ``scripts/tmux-ai-usage`` both delegate here.
 
 Input is the JSON payload produced by ``agent-broker status`` (``engine_status``).
@@ -38,21 +39,24 @@ PILL_END = "#[bg=default]#[fg=default]#[nobright]"
 STALE_MARK = f"#[fg={SUBTLE_FG}]~#[fg={BASE_FG}]"
 UNKNOWN_MARK = f"#[fg={SUBTLE_FG}]?#[fg={BASE_FG}]"
 
-# (driver, bucket) -> (wide label, narrow label, pill bg, label fg)
-_PALETTE: dict[tuple[str, str], tuple[str, str, str, str]] = {
-    ("agy", "gemini"): ("AGY-G", "AGY", "colour23", "colour87"),
-    ("agy", "3p"): ("AGY-3P", "AGY-3P", "colour24", "colour117"),
-    ("agy", "argon"): ("AGY-A", "AGY-A", "colour22", "colour120"),
-    ("claude", "default"): ("Claude", "CL", "colour53", "colour213"),
-    ("codex", "default"): ("Codex", "CX", "colour17", "colour75"),
+#: Uniform dark charcoal background for the drained/used portion of every AI pill.
+EMPTY_BG = "colour235"
+
+# (driver, bucket) -> (wide label, narrow label, filled bg, empty bg, label fg)
+_PALETTE: dict[tuple[str, str], tuple[str, str, str, str, str]] = {
+    ("agy", "gemini"): ("AGY-G", "AGY", "colour30", EMPTY_BG, "colour87"),
+    ("agy", "3p"): ("AGY-3P", "AGY-3P", "colour31", EMPTY_BG, "colour117"),
+    ("agy", "argon"): ("AGY-A", "AGY-A", "colour28", EMPTY_BG, "colour120"),
+    ("claude", "default"): ("Claude", "CL", "colour90", EMPTY_BG, "colour213"),
+    ("codex", "default"): ("Codex", "CX", "colour25", EMPTY_BG, "colour75"),
 }
 # Driver-level defaults for known drivers with an unlisted bucket.
-_DRIVER_DEFAULT: dict[str, tuple[str, str, str, str]] = {
-    "agy": ("AGY", "AGY", "colour23", "colour87"),
-    "claude": ("Claude", "CL", "colour53", "colour213"),
-    "codex": ("Codex", "CX", "colour17", "colour75"),
+_DRIVER_DEFAULT: dict[str, tuple[str, str, str, str, str]] = {
+    "agy": ("AGY", "AGY", "colour30", EMPTY_BG, "colour87"),
+    "claude": ("Claude", "CL", "colour90", EMPTY_BG, "colour213"),
+    "codex": ("Codex", "CX", "colour25", EMPTY_BG, "colour75"),
 }
-FALLBACK_BG = "colour236"
+FALLBACK_BG = "colour240"
 FALLBACK_LABEL_FG = "colour255"
 
 #: Active subagent pill: dark amber background, bright yellow accent.
@@ -142,19 +146,18 @@ def pct_style(pct: float) -> str:
 
 
 def fmt_left(resets_at: Any, now: float) -> str:
-    """Countdown until reset: ``{d}D{h}H`` / ``{h}H`` / ``<1H`` / ``""``."""
+    """Compact countdown until reset: ``{d}D`` (>48h) / ``{h}H`` (1–48h) / ``<1H`` / ``""``."""
     r = _parse_timestamp(resets_at)
     if r is None:
         return ""
-    secs = int(r - now)
-    if secs <= 0:
+    delta = r - now
+    if delta <= 0:
         return ""
-    d = secs // 86400
-    h = (secs % 86400) // 3600
-    if d > 0:
-        return f"{d}D{h}H"
-    if h > 0:
-        return f"{h}H"
+    if delta > 48 * 3600:
+        return f"{int(delta) // 86400}D"
+    hours = int(delta) // 3600
+    if hours > 0:
+        return f"{hours}H"
     return "<1H"
 
 
@@ -257,20 +260,26 @@ def _build_entries(
     return entries, driver_accounts
 
 
-def _palette(driver: str, bucket: str) -> tuple[str, str, str, str]:
+def _palette(driver: str, bucket: str) -> tuple[str, str, str, str, str]:
     if (driver, bucket) in _PALETTE:
         return _PALETTE[(driver, bucket)]
     if driver in _DRIVER_DEFAULT:
-        wide, narrow, bg, fg = _DRIVER_DEFAULT[driver]
+        wide, narrow, filled_bg, empty_bg, fg = _DRIVER_DEFAULT[driver]
         bs = _BUCKET_SHORT.get(bucket, bucket.upper()) if bucket != "default" else ""
-        return (f"{wide}-{bs}" if bs else wide), narrow, bg, fg
+        return (f"{wide}-{bs}" if bs else wide), narrow, filled_bg, empty_bg, fg
     name = driver.upper() or "?"
     bs = _BUCKET_SHORT.get(bucket, bucket.upper()) if bucket != "default" else ""
-    return (f"{name}-{bs}" if bs else name), (driver[:2].upper() or "?"), FALLBACK_BG, FALLBACK_LABEL_FG
+    return (
+        (f"{name}-{bs}" if bs else name),
+        (driver[:2].upper() or "?"),
+        FALLBACK_BG,
+        EMPTY_BG,
+        FALLBACK_LABEL_FG,
+    )
 
 
 def _label(driver: str, bucket: str, suffix: str, narrow: bool) -> str:
-    wide, short, _, _ = _palette(driver, bucket)
+    wide, short, _, _, _ = _palette(driver, bucket)
     if narrow:
         return f"{short}{suffix}"
     if not suffix:
@@ -280,21 +289,38 @@ def _label(driver: str, bucket: str, suffix: str, narrow: bool) -> str:
     return f"{head}{suffix}{sep}{tail}"
 
 
+def _remaining_ratio(windows: Any, now: float) -> float | None:
+    """Return binding remaining quota ratio in ``[0.0, 1.0]``, or ``None`` if unknown."""
+    if not isinstance(windows, dict):
+        return None
+    used_values: list[float] = []
+    p7 = _window_pct(windows.get("7d"))
+    if p7 is not None:
+        used_values.append(p7)
+    w5 = windows.get("5h")
+    if has_active_5h(w5, now):
+        p5 = _window_pct(w5)
+        if p5 is not None:
+            used_values.append(p5)
+    if not used_values:
+        return None
+    effective_used = min(100.0, max(0.0, max(used_values)))
+    return (100.0 - effective_used) / 100.0
+
+
 def _fmt_windows(windows: dict, now: float) -> str:
     if not isinstance(windows, dict):
         return UNKNOWN_MARK
     parts: list[str] = []
     w5 = windows.get("5h")
     if has_active_5h(w5, now):
-        parts.append(f"5h {pct_style(_window_pct(w5))}")  # type: ignore[arg-type]
+        parts.append(f"5H{pct_style(_window_pct(w5))}")  # type: ignore[arg-type]
     w7 = windows.get("7d")
     p7 = _window_pct(w7)
     if p7 is not None:
-        s = f"7d {pct_style(p7)}"
         left = fmt_left(w7.get("resets_at"), now)
-        if left:
-            s += f" {left}"
-        parts.append(s)
+        prefix = left if left else "7D"
+        parts.append(f"{prefix}{pct_style(p7)}")
     return " ".join(parts) if parts else UNKNOWN_MARK
 
 
@@ -313,13 +339,78 @@ def _fmt_3p_inline(windows: dict, now: float) -> str:
     return f" {open_}{pct_style(p7)}{close}"
 
 
-def _pill(bg: str, label_fg: str, label: str, stale: bool, body: str) -> str:
-    return (
-        f"#[bg={bg}]#[fg={BASE_FG}] "
-        f"#[fg={label_fg}]#[bright]{label}#[nobright]#[fg={BASE_FG}]"
+def _tokenize_tmux(s: str) -> list[tuple[str, int]]:
+    """Tokenize *s* into ``(token, visible_cols)`` pairs.
+
+    ``#[...]`` style tags occupy 0 visible columns, escaped ``##`` pairs occupy
+    1 visible column (never split across a background transition), and regular
+    single characters occupy 1 visible column each.
+    """
+    tokens: list[tuple[str, int]] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "#":
+            if i + 1 < n and s[i + 1] == "#":
+                tokens.append(("##", 1))
+                i += 2
+                continue
+            if i + 1 < n and s[i + 1] == "[":
+                end = s.find("]", i + 2)
+                if end != -1:
+                    tokens.append((s[i : end + 1], 0))
+                    i = end + 1
+                    continue
+        tokens.append((s[i], 1))
+        i += 1
+    return tokens
+
+
+def _apply_dual_bg(
+    inner: str,
+    filled_bg: str,
+    empty_bg: str,
+    remaining_ratio: float | None,
+) -> str:
+    """Wrap *inner* in a two-tone background progress bar for *remaining_ratio*."""
+    tokens = _tokenize_tmux(inner)
+    total = sum(cols for _, cols in tokens)
+    if remaining_ratio is None or not math.isfinite(remaining_ratio) or remaining_ratio <= 0.0 or total == 0:
+        fill_cols = 0
+    elif remaining_ratio >= 1.0:
+        fill_cols = total
+    else:
+        raw = int(round(remaining_ratio * total))
+        fill_cols = max(1, min(total - 1, raw)) if total >= 2 else raw
+
+    start_bg = filled_bg if fill_cols > 0 else empty_bg
+    out: list[str] = [f"#[bg={start_bg}]#[fg={BASE_FG}]"]
+    need_split = 0 < fill_cols < total
+    col = 0
+    for tok, cols in tokens:
+        if need_split and cols > 0 and col == fill_cols:
+            out.append(f"#[bg={empty_bg}]")
+            need_split = False
+        out.append(tok)
+        col += cols
+    out.append(PILL_END)
+    return "".join(out)
+
+
+def _pill(
+    filled_bg: str,
+    empty_bg: str,
+    label_fg: str,
+    label: str,
+    stale: bool,
+    body: str,
+    remaining_ratio: float | None = 1.0,
+) -> str:
+    inner = (
+        f" #[fg={label_fg}]#[bright]{label}#[nobright]#[fg={BASE_FG}]"
         f"{STALE_MARK if stale else ''} {body} "
-        f"{PILL_END}"
     )
+    return _apply_dual_bg(inner, filled_bg, empty_bg, remaining_ratio)
 
 
 # ---------------------------------------------------------------------------
@@ -509,14 +600,15 @@ def render_tmux_status(
         d, b = e["driver"], e["bucket"]
         if narrow and d == "agy" and b == "3p" and e["account"] in agy_gemini_accounts:
             continue  # folded into the AGY gemini pill below
-        _, _, bg, label_fg = _palette(d, b)
+        _, _, filled_bg, empty_bg, label_fg = _palette(d, b)
         body = _fmt_windows(e["windows"], now)
         stale = e["stale"]
         if narrow and d == "agy" and b == "gemini" and e["account"] in agy_3p:
             e3 = agy_3p[e["account"]]
             body += _fmt_3p_inline(e3["windows"], now)
             stale = stale or e3["stale"]
-        pills.append(_pill(bg, label_fg, _label(d, b, suffix(e), narrow), stale, body))
+        ratio = _remaining_ratio(e["windows"], now)
+        pills.append(_pill(filled_bg, empty_bg, label_fg, _label(d, b, suffix(e), narrow), stale, body, ratio))
 
     if not pills:
         line = f"#[fg={SUBTLE_FG}]AI usage: no workers#[fg=default]"

@@ -18,8 +18,13 @@ import pytest
 
 from agent_broker import cli
 from agent_broker.tmux_status import (
+    EMPTY_BG,
+    FALLBACK_BG,
     PILL_END,
     PILL_GAP,
+    _apply_dual_bg,
+    _fmt_windows,
+    _remaining_ratio,
     _to_float,
     collect_active_subagents,
     escape_tmux,
@@ -97,32 +102,62 @@ def _pills(line: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _pill_bg_per_col(pill: str) -> list[tuple[str, str]]:
+    """Simulate tmux rendering of *pill*, returning ``(visible_char, bg)`` per column."""
+    bg = "default"
+    cols: list[tuple[str, str]] = []
+    i = 0
+    n = len(pill)
+    while i < n:
+        ch = pill[i]
+        if ch == "#" and i + 1 < n and pill[i + 1] == "[":
+            end = pill.index("]", i + 2)
+            tag = pill[i + 2 : end]
+            if tag.startswith("bg="):
+                bg = tag[3:]
+            i = end + 1
+            continue
+        if ch == "#" and i + 1 < n and pill[i + 1] == "#":
+            cols.append(("#", bg))
+            i += 2
+            continue
+        cols.append((ch, bg))
+        i += 1
+    assert bg == "default", f"pill did not reset bg to default: {pill!r}"
+    return cols
+
+
 def test_wide_renders_distinct_background_pills_without_pipe_separator() -> None:
     line = render_tmux_status(_payload(), now=NOW)
     assert "|" not in strip_tmux_tags(line)
     pills = _pills(line)
     assert len(pills) == 4  # deduplicated by quota_key
     expected = [
-        ("colour23", "colour87", "AGY-G"),
-        ("colour24", "colour117", "AGY-3P"),
-        ("colour53", "colour213", "Claude"),
-        ("colour17", "colour75", "Codex"),
+        ("colour30", "colour87", "AGY-G", True),   # 45% used -> 55% remaining (split)
+        ("colour31", "colour117", "AGY-3P", False),  # 0% used -> 100% remaining (full)
+        ("colour90", "colour213", "Claude", True),  # 97% used -> 3% remaining (split)
+        ("colour25", "colour75", "Codex", True),   # 60% used -> 40% remaining (split)
     ]
-    for pill, (bg, label_fg, label) in zip(pills, expected):
+    for pill, (bg, label_fg, label, has_split) in zip(pills, expected):
         assert pill.startswith(f"#[bg={bg}]#[fg=colour255] ")
-        assert f"#[fg={label_fg}]#[bright]{label}#[nobright]#[fg=colour255]" in pill
+        no_bg = re.sub(r"#\[bg=[^\]]*\]", "", pill)
+        assert f"#[fg={label_fg}]#[bright]{label}#[nobright]#[fg=colour255]" in no_bg
         assert pill.endswith(f" {PILL_END}")
-        # Background is never reset mid-pill.
+        # Background is never reset to default mid-pill.
         assert pill.count("#[bg=default]") == 1
-        assert pill.count("#[bg=") == 2
+        assert pill.count("#[bg=") == (3 if has_split else 2)
+        if has_split:
+            assert f"#[bg={EMPTY_BG}]" in pill
+        else:
+            assert f"#[bg={EMPTY_BG}]" not in pill
     assert strip_tmux_tags(line) == (
-        " AGY-G 5h 12% 7d 45% 2D20H "
+        " AGY-G 5H12% 2D45% "
         " "
-        " AGY-3P 7d 0% 6D1H "
+        " AGY-3P 6D0% "
         " "
-        " Claude 5h 34% 7d 97% 2D20H "
+        " Claude 5H34% 2D97% "
         " "
-        " Codex 5h 5% 7d 60% 5D3H "
+        " Codex 5H5% 5D60% "
     )
 
 
@@ -138,10 +173,11 @@ def test_every_pill_terminates_with_default_background() -> None:
 def test_unknown_driver_uses_fallback_palette() -> None:
     payload = {"workers": [_worker("x", "grok", "grok_acc01", "default", w7=(10, NOW + 3 * H))]}
     line = render_tmux_status(payload, now=NOW)
-    assert line.startswith("#[bg=colour236]#[fg=colour255] #[fg=colour255]#[bright]GROK#[nobright]")
-    assert strip_tmux_tags(line) == " GROK 7d 10% 3H "
+    assert line.startswith(f"#[bg={FALLBACK_BG}]#[fg=colour255] #[fg=colour255]#[bright]GROK#[nobright]")
+    assert f"#[bg={EMPTY_BG}]" in line
+    assert strip_tmux_tags(line) == " GROK 3H10% "
     narrow = render_tmux_status(payload, now=NOW, narrow=True)
-    assert strip_tmux_tags(narrow) == " GR 7d 10% 3H "
+    assert strip_tmux_tags(narrow) == " GR 3H10% "
 
 
 def test_empty_payload_is_safe() -> None:
@@ -159,32 +195,58 @@ def test_5h_shown_only_when_active() -> None:
         p = {"workers": [_worker("c", "codex", "codex_acc01", "default", w5=w5, w7=(10, None))]}
         return strip_tmux_tags(render_tmux_status(p, now=NOW))
 
-    assert text((0, None)) == " Codex 7d 10% "
-    assert text((0, NOW - 10)) == " Codex 7d 10% "  # expired window
-    assert text(None) == " Codex 7d 10% "
-    assert text((0, NOW + 600)) == " Codex 5h 0% 7d 10% "  # running window, nothing used yet
-    assert text((22, None)) == " Codex 5h 22% 7d 10% "
+    assert text((0, None)) == " Codex 7D10% "
+    assert text((0, NOW - 10)) == " Codex 7D10% "  # expired window
+    assert text(None) == " Codex 7D10% "
+    assert text((0, NOW + 600)) == " Codex 5H0% 7D10% "  # running window, nothing used yet
+    assert text((22, None)) == " Codex 5H22% 7D10% "
 
 
 def test_7d_countdown_formatting() -> None:
-    assert fmt_left(NOW + 2 * D + 20 * H + 59, NOW) == "2D20H"
-    assert fmt_left(NOW + 2 * D, NOW) == "2D0H"
+    assert fmt_left(NOW + 6 * D + 12 * H, NOW) == "6D"
+    assert fmt_left(NOW + 2 * D + 20 * H + 59, NOW) == "2D"
+    assert fmt_left(NOW + 49 * H, NOW) == "2D"  # 2d 1h (>48h -> whole days)
+    assert fmt_left(NOW + 48 * H + 1, NOW) == "2D"  # 48h + 1s (>48h -> whole days)
+    assert fmt_left(NOW + 48 * H, NOW) == "48H"  # 48h + 0s (<=48h exact)
+    assert fmt_left(NOW + 36 * H, NOW) == "36H"
     assert fmt_left(NOW + 5 * H + 1200, NOW) == "5H"
-    assert fmt_left(NOW + 1800, NOW) == "<1H"
+    assert fmt_left(NOW + 1800, NOW) == "<1H"  # 30m
+    assert fmt_left(NOW + 0.5, NOW) == "<1H"  # positive subsecond
     assert fmt_left(NOW - 1, NOW) == ""
     assert fmt_left(NOW, NOW) == ""
     assert fmt_left(None, NOW) == ""
     assert fmt_left("garbage", NOW) == ""
 
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 12, "resets_at": NOW + 6 * D + 12 * H}}, NOW)) == "6D12%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 49 * H}}, NOW)) == "2D98%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 48 * H + 1}}, NOW)) == "2D98%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 48 * H}}, NOW)) == "48H98%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 36 * H}}, NOW)) == "36H98%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 1800}}, NOW)) == "<1H98%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 0.5}}, NOW)) == "<1H98%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW - 100}}, NOW)) == "7D98%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": None}}, NOW)) == "7D98%"
+    assert strip_tmux_tags(
+        _fmt_windows(
+            {"5h": {"used_pct": 11, "resets_at": NOW + 2 * H}, "7d": {"used_pct": 12, "resets_at": NOW + 6 * D + 12 * H}},
+            NOW,
+        )
+    ) == "5H11% 6D12%"
+
     def text(resets: float | None) -> str:
-        p = {"workers": [_worker("c", "codex", "codex_acc01", "default", w7=(97, resets))]}
+        p = {"workers": [_worker("c", "codex", "codex_acc01", "default", w7=(98, resets))]}
         return strip_tmux_tags(render_tmux_status(p, now=NOW))
 
-    assert text(NOW + 2 * D + 20 * H + 5) == " Codex 7d 97% 2D20H "
-    assert text(NOW + 5 * H + 5) == " Codex 7d 97% 5H "
-    assert text(NOW + 59) == " Codex 7d 97% <1H "
-    assert text(NOW - 100) == " Codex 7d 97% "
-    assert text(None) == " Codex 7d 97% "
+    assert text(NOW + 6 * D + 12 * H) == " Codex 6D98% "
+    assert text(NOW + 49 * H) == " Codex 2D98% "
+    assert text(NOW + 48 * H + 1) == " Codex 2D98% "
+    assert text(NOW + 48 * H) == " Codex 48H98% "
+    assert text(NOW + 36 * H) == " Codex 36H98% "
+    assert text(NOW + 5 * H + 5) == " Codex 5H98% "
+    assert text(NOW + 1800) == " Codex <1H98% "
+    assert text(NOW + 0.5) == " Codex <1H98% "
+    assert text(NOW - 100) == " Codex 7D98% "
+    assert text(None) == " Codex 7D98% "
 
 
 def test_missing_windows_render_question_mark() -> None:
@@ -204,9 +266,10 @@ def test_percentage_color_thresholds() -> None:
         assert pct_style(p).endswith("#[fg=colour255]")
 
     line = render_tmux_status(_payload(), now=NOW)
-    assert "#[fg=colour203]#[bright]97%#[nobright]#[fg=colour255]" in line
-    assert "#[fg=colour226]60%#[fg=colour255]" in line
-    assert "#[fg=colour82]12%#[fg=colour255]" in line
+    no_bg = re.sub(r"#\[bg=[^\]]*\]", "", line)
+    assert "#[fg=colour203]#[bright]97%#[nobright]#[fg=colour255]" in no_bg
+    assert "#[fg=colour226]60%#[fg=colour255]" in no_bg
+    assert "#[fg=colour82]12%#[fg=colour255]" in no_bg
 
 
 def test_stale_indicator_for_non_fresh_or_probe_error() -> None:
@@ -224,7 +287,7 @@ def test_stale_indicator_for_non_fresh_or_probe_error() -> None:
     assert f"Claude#[nobright]#[fg=colour255]{stale} " in pills[1]
     assert f"AGY-G#[nobright]#[fg=colour255]{stale} " in pills[2]
     assert stale not in pills[3]
-    assert strip_tmux_tags(pills[1]).startswith(" Claude~ 7d")
+    assert strip_tmux_tags(pills[1]).startswith(" Claude~ 7D")
 
     # Narrow: a stale 3P bucket marks the folded AGY pill as stale.
     payload["workers"][3]["freshness"] = "expired"
@@ -251,7 +314,7 @@ def test_multi_account_suffix_only_when_driver_has_multiple_accounts() -> None:
     assert texts[0].startswith(" AGY-G ")
     assert texts[2].startswith(" Claude ")
     assert texts[3].startswith(" Codex#1 ")
-    assert texts[4] == " Codex#2 7d 20% 4H "
+    assert texts[4] == " Codex#2 4H20% "
     assert len(texts) == 5
 
     narrow = [strip_tmux_tags(p) for p in _pills(render_tmux_status(payload, now=NOW, narrow=True))]
@@ -268,9 +331,9 @@ def test_multi_account_agy_suffix_placement_and_fold_per_account() -> None:
         ]
     }
     wide = [strip_tmux_tags(p) for p in _pills(render_tmux_status(payload, now=NOW))]
-    assert wide == [" AGY#1-G 7d 10% ", " AGY#1-3P 7d 20% ", " AGY#2-G 7d 30% ", " AGY#2-3P 7d 40% "]
+    assert wide == [" AGY#1-G 7D10% ", " AGY#1-3P 7D20% ", " AGY#2-G 7D30% ", " AGY#2-3P 7D40% "]
     narrow = [strip_tmux_tags(p) for p in _pills(render_tmux_status(payload, now=NOW, narrow=True))]
-    assert narrow == [" AGY#1 7d 10% (3P 20%) ", " AGY#2 7d 30% (3P 40%) "]
+    assert narrow == [" AGY#1 7D10% (3P 20%) ", " AGY#2 7D30% (3P 40%) "]
 
 
 # ---------------------------------------------------------------------------
@@ -281,28 +344,28 @@ def test_multi_account_agy_suffix_placement_and_fold_per_account() -> None:
 def test_narrow_folds_agy_3p_inline() -> None:
     line = render_tmux_status(_payload(), now=NOW, narrow=True)
     assert strip_tmux_tags(line) == (
-        " AGY 5h 12% 7d 45% 2D20H (3P 0%) "
+        " AGY 5H12% 2D45% (3P 0%) "
         " "
-        " CL 5h 34% 7d 97% 2D20H "
+        " CL 5H34% 2D97% "
         " "
-        " CX 5h 5% 7d 60% 5D3H "
+        " CX 5H5% 5D60% "
     )
     pills = _pills(line)
-    assert pills[0].startswith("#[bg=colour23]")
-    assert pills[1].startswith("#[bg=colour53]")
-    assert pills[2].startswith("#[bg=colour17]")
+    assert pills[0].startswith("#[bg=colour30]")
+    assert pills[1].startswith("#[bg=colour90]")
+    assert pills[2].startswith("#[bg=colour25]")
 
     payload = _payload()
     payload["workers"][1]["windows"]["5h"] = {"used_pct": 3, "resets_at": NOW + H}
     folded = strip_tmux_tags(_pills(render_tmux_status(payload, now=NOW, narrow=True))[0])
-    assert folded == " AGY 5h 12% 7d 45% 2D20H (3P 3%/0%) "
+    assert folded == " AGY 5H12% 2D45% (3P 3%/0%) "
 
 
 def test_narrow_keeps_orphan_3p_bucket_as_own_pill() -> None:
     payload = {"workers": [_worker("p", "agy", "agy_acc01", "3p", w7=(5, None))]}
     line = render_tmux_status(payload, now=NOW, narrow=True)
-    assert line.startswith("#[bg=colour24]")
-    assert strip_tmux_tags(line) == " AGY-3P 7d 5% "
+    assert line.startswith("#[bg=colour31]")
+    assert strip_tmux_tags(line) == " AGY-3P 7D5% "
 
 
 def test_visible_width_limits_for_four_worker_dataset() -> None:
@@ -341,28 +404,28 @@ def test_claude_passive_merge_when_fresher() -> None:
         },
     )
     pills = _pills(render_tmux_status(_payload(), now=NOW, claude_passive=passive))
-    assert strip_tmux_tags(pills[2]) == " Claude 5h 71% 7d 99% 5H "
+    assert strip_tmux_tags(pills[2]) == " Claude 5H71% 5H99% "
     # Other drivers untouched.
-    assert strip_tmux_tags(pills[3]) == " Codex 5h 5% 7d 60% 5D3H "
+    assert strip_tmux_tags(pills[3]) == " Codex 5H5% 5D60% "
 
 
 def test_claude_passive_ignored_when_older_or_not_planner_shared() -> None:
     passive = (NOW - 3600, {"seven_day": {"used_percentage": 1, "resets_at": None}})
     pills = _pills(render_tmux_status(_payload(), now=NOW, claude_passive=passive))
-    assert strip_tmux_tags(pills[2]) == " Claude 5h 34% 7d 97% 2D20H "
+    assert strip_tmux_tags(pills[2]) == " Claude 5H34% 2D97% "
 
     payload = _payload()
     for w in payload["workers"]:
         w["planner_shared"] = False
     fresh = (NOW, {"seven_day": {"used_percentage": 1, "resets_at": None}})
     pills = _pills(render_tmux_status(payload, now=NOW, claude_passive=fresh))
-    assert strip_tmux_tags(pills[2]) == " Claude 5h 34% 7d 97% 2D20H "
+    assert strip_tmux_tags(pills[2]) == " Claude 5H34% 2D97% "
 
 
 def test_claude_passive_partial_merge_keeps_other_window() -> None:
     passive = (NOW, {"seven_day": {"used_percentage": 10, "resets_at": None}, "five_hour": {}})
     pills = _pills(render_tmux_status(_payload(), now=NOW, claude_passive=passive))
-    assert strip_tmux_tags(pills[2]) == " Claude 5h 34% 7d 10% "
+    assert strip_tmux_tags(pills[2]) == " Claude 5H34% 7D10% "
 
 
 def test_load_claude_passive_cache(tmp_path: Path) -> None:
@@ -468,7 +531,7 @@ def test_cli_tmux_status_narrow_quiet_and_claude_cache(
     assert rc == 0
     out = capsys.readouterr().out
     assert out == render_tmux_status(_payload(), narrow=True, now=NOW, claude_passive=(NOW, rl)) + "\n"
-    assert " CL 5h 34% 7d 12% 5H " in strip_tmux_tags(out)
+    assert " CL 5H34% 5H12% " in strip_tmux_tags(out)
 
     cache_dir = tmp_path / "c2"
     rc = cli.main(
@@ -543,7 +606,7 @@ def _iso_utc(ts: float) -> str:
 
 
 def test_iso8601_resets_at_in_fmt_left_has_active_5h_and_passive_merge() -> None:
-    assert fmt_left(_iso_utc(NOW + 2 * D + 5 * H + 30), NOW) == "2D5H"
+    assert fmt_left(_iso_utc(NOW + 2 * D + 5 * H + 30), NOW) == "2D"
     assert fmt_left(datetime.fromtimestamp(NOW + 3 * H + 10, tz=timezone.utc).isoformat(), NOW) == "3H"
     assert fmt_left("2027-01-15T12:00:00.1234567Z", NOW) == fmt_left(
         datetime(2027, 1, 15, 12, 0, 0, tzinfo=timezone.utc).timestamp(), NOW
@@ -562,7 +625,7 @@ def test_iso8601_resets_at_in_fmt_left_has_active_5h_and_passive_merge() -> None
         },
     )
     pills = _pills(render_tmux_status(_payload(), now=NOW, claude_passive=passive))
-    assert strip_tmux_tags(pills[2]) == " Claude 5h 0% 7d 64% 3D4H "
+    assert strip_tmux_tags(pills[2]) == " Claude 5H0% 3D64% "
 
 
 def test_defensive_parsing_against_non_finite_and_malformed_inputs(tmp_path: Path) -> None:
@@ -623,7 +686,7 @@ def test_defensive_parsing_against_non_finite_and_malformed_inputs(tmp_path: Pat
     }
     bad_passive = (NOW, {"seven_day": "not-a-dict", "five_hour": {"used_percentage": float("inf")}})
     pills = [strip_tmux_tags(p) for p in _pills(render_tmux_status(malformed_workers, now=NOW, claude_passive=bad_passive))]
-    assert pills == [" Codex ? ", " Claude ? ", " AGY-G 7d 25% "]
+    assert pills == [" Codex ? ", " Claude ? ", " AGY-G 7D25% "]
 
     # Passive cache loader rejects non-finite ts and non-dict rate_limits.
     p = tmp_path / "rate_limits.json"
@@ -641,15 +704,199 @@ def test_agy_argon_has_distinct_background_palette() -> None:
     }
     pills = _pills(render_tmux_status(payload, now=NOW))
     assert len(pills) == 3
-    assert pills[0].startswith("#[bg=colour23]")
-    assert pills[1].startswith("#[bg=colour24]")
-    assert pills[2].startswith("#[bg=colour22]#[fg=colour255] #[fg=colour120]#[bright]AGY-A#[nobright]")
-    assert strip_tmux_tags(pills[2]) == " AGY-A 7d 30% 2H "
+    assert pills[0].startswith("#[bg=colour30]")
+    assert pills[1].startswith("#[bg=colour31]")
+    assert pills[2].startswith("#[bg=colour28]#[fg=colour255] #[fg=colour120]#[bright]AGY-A#[nobright]")
+    assert strip_tmux_tags(pills[2]) == " AGY-A 2H30% "
 
     narrow_pills = _pills(render_tmux_status(payload, now=NOW, narrow=True))
     assert len(narrow_pills) == 2
-    assert narrow_pills[1].startswith("#[bg=colour22]#[fg=colour255] #[fg=colour120]#[bright]AGY-A#[nobright]")
-    assert strip_tmux_tags(narrow_pills[1]) == " AGY-A 7d 30% 2H "
+    assert narrow_pills[1].startswith("#[bg=colour28]#[fg=colour255] #[fg=colour120]#[bright]AGY-A#[nobright]")
+    assert strip_tmux_tags(narrow_pills[1]) == " AGY-A 2H30% "
+
+
+# ---------------------------------------------------------------------------
+# Dual-layer remaining-quota background progress bar
+# ---------------------------------------------------------------------------
+
+
+def test_dual_bg_full_remaining_and_full_used() -> None:
+    # 0% used -> 100% remaining: uniform filled_bg, no empty_bg transition.
+    p_full = {"workers": [_worker("c", "codex", "codex_acc01", "default", w7=(0, NOW + 2 * H))]}
+    pill_full = render_tmux_status(p_full, now=NOW)
+    assert strip_tmux_tags(pill_full) == " Codex 2H0% "
+    assert pill_full.startswith("#[bg=colour25]#[fg=colour255] ")
+    assert f"#[bg={EMPTY_BG}]" not in pill_full
+    assert pill_full.count("#[bg=") == 2  # start + PILL_END
+    cols_full = _pill_bg_per_col(pill_full)
+    assert "".join(c for c, _ in cols_full) == " Codex 2H0% "
+    assert all(bg == "colour25" for _, bg in cols_full)
+
+    # 100% used -> 0% remaining: uniform empty_bg, no filled_bg.
+    p_empty = {"workers": [_worker("c", "codex", "codex_acc01", "default", w7=(100, NOW + 2 * H))]}
+    pill_empty = render_tmux_status(p_empty, now=NOW)
+    assert strip_tmux_tags(pill_empty) == " Codex 2H100% "
+    assert pill_empty.startswith(f"#[bg={EMPTY_BG}]#[fg=colour255] ")
+    assert "#[bg=colour25]" not in pill_empty
+    assert pill_empty.count("#[bg=") == 2  # start + PILL_END
+    cols_empty = _pill_bg_per_col(pill_empty)
+    assert "".join(c for c, _ in cols_empty) == " Codex 2H100% "
+    assert all(bg == EMPTY_BG for _, bg in cols_empty)
+
+
+def test_dual_bg_partial_usage_exact_split_and_clamping() -> None:
+    cases = [
+        # (used_pct, expected_visible, expected_fill_cols)
+        # " Codex 7D2% " -> total 12; round(0.98 * 12) = 12 -> clamped to total - 1 = 11
+        (2, " Codex 7D2% ", 11),
+        # " Codex 7D50% " -> total 13; round(0.50 * 13) = 6
+        (50, " Codex 7D50% ", 6),
+        # " Codex 7D98% " -> total 13; round(0.02 * 13) = 0 -> clamped to 1
+        (98, " Codex 7D98% ", 1),
+    ]
+    for used_pct, expected_text, expected_fill in cases:
+        payload = {"workers": [_worker("c", "codex", "codex_acc01", "default", w7=(used_pct, None))]}
+        pill = render_tmux_status(payload, now=NOW)
+        assert strip_tmux_tags(pill) == expected_text
+        assert visible_width(pill) == len(expected_text)
+        assert pill.count("#[bg=") == 3  # filled_bg + empty_bg + default
+        assert pill.endswith(PILL_END)
+        cols = _pill_bg_per_col(pill)
+        assert len(cols) == len(expected_text)
+        assert "".join(c for c, _ in cols) == expected_text
+        bgs = [bg for _, bg in cols]
+        assert 1 <= expected_fill <= len(cols) - 1
+        assert bgs[:expected_fill] == ["colour25"] * expected_fill
+        assert bgs[expected_fill:] == [EMPTY_BG] * (len(cols) - expected_fill)
+
+
+def test_dual_bg_binding_window_selection() -> None:
+    # Active 5h higher than 7d -> binding remaining is 100% - 60% = 40%.
+    assert _remaining_ratio(
+        {"5h": {"used_pct": 60, "resets_at": NOW + H}, "7d": {"used_pct": 10, "resets_at": None}},
+        NOW,
+    ) == pytest.approx(0.40)
+
+    p_5h_binds = {
+        "workers": [_worker("c", "codex", "codex_acc01", "default", w5=(60, NOW + H), w7=(10, None))]
+    }
+    pill_5h = render_tmux_status(p_5h_binds, now=NOW)
+    expected_5h_text = " Codex 5H60% 7D10% "
+    assert strip_tmux_tags(pill_5h) == expected_5h_text
+    cols_5h = _pill_bg_per_col(pill_5h)
+    expected_fill_5h = int(round(0.40 * len(expected_5h_text)))  # round(7.6) = 8
+    assert [bg for _, bg in cols_5h] == (
+        ["colour25"] * expected_fill_5h + [EMPTY_BG] * (len(expected_5h_text) - expected_fill_5h)
+    )
+
+    # Inactive 5h (0% with expired/missing resets_at) -> ignored; bar reflects 7d remaining (90%).
+    assert _remaining_ratio(
+        {"5h": {"used_pct": 0, "resets_at": NOW - 10}, "7d": {"used_pct": 10, "resets_at": None}},
+        NOW,
+    ) == pytest.approx(0.90)
+    p_7d_binds = {
+        "workers": [_worker("c", "codex", "codex_acc01", "default", w5=(0, NOW - 10), w7=(10, None))]
+    }
+    pill_7d = render_tmux_status(p_7d_binds, now=NOW)
+    expected_7d_text = " Codex 7D10% "
+    assert strip_tmux_tags(pill_7d) == expected_7d_text
+    cols_7d = _pill_bg_per_col(pill_7d)
+    expected_fill_7d = int(round(0.90 * len(expected_7d_text)))  # round(11.7) = 12
+    assert [bg for _, bg in cols_7d] == (
+        ["colour25"] * expected_fill_7d + [EMPTY_BG] * (len(expected_7d_text) - expected_fill_7d)
+    )
+
+    # Active 5h-only window (no 7d) and clamping of out-of-range / non-finite values.
+    assert _remaining_ratio({"5h": {"used_pct": 0, "resets_at": NOW + 60}}, NOW) == pytest.approx(1.0)
+    assert _remaining_ratio({"7d": {"used_pct": 125}}, NOW) == pytest.approx(0.0)
+    assert _remaining_ratio({"7d": {"used_pct": -5}}, NOW) == pytest.approx(1.0)
+    assert _remaining_ratio({"7d": {"used_pct": float("nan")}}, NOW) is None
+    assert _remaining_ratio("not-a-dict", NOW) is None
+
+
+def test_five_ai_wide_mode_stays_compact() -> None:
+    payload = {
+        "workers": [
+            _worker("g", "agy", "agy_acc01", "gemini", w5=(11, NOW + 3 * H), w7=(12, NOW + 6 * D + 12 * H)),
+            _worker("p", "agy", "agy_acc01", "3p", w5=(0, None), w7=(0, NOW + 6 * D + 1 * H)),
+            _worker("a", "agy", "agy_acc01", "argon", w5=(5, NOW + 2 * H), w7=(30, NOW + 36 * H)),
+            _worker("cl", "claude", "claude_acc01", "default", w5=(34, NOW + 2 * H), w7=(98, NOW + 48 * H)),
+            _worker("cx", "codex", "codex_acc01", "default", w5=(5, NOW + 1 * H), w7=(60, NOW + 5 * D + 3 * H)),
+        ]
+    }
+    wide = render_tmux_status(payload, now=NOW)
+    assert strip_tmux_tags(wide) == (
+        " AGY-G 5H11% 6D12% "
+        " "
+        " AGY-3P 6D0% "
+        " "
+        " AGY-A 5H5% 36H30% "
+        " "
+        " Claude 5H34% 48H98% "
+        " "
+        " Codex 5H5% 5D60% "
+    )
+    assert visible_width(wide) <= 100
+
+
+def test_dual_bg_unknown_windows_uniform_empty_bg() -> None:
+    p = {"workers": [_worker("c", "codex", "codex_acc01", "default")]}
+    pill = render_tmux_status(p, now=NOW)
+    assert strip_tmux_tags(pill) == " Codex ? "
+    assert pill.startswith(f"#[bg={EMPTY_BG}]#[fg=colour255] ")
+    assert "#[bg=colour25]" not in pill
+    assert pill.count("#[bg=") == 2
+    cols = _pill_bg_per_col(pill)
+    assert all(bg == EMPTY_BG for _, bg in cols)
+
+
+def test_dual_bg_never_splits_escaped_double_hash() -> None:
+    inner = " #[fg=colour87]#[bright]A##B#[nobright]#[fg=colour255] 50% "
+    # Visible columns: " A#B 50% " -> length 9 (index 2 is the atomic "##" pair).
+    total = 9
+    for fill_cols in range(1, total):
+        ratio = fill_cols / total
+        rendered = _apply_dual_bg(inner, "colour30", EMPTY_BG, ratio)
+        # Escaped pair "##" must remain intact (never "# #[bg=...] #" or "#[bg=...]" inside it).
+        assert "##" in rendered
+        assert f"#[bg={EMPTY_BG}]#" not in rendered or f"#[bg={EMPTY_BG}]##" in rendered
+        # Must tokenize cleanly with tmux rules and preserve exact visible text & split.
+        directives, visible = _tmux_tokens(rendered)
+        assert visible == " A#B 50% "
+        assert f"bg={EMPTY_BG}" in directives
+        assert directives[0] == "bg=colour30"
+        assert directives[-3:] == ["bg=default", "fg=default", "nobright"]
+        cols = _pill_bg_per_col(rendered)
+        assert "".join(c for c, _ in cols) == " A#B 50% "
+        assert [bg for _, bg in cols] == ["colour30"] * fill_cols + [EMPTY_BG] * (total - fill_cols)
+
+
+def test_dual_bg_distinct_palette_across_all_ai_pills_and_clean_reset() -> None:
+    payload = {
+        "workers": [
+            _worker("g", "agy", "agy_acc01", "gemini", w7=(40, NOW + H)),
+            _worker("p", "agy", "agy_acc01", "3p", w7=(40, NOW + H)),
+            _worker("a", "agy", "agy_acc01", "argon", w7=(40, NOW + H)),
+            _worker("cl", "claude", "claude_acc01", "default", w7=(40, NOW + H)),
+            _worker("cx", "codex", "codex_acc01", "default", w7=(40, NOW + H)),
+        ]
+    }
+    pills = _pills(render_tmux_status(payload, now=NOW))
+    assert len(pills) == 5
+    expected_bgs = ["colour30", "colour31", "colour28", "colour90", "colour25"]
+    assert len(set(expected_bgs)) == 5
+    assert EMPTY_BG == "colour235"
+    assert FALLBACK_BG == "colour240"
+    assert EMPTY_BG not in expected_bgs
+    assert FALLBACK_BG not in expected_bgs
+    for pill, expected_bg in zip(pills, expected_bgs):
+        assert pill.startswith(f"#[bg={expected_bg}]#[fg=colour255] ")
+        assert f"#[bg={EMPTY_BG}]" in pill
+        assert pill.endswith(PILL_END)
+        assert pill.count("#[bg=default]") == 1
+        cols = _pill_bg_per_col(pill)
+        assert cols[0][1] == expected_bg
+        assert cols[-1][1] == EMPTY_BG
 
 
 def test_script_flock_locking_and_fast_path(tmp_path: Path) -> None:
