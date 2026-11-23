@@ -1,0 +1,1532 @@
+"""SQLite WAL state machine with BEGIN IMMEDIATE atomic claim, CAS handshakes, and review/apply journals."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import fcntl
+import json
+from pathlib import Path
+import sqlite3
+import time
+from typing import Any, Iterator
+import uuid
+
+from agent_broker.config import ConfigValidationError, parse_and_validate_config
+from agent_broker.models import (
+    ACTIVE_ATTEMPT_STATUSES,
+    ApplyStatus,
+    AttemptStatus,
+    BLOCKED_TASK_APPLY_STATUSES,
+    BrokerConfig,
+    CooldownState,
+    ErrorCode,
+    QuotaSnapshot,
+    ReviewVerdict,
+    RouteDecision,
+    RuntimeRoutingState,
+    StickyBlockState,
+    TERMINAL_ATTEMPT_STATUSES,
+    WindowUsage,
+    AccountRuntimeInfo,
+)
+from agent_broker.router import compute_subject_hash, make_quota_scope_id, route_turn
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS config_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    config_generation INTEGER NOT NULL,
+    config_hash TEXT NOT NULL,
+    raw_yaml TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sequences (
+    name TEXT PRIMARY KEY,
+    val INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS account_identities (
+    account_id TEXT PRIMARY KEY,
+    driver TEXT NOT NULL,
+    account_subject TEXT,
+    subject_hash TEXT,
+    cred_fingerprint TEXT,
+    auth_error TEXT,
+    config_generation INTEGER NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS quota_snapshots (
+    quota_scope_id TEXT PRIMARY KEY,
+    driver TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    windows_json TEXT NOT NULL,
+    ordinary_usage_allowed INTEGER NOT NULL DEFAULT 1,
+    last_applied_seq INTEGER NOT NULL,
+    probe_started_at REAL NOT NULL,
+    observed_at REAL NOT NULL,
+    source TEXT NOT NULL,
+    last_error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS cooldowns (
+    quota_scope_id TEXT PRIMARY KEY,
+    cooldown_until REAL NOT NULL,
+    invalidated_seq INTEGER NOT NULL,
+    reason TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sticky_blocks (
+    quota_scope_id TEXT PRIMARY KEY,
+    blocked_seq INTEGER NOT NULL,
+    blocked_at REAL NOT NULL,
+    resets_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS probe_leases (
+    account_id TEXT PRIMARY KEY,
+    lease_until REAL NOT NULL,
+    probe_seq INTEGER NOT NULL,
+    error_count INTEGER NOT NULL DEFAULT 0,
+    backoff_until REAL NOT NULL DEFAULT 0.0,
+    last_error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id TEXT PRIMARY KEY,
+    role TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    repo_root TEXT NOT NULL,
+    workdir TEXT NOT NULL,
+    target_branch TEXT NOT NULL,
+    base_oid TEXT NOT NULL,
+    worktree_path TEXT,
+    latest_turn_id INTEGER NOT NULL DEFAULT 1,
+    apply_status TEXT NOT NULL DEFAULT 'none',
+    worker_id TEXT,
+    account_id TEXT,
+    account_subject TEXT,
+    cred_fingerprint TEXT,
+    driver TEXT,
+    quota_scope_id TEXT,
+    model_id TEXT,
+    session_id TEXT,
+    source_task_id TEXT,
+    source_turn_id INTEGER,
+    source_patch_sha256 TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS turns (
+    task_id TEXT NOT NULL,
+    turn_id INTEGER NOT NULL,
+    prompt TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    active_attempt_id TEXT,
+    summary_json TEXT,
+    patch_sha256 TEXT,
+    artifact_dir TEXT,
+    error_code TEXT,
+    created_at REAL NOT NULL,
+    ended_at REAL,
+    PRIMARY KEY (task_id, turn_id),
+    FOREIGN KEY (task_id) REFERENCES tasks(task_id)
+);
+
+CREATE TABLE IF NOT EXISTS attempts (
+    attempt_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    turn_id INTEGER NOT NULL,
+    retry_of_attempt_id TEXT,
+    status TEXT NOT NULL,
+    cancel_reason TEXT,
+    worker_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    account_subject TEXT,
+    driver TEXT NOT NULL,
+    quota_scope_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    pool_name TEXT NOT NULL,
+    tier_name TEXT NOT NULL,
+    announce_fallback INTEGER NOT NULL DEFAULT 0,
+    fallback_reason TEXT,
+    config_generation INTEGER NOT NULL,
+    runner_pid INTEGER NOT NULL,
+    runner_start_time TEXT NOT NULL,
+    worker_pgid INTEGER,
+    worker_start_time TEXT,
+    lease_expires_at REAL NOT NULL,
+    running_started_at REAL,
+    turn_deadline_at REAL,
+    cancel_requested_at REAL,
+    started_at REAL NOT NULL,
+    ended_at REAL,
+    entered_running INTEGER NOT NULL DEFAULT 0,
+    error_code TEXT,
+    log_path TEXT,
+    FOREIGN KEY (task_id, turn_id) REFERENCES turns(task_id, turn_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_attempts_status ON attempts(status);
+CREATE INDEX IF NOT EXISTS idx_attempts_task_turn ON attempts(task_id, turn_id);
+CREATE INDEX IF NOT EXISTS idx_attempts_scope_ended ON attempts(quota_scope_id, ended_at);
+
+CREATE TABLE IF NOT EXISTS reviews (
+    review_task_id TEXT NOT NULL,
+    review_turn_id INTEGER NOT NULL,
+    source_task_id TEXT NOT NULL,
+    source_turn_id INTEGER NOT NULL,
+    patch_sha256 TEXT NOT NULL,
+    verdict TEXT NOT NULL DEFAULT 'pending',
+    review_seq INTEGER,
+    completed_at REAL,
+    PRIMARY KEY (review_task_id, review_turn_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_reviews_source ON reviews(source_task_id, source_turn_id, patch_sha256);
+
+CREATE TABLE IF NOT EXISTS apply_journals (
+    journal_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    turn_id INTEGER NOT NULL,
+    repo_root TEXT NOT NULL,
+    target_branch TEXT NOT NULL,
+    base_oid TEXT NOT NULL,
+    pre_index_tree TEXT NOT NULL,
+    patch_sha256 TEXT NOT NULL,
+    per_path_hashes_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    resolution_note TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_apply_journals_repo_status ON apply_journals(repo_root, status);
+CREATE INDEX IF NOT EXISTS idx_apply_journals_task ON apply_journals(task_id, status);
+"""
+
+
+class BrokerDBError(RuntimeError):
+    def __init__(self, code: ErrorCode, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+@dataclass(frozen=True)
+class ClaimResult:
+    claimed: bool
+    attempt_id: str | None
+    decision: RouteDecision
+    config_generation: int
+    error_code: ErrorCode | None = None
+    error_detail: str = ""
+
+
+class BrokerDB:
+    """Thin, transaction-safe SQLite WAL state machine."""
+
+    def __init__(self, db_path: Path):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=5.0,
+            isolation_level=None,  # explicit BEGIN IMMEDIATE control
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        return conn
+
+    def _init_schema(self) -> None:
+        conn = self._connect()
+        try:
+            conn.executescript(SCHEMA_SQL)
+            with self._immediate_on(conn):
+                conn.execute("INSERT OR IGNORE INTO sequences(name, val) VALUES ('quota_seq', 0)")
+                conn.execute("INSERT OR IGNORE INTO sequences(name, val) VALUES ('review_seq', 0)")
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _immediate_on(self, conn: sqlite3.Connection, max_retries: int = 8) -> Iterator[sqlite3.Connection]:
+        attempt = 0
+        while True:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" in str(exc).lower() and attempt < max_retries:
+                    attempt += 1
+                    time.sleep(0.02 * attempt)
+                    continue
+                raise
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+
+    @contextmanager
+    def immediate(self) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            with self._immediate_on(conn) as tx:
+                yield tx
+        finally:
+            conn.close()
+
+    @contextmanager
+    def readonly(self) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def _next_seq(self, conn: sqlite3.Connection, name: str) -> int:
+        conn.execute("INSERT OR IGNORE INTO sequences(name, val) VALUES (?, 0)", (name,))
+        conn.execute("UPDATE sequences SET val = val + 1 WHERE name = ?", (name,))
+        row = conn.execute("SELECT val FROM sequences WHERE name = ?", (name,)).fetchone()
+        return int(row["val"])
+
+    def _settle_pending_review(
+        self,
+        conn: sqlite3.Connection,
+        task_id: str,
+        turn_id: int,
+        verdict: ReviewVerdict,
+        now: float,
+    ) -> int | None:
+        row = conn.execute(
+            "SELECT verdict FROM reviews WHERE review_task_id=? AND review_turn_id=?",
+            (task_id, turn_id),
+        ).fetchone()
+        if row is None or row["verdict"] != ReviewVerdict.PENDING.value:
+            return None
+        rseq = self._next_seq(conn, "review_seq")
+        conn.execute(
+            "UPDATE reviews SET verdict=?, review_seq=?, completed_at=? "
+            "WHERE review_task_id=? AND review_turn_id=? AND verdict='pending'",
+            (verdict.value, rseq, now, task_id, turn_id),
+        )
+        return rseq
+
+    # --- Config generation publishing (§4.5.3) ---
+
+    def publish_config_from_file(
+        self,
+        config_path: Path,
+        lock_path: Path,
+        *,
+        driver_buckets: dict[str, frozenset[str]] | None = None,
+    ) -> tuple[BrokerConfig, str | None]:
+        """Acquire config_publish_lock, re-read disk file, validate, and publish atomically.
+
+        Returns (effective_config, warning_if_rejected_and_kept_previous).
+        Raises ConfigValidationError if no previous valid config exists and file is invalid.
+        """
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                raw_yaml = config_path.read_text(encoding="utf-8")
+                try:
+                    parsed = parse_and_validate_config(raw_yaml, driver_buckets=driver_buckets)
+                except ConfigValidationError as exc:
+                    prev = self.get_published_config(driver_buckets=driver_buckets)
+                    if prev is not None:
+                        return prev, f"Rejected invalid config update (kept generation {prev.config_generation}): {exc}"
+                    raise
+
+                now = time.time()
+                with self.immediate() as conn:
+                    row = conn.execute(
+                        "SELECT config_generation, config_hash FROM config_meta WHERE id=1"
+                    ).fetchone()
+                    if row is None:
+                        gen = 1
+                        conn.execute(
+                            "INSERT INTO config_meta(id, config_generation, config_hash, raw_yaml, updated_at) "
+                            "VALUES (1, ?, ?, ?, ?)",
+                            (gen, parsed.config_hash, raw_yaml, now),
+                        )
+                    elif row["config_hash"] != parsed.config_hash:
+                        gen = int(row["config_generation"]) + 1
+                        conn.execute(
+                            "UPDATE config_meta SET config_generation=?, config_hash=?, raw_yaml=?, updated_at=? WHERE id=1",
+                            (gen, parsed.config_hash, raw_yaml, now),
+                        )
+                    else:
+                        gen = int(row["config_generation"])
+
+                return parse_and_validate_config(
+                    raw_yaml, driver_buckets=driver_buckets, config_generation=gen
+                ), None
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+    def publish_config_text(
+        self,
+        raw_yaml: str,
+        *,
+        driver_buckets: dict[str, frozenset[str]] | None = None,
+    ) -> BrokerConfig:
+        """Direct publish helper (mainly for tests)."""
+        parsed = parse_and_validate_config(raw_yaml, driver_buckets=driver_buckets)
+        now = time.time()
+        with self.immediate() as conn:
+            row = conn.execute("SELECT config_generation, config_hash FROM config_meta WHERE id=1").fetchone()
+            if row is None:
+                gen = 1
+                conn.execute(
+                    "INSERT INTO config_meta(id, config_generation, config_hash, raw_yaml, updated_at) "
+                    "VALUES (1, ?, ?, ?, ?)",
+                    (gen, parsed.config_hash, raw_yaml, now),
+                )
+            elif row["config_hash"] != parsed.config_hash:
+                gen = int(row["config_generation"]) + 1
+                conn.execute(
+                    "UPDATE config_meta SET config_generation=?, config_hash=?, raw_yaml=?, updated_at=? WHERE id=1",
+                    (gen, parsed.config_hash, raw_yaml, now),
+                )
+            else:
+                gen = int(row["config_generation"])
+        return parse_and_validate_config(raw_yaml, driver_buckets=driver_buckets, config_generation=gen)
+
+    def get_published_config(
+        self, *, driver_buckets: dict[str, frozenset[str]] | None = None
+    ) -> BrokerConfig | None:
+        with self.readonly() as conn:
+            row = conn.execute(
+                "SELECT config_generation, raw_yaml FROM config_meta WHERE id=1"
+            ).fetchone()
+        if row is None:
+            return None
+        return parse_and_validate_config(
+            row["raw_yaml"],
+            driver_buckets=driver_buckets,
+            config_generation=int(row["config_generation"]),
+        )
+
+    # --- Account identities & Quota snapshots ---
+
+    def upsert_account_identity(
+        self,
+        account_id: str,
+        driver: str,
+        account_subject: str | None,
+        cred_fingerprint: str | None,
+        config_generation: int,
+        *,
+        auth_error: ErrorCode | None = None,
+        now: float | None = None,
+    ) -> None:
+        ts = time.time() if now is None else now
+        shash = compute_subject_hash(account_subject) if account_subject else None
+        with self.immediate() as conn:
+            conn.execute(
+                "INSERT INTO account_identities("
+                "account_id, driver, account_subject, subject_hash, cred_fingerprint, auth_error, config_generation, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(account_id) DO UPDATE SET "
+                "driver=excluded.driver, account_subject=excluded.account_subject, "
+                "subject_hash=excluded.subject_hash, cred_fingerprint=excluded.cred_fingerprint, "
+                "auth_error=excluded.auth_error, config_generation=excluded.config_generation, updated_at=excluded.updated_at",
+                (
+                    account_id,
+                    driver,
+                    account_subject,
+                    shash,
+                    cred_fingerprint,
+                    auth_error.value if auth_error else None,
+                    config_generation,
+                    ts,
+                ),
+            )
+
+    def acquire_probe_lease(
+        self,
+        account_id: str,
+        lease_seconds: float,
+        *,
+        now: float | None = None,
+    ) -> int | None:
+        """Atomically acquire cross-process probe lease and allocate monotonic probe_seq.
+
+        Returns probe_seq if acquired, None if another process holds an active lease or backoff is active.
+        """
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            row = conn.execute(
+                "SELECT lease_until, backoff_until FROM probe_leases WHERE account_id=?",
+                (account_id,),
+            ).fetchone()
+            if row is not None and (ts < float(row["lease_until"]) or ts < float(row["backoff_until"])):
+                return None
+            pseq = self._next_seq(conn, "quota_seq")
+            conn.execute(
+                "INSERT INTO probe_leases(account_id, lease_until, probe_seq, error_count, backoff_until, last_error) "
+                "VALUES (?, ?, ?, 0, 0.0, NULL) "
+                "ON CONFLICT(account_id) DO UPDATE SET lease_until=excluded.lease_until, probe_seq=excluded.probe_seq",
+                (account_id, ts + lease_seconds, pseq),
+            )
+            return pseq
+
+    def release_probe_lease_error(
+        self,
+        account_id: str,
+        error_detail: str,
+        backoff_base_seconds: float,
+        *,
+        now: float | None = None,
+    ) -> None:
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            row = conn.execute(
+                "SELECT error_count FROM probe_leases WHERE account_id=?", (account_id,)
+            ).fetchone()
+            ec = int(row["error_count"]) + 1 if row else 1
+            backoff = min(backoff_base_seconds * (2 ** min(ec - 1, 4)), 600.0)
+            conn.execute(
+                "UPDATE probe_leases SET lease_until=?, error_count=?, backoff_until=?, last_error=? "
+                "WHERE account_id=?",
+                (ts, ec, ts + backoff, error_detail[:500], account_id),
+            )
+
+    def commit_probe_snapshot(
+        self,
+        config: BrokerConfig,
+        account_id: str,
+        account_subject: str,
+        cred_fingerprint: str | None,
+        probe_seq: int,
+        probe_started_at: float,
+        snapshots: list[QuotaSnapshot],
+        *,
+        now: float | None = None,
+    ) -> list[str]:
+        """Monotonically commit probe snapshots, dropping late/stale or superseded generation results.
+
+        Returns list of quota_scope_ids actually updated.
+        """
+        ts = time.time() if now is None else now
+        updated: list[str] = []
+        with self.immediate() as conn:
+            # Verify config_generation still active and account still enabled
+            cm = conn.execute("SELECT config_generation FROM config_meta WHERE id=1").fetchone()
+            if cm is not None and int(cm["config_generation"]) != config.config_generation:
+                return []
+            acct = config.accounts.get(account_id)
+            if acct is None or not acct.enabled:
+                return []
+
+            shash = compute_subject_hash(account_subject)
+            conn.execute(
+                "INSERT INTO account_identities("
+                "account_id, driver, account_subject, subject_hash, cred_fingerprint, auth_error, config_generation, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, NULL, ?, ?) "
+                "ON CONFLICT(account_id) DO UPDATE SET "
+                "driver=excluded.driver, account_subject=excluded.account_subject, "
+                "subject_hash=excluded.subject_hash, cred_fingerprint=excluded.cred_fingerprint, "
+                "auth_error=NULL, config_generation=excluded.config_generation, updated_at=excluded.updated_at",
+                (account_id, acct.driver, account_subject, shash, cred_fingerprint, config.config_generation, ts),
+            )
+
+            for snap in snapshots:
+                scope_id = make_quota_scope_id(acct.driver, shash, snap.bucket)
+                # Monotonic check against invalidated_seq and last_applied_seq
+                cd = conn.execute(
+                    "SELECT invalidated_seq FROM cooldowns WHERE quota_scope_id=?", (scope_id,)
+                ).fetchone()
+                if cd is not None and probe_seq <= int(cd["invalidated_seq"]):
+                    continue
+                ex = conn.execute(
+                    "SELECT last_applied_seq FROM quota_snapshots WHERE quota_scope_id=?", (scope_id,)
+                ).fetchone()
+                if ex is not None and probe_seq <= int(ex["last_applied_seq"]):
+                    continue
+
+                wjson = json.dumps(
+                    {
+                        k: {
+                            "window": v.window,
+                            "used_pct": v.used_pct,
+                            "resets_at": v.resets_at,
+                            "required": v.required,
+                        }
+                        for k, v in snap.windows.items()
+                    }
+                )
+                conn.execute(
+                    "INSERT INTO quota_snapshots("
+                    "quota_scope_id, driver, bucket, windows_json, ordinary_usage_allowed, "
+                    "last_applied_seq, probe_started_at, observed_at, source, last_error"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) "
+                    "ON CONFLICT(quota_scope_id) DO UPDATE SET "
+                    "windows_json=excluded.windows_json, ordinary_usage_allowed=excluded.ordinary_usage_allowed, "
+                    "last_applied_seq=excluded.last_applied_seq, probe_started_at=excluded.probe_started_at, "
+                    "observed_at=excluded.observed_at, source=excluded.source, last_error=NULL",
+                    (
+                        scope_id,
+                        acct.driver,
+                        snap.bucket,
+                        wjson,
+                        1 if snap.ordinary_usage_allowed else 0,
+                        probe_seq,
+                        probe_started_at,
+                        snap.observed_at or ts,
+                        snap.source,
+                    ),
+                )
+                updated.append(scope_id)
+
+                # Update sticky hard-block state based on fresh cloud reading
+                b5 = config.quota_defaults.block_above_5h_pct
+                b7 = config.quota_defaults.block_above_7d_pct
+                ov = acct.quota_overrides.get(snap.bucket)
+                if ov:
+                    if ov.block_above_5h_pct is not None:
+                        b5 = ov.block_above_5h_pct
+                    if ov.block_above_7d_pct is not None:
+                        b7 = ov.block_above_7d_pct
+                exceeded = not snap.ordinary_usage_allowed
+                earliest_reset: float | None = None
+                for wname, wu in snap.windows.items():
+                    th = b5 if wname == "5h" else b7
+                    if wu.used_pct >= th:
+                        exceeded = True
+                        if wu.resets_at is not None:
+                            earliest_reset = (
+                                wu.resets_at
+                                if earliest_reset is None
+                                else min(earliest_reset, wu.resets_at)
+                            )
+                if exceeded:
+                    conn.execute(
+                        "INSERT INTO sticky_blocks(quota_scope_id, blocked_seq, blocked_at, resets_at) "
+                        "VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(quota_scope_id) DO UPDATE SET "
+                        "blocked_seq=excluded.blocked_seq, blocked_at=excluded.blocked_at, resets_at=excluded.resets_at",
+                        (scope_id, probe_seq, ts, earliest_reset),
+                    )
+                else:
+                    # Only clear sticky block if fresh snapshot is strictly newer than blocked_seq
+                    conn.execute(
+                        "DELETE FROM sticky_blocks WHERE quota_scope_id=? AND blocked_seq < ?",
+                        (scope_id, probe_seq),
+                    )
+
+            conn.execute(
+                "UPDATE probe_leases SET lease_until=?, error_count=0, backoff_until=0.0, last_error=NULL "
+                "WHERE account_id=?",
+                (ts, account_id),
+            )
+        return updated
+
+    # --- Task & Turn State Machine (§3.2) ---
+
+    def create_task(
+        self,
+        *,
+        role: str,
+        mode: str,
+        prompt: str,
+        repo_root: str,
+        workdir: str,
+        target_branch: str,
+        base_oid: str,
+        task_id: str | None = None,
+        source_task_id: str | None = None,
+        source_turn_id: int | None = None,
+        source_patch_sha256: str | None = None,
+        now: float | None = None,
+    ) -> tuple[str, int]:
+        ts = time.time() if now is None else now
+        tid = task_id or f"t-{uuid.uuid4().hex[:10]}"
+        with self.immediate() as conn:
+            conn.execute(
+                "INSERT INTO tasks("
+                "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
+                "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
+                "created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'none', ?, ?, ?, ?, ?)",
+                (
+                    tid,
+                    role,
+                    mode,
+                    repo_root,
+                    workdir,
+                    target_branch,
+                    base_oid,
+                    source_task_id,
+                    source_turn_id,
+                    source_patch_sha256,
+                    ts,
+                    ts,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES (?, 1, ?, 'queued', ?)",
+                (tid, prompt, ts),
+            )
+            # Persist pending review immediately on code_review task creation (§4.2)
+            if role == "code_review" and source_task_id and source_turn_id is not None and source_patch_sha256:
+                conn.execute(
+                    "INSERT INTO reviews("
+                    "review_task_id, review_turn_id, source_task_id, source_turn_id, patch_sha256, verdict, review_seq"
+                    ") VALUES (?, 1, ?, ?, ?, 'pending', NULL)",
+                    (tid, source_task_id, source_turn_id, source_patch_sha256),
+                )
+        return tid, 1
+
+    def reply_task(
+        self,
+        task_id: str,
+        expected_turn_id: int,
+        prompt: str,
+        *,
+        now: float | None = None,
+    ) -> int:
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if task is None:
+                raise BrokerDBError(ErrorCode.TASK_FAILED, f"Task {task_id} not found")
+            if ApplyStatus(task["apply_status"]) in BLOCKED_TASK_APPLY_STATUSES:
+                code = (
+                    ErrorCode.APPLY_IN_PROGRESS
+                    if task["apply_status"] == ApplyStatus.APPLYING.value
+                    else ErrorCode.CONFLICT_MANUAL
+                    if task["apply_status"] == ApplyStatus.CONFLICT_MANUAL.value
+                    else ErrorCode.PERMISSION_ERROR
+                )
+                raise BrokerDBError(
+                    code, f"Task {task_id} cannot accept reply in apply_status={task['apply_status']}"
+                )
+            if int(task["latest_turn_id"]) != expected_turn_id:
+                raise BrokerDBError(
+                    ErrorCode.PERMISSION_ERROR,
+                    f"expected_turn_id={expected_turn_id} does not match latest_turn_id={task['latest_turn_id']}",
+                )
+            prev_turn = conn.execute(
+                "SELECT status FROM turns WHERE task_id=? AND turn_id=?",
+                (task_id, expected_turn_id),
+            ).fetchone()
+            if prev_turn is None or AttemptStatus(prev_turn["status"]) not in TERMINAL_ATTEMPT_STATUSES:
+                raise BrokerDBError(
+                    ErrorCode.PERMISSION_ERROR,
+                    f"Turn {expected_turn_id} is not terminal (status={prev_turn['status'] if prev_turn else None})",
+                )
+            # Check no active attempt exists
+            act = conn.execute(
+                "SELECT attempt_id FROM attempts WHERE task_id=? AND status IN ('starting','running','cancelling')",
+                (task_id,),
+            ).fetchone()
+            if act is not None:
+                raise BrokerDBError(ErrorCode.PERMISSION_ERROR, f"Task {task_id} has active attempt {act['attempt_id']}")
+            # Check no pending apply_journal exists
+            aj = conn.execute(
+                "SELECT status FROM apply_journals WHERE task_id=? AND status IN ('applying','conflict_manual')",
+                (task_id,),
+            ).fetchone()
+            if aj is not None:
+                raise BrokerDBError(ErrorCode.APPLY_IN_PROGRESS, f"Task {task_id} has unresolved apply_journal")
+
+            next_turn = expected_turn_id + 1
+            conn.execute(
+                "UPDATE tasks SET latest_turn_id=?, updated_at=? WHERE task_id=? AND latest_turn_id=?",
+                (next_turn, ts, task_id, expected_turn_id),
+            )
+            conn.execute(
+                "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES (?, ?, ?, 'queued', ?)",
+                (task_id, next_turn, prompt, ts),
+            )
+            if (
+                task["role"] == "code_review"
+                and task["source_task_id"]
+                and task["source_turn_id"] is not None
+                and task["source_patch_sha256"]
+            ):
+                conn.execute(
+                    "INSERT INTO reviews("
+                    "review_task_id, review_turn_id, source_task_id, source_turn_id, patch_sha256, verdict, review_seq"
+                    ") VALUES (?, ?, ?, ?, ?, 'pending', NULL)",
+                    (
+                        task_id,
+                        next_turn,
+                        task["source_task_id"],
+                        int(task["source_turn_id"]),
+                        task["source_patch_sha256"],
+                    ),
+                )
+            return next_turn
+
+    def build_routing_state(self, conn: sqlite3.Connection, config: BrokerConfig, now: float) -> RuntimeRoutingState:
+        acct_info: dict[str, AccountRuntimeInfo] = {}
+        for row in conn.execute("SELECT * FROM account_identities"):
+            err = ErrorCode(row["auth_error"]) if row["auth_error"] else None
+            acct_info[row["account_id"]] = AccountRuntimeInfo(
+                account_id=row["account_id"],
+                account_subject=row["account_subject"],
+                subject_hash=row["subject_hash"],
+                auth_error=err,
+                cred_fingerprint=row["cred_fingerprint"],
+            )
+
+        snapshots: dict[str, QuotaSnapshot] = {}
+        for row in conn.execute("SELECT * FROM quota_snapshots"):
+            wraw = json.loads(row["windows_json"])
+            windows = {
+                k: WindowUsage(
+                    window=v["window"],
+                    used_pct=float(v["used_pct"]),
+                    resets_at=v.get("resets_at"),
+                    required=bool(v.get("required", True)),
+                )
+                for k, v in wraw.items()
+            }
+            snapshots[row["quota_scope_id"]] = QuotaSnapshot(
+                quota_scope_id=row["quota_scope_id"],
+                driver=row["driver"],
+                bucket=row["bucket"],
+                windows=windows,
+                ordinary_usage_allowed=bool(row["ordinary_usage_allowed"]),
+                probe_seq=int(row["last_applied_seq"]),
+                probe_started_at=float(row["probe_started_at"]),
+                observed_at=float(row["observed_at"]),
+                source=row["source"],
+                last_error=row["last_error"],
+            )
+
+        cooldowns: dict[str, CooldownState] = {}
+        for row in conn.execute("SELECT * FROM cooldowns"):
+            cooldowns[row["quota_scope_id"]] = CooldownState(
+                quota_scope_id=row["quota_scope_id"],
+                cooldown_until=float(row["cooldown_until"]),
+                invalidated_seq=int(row["invalidated_seq"]),
+                reason=row["reason"],
+            )
+
+        sticky_blocks: dict[str, StickyBlockState] = {}
+        for row in conn.execute("SELECT * FROM sticky_blocks"):
+            sticky_blocks[row["quota_scope_id"]] = StickyBlockState(
+                quota_scope_id=row["quota_scope_id"],
+                blocked_seq=int(row["blocked_seq"]),
+                blocked_at=float(row["blocked_at"]),
+                resets_at=float(row["resets_at"]) if row["resets_at"] is not None else None,
+            )
+
+        global_in_use = 0
+        account_in_use: dict[str, int] = {}
+        worker_in_use: dict[str, int] = {}
+        scope_inflight: dict[str, int] = {}
+        review_inflight = 0
+        for row in conn.execute(
+            "SELECT account_id, worker_id, quota_scope_id, pool_name FROM attempts "
+            "WHERE status IN ('starting','running','cancelling')"
+        ):
+            global_in_use += 1
+            account_in_use[row["account_id"]] = account_in_use.get(row["account_id"], 0) + 1
+            worker_in_use[row["worker_id"]] = worker_in_use.get(row["worker_id"], 0) + 1
+            scope_inflight[row["quota_scope_id"]] = scope_inflight.get(row["quota_scope_id"], 0) + 1
+            if row["pool_name"] == "review":
+                review_inflight += 1
+
+        # Unreconciled ended attempts (entered_running=1 and ended_at >= snapshot.probe_started_at)
+        scope_unreconciled: dict[str, int] = {}
+        for scope_id, snap in snapshots.items():
+            cnt = conn.execute(
+                "SELECT COUNT(*) AS c FROM attempts "
+                "WHERE quota_scope_id=? AND entered_running=1 AND ended_at IS NOT NULL AND ended_at >= ?",
+                (scope_id, snap.probe_started_at),
+            ).fetchone()["c"]
+            scope_unreconciled[scope_id] = int(cnt)
+
+        # Local rolling window recent runs for unknown fallback
+        local_cutoff = now - config.quota_defaults.local_window_seconds
+        scope_local_recent: dict[str, int] = {}
+        for row in conn.execute(
+            "SELECT quota_scope_id, COUNT(*) AS c FROM attempts "
+            "WHERE entered_running=1 AND started_at >= ? GROUP BY quota_scope_id",
+            (local_cutoff,),
+        ):
+            scope_local_recent[row["quota_scope_id"]] = int(row["c"])
+
+        worker_last: dict[str, float] = {}
+        for row in conn.execute(
+            "SELECT worker_id, MAX(started_at) AS m FROM attempts GROUP BY worker_id"
+        ):
+            worker_last[row["worker_id"]] = float(row["m"] or 0.0)
+
+        return RuntimeRoutingState(
+            now=now,
+            account_info=acct_info,
+            snapshots=snapshots,
+            cooldowns=cooldowns,
+            sticky_blocks=sticky_blocks,
+            global_in_use=global_in_use,
+            account_in_use=account_in_use,
+            worker_in_use=worker_in_use,
+            scope_inflight=scope_inflight,
+            scope_unreconciled_ended=scope_unreconciled,
+            scope_local_recent_runs=scope_local_recent,
+            review_inflight=review_inflight,
+            worker_last_dispatched=worker_last,
+        )
+
+    def claim_attempt(
+        self,
+        config: BrokerConfig,
+        task_id: str,
+        turn_id: int,
+        runner_pid: int,
+        runner_start_time: str,
+        *,
+        now: float | None = None,
+    ) -> ClaimResult:
+        """Atomically claim (task_id, turn_id) as `starting` inside BEGIN IMMEDIATE."""
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            cm = conn.execute("SELECT config_generation FROM config_meta WHERE id=1").fetchone()
+            if cm is not None and int(cm["config_generation"]) != config.config_generation:
+                return ClaimResult(
+                    claimed=False,
+                    attempt_id=None,
+                    decision=RouteDecision(None, None, None, False, ErrorCode.CONFIG_ERROR, ()),
+                    config_generation=int(cm["config_generation"]),
+                    error_code=ErrorCode.CONFIG_ERROR,
+                    error_detail="stale config_generation during claim",
+                )
+
+            task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if task is None:
+                raise BrokerDBError(ErrorCode.TASK_FAILED, f"Task {task_id} not found")
+            if ApplyStatus(task["apply_status"]) in BLOCKED_TASK_APPLY_STATUSES:
+                raise BrokerDBError(
+                    ErrorCode.PERMISSION_ERROR,
+                    f"Task {task_id} apply_status={task['apply_status']} forbids run",
+                )
+            if int(task["latest_turn_id"]) != turn_id:
+                raise BrokerDBError(
+                    ErrorCode.PERMISSION_ERROR,
+                    f"Turn {turn_id} is not latest_turn_id={task['latest_turn_id']}",
+                )
+            turn = conn.execute(
+                "SELECT * FROM turns WHERE task_id=? AND turn_id=?", (task_id, turn_id)
+            ).fetchone()
+            if turn is None or turn["status"] != AttemptStatus.QUEUED.value:
+                raise BrokerDBError(
+                    ErrorCode.PERMISSION_ERROR,
+                    f"Turn ({task_id}, {turn_id}) is not queued (status={turn['status'] if turn else None})",
+                )
+            aj = conn.execute(
+                "SELECT status FROM apply_journals WHERE task_id=? AND status IN ('applying','conflict_manual')",
+                (task_id,),
+            ).fetchone()
+            if aj is not None:
+                raise BrokerDBError(ErrorCode.APPLY_IN_PROGRESS, f"Task {task_id} has unresolved apply_journal")
+
+            state = self.build_routing_state(conn, config, ts)
+            role_name = task["role"]
+            role_cfg = config.roles[role_name]
+
+            # Turn > 1: sticky identity! Must keep original account_id & worker_id & subject.
+            if turn_id > 1 and task["account_id"] is not None:
+                orig_acct_id = task["account_id"]
+                orig_worker_id = task["worker_id"]
+                orig_subject = task["account_subject"]
+                acct_cfg = config.accounts.get(orig_acct_id)
+                worker_cfg = config.workers.get(orig_worker_id) if orig_worker_id else None
+                if acct_cfg is None or not acct_cfg.enabled or worker_cfg is None or not worker_cfg.enabled:
+                    conn.execute(
+                        "UPDATE turns SET status='failed', error_code=?, ended_at=? WHERE task_id=? AND turn_id=?",
+                        (ErrorCode.ACCOUNT_DISABLED.value, ts, task_id, turn_id),
+                    )
+                    self._settle_pending_review(conn, task_id, turn_id, ReviewVerdict.FAILED, ts)
+                    return ClaimResult(
+                        False,
+                        None,
+                        RouteDecision(None, None, None, False, ErrorCode.ACCOUNT_DISABLED, ()),
+                        config.config_generation,
+                        ErrorCode.ACCOUNT_DISABLED,
+                        f"sticky account/worker disabled for resume: {orig_acct_id}/{orig_worker_id}",
+                    )
+                cur_info = state.account_info.get(orig_acct_id)
+                if cur_info is None or cur_info.account_subject != orig_subject:
+                    conn.execute(
+                        "UPDATE turns SET status='failed', error_code=?, ended_at=? WHERE task_id=? AND turn_id=?",
+                        (ErrorCode.AUTH_IDENTITY_MISMATCH.value, ts, task_id, turn_id),
+                    )
+                    self._settle_pending_review(conn, task_id, turn_id, ReviewVerdict.FAILED, ts)
+                    return ClaimResult(
+                        False,
+                        None,
+                        RouteDecision(None, None, None, False, ErrorCode.AUTH_IDENTITY_MISMATCH, ()),
+                        config.config_generation,
+                        ErrorCode.AUTH_IDENTITY_MISMATCH,
+                        "sticky account_subject mismatch on resume",
+                    )
+                # Session mutex: no other active task may resume same (driver, account_subject, session_id)
+                if task["session_id"]:
+                    clash = conn.execute(
+                        "SELECT t.task_id FROM tasks t JOIN attempts a ON a.task_id=t.task_id "
+                        "WHERE t.task_id != ? AND t.driver=? AND t.account_subject=? AND t.session_id=? "
+                        "AND a.status IN ('starting','running','cancelling')",
+                        (task_id, task["driver"], orig_subject, task["session_id"]),
+                    ).fetchone()
+                    if clash is not None:
+                        raise BrokerDBError(
+                            ErrorCode.CONCURRENCY_FULL,
+                            f"Session {task['session_id']} is active in task {clash['task_id']}",
+                        )
+                # Restrict routing config to only the sticky worker
+                sticky_pool = config.pools[role_cfg.pool]
+                sticky_cfg = BrokerConfig(
+                    schema_version=config.schema_version,
+                    quota_defaults=config.quota_defaults,
+                    execution_defaults=config.execution_defaults,
+                    safety_defaults=config.safety_defaults,
+                    drivers=config.drivers,
+                    accounts=config.accounts,
+                    workers=config.workers,
+                    roles=config.roles,
+                    pools={
+                        **config.pools,
+                        role_cfg.pool: type(sticky_pool)(
+                            pool_name=sticky_pool.pool_name,
+                            tiers=(type(sticky_pool.tiers[0])(name="sticky", workers=(orig_worker_id,)),),
+                            fallback_on_non_quota_error=False,
+                            fallback_on_concurrency_full=False,
+                            guaranteed_slots=sticky_pool.guaranteed_slots,
+                        ),
+                    },
+                    config_hash=config.config_hash,
+                    config_generation=config.config_generation,
+                )
+                decision = route_turn(sticky_cfg, state, role_name)
+            else:
+                decision = route_turn(config, state, role_name)
+
+            if decision.selected_worker_id is None:
+                err = decision.error_code or ErrorCode.QUOTA_BLOCKED
+                conn.execute(
+                    "UPDATE turns SET status='failed', error_code=?, ended_at=? WHERE task_id=? AND turn_id=?",
+                    (err.value, ts, task_id, turn_id),
+                )
+                self._settle_pending_review(conn, task_id, turn_id, ReviewVerdict.FAILED, ts)
+                return ClaimResult(
+                    claimed=False,
+                    attempt_id=None,
+                    decision=decision,
+                    config_generation=config.config_generation,
+                    error_code=err,
+                    error_detail=decision.fallback_reason or err.value,
+                )
+
+            wid = decision.selected_worker_id
+            wcfg = config.workers[wid]
+            acfg = config.accounts[wcfg.account]
+            ainfo = state.account_info[acfg.account_id]
+            assert ainfo.subject_hash is not None
+            scope_id = make_quota_scope_id(acfg.driver, ainfo.subject_hash, wcfg.quota_bucket)
+            attempt_id = f"a-{uuid.uuid4().hex[:10]}"
+            lease_exp = ts + config.execution_defaults.startup_lease_seconds
+
+            conn.execute(
+                "INSERT INTO attempts("
+                "attempt_id, task_id, turn_id, retry_of_attempt_id, status, worker_id, account_id, "
+                "account_subject, driver, quota_scope_id, model_id, pool_name, tier_name, "
+                "announce_fallback, fallback_reason, config_generation, runner_pid, runner_start_time, "
+                "lease_expires_at, started_at, entered_running"
+                ") VALUES (?, ?, ?, NULL, 'starting', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                (
+                    attempt_id,
+                    task_id,
+                    turn_id,
+                    wid,
+                    acfg.account_id,
+                    ainfo.account_subject,
+                    acfg.driver,
+                    scope_id,
+                    wcfg.model,
+                    role_cfg.pool,
+                    decision.selected_tier_name or "primary",
+                    1 if decision.announce_fallback else 0,
+                    decision.fallback_reason,
+                    config.config_generation,
+                    runner_pid,
+                    runner_start_time,
+                    lease_exp,
+                    ts,
+                ),
+            )
+            conn.execute(
+                "UPDATE turns SET status='starting', active_attempt_id=? WHERE task_id=? AND turn_id=?",
+                (attempt_id, task_id, turn_id),
+            )
+            return ClaimResult(
+                claimed=True,
+                attempt_id=attempt_id,
+                decision=decision,
+                config_generation=config.config_generation,
+            )
+
+    def cas_start_running(
+        self,
+        attempt_id: str,
+        worker_pgid: int,
+        worker_start_time: str,
+        turn_timeout_seconds: int,
+        *,
+        now: float | None = None,
+    ) -> tuple[bool, float | None]:
+        """starting -> running CAS checking lease_expires_at AND turn_deadline_at (§3.2)."""
+        ts = time.time() if now is None else now
+        default_deadline = ts + turn_timeout_seconds
+        with self.immediate() as conn:
+            cur = conn.execute(
+                "UPDATE attempts SET status='running', worker_pgid=?, worker_start_time=?, "
+                "running_started_at=?, turn_deadline_at=COALESCE(turn_deadline_at, ?), entered_running=1 "
+                "WHERE attempt_id=? AND status='starting' AND lease_expires_at > ? "
+                "AND (turn_deadline_at IS NULL OR turn_deadline_at > ?)",
+                (worker_pgid, worker_start_time, ts, default_deadline, attempt_id, ts, ts),
+            )
+            if cur.rowcount != 1:
+                return False, None
+            row = conn.execute(
+                "SELECT task_id, turn_id, turn_deadline_at FROM attempts WHERE attempt_id=?",
+                (attempt_id,),
+            ).fetchone()
+            conn.execute(
+                "UPDATE turns SET status='running' WHERE task_id=? AND turn_id=? AND active_attempt_id=?",
+                (row["task_id"], row["turn_id"], attempt_id),
+            )
+            return True, float(row["turn_deadline_at"])
+
+    def cas_cleanup_failed_start(
+        self,
+        attempt_id: str,
+        *,
+        error_code: ErrorCode = ErrorCode.TIMEOUT,
+        now: float | None = None,
+    ) -> bool:
+        """Self-cleanup by runner after starting->running CAS failed and _exec-gate exited (§3.2 2(5))."""
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            row = conn.execute(
+                "SELECT task_id, turn_id, status, cancel_reason FROM attempts WHERE attempt_id=?",
+                (attempt_id,),
+            ).fetchone()
+            if row is None or row["status"] not in ("starting", "cancelling"):
+                return False
+            if row["status"] == "starting":
+                final_status = AttemptStatus.FAILED.value
+                err = error_code.value
+                verdict = ReviewVerdict.FAILED
+            else:
+                if row["cancel_reason"] == "user_cancel":
+                    final_status = AttemptStatus.CANCELLED.value
+                    err = None
+                    verdict = ReviewVerdict.CANCELLED
+                else:
+                    final_status = AttemptStatus.FAILED.value
+                    err = ErrorCode.TIMEOUT.value
+                    verdict = ReviewVerdict.FAILED
+
+            cur = conn.execute(
+                "UPDATE attempts SET status=?, error_code=?, ended_at=? "
+                "WHERE attempt_id=? AND worker_pgid IS NULL AND status=?",
+                (final_status, err, ts, attempt_id, row["status"]),
+            )
+            if cur.rowcount != 1:
+                return False
+            conn.execute(
+                "UPDATE turns SET status=?, error_code=?, ended_at=? "
+                "WHERE task_id=? AND turn_id=? AND active_attempt_id=?",
+                (final_status, err, ts, row["task_id"], row["turn_id"], attempt_id),
+            )
+            self._settle_pending_review(conn, row["task_id"], int(row["turn_id"]), verdict, ts)
+            return True
+
+    def cas_complete_attempt(
+        self,
+        attempt_id: str,
+        *,
+        status: AttemptStatus,
+        summary: dict[str, Any],
+        session_id: str | None = None,
+        cred_fingerprint: str | None = None,
+        patch_sha256: str | None = None,
+        artifact_dir: str | None = None,
+        worktree_path: str | None = None,
+        error_code: ErrorCode | None = None,
+        review_verdict: ReviewVerdict | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Ownership CAS for normal completion/failure (§3.2 item 3)."""
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            att = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+            if att is None:
+                return False
+            task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (att["task_id"],)).fetchone()
+            if task is None or int(task["latest_turn_id"]) != int(att["turn_id"]):
+                return False
+
+            cur = conn.execute(
+                "UPDATE attempts SET status=?, error_code=?, ended_at=? "
+                "WHERE attempt_id=? AND status='running'",
+                (status.value, error_code.value if error_code else None, ts, attempt_id),
+            )
+            if cur.rowcount != 1:
+                # If cancelling, let cancel path finalize without clobbering
+                return False
+
+            conn.execute(
+                "UPDATE turns SET status=?, summary_json=?, patch_sha256=?, artifact_dir=?, error_code=?, ended_at=? "
+                "WHERE task_id=? AND turn_id=? AND active_attempt_id=?",
+                (
+                    status.value,
+                    json.dumps(summary, ensure_ascii=False),
+                    patch_sha256,
+                    artifact_dir,
+                    error_code.value if error_code else None,
+                    ts,
+                    att["task_id"],
+                    att["turn_id"],
+                    attempt_id,
+                ),
+            )
+            # Persist sticky session/account identity on task when turn succeeds (or has verified session)
+            if session_id and error_code != ErrorCode.AUTH_IDENTITY_MISMATCH:
+                conn.execute(
+                    "UPDATE tasks SET worker_id=?, account_id=?, account_subject=?, cred_fingerprint=?, "
+                    "driver=?, quota_scope_id=?, model_id=?, session_id=?, worktree_path=COALESCE(?, worktree_path), "
+                    "updated_at=? WHERE task_id=?",
+                    (
+                        att["worker_id"],
+                        att["account_id"],
+                        att["account_subject"],
+                        cred_fingerprint,
+                        att["driver"],
+                        att["quota_scope_id"],
+                        att["model_id"],
+                        session_id,
+                        worktree_path,
+                        ts,
+                        att["task_id"],
+                    ),
+                )
+            elif worktree_path:
+                conn.execute(
+                    "UPDATE tasks SET worktree_path=COALESCE(?, worktree_path), updated_at=? WHERE task_id=?",
+                    (worktree_path, ts, att["task_id"]),
+                )
+
+            if task["role"] == "code_review":
+                final_v = review_verdict
+                if final_v is None:
+                    final_v = ReviewVerdict.FAILED if status != AttemptStatus.COMPLETED else ReviewVerdict.FAILED
+                self._settle_pending_review(conn, att["task_id"], int(att["turn_id"]), final_v, ts)
+            return True
+
+    def cas_handle_429(
+        self,
+        config: BrokerConfig,
+        attempt_id: str,
+        *,
+        cooldown_until: float | None,
+        clean_baseline_for_retry: bool,
+        runner_pid: int,
+        runner_start_time: str,
+        now: float | None = None,
+    ) -> tuple[bool, str | None]:
+        """Unconditionally record 429 cooldown + invalidated_seq; atomically create retry attempt if eligible (§3.2).
+
+        Returns (won_ownership, new_retry_attempt_id_or_None).
+        """
+        ts = time.time() if now is None else now
+        cd_until = cooldown_until if cooldown_until is not None else (ts + config.quota_defaults.cooldown_default_seconds)
+        with self.immediate() as conn:
+            att = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+            if att is None:
+                return False, None
+            task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (att["task_id"],)).fetchone()
+            if task is None or int(task["latest_turn_id"]) != int(att["turn_id"]):
+                return False, None
+            if ApplyStatus(task["apply_status"]) in BLOCKED_TASK_APPLY_STATUSES:
+                return False, None
+
+            if att["status"] == AttemptStatus.CANCELLING.value:
+                final_s = (
+                    AttemptStatus.CANCELLED.value
+                    if att["cancel_reason"] == "user_cancel"
+                    else AttemptStatus.FAILED.value
+                )
+                cur = conn.execute(
+                    "UPDATE attempts SET status=?, ended_at=? WHERE attempt_id=? AND status='cancelling'",
+                    (final_s, ts, attempt_id),
+                )
+                if cur.rowcount == 1:
+                    conn.execute(
+                        "UPDATE turns SET status=?, ended_at=? WHERE task_id=? AND turn_id=? AND active_attempt_id=?",
+                        (final_s, ts, att["task_id"], att["turn_id"], attempt_id),
+                    )
+                    self._settle_pending_review(
+                        conn,
+                        att["task_id"],
+                        int(att["turn_id"]),
+                        ReviewVerdict.CANCELLED if final_s == "cancelled" else ReviewVerdict.FAILED,
+                        ts,
+                    )
+                return False, None
+
+            cur = conn.execute(
+                "UPDATE attempts SET status='failed', error_code='quota_exceeded', ended_at=? "
+                "WHERE attempt_id=? AND status='running'",
+                (ts, attempt_id),
+            )
+            if cur.rowcount != 1:
+                return False, None
+
+            # Unconditionally record cooldown + monotonic invalidated_seq + sticky block!
+            inv_seq = self._next_seq(conn, "quota_seq")
+            conn.execute(
+                "INSERT INTO cooldowns(quota_scope_id, cooldown_until, invalidated_seq, reason) "
+                "VALUES (?, ?, ?, 'quota_exceeded') "
+                "ON CONFLICT(quota_scope_id) DO UPDATE SET "
+                "cooldown_until=MAX(cooldowns.cooldown_until, excluded.cooldown_until), "
+                "invalidated_seq=excluded.invalidated_seq, reason='quota_exceeded'",
+                (att["quota_scope_id"], cd_until, inv_seq),
+            )
+            conn.execute(
+                "INSERT INTO sticky_blocks(quota_scope_id, blocked_seq, blocked_at, resets_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(quota_scope_id) DO UPDATE SET "
+                "blocked_seq=excluded.blocked_seq, blocked_at=excluded.blocked_at, resets_at=excluded.resets_at",
+                (att["quota_scope_id"], inv_seq, ts, cd_until),
+            )
+
+            # Check retry eligibility: turn 1, clean baseline, not already a retry, and before turn_deadline_at!
+            orig_deadline = float(att["turn_deadline_at"]) if att["turn_deadline_at"] is not None else None
+            can_retry = (
+                int(att["turn_id"]) == 1
+                and clean_baseline_for_retry
+                and att["retry_of_attempt_id"] is None
+                and orig_deadline is not None
+                and ts < orig_deadline
+            )
+            if can_retry:
+                state = self.build_routing_state(conn, config, ts)
+                decision = route_turn(config, state, task["role"])
+                if decision.selected_worker_id is not None:
+                    wid = decision.selected_worker_id
+                    wcfg = config.workers[wid]
+                    acfg = config.accounts[wcfg.account]
+                    ainfo = state.account_info[acfg.account_id]
+                    assert ainfo.subject_hash is not None
+                    new_scope = make_quota_scope_id(acfg.driver, ainfo.subject_hash, wcfg.quota_bucket)
+                    new_att_id = f"a-{uuid.uuid4().hex[:10]}"
+                    lease_exp = ts + config.execution_defaults.startup_lease_seconds
+                    role_cfg = config.roles[task["role"]]
+                    # Explicitly copy turn_deadline_at = old_attempt.turn_deadline_at (NEVER NULL)!
+                    conn.execute(
+                        "INSERT INTO attempts("
+                        "attempt_id, task_id, turn_id, retry_of_attempt_id, status, worker_id, account_id, "
+                        "account_subject, driver, quota_scope_id, model_id, pool_name, tier_name, "
+                        "announce_fallback, fallback_reason, config_generation, runner_pid, runner_start_time, "
+                        "lease_expires_at, turn_deadline_at, started_at, entered_running"
+                        ") VALUES (?, ?, ?, ?, 'starting', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 0)",
+                        (
+                            new_att_id,
+                            att["task_id"],
+                            att["turn_id"],
+                            attempt_id,
+                            wid,
+                            acfg.account_id,
+                            ainfo.account_subject,
+                            acfg.driver,
+                            new_scope,
+                            wcfg.model,
+                            role_cfg.pool,
+                            decision.selected_tier_name or "fallback",
+                            f"429 retry from {att['worker_id']}",
+                            config.config_generation,
+                            runner_pid,
+                            runner_start_time,
+                            lease_exp,
+                            orig_deadline,
+                            ts,
+                        ),
+                    )
+                    conn.execute(
+                        "UPDATE turns SET status='starting', active_attempt_id=? WHERE task_id=? AND turn_id=?",
+                        (new_att_id, att["task_id"], att["turn_id"]),
+                    )
+                    return True, new_att_id
+
+            # No retry possible -> finalize turn as failed(quota_exceeded) and settle pending review
+            conn.execute(
+                "UPDATE turns SET status='failed', error_code='quota_exceeded', ended_at=? "
+                "WHERE task_id=? AND turn_id=? AND active_attempt_id=?",
+                (ts, att["task_id"], att["turn_id"], attempt_id),
+            )
+            self._settle_pending_review(conn, att["task_id"], int(att["turn_id"]), ReviewVerdict.FAILED, ts)
+            return True, None
+
+    def request_cancel(self, task_id: str, *, now: float | None = None) -> dict[str, Any]:
+        """Cancel queued turn directly or transition starting|running -> cancelling (§3.2 item 4)."""
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if task is None:
+                raise BrokerDBError(ErrorCode.TASK_FAILED, f"Task {task_id} not found")
+            turn_id = int(task["latest_turn_id"])
+            turn = conn.execute(
+                "SELECT * FROM turns WHERE task_id=? AND turn_id=?", (task_id, turn_id)
+            ).fetchone()
+            if turn is None:
+                raise BrokerDBError(ErrorCode.TASK_FAILED, f"Turn {turn_id} not found")
+            if turn["status"] == AttemptStatus.QUEUED.value:
+                conn.execute(
+                    "UPDATE turns SET status='cancelled', ended_at=? WHERE task_id=? AND turn_id=? AND status='queued'",
+                    (ts, task_id, turn_id),
+                )
+                self._settle_pending_review(conn, task_id, turn_id, ReviewVerdict.CANCELLED, ts)
+                return {"state": "cancelled", "attempt_id": None}
+
+            att = conn.execute(
+                "SELECT * FROM attempts WHERE task_id=? AND turn_id=? AND status IN ('starting','running','cancelling')",
+                (task_id, turn_id),
+            ).fetchone()
+            if att is None:
+                return {"state": turn["status"], "attempt_id": None}
+
+            if att["status"] in ("starting", "running"):
+                conn.execute(
+                    "UPDATE attempts SET status='cancelling', cancel_reason='user_cancel', cancel_requested_at=? "
+                    "WHERE attempt_id=? AND status IN ('starting','running')",
+                    (ts, att["attempt_id"]),
+                )
+                conn.execute(
+                    "UPDATE turns SET status='cancelling' WHERE task_id=? AND turn_id=?",
+                    (task_id, turn_id),
+                )
+            return {
+                "state": "cancelling",
+                "attempt_id": att["attempt_id"],
+                "runner_pid": att["runner_pid"],
+                "runner_start_time": att["runner_start_time"],
+                "worker_pgid": att["worker_pgid"],
+                "worker_start_time": att["worker_start_time"],
+            }
+
+    def cas_acquire_pre_gate_reap(self, attempt_id: str, *, now: float | None = None) -> bool:
+        """Branch A pre-signal CAS mutually exclusive with starting -> running (§3.2 2(6))."""
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            row = conn.execute(
+                "SELECT status, worker_pgid FROM attempts WHERE attempt_id=?", (attempt_id,)
+            ).fetchone()
+            if row is None or row["worker_pgid"] is not None:
+                return False
+            if row["status"] == AttemptStatus.CANCELLING.value:
+                return True
+            cur = conn.execute(
+                "UPDATE attempts SET status='cancelling', cancel_reason='timeout', cancel_requested_at=? "
+                "WHERE attempt_id=? AND status='starting' AND worker_pgid IS NULL "
+                "AND (lease_expires_at <= ? OR (turn_deadline_at IS NOT NULL AND turn_deadline_at <= ?))",
+                (ts, attempt_id, ts, ts),
+            )
+            return cur.rowcount == 1
+
+    def cas_finalize_reaped(
+        self,
+        attempt_id: str,
+        *,
+        expect_pgid_null: bool,
+        now: float | None = None,
+    ) -> bool:
+        """Finalize a reaped attempt in a single transaction after runner_gone / pgid_gone."""
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            att = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+            if att is None:
+                return False
+            if expect_pgid_null and att["worker_pgid"] is not None:
+                return False
+            if not expect_pgid_null and att["worker_pgid"] is None:
+                return False
+
+            allowed = ("starting", "cancelling") if expect_pgid_null else ("running", "cancelling")
+            if att["status"] not in allowed:
+                return False
+
+            if att["status"] == "cancelling" and att["cancel_reason"] == "user_cancel":
+                final_status = AttemptStatus.CANCELLED.value
+                err = None
+                verdict = ReviewVerdict.CANCELLED
+            else:
+                final_status = AttemptStatus.FAILED.value
+                err = ErrorCode.TIMEOUT.value
+                verdict = ReviewVerdict.FAILED
+
+            pgid_cond = "worker_pgid IS NULL" if expect_pgid_null else "worker_pgid IS NOT NULL"
+            cur = conn.execute(
+                f"UPDATE attempts SET status=?, error_code=?, ended_at=? "
+                f"WHERE attempt_id=? AND {pgid_cond} AND status=?",
+                (final_status, err, ts, attempt_id, att["status"]),
+            )
+            if cur.rowcount != 1:
+                return False
+            conn.execute(
+                "UPDATE turns SET status=?, error_code=?, ended_at=? "
+                "WHERE task_id=? AND turn_id=? AND active_attempt_id=?",
+                (final_status, err, ts, att["task_id"], att["turn_id"], attempt_id),
+            )
+            self._settle_pending_review(conn, att["task_id"], int(att["turn_id"]), verdict, ts)
+            return True
+
+    def list_active_attempts(self) -> list[dict[str, Any]]:
+        with self.readonly() as conn:
+            rows = conn.execute(
+                "SELECT * FROM attempts WHERE status IN ('starting','running','cancelling') ORDER BY started_at ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_task_and_turn(self, task_id: str, turn_id: int | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+        with self.readonly() as conn:
+            task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if task is None:
+                raise BrokerDBError(ErrorCode.TASK_FAILED, f"Task {task_id} not found")
+            tid = int(task["latest_turn_id"]) if turn_id is None else turn_id
+            turn = conn.execute(
+                "SELECT * FROM turns WHERE task_id=? AND turn_id=?", (task_id, tid)
+            ).fetchone()
+            if turn is None:
+                raise BrokerDBError(ErrorCode.TASK_FAILED, f"Turn ({task_id}, {tid}) not found")
+            return dict(task), dict(turn)
+
+    def list_tasks(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self.readonly() as conn:
+            rows = conn.execute(
+                "SELECT t.*, tr.status AS latest_turn_status, tr.patch_sha256 AS latest_patch_sha256, "
+                "tr.error_code AS latest_error_code "
+                "FROM tasks t LEFT JOIN turns tr ON tr.task_id=t.task_id AND tr.turn_id=t.latest_turn_id "
+                "ORDER BY t.updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]

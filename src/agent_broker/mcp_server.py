@@ -1,0 +1,109 @@
+"""MCP Stdio Server (`agent-broker-mcp`) exposing 7 task & status tools (empty when AGENT_BROKER_WORKER=1)."""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any
+
+try:
+    from mcp.server.mcpserver import MCPServer as _MCPServer
+except ImportError:  # pragma: no cover - fallback for mcp 1.x
+    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
+
+from agent_broker.db import BrokerDBError
+from agent_broker.runner import BrokerService
+
+
+def create_mcp_server(service: BrokerService | None = None) -> _MCPServer:
+    mcp = _MCPServer("agent-broker")
+
+    # Anti-recursion guard: inside a worker, expose ZERO tools (§4.3).
+    if os.environ.get("AGENT_BROKER_WORKER") == "1":
+        return mcp
+
+    svc = service or BrokerService()
+
+    def _safe(fn: Any) -> str:
+        try:
+            return json.dumps(fn(), ensure_ascii=False, indent=2)
+        except BrokerDBError as exc:
+            return json.dumps({"error_code": exc.code.value, "detail": exc.message}, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"error_code": "task_failed", "detail": str(exc)}, ensure_ascii=False)
+
+    @mcp.tool()
+    def create_task(
+        role: str,
+        prompt: str,
+        workdir: str,
+        source_task_id: str | None = None,
+        source_turn_id: int | None = None,
+    ) -> str:
+        """Create a queued subagent task (returns task_id, turn_id=1, and exact `agent-broker run` command)."""
+        return _safe(
+            lambda: svc.create_task(
+                role=role,
+                prompt=prompt,
+                workdir=workdir,
+                source_task_id=source_task_id,
+                source_turn_id=source_turn_id,
+            )
+        )
+
+    @mcp.tool()
+    def reply_task(task_id: str, expected_turn_id: int, prompt: str) -> str:
+        """Append a follow-up turn to a completed/failed/cancelled task (expected_turn_id is mandatory)."""
+        return _safe(lambda: svc.reply_task(task_id, expected_turn_id, prompt))
+
+    @mcp.tool()
+    def get_result(task_id: str, turn_id: int | None = None) -> str:
+        """Idempotently retrieve the persisted result and summary for a task turn."""
+        return _safe(lambda: svc.get_result(task_id, turn_id))
+
+    @mcp.tool()
+    def list_tasks(limit: int = 30) -> str:
+        """List recent broker tasks with latest turn status and apply status."""
+        return _safe(lambda: {"tasks": svc.db.list_tasks(limit=limit)})
+
+    @mcp.tool()
+    def cancel_task(task_id: str) -> str:
+        """Cancel a queued, starting, or running task and terminate its worker process group."""
+        return _safe(lambda: svc.cancel_task(task_id))
+
+    @mcp.tool()
+    def worktree_action(
+        task_id: str,
+        action: str,
+        expected_patch_sha256: str | None = None,
+        require_review_match: bool = True,
+        resolution: str | None = None,
+        note: str = "",
+    ) -> str:
+        """Perform diff, apply, discard, or resolve_conflict on a write task."""
+        return _safe(
+            lambda: svc.worktree_action(
+                task_id,
+                action,
+                expected_patch_sha256=expected_patch_sha256,
+                require_review_match=require_review_match,
+                resolution=resolution,
+                note=note,
+            )
+        )
+
+    @mcp.tool()
+    def engine_status(refresh: bool = False) -> str:
+        """Show real-time 5h/7d cloud quotas, freshness, cooldowns, reservations, and review guaranteed_slots."""
+        return _safe(lambda: svc.engine_status(refresh=refresh))
+
+    return mcp
+
+
+def main() -> None:
+    server = create_mcp_server()
+    server.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,868 @@
+"""Orchestrator service: on-demand probe refresh, gated worker execution, engine_status, and gc."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any
+
+from agent_broker.adapters import AdapterRegistry, build_default_registry
+from agent_broker.config import DEFAULT_CONFIG_YAML, check_config_file_permissions
+from agent_broker.db import BrokerDB, BrokerDBError
+from agent_broker.git_ops import (
+    apply_task,
+    capture_immutable_artifact,
+    create_worktree,
+    discard_task,
+    inspect_repo_baseline,
+    is_working_tree_clean,
+    remove_worktree,
+    resolve_conflict,
+)
+from agent_broker.models import (
+    AttemptStatus,
+    BrokerConfig,
+    ErrorCode,
+    Freshness,
+    ProcessState,
+    ReviewVerdict,
+    RoleMode,
+)
+from agent_broker.proc import (
+    compute_cred_fingerprint,
+    get_process_start_time,
+    inspect_pgid,
+    reap_stale_attempts,
+    terminate_pgid,
+    terminate_runner,
+)
+from agent_broker.router import (
+    _evaluate_worker_base,
+    aggregate_planner_shared_scopes,
+    compute_review_effective_reserved,
+    make_quota_scope_id,
+)
+from agent_broker.rules import build_rules_preamble, discover_repo_rules
+
+
+def default_config_path() -> Path:
+    env = os.environ.get("AGENT_BROKER_CONFIG")
+    if env:
+        return Path(os.path.expanduser(env)).resolve()
+    return (Path.home() / ".config" / "agent-broker" / "config.yaml").resolve()
+
+
+def default_state_dir() -> Path:
+    env = os.environ.get("AGENT_BROKER_STATE_DIR")
+    if env:
+        return Path(os.path.expanduser(env)).resolve()
+    return (Path.home() / ".local" / "state" / "agent-broker").resolve()
+
+
+class BrokerService:
+    def __init__(
+        self,
+        *,
+        config_path: Path | None = None,
+        state_dir: Path | None = None,
+        registry: AdapterRegistry | None = None,
+    ) -> None:
+        self.config_path = config_path or default_config_path()
+        self.state_dir = state_dir or default_state_dir()
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.state_dir, 0o700)
+        except OSError:
+            pass
+        self.registry = registry or build_default_registry()
+        self.db = BrokerDB(self.state_dir / "state.db")
+
+    def ensure_default_config(self) -> Path:
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.config_path.exists():
+            self.config_path.write_text(DEFAULT_CONFIG_YAML, encoding="utf-8")
+            os.chmod(self.config_path, 0o600)
+        return self.config_path
+
+    def load_config(self) -> tuple[BrokerConfig, list[str]]:
+        warnings: list[str] = []
+        if not self.config_path.exists():
+            self.ensure_default_config()
+        perm_warn = check_config_file_permissions(self.config_path)
+        if perm_warn:
+            warnings.append(perm_warn)
+        cfg, rej_warn = self.db.publish_config_from_file(
+            self.config_path,
+            self.state_dir / "config.lock",
+            driver_buckets=self.registry.driver_buckets(),
+        )
+        if rej_warn:
+            warnings.append(rej_warn)
+        return cfg, warnings
+
+    # --- On-demand parallel quota refresh (outside SQLite claim tx) ---
+
+    def _accounts_to_refresh(
+        self,
+        config: BrokerConfig,
+        *,
+        role_name: str | None = None,
+        force: bool = False,
+        now: float | None = None,
+    ) -> list[str]:
+        ts = time.time() if now is None else now
+        if role_name and role_name in config.roles:
+            pool = config.pools[config.roles[role_name].pool]
+            wids = [wid for t in pool.tiers for wid in t.workers]
+            candidate_accts = {config.workers[wid].account for wid in wids if wid in config.workers}
+            # Also include any enabled planner-shared account of the same drivers whose subject is unresolved!
+            candidate_drivers = {config.accounts[aid].driver for aid in candidate_accts if aid in config.accounts}
+            for aid, acfg in config.accounts.items():
+                if acfg.enabled and acfg.is_planner_shared and acfg.driver in candidate_drivers:
+                    candidate_accts.add(aid)
+        else:
+            candidate_accts = set(config.accounts.keys())
+
+        with self.db.readonly() as conn:
+            state = self.db.build_routing_state(conn, config, ts)
+
+        due: list[str] = []
+        for aid in sorted(candidate_accts):
+            acfg = config.accounts.get(aid)
+            if acfg is None or not acfg.enabled:
+                continue
+            dcfg = config.drivers.get(acfg.driver)
+            if dcfg is None or not dcfg.enabled or not dcfg.probe.enabled:
+                continue
+            info = state.account_info.get(aid)
+            if force or info is None or not info.subject_hash:
+                due.append(aid)
+                continue
+            # Check if any bucket under this account is past TTL
+            buckets = {w.quota_bucket for w in config.workers.values() if w.account == aid} or {"default"}
+            expired = False
+            for b in buckets:
+                scope_id = make_quota_scope_id(acfg.driver, info.subject_hash, b)
+                snap = state.snapshots.get(scope_id)
+                if snap is None or (ts - snap.observed_at) > config.quota_defaults.ttl_seconds:
+                    expired = True
+                    break
+            if expired:
+                due.append(aid)
+        return due
+
+    def refresh_quotas(
+        self,
+        config: BrokerConfig,
+        *,
+        role_name: str | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        due = self._accounts_to_refresh(config, role_name=role_name, force=force)
+        if not due:
+            return {"refreshed": [], "skipped": True}
+
+        budget = float(config.quota_defaults.refresh_wait_budget_seconds)
+        max_workers = max(1, min(len(due), config.quota_defaults.probe_max_concurrency))
+        refreshed: list[str] = []
+        errors: dict[str, str] = {}
+
+        def _probe_one(aid: str) -> tuple[str, list[str], str | None]:
+            acfg = config.accounts[aid]
+            dcfg = config.drivers[acfg.driver]
+            adapter = self.registry.get(acfg.driver)
+            if adapter is None:
+                return aid, [], f"no adapter registered for driver {acfg.driver}"
+            p_timeout = float(dcfg.probe.timeout_seconds or config.quota_defaults.probe_timeout_seconds)
+            p_timeout = min(p_timeout, budget)
+            pseq = self.db.acquire_probe_lease(aid, lease_seconds=p_timeout + 2.0)
+            if pseq is None:
+                # Another process holds the lease or account is in backoff; wait briefly if lease active
+                time.sleep(min(0.4, p_timeout / 4.0))
+                return aid, [], None
+
+            started = time.time()
+            res = adapter.probe_quota(dcfg, acfg, timeout_s=p_timeout)
+            if res.error_code is not None or not res.account_subject:
+                self.db.release_probe_lease_error(
+                    aid,
+                    res.error_detail or str(res.error_code),
+                    float(config.quota_defaults.probe_error_backoff_seconds),
+                )
+                if res.error_code in (ErrorCode.AUTH_ERROR, ErrorCode.AUTH_IDENTITY_MISMATCH):
+                    self.db.upsert_account_identity(
+                        aid,
+                        acfg.driver,
+                        res.account_subject,
+                        res.cred_fingerprint,
+                        config.config_generation,
+                        auth_error=res.error_code,
+                    )
+                return aid, [], res.error_detail or str(res.error_code)
+
+            updated = self.db.commit_probe_snapshot(
+                config,
+                aid,
+                res.account_subject,
+                res.cred_fingerprint,
+                pseq,
+                started,
+                list(res.snapshots_by_bucket.values()),
+            )
+            return aid, updated, None
+
+        deadline = time.monotonic() + budget
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = {pool.submit(_probe_one, aid): aid for aid in due}
+            for fut in as_completed(futs, timeout=max(0.5, deadline - time.monotonic())):
+                try:
+                    aid, updated, err = fut.result(timeout=0.1)
+                    if updated:
+                        refreshed.extend(updated)
+                    if err:
+                        errors[aid] = err
+                except Exception as exc:
+                    errors[futs[fut]] = str(exc)
+
+        return {"refreshed": refreshed, "errors": errors}
+
+    # --- Task management ---
+
+    def create_task(
+        self,
+        *,
+        role: str,
+        prompt: str,
+        workdir: str,
+        source_task_id: str | None = None,
+        source_turn_id: int | None = None,
+    ) -> dict[str, Any]:
+        config, warnings = self.load_config()
+        if role not in config.roles:
+            raise BrokerDBError(ErrorCode.CONFIG_ERROR, f"Unknown role {role!r}")
+        rcfg = config.roles[role]
+        wd = Path(os.path.expanduser(workdir)).resolve()
+        baseline = inspect_repo_baseline(wd, require_clean=(rcfg.mode == RoleMode.WRITE))
+
+        src_turn: int | None = None
+        src_sha: str | None = None
+        if role == "code_review" and source_task_id:
+            _, sturn = self.db.get_task_and_turn(source_task_id, source_turn_id)
+            if sturn["status"] != AttemptStatus.COMPLETED.value or not sturn["patch_sha256"]:
+                raise BrokerDBError(
+                    ErrorCode.PERMISSION_ERROR,
+                    f"source_task {source_task_id} turn {sturn['turn_id']} has no completed immutable patch artifact",
+                )
+            src_turn = int(sturn["turn_id"])
+            src_sha = str(sturn["patch_sha256"])
+
+        task_id, turn_id = self.db.create_task(
+            role=role,
+            mode=rcfg.mode.value,
+            prompt=prompt,
+            repo_root=str(baseline.repo_root),
+            workdir=str(wd),
+            target_branch=baseline.target_branch,
+            base_oid=baseline.base_oid,
+            source_task_id=source_task_id,
+            source_turn_id=src_turn,
+            source_patch_sha256=src_sha,
+        )
+        return {
+            "task_id": task_id,
+            "turn_id": turn_id,
+            "role": role,
+            "mode": rcfg.mode.value,
+            "run_command": f"agent-broker run {task_id} {turn_id}",
+            "base_oid": baseline.base_oid,
+            "source_binding": (
+                {"source_task_id": source_task_id, "source_turn_id": src_turn, "patch_sha256": src_sha}
+                if src_sha
+                else None
+            ),
+            "warnings": warnings,
+        }
+
+    def reply_task(self, task_id: str, expected_turn_id: int, prompt: str) -> dict[str, Any]:
+        next_turn = self.db.reply_task(task_id, expected_turn_id, prompt)
+        return {
+            "task_id": task_id,
+            "turn_id": next_turn,
+            "run_command": f"agent-broker run {task_id} {next_turn}",
+        }
+
+    def cancel_task(self, task_id: str) -> dict[str, Any]:
+        config, _ = self.load_config()
+        res = self.db.request_cancel(task_id)
+        if res["state"] == "cancelling" and res["attempt_id"]:
+            aid = res["attempt_id"]
+            grace = float(config.execution_defaults.kill_grace_seconds)
+            if res["worker_pgid"] is not None:
+                st = terminate_pgid(int(res["worker_pgid"]), str(res["worker_start_time"] or ""), aid, grace)
+                if st == ProcessState.CONFIRMED_GONE:
+                    self.db.cas_finalize_reaped(aid, expect_pgid_null=False)
+                    res["state"] = "cancelled"
+            else:
+                st = terminate_runner(int(res["runner_pid"]), str(res["runner_start_time"]), grace)
+                if st == ProcessState.CONFIRMED_GONE:
+                    self.db.cas_finalize_reaped(aid, expect_pgid_null=True)
+                    res["state"] = "cancelled"
+        return res
+
+    def get_result(self, task_id: str, turn_id: int | None = None) -> dict[str, Any]:
+        task, turn = self.db.get_task_and_turn(task_id, turn_id)
+        summary = json.loads(turn["summary_json"]) if turn["summary_json"] else None
+        return {
+            "task_id": task["task_id"],
+            "turn_id": turn["turn_id"],
+            "role": task["role"],
+            "status": turn["status"],
+            "apply_status": task["apply_status"],
+            "worker_id": task["worker_id"],
+            "account_id": task["account_id"],
+            "model_id": task["model_id"],
+            "session_id": task["session_id"],
+            "patch_sha256": turn["patch_sha256"],
+            "error_code": turn["error_code"],
+            "summary": summary,
+        }
+
+    def worktree_action(
+        self,
+        task_id: str,
+        action: str,
+        *,
+        expected_patch_sha256: str | None = None,
+        require_review_match: bool = True,
+        resolution: str | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        if action == "diff":
+            task, turn = self.db.get_task_and_turn(task_id)
+            adir = Path(turn["artifact_dir"]) if turn["artifact_dir"] else None
+            if adir is None or not (adir / "patch.diff").is_file():
+                return {"task_id": task_id, "patch_sha256": turn["patch_sha256"], "diff": ""}
+            diff_text = (adir / "patch.diff").read_text(encoding="utf-8", errors="replace")
+            return {
+                "task_id": task_id,
+                "turn_id": turn["turn_id"],
+                "patch_sha256": turn["patch_sha256"],
+                "diff": diff_text[:32000],
+                "truncated": len(diff_text) > 32000,
+            }
+        if action == "apply":
+            return apply_task(
+                self.db,
+                self.state_dir,
+                task_id,
+                expected_patch_sha256=expected_patch_sha256,
+                require_review_match=require_review_match,
+            )
+        if action == "discard":
+            return discard_task(self.db, self.state_dir, task_id)
+        if action == "resolve_conflict":
+            if resolution not in ("applied", "aborted"):
+                raise BrokerDBError(ErrorCode.PERMISSION_ERROR, "resolution must be 'applied' or 'aborted'")
+            return resolve_conflict(self.db, self.state_dir, task_id, resolution, note=note)
+        raise BrokerDBError(ErrorCode.PERMISSION_ERROR, f"Unknown worktree_action {action!r}")
+
+    # --- Turn execution (`agent-broker run <task_id> <turn_id>`) ---
+
+    def _build_full_prompt(self, task: dict[str, Any], turn: dict[str, Any], workdir: Path, driver_id: str) -> str:
+        rules = discover_repo_rules(workdir, Path(task["repo_root"]))
+        preamble = build_rules_preamble(rules, driver_id)
+        parts = [preamble]
+
+        if task["role"] == "code_review" and task["source_task_id"]:
+            _, sturn = self.db.get_task_and_turn(task["source_task_id"], int(task["source_turn_id"]))
+            adir = Path(sturn["artifact_dir"])
+            patch_path = adir / "patch.diff"
+            manifest_path = adir / "manifest.json"
+            raw_diff_sha = (
+                hashlib.sha256(patch_path.read_bytes()).hexdigest()
+                if patch_path.exists()
+                else "missing"
+            )
+            parts.append(
+                f"### Code Review Target (Immutable Artifact)\n"
+                f"- source_task_id: `{task['source_task_id']}`\n"
+                f"- source_turn_id: `{task['source_turn_id']}`\n"
+                f"- artifact_bundle_sha256 (broker canonical hash over manifest + patch): `{task['source_patch_sha256']}`\n"
+                f"- patch_diff_sha256 (`shasum -a 256` of patch.diff): `{raw_diff_sha}`\n"
+                f"- immutable patch file: `{patch_path}`\n"
+                f"- artifact manifest: `{manifest_path}`\n"
+                f"Review this immutable patch strictly in read-only mode. At the end of your response, "
+                f"you MUST output a JSON verdict line: "
+                f'`{{"review_verdict": "approved" | "changes_requested" | "blocked"}}`.'
+            )
+
+        parts.append(f"### Task Brief\n{turn['prompt']}")
+        return "\n\n---\n\n".join(parts)
+
+    def run_turn(self, task_id: str, turn_id: int) -> dict[str, Any]:
+        config, warnings = self.load_config()
+        reap_stale_attempts(self.db, config)
+
+        task, turn = self.db.get_task_and_turn(task_id, turn_id)
+        self.refresh_quotas(config, role_name=task["role"], force=False)
+
+        runner_pid = os.getpid()
+        runner_start = get_process_start_time(runner_pid) or str(time.time())
+        claim = self.db.claim_attempt(config, task_id, turn_id, runner_pid, runner_start)
+        if not claim.claimed or claim.attempt_id is None:
+            return {
+                "task_id": task_id,
+                "turn_id": turn_id,
+                "status": "failed",
+                "error_code": (claim.error_code or ErrorCode.QUOTA_BLOCKED).value,
+                "detail": claim.error_detail,
+                "warnings": warnings,
+            }
+
+        attempt_id: str | None = claim.attempt_id
+        last_output: dict[str, Any] = {}
+
+        while attempt_id is not None:
+            with self.db.readonly() as conn:
+                att = dict(conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone())
+            task, turn = self.db.get_task_and_turn(task_id, turn_id)
+            wcfg = config.workers[att["worker_id"]]
+            acfg = config.accounts[att["account_id"]]
+            dcfg = config.drivers[att["driver"]]
+            adapter = self.registry.get(att["driver"])
+            if adapter is None:
+                self.db.cas_cleanup_failed_start(attempt_id, error_code=ErrorCode.CONFIG_ERROR)
+                return {"task_id": task_id, "turn_id": turn_id, "status": "failed", "error_code": "config_error"}
+
+            role_mode = RoleMode(task["mode"])
+            if role_mode == RoleMode.WRITE:
+                wt_path = Path(task["worktree_path"]) if task["worktree_path"] else (
+                    self.state_dir / "worktrees" / task_id
+                )
+                if not wt_path.exists():
+                    create_worktree(Path(task["repo_root"]), task["base_oid"], wt_path)
+                exec_workdir = wt_path
+            else:
+                wt_path = None
+                exec_workdir = Path(task["workdir"])
+
+            # Persistent per-(task, driver) session home so multi-turn `reply_task` resume
+            # finds prior rollouts/transcripts at the exact same path; only 0400 credential
+            # snapshots are copied per-attempt and unlinked in finally.
+            pin_dir = self.state_dir / "task_sessions" / task_id / att["driver"]
+            pin_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(pin_dir, 0o700)
+
+            log_dir = self.state_dir / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            stdout_log = log_dir / f"{task_id}_t{turn_id}_{attempt_id}.log"
+            stderr_log = log_dir / f"{task_id}_t{turn_id}_{attempt_id}.err.log"
+
+            full_prompt = self._build_full_prompt(task, turn, exec_workdir, att["driver"])
+            session_id = task["session_id"] if turn_id > 1 else None
+            cred_paths_to_clean: list[str] = []
+
+            try:
+                plan = adapter.prepare_pinned_execution(
+                    dcfg,
+                    acfg,
+                    wcfg,
+                    role_mode,
+                    exec_workdir,
+                    full_prompt,
+                    attempt_id,
+                    pin_dir,
+                    session_id=session_id,
+                )
+                cred_paths_to_clean = list(plan.cred_paths)
+                gate_spec = json.dumps(
+                    {
+                        "cmd": plan.cmd,
+                        "cwd": plan.cwd,
+                        "cred_paths": plan.cred_paths,
+                        "expected_cred_fingerprint": plan.expected_cred_fingerprint,
+                    }
+                )
+                with open(stdout_log, "wb") as out_f, open(stderr_log, "wb") as err_f:
+                    os.chmod(stdout_log, 0o600)
+                    os.chmod(stderr_log, 0o600)
+                    helper = subprocess.Popen(
+                        [sys.executable, "-m", "agent_broker.cli", "_exec-gate", gate_spec],
+                        stdin=subprocess.PIPE,
+                        stdout=out_f,
+                        stderr=err_f,
+                        env=plan.env,
+                        start_new_session=True,
+                    )
+                    worker_pgid = helper.pid
+                    worker_start = get_process_start_time(worker_pgid) or str(time.time())
+                    ok_cas, turn_deadline = self.db.cas_start_running(
+                        attempt_id,
+                        worker_pgid,
+                        worker_start,
+                        config.execution_defaults.turn_timeout_seconds,
+                    )
+                    if not ok_cas:
+                        if helper.stdin:
+                            helper.stdin.close()
+                        helper.wait(timeout=5)
+                        self.db.cas_cleanup_failed_start(attempt_id, error_code=ErrorCode.TIMEOUT)
+                        return {
+                            "task_id": task_id,
+                            "turn_id": turn_id,
+                            "attempt_id": attempt_id,
+                            "status": "failed",
+                            "error_code": "timeout",
+                            "detail": "starting->running CAS failed (cancelled or lease/deadline expired)",
+                        }
+
+                    # Release _exec-gate!
+                    assert helper.stdin is not None
+                    helper.stdin.write(
+                        (json.dumps({"go": True, "turn_deadline_at": turn_deadline}) + "\n").encode("utf-8")
+                    )
+                    helper.stdin.flush()
+                    helper.stdin.close()
+
+                    # Supervise until completion, turn_deadline_at, or cancel_task
+                    timed_out = False
+                    while helper.poll() is None:
+                        if turn_deadline is not None and time.time() >= turn_deadline:
+                            timed_out = True
+                            terminate_pgid(
+                                worker_pgid,
+                                worker_start,
+                                attempt_id,
+                                float(config.execution_defaults.kill_grace_seconds),
+                            )
+                            break
+                        with self.db.readonly() as conn:
+                            st_row = conn.execute(
+                                "SELECT status FROM attempts WHERE attempt_id=?", (attempt_id,)
+                            ).fetchone()
+                        if st_row and st_row["status"] == "cancelling":
+                            terminate_pgid(
+                                worker_pgid,
+                                worker_start,
+                                attempt_id,
+                                float(config.execution_defaults.kill_grace_seconds),
+                            )
+                            break
+                        time.sleep(0.25)
+
+                    exit_code = helper.wait(timeout=5)
+
+                # Drain entire -worker_pgid process group before capturing patch or releasing slots (§3.2 item 3)
+                pg_state = inspect_pgid(worker_pgid, worker_start, attempt_id)
+                if pg_state == ProcessState.CONFIRMED_ALIVE:
+                    time.sleep(0.5)
+                    pg_state = terminate_pgid(
+                        worker_pgid,
+                        worker_start,
+                        attempt_id,
+                        float(config.execution_defaults.kill_grace_seconds),
+                    )
+                if pg_state == ProcessState.UNVERIFIABLE:
+                    return {
+                        "task_id": task_id,
+                        "turn_id": turn_id,
+                        "attempt_id": attempt_id,
+                        "status": "unverifiable",
+                        "detail": "Process group identity unverifiable; retained slot and skipped patch capture",
+                    }
+
+                # Truncate oversized logs for reading safety
+                max_b = config.execution_defaults.max_log_bytes
+                stdout_text = stdout_log.read_bytes()[:max_b].decode("utf-8", errors="replace")
+                stderr_text = stderr_log.read_bytes()[:max_b].decode("utf-8", errors="replace")
+
+                # Defense-in-depth post-run credential fingerprint verification
+                post_fp = compute_cred_fingerprint([Path(p) for p in plan.cred_paths])
+                if post_fp != plan.expected_cred_fingerprint:
+                    self.db.cas_complete_attempt(
+                        attempt_id,
+                        status=AttemptStatus.FAILED,
+                        summary={"error": "Pinned credential fingerprint changed mid-run"},
+                        error_code=ErrorCode.AUTH_IDENTITY_MISMATCH,
+                    )
+                    return {
+                        "task_id": task_id,
+                        "turn_id": turn_id,
+                        "status": "failed",
+                        "error_code": ErrorCode.AUTH_IDENTITY_MISMATCH.value,
+                    }
+
+                if timed_out:
+                    self.db.cas_complete_attempt(
+                        attempt_id,
+                        status=AttemptStatus.FAILED,
+                        summary={"error": "Turn deadline exceeded"},
+                        error_code=ErrorCode.TIMEOUT,
+                    )
+                    return {"task_id": task_id, "turn_id": turn_id, "status": "failed", "error_code": "timeout"}
+
+                parsed = adapter.parse_turn_output(
+                    stdout_text,
+                    stderr_text,
+                    exit_code,
+                    wcfg.model,
+                    config.safety_defaults.extra_forbidden_models,
+                    is_code_review=(task["role"] == "code_review"),
+                )
+
+                # 429 / quota_exceeded handling with atomic retry handoff
+                if parsed.error_code == ErrorCode.QUOTA_EXCEEDED:
+                    clean_for_retry = True
+                    if wt_path is not None and wt_path.exists():
+                        clean_for_retry = is_working_tree_clean(wt_path)
+                    won, next_att = self.db.cas_handle_429(
+                        config,
+                        attempt_id,
+                        cooldown_until=parsed.retry_after_ts,
+                        clean_baseline_for_retry=clean_for_retry,
+                        runner_pid=runner_pid,
+                        runner_start_time=runner_start,
+                    )
+                    if won and next_att is not None:
+                        attempt_id = next_att
+                        continue
+                    return {
+                        "task_id": task_id,
+                        "turn_id": turn_id,
+                        "status": "failed",
+                        "error_code": ErrorCode.QUOTA_EXCEEDED.value,
+                        "summary": parsed.summary_text[:1000],
+                    }
+
+                # Capture immutable artifact for completed write tasks
+                patch_sha: str | None = None
+                art_dir_str: str | None = None
+                diff_stat = ""
+                changed_files: list[str] = []
+                final_status = AttemptStatus.COMPLETED if parsed.ok else AttemptStatus.FAILED
+                final_err = parsed.error_code
+
+                if parsed.ok and role_mode == RoleMode.WRITE and wt_path is not None:
+                    art_dir = self.state_dir / "artifacts" / f"{task_id}_t{turn_id}"
+                    try:
+                        cap = capture_immutable_artifact(wt_path, task["base_oid"], art_dir)
+                        patch_sha = cap.patch_sha256
+                        art_dir_str = str(cap.artifact_dir)
+                        diff_stat = cap.diff_stat
+                        changed_files = list(cap.changed_files)
+                    except BrokerDBError as exc:
+                        final_status = AttemptStatus.FAILED
+                        final_err = exc.code
+                        parsed = type(parsed)(
+                            ok=False,
+                            summary_text=f"Artifact boundary check failed: {exc.message}",
+                            session_id=parsed.session_id,
+                            resolved_model=parsed.resolved_model,
+                            error_code=exc.code,
+                        )
+
+                summary_obj = {
+                    "conclusion": parsed.summary_text[:3000],
+                    "worker_id": att["worker_id"],
+                    "account_id": att["account_id"],
+                    "driver": att["driver"],
+                    "model_id": parsed.resolved_model or att["model_id"],
+                    "session_id": parsed.session_id,
+                    "announce_fallback": bool(att["announce_fallback"]),
+                    "fallback_reason": att["fallback_reason"],
+                    "changed_files": changed_files,
+                    "diff_stat": diff_stat,
+                    "patch_sha256": patch_sha,
+                    "review_verdict": parsed.review_verdict.value if parsed.review_verdict else None,
+                    "error_code": final_err.value if final_err else None,
+                    "log_path": str(stdout_log),
+                }
+
+                won = self.db.cas_complete_attempt(
+                    attempt_id,
+                    status=final_status,
+                    summary=summary_obj,
+                    session_id=parsed.session_id,
+                    cred_fingerprint=plan.expected_cred_fingerprint,
+                    patch_sha256=patch_sha,
+                    artifact_dir=art_dir_str,
+                    worktree_path=str(wt_path) if wt_path else None,
+                    error_code=final_err,
+                    review_verdict=parsed.review_verdict,
+                )
+                last_output = {
+                    "task_id": task_id,
+                    "turn_id": turn_id,
+                    "attempt_id": attempt_id,
+                    "status": final_status.value if won else "superseded",
+                    "summary": summary_obj,
+                }
+                attempt_id = None
+            finally:
+                for cp in cred_paths_to_clean:
+                    try:
+                        Path(cp).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        return last_output
+
+    # --- Observability (`engine_status`) & Garbage Collection (`gc`) ---
+
+    def engine_status(self, *, refresh: bool = False) -> dict[str, Any]:
+        config, warnings = self.load_config()
+        reaped = reap_stale_attempts(self.db, config)
+        refresh_info = self.refresh_quotas(config, role_name=None, force=refresh) if refresh else None
+
+        now = time.time()
+        with self.db.readonly() as conn:
+            state = self.db.build_routing_state(conn, config, now)
+            lease_errors = {
+                r["account_id"]: r["last_error"]
+                for r in conn.execute("SELECT account_id, last_error FROM probe_leases")
+            }
+
+        shared_scopes, unresolved_drivers = aggregate_planner_shared_scopes(config, state)
+        r_eff = compute_review_effective_reserved(config, state, shared_scopes, unresolved_drivers)
+
+        workers_out: list[dict[str, Any]] = []
+        sample_role = next(iter(config.roles.keys()))
+        for wid, wcfg in config.workers.items():
+            acfg = config.accounts[wcfg.account]
+            dcfg = config.drivers[acfg.driver]
+            ainfo = state.account_info.get(acfg.account_id)
+            scope_id = (
+                make_quota_scope_id(acfg.driver, ainfo.subject_hash, wcfg.quota_bucket)
+                if (ainfo and ainfo.subject_hash)
+                else None
+            )
+            snap = state.snapshots.get(scope_id) if scope_id else None
+            cd = state.cooldowns.get(scope_id) if scope_id else None
+            ev = _evaluate_worker_base(
+                config, state, wid, sample_role, shared_scopes, unresolved_drivers, check_concurrency=True
+            )
+            windows_out = {}
+            if snap:
+                for wn, wu in snap.windows.items():
+                    windows_out[wn] = {
+                        "used_pct": round(wu.used_pct, 2),
+                        "resets_at": wu.resets_at,
+                    }
+            workers_out.append(
+                {
+                    "worker_id": wid,
+                    "account": acfg.account_id,
+                    "account_subject": ainfo.account_subject if ainfo else None,
+                    "driver": acfg.driver,
+                    "capabilities": [c.value for c in dcfg.capabilities],
+                    "model": wcfg.model,
+                    "quota_key": wcfg.quota_key,
+                    "quota_scope_id": scope_id,
+                    "planner_shared": bool(acfg.is_planner_shared or (scope_id in shared_scopes)),
+                    "freshness": ev.freshness.value,
+                    "observed_at": snap.observed_at if snap else None,
+                    "probe_seq": snap.probe_seq if snap else None,
+                    "windows": windows_out,
+                    "last_probe_error": lease_errors.get(acfg.account_id),
+                    "inflight": state.scope_inflight.get(scope_id, 0) if scope_id else 0,
+                    "unreconciled_ended": state.scope_unreconciled_ended.get(scope_id, 0) if scope_id else 0,
+                    "cooldown_until": cd.cooldown_until if (cd and now < cd.cooldown_until) else None,
+                    "eligible": ev.eligible,
+                    "reject_reason": ev.reason.value if ev.reason else None,
+                    "detail": ev.detail,
+                }
+            )
+
+        review_pool = config.pools.get("review")
+        return {
+            "config_generation": config.config_generation,
+            "global_in_use": state.global_in_use,
+            "global_max_concurrency": config.execution_defaults.global_max_concurrency,
+            "review_guaranteed_slots_configured": review_pool.guaranteed_slots if review_pool else 0,
+            "review_guaranteed_slots_effective": r_eff,
+            "review_inflight": state.review_inflight,
+            "reaped_attempts": reaped,
+            "refresh_info": refresh_info,
+            "warnings": warnings,
+            "workers": workers_out,
+        }
+
+    def gc(self, *, now: float | None = None) -> dict[str, Any]:
+        """Two-phase GC: Phase A reap_stale_attempts, Phase B prune_artifacts with strict exemptions."""
+        config, _ = self.load_config()
+        ts = time.time() if now is None else now
+        reaped = reap_stale_attempts(self.db, config, now=ts)
+
+        cutoff = ts - (config.execution_defaults.log_retention_days * 86400)
+        protected_tasks: set[str] = set()
+        with self.db.readonly() as conn:
+            # Exempt active attempts, unapplied write tasks, unresolved journals, conflict_manual, and review-referenced tasks
+            for r in conn.execute(
+                "SELECT DISTINCT task_id FROM attempts WHERE status IN ('starting','running','cancelling')"
+            ):
+                protected_tasks.add(r["task_id"])
+            for r in conn.execute("SELECT DISTINCT task_id FROM turns WHERE status = 'queued'"):
+                protected_tasks.add(r["task_id"])
+            for r in conn.execute(
+                "SELECT task_id FROM tasks WHERE apply_status IN ('none','applying','conflict_manual') AND mode='write'"
+            ):
+                protected_tasks.add(r["task_id"])
+            for r in conn.execute(
+                "SELECT DISTINCT task_id FROM apply_journals WHERE status IN ('applying','conflict_manual')"
+            ):
+                protected_tasks.add(r["task_id"])
+            for r in conn.execute("SELECT DISTINCT source_task_id FROM reviews WHERE verdict = 'pending'"):
+                protected_tasks.add(r["source_task_id"])
+
+        pruned_logs = 0
+        pruned_artifacts = 0
+        log_dir = self.state_dir / "logs"
+        if log_dir.is_dir():
+            for p in log_dir.iterdir():
+                if not p.is_file():
+                    continue
+                tid = p.name.split("_t", 1)[0]
+                if tid in protected_tasks:
+                    continue
+                if p.stat().st_mtime < cutoff:
+                    p.unlink(missing_ok=True)
+                    pruned_logs += 1
+
+        art_root = self.state_dir / "artifacts"
+        if art_root.is_dir():
+            for d in art_root.iterdir():
+                if not d.is_dir():
+                    continue
+                tid = d.name.split("_t", 1)[0]
+                if tid in protected_tasks:
+                    continue
+                if d.stat().st_mtime < cutoff:
+                    shutil.rmtree(d, ignore_errors=True)
+                    pruned_artifacts += 1
+
+        pruned_sessions = 0
+        sess_root = self.state_dir / "task_sessions"
+        if sess_root.is_dir():
+            for d in sess_root.iterdir():
+                if not d.is_dir():
+                    continue
+                if d.name in protected_tasks:
+                    continue
+                if d.stat().st_mtime < cutoff:
+                    shutil.rmtree(d, ignore_errors=True)
+                    pruned_sessions += 1
+
+        return {
+            "reaped_attempts": reaped,
+            "pruned_logs": pruned_logs,
+            "pruned_artifacts": pruned_artifacts,
+            "pruned_sessions": pruned_sessions,
+            "protected_tasks_count": len(protected_tasks),
+        }

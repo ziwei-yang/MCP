@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-broker"
+version = "0.1.0"
+description = "Local multi-engine, multi-account subagent broker with real-time cloud quota routing"
+requires-python = ">=3.12"
+dependencies = [
+    "mcp>=1.6.0",
+    "PyYAML>=6.0.2",
+]
+
+[project.scripts]
+agent-broker = "agent_broker.cli:main"
+agent-broker-mcp = "agent_broker.mcp_server:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_broker"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

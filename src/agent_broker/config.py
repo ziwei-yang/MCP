@@ -1,0 +1,783 @@
+"""Strict multi-service x multi-account config.yaml parser, validator, and publisher (§4.5)."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+import stat
+from typing import Any
+
+import yaml
+
+from agent_broker.models import (
+    AccountConfig,
+    AuthIsolationConfig,
+    BrokerConfig,
+    DriverConfig,
+    DriverProbeConfig,
+    ExecutionDefaults,
+    PoolConfig,
+    QuotaDefaults,
+    QuotaOverride,
+    RoleConfig,
+    RoleMode,
+    SafetyDefaults,
+    TierConfig,
+    WorkerConfig,
+    is_model_forbidden,
+)
+
+
+class ConfigValidationError(ValueError):
+    """Raised when config.yaml fails schema, safety, or isolation validation."""
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """PyYAML SafeLoader that strictly rejects duplicate keys at any nesting level."""
+
+
+def _construct_mapping_no_duplicates(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise ConfigValidationError(f"Duplicate YAML key detected: {key!r}")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping_no_duplicates
+)
+
+
+# Default declared buckets per built-in driver (adapters can extend this map).
+DEFAULT_DRIVER_BUCKETS: dict[str, frozenset[str]] = {
+    "agy": frozenset({"gemini", "3p", "argon"}),
+    "claude": frozenset({"default"}),
+    "codex": frozenset({"default"}),
+}
+
+# Default home/config directory resolution per built-in driver for realpath collision checks.
+DEFAULT_DRIVER_DIRS: dict[str, tuple[str, str]] = {
+    # driver -> (env_var_name, default_path)
+    "agy": ("HOME", "~/.gemini/antigravity-cli"),
+    "claude": ("CLAUDE_CONFIG_DIR", "~/.claude"),
+    "codex": ("CODEX_HOME", "~/.codex"),
+}
+
+SECRET_KEY_SUBSTRINGS = ("token", "secret", "api_key", "apikey", "password", "credential")
+
+
+def _reject_unknown_keys(obj: dict[str, Any], allowed: set[str], ctx: str) -> None:
+    unknown = set(obj.keys()) - allowed
+    if unknown:
+        raise ConfigValidationError(f"Unknown key(s) in {ctx}: {sorted(unknown)}")
+
+
+def _require_dict(val: Any, ctx: str) -> dict[str, Any]:
+    if not isinstance(val, dict):
+        raise ConfigValidationError(f"{ctx} must be a mapping")
+    return val
+
+
+def _require_pos_int(val: Any, ctx: str, *, min_val: int = 1) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+        raise ConfigValidationError(f"{ctx} must be an integer >= {min_val}")
+    return val
+
+
+def _require_pct(val: Any, ctx: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0 < float(val) <= 100.0):
+        raise ConfigValidationError(f"{ctx} must be a number in (0, 100]")
+    return float(val)
+
+
+def _check_no_plaintext_secrets_in_env(env: dict[str, str], ctx: str) -> None:
+    for k, v in env.items():
+        lk = k.lower()
+        # Allow *_ENV indirect references or path-like config dirs, reject raw keys/tokens.
+        if any(s in lk for s in SECRET_KEY_SUBSTRINGS) and not lk.endswith("_env") and not lk.endswith("_dir"):
+            raise ConfigValidationError(
+                f"{ctx}.env[{k!r}] appears to embed a plaintext secret; only isolated directory paths or *_ENV references are permitted"
+            )
+        if isinstance(v, str) and (v.startswith("sk-") or v.startswith("ya29.")):
+            raise ConfigValidationError(f"{ctx}.env[{k!r}] contains a plaintext API key / OAuth token")
+
+
+def _parse_quota_override(raw: Any, ctx: str) -> QuotaOverride:
+    d = _require_dict(raw, ctx)
+    _reject_unknown_keys(d, {"block_above_5h_pct", "block_above_7d_pct", "local_window_budget"}, ctx)
+    b5 = _require_pct(d["block_above_5h_pct"], f"{ctx}.block_above_5h_pct") if "block_above_5h_pct" in d else None
+    b7 = _require_pct(d["block_above_7d_pct"], f"{ctx}.block_above_7d_pct") if "block_above_7d_pct" in d else None
+    lbud = (
+        _require_pos_int(d["local_window_budget"], f"{ctx}.local_window_budget")
+        if "local_window_budget" in d
+        else None
+    )
+    return QuotaOverride(block_above_5h_pct=b5, block_above_7d_pct=b7, local_window_budget=lbud)
+
+
+def _resolve_account_dir(driver: str, iso: AuthIsolationConfig) -> str:
+    env_key, default_rel = DEFAULT_DRIVER_DIRS.get(driver, ("", ""))
+    if iso.mode == "default":
+        if default_rel:
+            return os.path.realpath(os.path.expanduser(default_rel))
+        return f"default:{driver}"
+    # isolated mode
+    if env_key and env_key in iso.env:
+        base = os.path.expanduser(iso.env[env_key])
+        if driver == "agy":
+            base = os.path.join(base, ".gemini", "antigravity-cli")
+        return os.path.realpath(base)
+    if iso.env:
+        # Canonicalize all isolation env values deterministically
+        items = tuple(sorted((k, os.path.realpath(os.path.expanduser(v))) for k, v in iso.env.items()))
+        return f"isolated:{driver}:{items}"
+    raise ConfigValidationError(f"Isolated account for driver {driver!r} must specify auth_isolation.env")
+
+
+def parse_and_validate_config(
+    raw_yaml: str,
+    *,
+    driver_buckets: dict[str, frozenset[str]] | None = None,
+    config_generation: int = 0,
+) -> BrokerConfig:
+    """Strictly parse and validate config.yaml per §4.5.1 and §4.5.2."""
+    buckets_map = driver_buckets if driver_buckets is not None else DEFAULT_DRIVER_BUCKETS
+    try:
+        data = yaml.load(raw_yaml, Loader=_UniqueKeySafeLoader)
+    except ConfigValidationError:
+        raise
+    except Exception as exc:
+        raise ConfigValidationError(f"Invalid YAML syntax: {exc}") from exc
+
+    root = _require_dict(data, "config root")
+    _reject_unknown_keys(
+        root,
+        {"schema_version", "defaults", "drivers", "accounts", "workers", "roles", "pools"},
+        "config root",
+    )
+
+    schema_version = root.get("schema_version")
+    if schema_version != 1:
+        raise ConfigValidationError(f"Unsupported schema_version: {schema_version!r} (expected 1)")
+
+    # --- defaults ---
+    defs = _require_dict(root.get("defaults", {}), "defaults")
+    _reject_unknown_keys(defs, {"quota", "execution", "safety"}, "defaults")
+
+    q_raw = _require_dict(defs.get("quota", {}), "defaults.quota")
+    _reject_unknown_keys(
+        q_raw,
+        {
+            "ttl_seconds",
+            "refresh_wait_budget_seconds",
+            "probe_timeout_seconds",
+            "probe_max_concurrency",
+            "probe_error_backoff_seconds",
+            "stale_max_age_seconds",
+            "cooldown_default_seconds",
+            "block_above_5h_pct",
+            "block_above_7d_pct",
+            "inflight_penalty_pct",
+            "local_window_seconds",
+            "local_window_budget",
+        },
+        "defaults.quota",
+    )
+    qd = QuotaDefaults(
+        ttl_seconds=_require_pos_int(q_raw.get("ttl_seconds", 180), "defaults.quota.ttl_seconds"),
+        refresh_wait_budget_seconds=_require_pos_int(
+            q_raw.get("refresh_wait_budget_seconds", 6), "defaults.quota.refresh_wait_budget_seconds"
+        ),
+        probe_timeout_seconds=_require_pos_int(
+            q_raw.get("probe_timeout_seconds", 6), "defaults.quota.probe_timeout_seconds"
+        ),
+        probe_max_concurrency=_require_pos_int(
+            q_raw.get("probe_max_concurrency", 3), "defaults.quota.probe_max_concurrency"
+        ),
+        probe_error_backoff_seconds=_require_pos_int(
+            q_raw.get("probe_error_backoff_seconds", 30), "defaults.quota.probe_error_backoff_seconds"
+        ),
+        stale_max_age_seconds=_require_pos_int(
+            q_raw.get("stale_max_age_seconds", 900), "defaults.quota.stale_max_age_seconds"
+        ),
+        cooldown_default_seconds=_require_pos_int(
+            q_raw.get("cooldown_default_seconds", 1800), "defaults.quota.cooldown_default_seconds"
+        ),
+        block_above_5h_pct=_require_pct(q_raw.get("block_above_5h_pct", 90), "defaults.quota.block_above_5h_pct"),
+        block_above_7d_pct=_require_pct(q_raw.get("block_above_7d_pct", 92), "defaults.quota.block_above_7d_pct"),
+        inflight_penalty_pct=_require_pct(
+            q_raw.get("inflight_penalty_pct", 5), "defaults.quota.inflight_penalty_pct"
+        ),
+        local_window_seconds=_require_pos_int(
+            q_raw.get("local_window_seconds", 18000), "defaults.quota.local_window_seconds"
+        ),
+        local_window_budget=_require_pos_int(
+            q_raw.get("local_window_budget", 20), "defaults.quota.local_window_budget"
+        ),
+    )
+    if qd.probe_timeout_seconds > qd.refresh_wait_budget_seconds:
+        raise ConfigValidationError(
+            "defaults.quota.probe_timeout_seconds must be <= defaults.quota.refresh_wait_budget_seconds"
+        )
+
+    e_raw = _require_dict(defs.get("execution", {}), "defaults.execution")
+    _reject_unknown_keys(
+        e_raw,
+        {
+            "global_max_concurrency",
+            "startup_lease_seconds",
+            "turn_timeout_seconds",
+            "kill_grace_seconds",
+            "log_retention_days",
+            "max_log_bytes",
+        },
+        "defaults.execution",
+    )
+    ed = ExecutionDefaults(
+        global_max_concurrency=_require_pos_int(
+            e_raw.get("global_max_concurrency", 4), "defaults.execution.global_max_concurrency"
+        ),
+        startup_lease_seconds=_require_pos_int(
+            e_raw.get("startup_lease_seconds", 30), "defaults.execution.startup_lease_seconds"
+        ),
+        turn_timeout_seconds=_require_pos_int(
+            e_raw.get("turn_timeout_seconds", 900), "defaults.execution.turn_timeout_seconds"
+        ),
+        kill_grace_seconds=_require_pos_int(
+            e_raw.get("kill_grace_seconds", 5), "defaults.execution.kill_grace_seconds"
+        ),
+        log_retention_days=_require_pos_int(
+            e_raw.get("log_retention_days", 3), "defaults.execution.log_retention_days"
+        ),
+        max_log_bytes=_require_pos_int(
+            e_raw.get("max_log_bytes", 10_485_760), "defaults.execution.max_log_bytes", min_val=1024
+        ),
+    )
+
+    s_raw = _require_dict(defs.get("safety", {}), "defaults.safety")
+    _reject_unknown_keys(s_raw, {"extra_forbidden_models"}, "defaults.safety")
+    extra_forb = s_raw.get("extra_forbidden_models", [])
+    if not isinstance(extra_forb, list) or not all(isinstance(x, str) for x in extra_forb):
+        raise ConfigValidationError("defaults.safety.extra_forbidden_models must be a list of strings")
+    sd = SafetyDefaults(extra_forbidden_models=tuple(extra_forb))
+
+    # --- drivers ---
+    drivers_raw = _require_dict(root.get("drivers"), "drivers")
+    drivers: dict[str, DriverConfig] = {}
+    for drv_id, drv_val in drivers_raw.items():
+        d = _require_dict(drv_val, f"drivers.{drv_id}")
+        _reject_unknown_keys(
+            d,
+            {"binary", "enabled", "capabilities", "probe", "allowed_models", "default_args"},
+            f"drivers.{drv_id}",
+        )
+        binary = d.get("binary")
+        if not isinstance(binary, str) or not binary.strip():
+            raise ConfigValidationError(f"drivers.{drv_id}.binary must be a non-empty string")
+        enabled = d.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ConfigValidationError(f"drivers.{drv_id}.enabled must be boolean")
+        caps_raw = d.get("capabilities", ["read_only", "write"])
+        if not isinstance(caps_raw, list) or not caps_raw:
+            raise ConfigValidationError(f"drivers.{drv_id}.capabilities must be a non-empty list")
+        caps: list[RoleMode] = []
+        for c in caps_raw:
+            try:
+                caps.append(RoleMode(c))
+            except ValueError as exc:
+                raise ConfigValidationError(f"Invalid capability {c!r} in drivers.{drv_id}") from exc
+        probe_raw = _require_dict(d.get("probe", {}), f"drivers.{drv_id}.probe")
+        _reject_unknown_keys(probe_raw, {"enabled", "timeout_seconds"}, f"drivers.{drv_id}.probe")
+        p_en = probe_raw.get("enabled", True)
+        if not isinstance(p_en, bool):
+            raise ConfigValidationError(f"drivers.{drv_id}.probe.enabled must be boolean")
+        p_to = (
+            _require_pos_int(probe_raw["timeout_seconds"], f"drivers.{drv_id}.probe.timeout_seconds")
+            if "timeout_seconds" in probe_raw
+            else None
+        )
+        if p_to is not None and p_to > qd.refresh_wait_budget_seconds:
+            raise ConfigValidationError(
+                f"drivers.{drv_id}.probe.timeout_seconds ({p_to}) exceeds defaults.quota.refresh_wait_budget_seconds ({qd.refresh_wait_budget_seconds})"
+            )
+        allowed_models = d.get("allowed_models", [])
+        if not isinstance(allowed_models, list) or not all(isinstance(x, str) for x in allowed_models):
+            raise ConfigValidationError(f"drivers.{drv_id}.allowed_models must be a list of strings")
+        for am in allowed_models:
+            if is_model_forbidden(am, sd.extra_forbidden_models):
+                raise ConfigValidationError(f"drivers.{drv_id}.allowed_models contains forbidden model {am!r}")
+        default_args = d.get("default_args", [])
+        if not isinstance(default_args, list) or not all(isinstance(x, str) for x in default_args):
+            raise ConfigValidationError(f"drivers.{drv_id}.default_args must be a list of strings")
+        drivers[drv_id] = DriverConfig(
+            driver_id=drv_id,
+            binary=binary,
+            enabled=enabled,
+            capabilities=tuple(caps),
+            probe=DriverProbeConfig(enabled=p_en, timeout_seconds=p_to),
+            allowed_models=tuple(allowed_models),
+            default_args=tuple(default_args),
+        )
+
+    # --- accounts ---
+    accts_raw = _require_dict(root.get("accounts"), "accounts")
+    accounts: dict[str, AccountConfig] = {}
+    seen_dirs_by_driver: dict[str, dict[str, str]] = {}
+    seen_passive_caches: dict[str, str] = {}
+
+    for acct_id, acct_val in accts_raw.items():
+        d = _require_dict(acct_val, f"accounts.{acct_id}")
+        _reject_unknown_keys(
+            d,
+            {
+                "driver",
+                "enabled",
+                "label",
+                "is_planner_shared",
+                "auth_isolation",
+                "passive_quota_cache",
+                "max_concurrency",
+                "quota_overrides",
+            },
+            f"accounts.{acct_id}",
+        )
+        drv_id = d.get("driver")
+        if drv_id not in drivers:
+            raise ConfigValidationError(f"accounts.{acct_id}.driver references unknown driver {drv_id!r}")
+        enabled = d.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ConfigValidationError(f"accounts.{acct_id}.enabled must be boolean")
+        is_ps = d.get("is_planner_shared", False)
+        if not isinstance(is_ps, bool):
+            raise ConfigValidationError(f"accounts.{acct_id}.is_planner_shared must be boolean")
+        max_c = _require_pos_int(d.get("max_concurrency", 2), f"accounts.{acct_id}.max_concurrency")
+
+        iso_raw = _require_dict(d.get("auth_isolation", {"mode": "default"}), f"accounts.{acct_id}.auth_isolation")
+        _reject_unknown_keys(iso_raw, {"mode", "env", "extra_args"}, f"accounts.{acct_id}.auth_isolation")
+        iso_mode = iso_raw.get("mode", "default")
+        if iso_mode not in ("default", "isolated"):
+            raise ConfigValidationError(f"accounts.{acct_id}.auth_isolation.mode must be 'default' or 'isolated'")
+        iso_env = iso_raw.get("env", {})
+        if not isinstance(iso_env, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in iso_env.items()
+        ):
+            raise ConfigValidationError(f"accounts.{acct_id}.auth_isolation.env must be a string map")
+        _check_no_plaintext_secrets_in_env(iso_env, f"accounts.{acct_id}.auth_isolation")
+        iso_args = iso_raw.get("extra_args", [])
+        if not isinstance(iso_args, list) or not all(isinstance(x, str) for x in iso_args):
+            raise ConfigValidationError(f"accounts.{acct_id}.auth_isolation.extra_args must be a list of strings")
+        iso = AuthIsolationConfig(mode=iso_mode, env=dict(iso_env), extra_args=tuple(iso_args))
+
+        passive_cache = d.get("passive_quota_cache")
+        if passive_cache is not None and (not isinstance(passive_cache, str) or not passive_cache.strip()):
+            raise ConfigValidationError(f"accounts.{acct_id}.passive_quota_cache must be null or non-empty path")
+
+        qov_raw = _require_dict(d.get("quota_overrides", {}), f"accounts.{acct_id}.quota_overrides")
+        valid_buckets = buckets_map.get(drv_id, frozenset({"default"}))
+        qov: dict[str, QuotaOverride] = {}
+        for bname, bval in qov_raw.items():
+            if bname not in valid_buckets:
+                raise ConfigValidationError(
+                    f"accounts.{acct_id}.quota_overrides references unknown bucket {bname!r} for driver {drv_id!r}"
+                )
+            qov[bname] = _parse_quota_override(bval, f"accounts.{acct_id}.quota_overrides.{bname}")
+
+        # Collision checks for enabled accounts
+        if enabled and drivers[drv_id].enabled:
+            resolved_dir = _resolve_account_dir(drv_id, iso)
+            drv_seen = seen_dirs_by_driver.setdefault(drv_id, {})
+            if resolved_dir in drv_seen:
+                raise ConfigValidationError(
+                    f"Account directory collision for driver {drv_id!r}: {acct_id!r} and {drv_seen[resolved_dir]!r} resolve to {resolved_dir!r}"
+                )
+            drv_seen[resolved_dir] = acct_id
+
+            if passive_cache is not None:
+                norm_cache = os.path.realpath(os.path.expanduser(passive_cache))
+                if norm_cache in seen_passive_caches:
+                    raise ConfigValidationError(
+                        f"passive_quota_cache collision: {acct_id!r} and {seen_passive_caches[norm_cache]!r} share {norm_cache!r}"
+                    )
+                seen_passive_caches[norm_cache] = acct_id
+
+        accounts[acct_id] = AccountConfig(
+            account_id=acct_id,
+            driver=drv_id,
+            enabled=enabled,
+            label=str(d.get("label", "")),
+            is_planner_shared=is_ps,
+            auth_isolation=iso,
+            passive_quota_cache=passive_cache,
+            max_concurrency=max_c,
+            quota_overrides=qov,
+        )
+
+    # --- workers ---
+    workers_raw = _require_dict(root.get("workers"), "workers")
+    workers: dict[str, WorkerConfig] = {}
+    for wid, wval in workers_raw.items():
+        d = _require_dict(wval, f"workers.{wid}")
+        _reject_unknown_keys(
+            d,
+            {
+                "account",
+                "quota_bucket",
+                "model",
+                "enabled",
+                "weight",
+                "effort",
+                "max_concurrency",
+                "roles_allowed",
+                "quota_overrides",
+            },
+            f"workers.{wid}",
+        )
+        acct_id = d.get("account")
+        if acct_id not in accounts:
+            raise ConfigValidationError(f"workers.{wid}.account references unknown account {acct_id!r}")
+        drv_id = accounts[acct_id].driver
+        drv = drivers[drv_id]
+
+        bucket = d.get("quota_bucket", "default")
+        valid_buckets = buckets_map.get(drv_id, frozenset({"default"}))
+        if bucket not in valid_buckets:
+            raise ConfigValidationError(
+                f"workers.{wid}.quota_bucket {bucket!r} is not declared by driver {drv_id!r} (allowed: {sorted(valid_buckets)})"
+            )
+
+        model = d.get("model")
+        if not isinstance(model, str) or not model.strip():
+            raise ConfigValidationError(f"workers.{wid}.model must be a non-empty string")
+        if is_model_forbidden(model, sd.extra_forbidden_models):
+            raise ConfigValidationError(f"workers.{wid}.model {model!r} is forbidden by safety policy")
+        if drv.allowed_models and model not in drv.allowed_models:
+            raise ConfigValidationError(
+                f"workers.{wid}.model {model!r} is not in drivers.{drv_id}.allowed_models"
+            )
+
+        enabled = d.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ConfigValidationError(f"workers.{wid}.enabled must be boolean")
+        weight = d.get("weight", 1.0)
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or float(weight) <= 0:
+            raise ConfigValidationError(f"workers.{wid}.weight must be > 0")
+        max_c = (
+            _require_pos_int(d["max_concurrency"], f"workers.{wid}.max_concurrency")
+            if "max_concurrency" in d and d["max_concurrency"] is not None
+            else None
+        )
+        roles_allowed_raw = d.get("roles_allowed")
+        roles_allowed: tuple[str, ...] | None = None
+        if roles_allowed_raw is not None:
+            if not isinstance(roles_allowed_raw, list) or not all(isinstance(x, str) for x in roles_allowed_raw):
+                raise ConfigValidationError(f"workers.{wid}.roles_allowed must be a list of strings")
+            roles_allowed = tuple(roles_allowed_raw)
+
+        wqov = (
+            _parse_quota_override(d["quota_overrides"], f"workers.{wid}.quota_overrides")
+            if "quota_overrides" in d and d["quota_overrides"] is not None
+            else None
+        )
+
+        workers[wid] = WorkerConfig(
+            worker_id=wid,
+            account=acct_id,
+            quota_bucket=bucket,
+            model=model,
+            enabled=enabled,
+            weight=float(weight),
+            effort=d.get("effort"),
+            max_concurrency=max_c,
+            roles_allowed=roles_allowed,
+            quota_overrides=wqov,
+        )
+
+    # --- pools ---
+    pools_raw = _require_dict(root.get("pools"), "pools")
+    pools: dict[str, PoolConfig] = {}
+    for pname, pval in pools_raw.items():
+        d = _require_dict(pval, f"pools.{pname}")
+        _reject_unknown_keys(
+            d,
+            {
+                "tiers",
+                "fallback_on_non_quota_error",
+                "fallback_on_concurrency_full",
+                "guaranteed_slots",
+            },
+            f"pools.{pname}",
+        )
+        if "guaranteed_slots" in d and pname != "review":
+            raise ConfigValidationError(
+                f"pools.{pname}.guaranteed_slots is not supported in v1 (only pools.review may set guaranteed_slots)"
+            )
+        g_slots = d.get("guaranteed_slots", 0)
+        if isinstance(g_slots, bool) or not isinstance(g_slots, int) or g_slots not in (0, 1):
+            raise ConfigValidationError(f"pools.{pname}.guaranteed_slots must be 0 or 1 in v1")
+        if g_slots == 1 and g_slots >= ed.global_max_concurrency:
+            raise ConfigValidationError(
+                "pools.review.guaranteed_slots (1) must be strictly less than defaults.execution.global_max_concurrency"
+            )
+
+        tiers_raw = d.get("tiers")
+        if not isinstance(tiers_raw, list) or not tiers_raw:
+            raise ConfigValidationError(f"pools.{pname}.tiers must be a non-empty list")
+        tiers: list[TierConfig] = []
+        for idx, tval in enumerate(tiers_raw):
+            td = _require_dict(tval, f"pools.{pname}.tiers[{idx}]")
+            _reject_unknown_keys(
+                td, {"name", "strategy", "workers", "announce_fallback"}, f"pools.{pname}.tiers[{idx}]"
+            )
+            tname = td.get("name")
+            if not isinstance(tname, str) or not tname.strip():
+                raise ConfigValidationError(f"pools.{pname}.tiers[{idx}].name must be a non-empty string")
+            tstrat = td.get("strategy", "remaining_weighted")
+            if tstrat != "remaining_weighted":
+                raise ConfigValidationError(f"Unsupported strategy {tstrat!r} in pools.{pname}.tiers[{idx}]")
+            tworkers = td.get("workers")
+            if not isinstance(tworkers, list) or not tworkers:
+                raise ConfigValidationError(f"pools.{pname}.tiers[{idx}].workers must be a non-empty list")
+            for wid in tworkers:
+                if wid not in workers:
+                    raise ConfigValidationError(
+                        f"pools.{pname}.tiers[{idx}].workers references unknown worker {wid!r}"
+                    )
+            tiers.append(
+                TierConfig(
+                    name=tname,
+                    workers=tuple(tworkers),
+                    strategy=tstrat,
+                    announce_fallback=bool(td.get("announce_fallback", False)),
+                )
+            )
+        pools[pname] = PoolConfig(
+            pool_name=pname,
+            tiers=tuple(tiers),
+            fallback_on_non_quota_error=bool(d.get("fallback_on_non_quota_error", False)),
+            fallback_on_concurrency_full=bool(d.get("fallback_on_concurrency_full", False)),
+            guaranteed_slots=g_slots,
+        )
+
+    # --- roles ---
+    roles_raw = _require_dict(root.get("roles"), "roles")
+    roles: dict[str, RoleConfig] = {}
+    for rname, rval in roles_raw.items():
+        d = _require_dict(rval, f"roles.{rname}")
+        _reject_unknown_keys(d, {"pool", "mode"}, f"roles.{rname}")
+        pname = d.get("pool")
+        if pname not in pools:
+            raise ConfigValidationError(f"roles.{rname}.pool references unknown pool {pname!r}")
+        try:
+            mode = RoleMode(d.get("mode"))
+        except ValueError as exc:
+            raise ConfigValidationError(f"roles.{rname}.mode must be 'read_only' or 'write'") from exc
+        roles[rname] = RoleConfig(role_name=rname, pool=pname, mode=mode)
+
+    # Role capability coverage check (§4.5.2 item 2)
+    def _worker_supports_role(wid: str, r: RoleConfig) -> bool:
+        w = workers[wid]
+        a = accounts[w.account]
+        dr = drivers[a.driver]
+        if not (dr.enabled and a.enabled and w.enabled):
+            return False
+        if r.mode not in dr.capabilities:
+            return False
+        if w.roles_allowed is not None and r.role_name not in w.roles_allowed:
+            return False
+        return True
+
+    for rname, role in roles.items():
+        pool = pools[role.pool]
+        all_pool_wids = [wid for t in pool.tiers for wid in t.workers]
+        if not any(_worker_supports_role(wid, role) for wid in all_pool_wids):
+            raise ConfigValidationError(
+                f"Role {rname!r} (mode={role.mode.value}) has no enabled capable worker in pool {role.pool!r}"
+            )
+
+    # Review guaranteed_slots=1 satisfiability in review tier 1
+    if "review" in pools and pools["review"].guaranteed_slots == 1:
+        tier1 = pools["review"].tiers[0].workers
+        review_roles = [r for r in roles.values() if r.pool == "review"]
+        for r in review_roles:
+            if not any(_worker_supports_role(wid, r) for wid in tier1):
+                raise ConfigValidationError(
+                    f"pools.review.guaranteed_slots=1 cannot be satisfied for role {r.role_name!r} in tier 1"
+                )
+
+    config_hash = hashlib.sha256(raw_yaml.encode("utf-8")).hexdigest()
+    return BrokerConfig(
+        schema_version=1,
+        quota_defaults=qd,
+        execution_defaults=ed,
+        safety_defaults=sd,
+        drivers=drivers,
+        accounts=accounts,
+        workers=workers,
+        roles=roles,
+        pools=pools,
+        config_hash=config_hash,
+        config_generation=config_generation,
+    )
+
+
+def check_config_file_permissions(path: Path) -> str | None:
+    """Return a warning message if config.yaml permissions are looser than 0600."""
+    st = path.stat()
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & 0o077:
+        return f"Config file {path} has permissions {oct(mode)}; expected 0600"
+    return None
+
+
+DEFAULT_CONFIG_YAML = """\
+schema_version: 1
+
+defaults:
+  quota:
+    ttl_seconds: 180
+    refresh_wait_budget_seconds: 6
+    probe_timeout_seconds: 6
+    probe_max_concurrency: 3
+    probe_error_backoff_seconds: 30
+    stale_max_age_seconds: 900
+    cooldown_default_seconds: 1800
+    block_above_5h_pct: 90
+    block_above_7d_pct: 92
+    inflight_penalty_pct: 5
+  execution:
+    global_max_concurrency: 4
+    startup_lease_seconds: 30
+    turn_timeout_seconds: 900
+    kill_grace_seconds: 5
+    log_retention_days: 3
+    max_log_bytes: 10485760
+  safety:
+    extra_forbidden_models: []
+
+drivers:
+  agy:
+    binary: "agy"
+    enabled: true
+    capabilities: ["read_only", "write"]
+    probe: { enabled: true, timeout_seconds: 6 }
+    allowed_models:
+      - "gemini-4-neon-high"
+      - "gemini-4-neon-medium"
+      - "gemini-4-argon-high"
+      - "gemini-3.8-flash-low"
+      - "claude-opus-5-5-high"
+      - "claude-opus-5-5-medium"
+      - "claude-opus-5-5-low"
+      - "claude-sonnet-5-5-high"
+  claude:
+    binary: "claude"
+    enabled: true
+    capabilities: ["read_only", "write"]
+    probe: { enabled: true, timeout_seconds: 6 }
+    allowed_models:
+      - "claude-opus-5-5"
+      - "claude-sonnet-5-5"
+  codex:
+    binary: "codex"
+    enabled: true
+    capabilities: ["read_only", "write"]
+    probe: { enabled: true, timeout_seconds: 6 }
+    allowed_models: []
+
+accounts:
+  agy_acc01:
+    driver: "agy"
+    enabled: true
+    label: "Google/AGY 账户 01"
+    auth_isolation:
+      mode: "default"
+    max_concurrency: 2
+    quota_overrides:
+      gemini:
+        block_above_7d_pct: 90
+      3p:
+        block_above_7d_pct: 95
+
+  claude_acc01:
+    driver: "claude"
+    enabled: true
+    label: "Anthropic Max 账户 01（与 Fable 主脑共享额度）"
+    is_planner_shared: true
+    auth_isolation:
+      mode: "default"
+    passive_quota_cache: "~/.cache/claude_usage/rate_limits.json"
+    max_concurrency: 2
+    quota_overrides:
+      default:
+        block_above_7d_pct: 88
+
+  codex_acc01:
+    driver: "codex"
+    enabled: true
+    label: "Codex 账户 01"
+    auth_isolation:
+      mode: "default"
+    max_concurrency: 2
+
+workers:
+  neo_acc01:
+    account: "agy_acc01"
+    quota_bucket: "gemini"
+    model: "gemini-4-neon-high"
+    enabled: true
+    weight: 1.0
+  agy_opus_acc01:
+    account: "agy_acc01"
+    quota_bucket: "3p"
+    model: "claude-opus-5-5-high"
+    enabled: true
+    weight: 1.0
+  opus_acc01:
+    account: "claude_acc01"
+    quota_bucket: "default"
+    model: "claude-opus-5-5"
+    enabled: true
+    weight: 1.0
+  codex_acc01:
+    account: "codex_acc01"
+    quota_bucket: "default"
+    model: "gpt-6.2-sol"
+    enabled: true
+    weight: 1.0
+
+roles:
+  explore:     { pool: "execution", mode: "read_only" }
+  implement:   { pool: "execution", mode: "write" }
+  test:        { pool: "execution", mode: "write" }
+  plan_review: { pool: "review",    mode: "read_only" }
+  code_review: { pool: "review",    mode: "read_only" }
+
+pools:
+  execution:
+    fallback_on_non_quota_error: false
+    fallback_on_concurrency_full: false
+    tiers:
+      - name: "primary"
+        strategy: "remaining_weighted"
+        workers: ["neo_acc01", "agy_opus_acc01", "opus_acc01"]
+      - name: "fallback"
+        strategy: "remaining_weighted"
+        workers: ["codex_acc01"]
+        announce_fallback: true
+  review:
+    fallback_on_non_quota_error: false
+    fallback_on_concurrency_full: false
+    guaranteed_slots: 1
+    tiers:
+      - name: "primary"
+        strategy: "remaining_weighted"
+        workers: ["codex_acc01"]
+      - name: "fallback"
+        strategy: "remaining_weighted"
+        workers: ["agy_opus_acc01", "neo_acc01", "opus_acc01"]
+        announce_fallback: true
+"""

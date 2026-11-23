@@ -1,0 +1,380 @@
+"""OpenAI Codex (`codex` 0.171.0) CLI adapter locked to STAGE0_CONTRACT.md."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import time
+from typing import Any
+
+from agent_broker.adapters.base import (
+    LaunchPlan,
+    ParsedTurnResult,
+    build_isolated_env,
+    classify_common_error,
+    parse_review_verdict_from_text,
+)
+from agent_broker.models import (
+    AccountConfig,
+    DriverConfig,
+    ErrorCode,
+    ProbeResult,
+    QuotaSnapshot,
+    RoleMode,
+    WindowUsage,
+    WorkerConfig,
+    is_model_forbidden,
+)
+from agent_broker.proc import compute_cred_fingerprint
+
+
+def _codex_home_dir(account: AccountConfig) -> Path:
+    if account.auth_isolation.mode == "isolated" and "CODEX_HOME" in account.auth_isolation.env:
+        return Path(os.path.expanduser(account.auth_isolation.env["CODEX_HOME"])).resolve()
+    return (Path.home() / ".codex").resolve()
+
+
+class CodexAdapter:
+    driver_id = "codex"
+    declared_buckets = frozenset({"default"})
+
+    def probe_quota(
+        self,
+        driver: DriverConfig,
+        account: AccountConfig,
+        timeout_s: float,
+    ) -> ProbeResult:
+        codex_home = _codex_home_dir(account)
+        auth_file = codex_home / "auth.json"
+        if not auth_file.is_file():
+            return ProbeResult(
+                account_id=account.account_id,
+                driver=self.driver_id,
+                account_subject=None,
+                cred_fingerprint=None,
+                snapshots_by_bucket={},
+                error_code=ErrorCode.AUTH_ERROR,
+                error_detail=f"Missing Codex auth.json at {auth_file}",
+            )
+        fp = compute_cred_fingerprint([auth_file])
+        env = build_isolated_env(
+            account,
+            pinned_overrides={"CODEX_HOME": str(codex_home)},
+            worker_mode=False,
+        )
+
+        started = time.time()
+        p = subprocess.Popen(
+            [driver.binary, "app-server", "--stdio"],
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        resp_msg: dict[str, Any] | None = None
+        err_detail = ""
+        try:
+            assert p.stdin is not None and p.stdout is not None
+            p.stdin.write(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {"clientInfo": {"name": "agent-broker", "version": "0.1.0"}},
+                    }
+                )
+                + "\n"
+            )
+            p.stdin.flush()
+            deadline = time.monotonic() + timeout_s
+            init_ok = False
+            while time.monotonic() < deadline:
+                line = p.stdout.readline()
+                if not line:
+                    break
+                msg = json.loads(line)
+                if msg.get("id") == 1:
+                    init_ok = True
+                    break
+            if init_ok:
+                p.stdin.write(
+                    json.dumps(
+                        {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}}
+                    )
+                    + "\n"
+                )
+                p.stdin.flush()
+                while time.monotonic() < deadline:
+                    line = p.stdout.readline()
+                    if not line:
+                        break
+                    msg = json.loads(line)
+                    if msg.get("id") == 2:
+                        resp_msg = msg
+                        break
+        except Exception as exc:
+            err_detail = str(exc)
+        finally:
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+                p.wait(timeout=2)
+            except Exception:
+                try:
+                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                except OSError:
+                    pass
+                p.wait()
+
+        now = time.time()
+        if resp_msg is None:
+            return ProbeResult(
+                account_id=account.account_id,
+                driver=self.driver_id,
+                account_subject=None,
+                cred_fingerprint=fp,
+                snapshots_by_bucket={},
+                error_code=ErrorCode.TIMEOUT if not err_detail else ErrorCode.PROTOCOL_ERROR,
+                error_detail=err_detail or "codex app-server probe timed out",
+            )
+        if "error" in resp_msg:
+            emsg = str(resp_msg["error"].get("message", ""))
+            code = (
+                ErrorCode.AUTH_ERROR
+                if ("401" in emsg or "authentication required" in emsg.lower() or "unauthorized" in emsg.lower())
+                else ErrorCode.PROTOCOL_ERROR
+            )
+            return ProbeResult(
+                account_id=account.account_id,
+                driver=self.driver_id,
+                account_subject=None,
+                cred_fingerprint=fp,
+                snapshots_by_bucket={},
+                error_code=code,
+                error_detail=emsg[:300],
+            )
+
+        res = resp_msg.get("result", {})
+        account_id_subj = res.get("accountId")
+        if not account_id_subj:
+            return ProbeResult(
+                account_id=account.account_id,
+                driver=self.driver_id,
+                account_subject=None,
+                cred_fingerprint=fp,
+                snapshots_by_bucket={},
+                error_code=ErrorCode.AUTH_ERROR,
+                error_detail="codex app-server did not return accountId",
+            )
+
+        rl = res.get("rateLimits", {})
+        ordinary_allowed = bool(res.get("ordinaryUsageAllowed", True))
+        windows: dict[str, WindowUsage] = {}
+        primary = rl.get("primary")
+        secondary = rl.get("secondary")
+        if isinstance(primary, dict) and primary.get("usedPercent") is not None:
+            windows["5h"] = WindowUsage(
+                window="5h",
+                used_pct=float(primary["usedPercent"]),
+                resets_at=float(primary["resetsAt"]) if primary.get("resetsAt") is not None else None,
+                required=True,
+            )
+        if isinstance(secondary, dict) and secondary.get("usedPercent") is not None:
+            windows["7d"] = WindowUsage(
+                window="7d",
+                used_pct=float(secondary["usedPercent"]),
+                resets_at=float(secondary["resetsAt"]) if secondary.get("resetsAt") is not None else None,
+                required=True,
+            )
+        if "5h" not in windows or "7d" not in windows:
+            return ProbeResult(
+                account_id=account.account_id,
+                driver=self.driver_id,
+                account_subject=str(account_id_subj),
+                cred_fingerprint=fp,
+                snapshots_by_bucket={},
+                error_code=ErrorCode.PROTOCOL_ERROR,
+                error_detail="Missing primary/secondary windows in codex rateLimits",
+            )
+
+        return ProbeResult(
+            account_id=account.account_id,
+            driver=self.driver_id,
+            account_subject=str(account_id_subj),
+            cred_fingerprint=fp,
+            snapshots_by_bucket={
+                "default": QuotaSnapshot(
+                    quota_scope_id="",
+                    driver=self.driver_id,
+                    bucket="default",
+                    windows=windows,
+                    ordinary_usage_allowed=ordinary_allowed,
+                    probe_started_at=started,
+                    observed_at=now,
+                    source="cli_probe",
+                )
+            },
+        )
+
+    def prepare_pinned_execution(
+        self,
+        driver: DriverConfig,
+        account: AccountConfig,
+        worker: WorkerConfig,
+        role_mode: RoleMode,
+        workdir: Path,
+        prompt: str,
+        attempt_id: str,
+        pin_dir: Path,
+        *,
+        session_id: str | None = None,
+    ) -> LaunchPlan:
+        src_home = _codex_home_dir(account)
+        src_auth = src_home / "auth.json"
+        pin_dir.mkdir(parents=True, exist_ok=True)
+        dst_auth = pin_dir / "auth.json"
+        if dst_auth.exists() or dst_auth.is_symlink():
+            dst_auth.unlink()
+        shutil.copy2(src_auth, dst_auth)
+        os.chmod(dst_auth, 0o400)
+        fp = compute_cred_fingerprint([dst_auth])
+
+        # Symlink read-only models_cache.json if present; keep sessions/state_5.sqlite isolated inside task_sessions
+        src_mc = src_home / "models_cache.json"
+        dst_mc = pin_dir / "models_cache.json"
+        if src_mc.exists() and not dst_mc.exists() and not dst_mc.is_symlink():
+            os.symlink(src_mc, dst_mc)
+
+        sandbox_mode = "read-only" if role_mode == RoleMode.READ_ONLY else "workspace-write"
+        if session_id:
+            # Stage 0: `codex exec resume` takes `-c sandbox_mode="..."`, NOT `-s`
+            cmd = [
+                driver.binary,
+                "exec",
+                "resume",
+                session_id,
+                "-c",
+                f'sandbox_mode="{sandbox_mode}"',
+                "--ignore-user-config",
+                "-m",
+                worker.model,
+                "--json",
+                *driver.default_args,
+                prompt,
+            ]
+        else:
+            cmd = [
+                driver.binary,
+                "exec",
+                "-C",
+                str(workdir),
+                "-s",
+                sandbox_mode,
+                "--ignore-user-config",
+                "-m",
+                worker.model,
+                "--json",
+                *driver.default_args,
+                prompt,
+            ]
+
+        env = build_isolated_env(
+            account,
+            pinned_overrides={"CODEX_HOME": str(pin_dir)},
+            attempt_id=attempt_id,
+            worker_mode=True,
+        )
+        return LaunchPlan(
+            cmd=cmd,
+            cwd=str(workdir),
+            env=env,
+            cred_paths=[str(dst_auth)],
+            expected_cred_fingerprint=fp,
+            pinned_dir=str(pin_dir),
+        )
+
+    def parse_turn_output(
+        self,
+        stdout_text: str,
+        stderr_text: str,
+        exit_code: int,
+        expected_model: str,
+        extra_forbidden: tuple[str, ...] = (),
+        *,
+        is_code_review: bool = False,
+    ) -> ParsedTurnResult:
+        thread_id: str | None = None
+        messages: list[str] = []
+        raw_usage: dict[str, Any] = {}
+        turn_failed_msg = ""
+
+        for line in stdout_text.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            etype = ev.get("type")
+            if etype == "thread.started":
+                thread_id = ev.get("thread_id") or thread_id
+            elif etype == "item.completed":
+                item = ev.get("item", {})
+                if item.get("type") == "agent_message" and item.get("text"):
+                    messages.append(str(item["text"]))
+            elif etype == "turn.completed":
+                raw_usage = ev.get("usage", {}) or {}
+            elif etype in ("turn.failed", "error"):
+                turn_failed_msg = str(ev.get("error") or ev.get("message") or ev)
+
+        if is_model_forbidden(expected_model, extra_forbidden):
+            return ParsedTurnResult(
+                ok=False,
+                summary_text=f"Forbidden model: {expected_model}",
+                session_id=None,
+                resolved_model=expected_model,
+                error_code=ErrorCode.SAFETY_VIOLATION,
+            )
+
+        final_text = "\n\n".join(messages).strip()
+        err_code, retry_after = classify_common_error(
+            exit_code, f"{stderr_text}\n{turn_failed_msg}", stdout_text
+        )
+        if err_code is not None or turn_failed_msg:
+            return ParsedTurnResult(
+                ok=False,
+                summary_text=(turn_failed_msg or final_text or stderr_text)[:2000],
+                session_id=thread_id,
+                resolved_model=expected_model,
+                error_code=err_code or ErrorCode.TASK_FAILED,
+                retry_after_ts=retry_after,
+                raw_usage=raw_usage,
+            )
+
+        verdict = parse_review_verdict_from_text(final_text) if is_code_review else None
+        if is_code_review and verdict is None:
+            return ParsedTurnResult(
+                ok=False,
+                summary_text=final_text[:2000],
+                session_id=thread_id,
+                resolved_model=expected_model,
+                error_code=ErrorCode.PROTOCOL_ERROR,
+                review_verdict=None,
+                raw_usage=raw_usage,
+            )
+
+        return ParsedTurnResult(
+            ok=True,
+            summary_text=final_text[:4000],
+            session_id=thread_id,
+            resolved_model=expected_model,
+            review_verdict=verdict,
+            raw_usage=raw_usage,
+        )

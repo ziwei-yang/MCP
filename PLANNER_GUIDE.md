@@ -1,0 +1,29 @@
+# Agent Broker — Planner Quick Guide
+
+Use `agent-broker` MCP to delegate subagent work across engines/accounts with real-time quota routing, git worktree isolation, and review gating.
+
+## Core Protocol (Scheme B+)
+
+1. **Do NOT use native subagent tools** (`Agent`, `Task`, `invoke_subagent`, `define_subagent`) when delegating work — they are blocked by PreToolUse hooks. Use `agent-broker` instead.
+2. **Create a task** via MCP `create_task(role, prompt, workdir, ...)`:
+   - Read-only roles: `explore` (execution pool), `plan_review` (review pool), `code_review` (review pool)
+   - Write roles (isolated git worktree): `implement`, `test`
+   - For `code_review` of a write task, pass `source_task_id` (and optional `source_turn_id`) so the review binds to the immutable patch artifact.
+3. **Run asynchronously in background shell (NO polling)**:
+   - Execute the returned `run_command` (`agent-broker run <task_id> <turn_id>`) using your native background shell / task runner.
+   - End your turn or continue other work; wait for the background completion notification. Never sleep/poll in a loop.
+4. **Read result / continue / cancel**:
+   - Call `get_result(task_id)` for structured summary (`conclusion`, `worker_id`, `changed_files`, `patch_sha256`, `review_verdict`, `log_path`).
+   - Call `reply_task(task_id, expected_turn_id, prompt)` to continue the same worker session, then run the returned `agent-broker run <task_id> <next_turn_id>` in the background.
+   - Call `cancel_task(task_id)` to abort a stuck or unneeded task.
+5. **Merge write tasks via Review Gate**:
+   - Write tasks never modify the user's main working tree directly.
+   - Run a `code_review` task bound to `source_task_id` and wait for `review_verdict == "approved"`.
+   - Then call `worktree_action(task_id, action="apply")` to apply to the main repo (or `action="discard"` to drop it).
+   - If `apply` reports a conflict, inspect and resolve it, then call `worktree_action(task_id, action="resolve_conflict", resolution="applied" | "aborted")`.
+
+## Quota, Safety & Hygiene
+
+- Call `engine_status(refresh=True)` (0-token cloud probe) if routing returns `quota_blocked` or `auth_error`, and report the exact status to the user.
+- Never paste raw secrets/tokens into task prompts, and never bypass the review gate unless the user explicitly instructs you to.
+- You may launch multiple independent read-only tasks (`explore` / `plan_review`) in parallel via separate `create_task` + background `agent-broker run` calls.

@@ -1,0 +1,364 @@
+"""Antigravity (`agy` 1.5.14) CLI adapter locked to STAGE0_CONTRACT.md."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+import time
+from typing import Any
+
+from agent_broker.adapters.base import (
+    LaunchPlan,
+    ParsedTurnResult,
+    build_isolated_env,
+    classify_common_error,
+    parse_review_verdict_from_text,
+    run_probe_subprocess,
+)
+from agent_broker.models import (
+    AccountConfig,
+    DriverConfig,
+    ErrorCode,
+    ProbeResult,
+    QuotaSnapshot,
+    RoleMode,
+    WindowUsage,
+    WorkerConfig,
+    is_model_forbidden,
+)
+from agent_broker.proc import compute_cred_fingerprint
+
+
+def _parse_iso_ts(val: str | None) -> float | None:
+    if not val:
+        return None
+    try:
+        return datetime.fromisoformat(val.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def _account_home_dir(account: AccountConfig) -> Path:
+    if account.auth_isolation.mode == "isolated" and "HOME" in account.auth_isolation.env:
+        return Path(os.path.expanduser(account.auth_isolation.env["HOME"])).resolve()
+    return Path.home().resolve()
+
+
+def _oauth_token_path(home_dir: Path) -> Path:
+    return home_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+
+
+class AgyAdapter:
+    driver_id = "agy"
+    declared_buckets = frozenset({"gemini", "3p", "argon"})
+
+    def probe_quota(
+        self,
+        driver: DriverConfig,
+        account: AccountConfig,
+        timeout_s: float,
+    ) -> ProbeResult:
+        home_dir = _account_home_dir(account)
+        token_path = _oauth_token_path(home_dir)
+        if not token_path.is_file():
+            return ProbeResult(
+                account_id=account.account_id,
+                driver=self.driver_id,
+                account_subject=None,
+                cred_fingerprint=None,
+                snapshots_by_bucket={},
+                error_code=ErrorCode.AUTH_ERROR,
+                error_detail=f"Missing agy oauth token at {token_path}",
+            )
+        fp = compute_cred_fingerprint([token_path])
+        env = build_isolated_env(account, pinned_overrides={"HOME": str(home_dir)}, worker_mode=False)
+
+        with tempfile.TemporaryDirectory(prefix="broker_agy_probe_") as tmp:
+            log_file = Path(tmp) / "agy_probe.log"
+            started = time.time()
+            rc, out, err = run_probe_subprocess(
+                [driver.binary, "--log-file", str(log_file), "--output-format", "json", "-p=/usage"],
+                env=env,
+                timeout_s=timeout_s,
+            )
+            now = time.time()
+            email: str | None = None
+            if log_file.is_file():
+                m = re.search(r"applyAuthResult:\s*email=([^\s,]+)", log_file.read_text(errors="replace"))
+                if m:
+                    email = m.group(1).strip()
+
+        if rc != 0:
+            code = ErrorCode.TIMEOUT if "PROBE_TIMEOUT" in err else ErrorCode.AUTH_ERROR
+            return ProbeResult(
+                account_id=account.account_id,
+                driver=self.driver_id,
+                account_subject=email,
+                cred_fingerprint=fp,
+                snapshots_by_bucket={},
+                error_code=code,
+                error_detail=f"agy /usage failed rc={rc}: {err[:300]}",
+            )
+
+        try:
+            payload = json.loads(out)
+            groups = payload.get("command", {}).get("data", {}).get("groups", [])
+        except Exception as exc:
+            return ProbeResult(
+                account_id=account.account_id,
+                driver=self.driver_id,
+                account_subject=email,
+                cred_fingerprint=fp,
+                snapshots_by_bucket={},
+                error_code=ErrorCode.PROTOCOL_ERROR,
+                error_detail=f"agy /usage invalid JSON: {exc}",
+            )
+
+        if not email:
+            return ProbeResult(
+                account_id=account.account_id,
+                driver=self.driver_id,
+                account_subject=None,
+                cred_fingerprint=fp,
+                snapshots_by_bucket={},
+                error_code=ErrorCode.AUTH_ERROR,
+                error_detail="Could not extract email subject from agy log",
+            )
+
+        snapshots: dict[str, QuotaSnapshot] = {}
+        group_to_bucket = {
+            "gemini models": "gemini",
+            "claude and gpt models": "3p",
+            "gemini 4 argon": "argon",
+        }
+        for grp in groups:
+            gname = str(grp.get("name", "")).strip().lower()
+            bkey = group_to_bucket.get(gname)
+            if not bkey:
+                continue
+            windows: dict[str, WindowUsage] = {}
+            for b in grp.get("buckets", []):
+                wraw = str(b.get("window", "")).lower()
+                wname = "5h" if wraw == "5h" else "7d" if wraw == "weekly" else None
+                if not wname:
+                    continue
+                rem = float(b.get("remaining_fraction", 0.0))
+                used_pct = max(0.0, min(100.0, (1.0 - rem) * 100.0))
+                windows[wname] = WindowUsage(
+                    window=wname,
+                    used_pct=used_pct,
+                    resets_at=_parse_iso_ts(b.get("reset_time")),
+                    required=True,
+                )
+            if windows:
+                snapshots[bkey] = QuotaSnapshot(
+                    quota_scope_id="",
+                    driver=self.driver_id,
+                    bucket=bkey,
+                    windows=windows,
+                    ordinary_usage_allowed=True,
+                    probe_started_at=started,
+                    observed_at=now,
+                    source="cli_probe",
+                )
+
+        return ProbeResult(
+            account_id=account.account_id,
+            driver=self.driver_id,
+            account_subject=email,
+            cred_fingerprint=fp,
+            snapshots_by_bucket=snapshots,
+        )
+
+    def prepare_pinned_execution(
+        self,
+        driver: DriverConfig,
+        account: AccountConfig,
+        worker: WorkerConfig,
+        role_mode: RoleMode,
+        workdir: Path,
+        prompt: str,
+        attempt_id: str,
+        pin_dir: Path,
+        *,
+        session_id: str | None = None,
+    ) -> LaunchPlan:
+        src_home = _account_home_dir(account)
+        src_cli = src_home / ".gemini" / "antigravity-cli"
+        src_tok = _oauth_token_path(src_home)
+
+        pin_cli = pin_dir / ".gemini" / "antigravity-cli"
+        pin_cfg = pin_dir / ".gemini" / "config"
+        pin_cli.mkdir(parents=True, exist_ok=True)
+        pin_cfg.mkdir(parents=True, exist_ok=True)
+
+        # Immutable 0400 copy of OAuth token (task session state stays cleanly isolated inside pin_dir)
+        dst_tok = pin_cli / "antigravity-oauth-token"
+        if dst_tok.exists() or dst_tok.is_symlink():
+            dst_tok.unlink()
+        shutil.copy2(src_tok, dst_tok)
+        os.chmod(dst_tok, 0o400)
+        fp = compute_cred_fingerprint([dst_tok])
+
+        # Install Stage 0 verified PreToolUse hook denying nested delegation
+        deny_script = pin_cfg / "deny_subagent.sh"
+        deny_script.write_text(
+            '#!/bin/sh\nprintf \'{"decision":"deny","reason":"Nested delegation disabled in agent-broker worker"}\'\n',
+            encoding="utf-8",
+        )
+        os.chmod(deny_script, 0o755)
+        (pin_cfg / "hooks.json").write_text(
+            json.dumps(
+                {
+                    "broker-no-nest": {
+                        "PreToolUse": [
+                            {
+                                "matcher": "invoke_subagent|define_subagent|run_workflow|swarm",
+                                "hooks": [{"type": "command", "command": str(deny_script), "timeout": 5}],
+                            }
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        if role_mode == RoleMode.READ_ONLY:
+            mode_args = ["--mode", "plan"]
+            settings_obj = {
+                "toolPermission": "request-review",
+                "enableTerminalSandbox": True,
+                "allowNonWorkspaceAccess": False,
+                "permissions": {"deny": ["write_file(*)", "command(*)", "mcp(*)"]},
+            }
+        else:
+            mode_args = ["--mode", "accept-edits", "--sandbox"]
+            settings_obj = {
+                "toolPermission": "proceed-in-sandbox",
+                "enableTerminalSandbox": True,
+                "allowNonWorkspaceAccess": False,
+                "permissions": {
+                    "deny": ["mcp(*)", "command(sudo *)", "command(git commit*)", "command(git push*)"]
+                },
+            }
+
+        cmd = [
+            driver.binary,
+            *mode_args,
+            "--model",
+            worker.model,
+            "--settings",
+            json.dumps(settings_obj),
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+        ]
+        if session_id:
+            cmd.extend(["--conversation", session_id])
+        if worker.effort:
+            cmd.extend(["--effort", worker.effort])
+        cmd.extend(driver.default_args)
+        # Stage 0: attach prompt directly to -p=...
+        cmd.append(f"-p={prompt}")
+
+        env = build_isolated_env(
+            account,
+            pinned_overrides={"HOME": str(pin_dir)},
+            attempt_id=attempt_id,
+            worker_mode=True,
+        )
+        return LaunchPlan(
+            cmd=cmd,
+            cwd=str(workdir),
+            env=env,
+            cred_paths=[str(dst_tok)],
+            expected_cred_fingerprint=fp,
+            pinned_dir=str(pin_dir),
+        )
+
+    def parse_turn_output(
+        self,
+        stdout_text: str,
+        stderr_text: str,
+        exit_code: int,
+        expected_model: str,
+        extra_forbidden: tuple[str, ...] = (),
+        *,
+        is_code_review: bool = False,
+    ) -> ParsedTurnResult:
+        conv_id: str | None = None
+        resolved_model: str | None = None
+        response_text = ""
+        status_str = ""
+        raw_usage: dict[str, Any] = {}
+
+        for line in stdout_text.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            if ev.get("event") == "init":
+                conv_id = ev.get("conversation_id") or conv_id
+                resolved_model = ev.get("init", {}).get("model") or resolved_model
+            elif ev.get("event") == "result":
+                res = ev.get("result", {})
+                conv_id = res.get("conversation_id") or conv_id
+                status_str = str(res.get("status", ""))
+                response_text = str(res.get("response", ""))
+                raw_usage = res.get("usage", {}) or {}
+            elif "conversation_id" in ev and "response" in ev:
+                # Single json envelope fallback
+                conv_id = ev.get("conversation_id") or conv_id
+                status_str = str(ev.get("status", ""))
+                response_text = str(ev.get("response", ""))
+                raw_usage = ev.get("usage", {}) or {}
+
+        if resolved_model and is_model_forbidden(resolved_model, extra_forbidden):
+            return ParsedTurnResult(
+                ok=False,
+                summary_text=f"Forbidden model executed: {resolved_model}",
+                session_id=None,
+                resolved_model=resolved_model,
+                error_code=ErrorCode.SAFETY_VIOLATION,
+            )
+
+        err_code, retry_after = classify_common_error(exit_code, stderr_text, stdout_text)
+        if err_code is not None or (status_str and status_str.upper() != "SUCCESS"):
+            return ParsedTurnResult(
+                ok=False,
+                summary_text=(response_text or stderr_text or stdout_text)[:2000],
+                session_id=conv_id,
+                resolved_model=resolved_model,
+                error_code=err_code or ErrorCode.TASK_FAILED,
+                retry_after_ts=retry_after,
+                raw_usage=raw_usage,
+            )
+
+        verdict = parse_review_verdict_from_text(response_text) if is_code_review else None
+        if is_code_review and verdict is None:
+            return ParsedTurnResult(
+                ok=False,
+                summary_text=response_text[:2000],
+                session_id=conv_id,
+                resolved_model=resolved_model,
+                error_code=ErrorCode.PROTOCOL_ERROR,
+                review_verdict=None,
+                raw_usage=raw_usage,
+            )
+
+        return ParsedTurnResult(
+            ok=True,
+            summary_text=response_text.strip()[:4000],
+            session_id=conv_id,
+            resolved_model=resolved_model,
+            review_verdict=verdict,
+            raw_usage=raw_usage,
+        )

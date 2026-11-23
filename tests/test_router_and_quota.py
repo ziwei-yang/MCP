@@ -1,0 +1,279 @@
+"""Unit tests for quota routing, fail-closed planner protection, monotonic snapshots, and review.guaranteed_slots."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import time
+
+import yaml
+
+from agent_broker.config import DEFAULT_CONFIG_YAML, parse_and_validate_config
+from agent_broker.db import BrokerDB
+from agent_broker.models import (
+    AccountRuntimeInfo,
+    CooldownState,
+    ErrorCode,
+    QuotaSnapshot,
+    RuntimeRoutingState,
+    StickyBlockState,
+    WindowUsage,
+)
+from agent_broker.router import compute_subject_hash, make_quota_scope_id, route_turn
+
+
+def _base_state(now: float = 1000.0) -> tuple:
+    cfg = parse_and_validate_config(DEFAULT_CONFIG_YAML)
+    h_agy = compute_subject_hash("agy@example.com")
+    h_cl = compute_subject_hash("claude@example.com")
+    h_cx = compute_subject_hash("codex-acct-1")
+    sc_gem = make_quota_scope_id("agy", h_agy, "gemini")
+    sc_3p = make_quota_scope_id("agy", h_agy, "3p")
+    sc_cl = make_quota_scope_id("claude", h_cl, "default")
+    sc_cx = make_quota_scope_id("codex", h_cx, "default")
+
+    def snap(sc: str, drv: str, b: str, u5: float, u7: float, seq: int = 1, obs: float = now) -> QuotaSnapshot:
+        return QuotaSnapshot(
+            quota_scope_id=sc,
+            driver=drv,
+            bucket=b,
+            windows={"5h": WindowUsage("5h", u5), "7d": WindowUsage("7d", u7)},
+            ordinary_usage_allowed=True,
+            probe_seq=seq,
+            probe_started_at=obs - 1.0,
+            observed_at=obs,
+        )
+
+    state = RuntimeRoutingState(
+        now=now,
+        account_info={
+            "agy_acc01": AccountRuntimeInfo("agy_acc01", "agy@example.com", h_agy),
+            "claude_acc01": AccountRuntimeInfo("claude_acc01", "claude@example.com", h_cl),
+            "codex_acc01": AccountRuntimeInfo("codex_acc01", "codex-acct-1", h_cx),
+        },
+        snapshots={
+            sc_gem: snap(sc_gem, "agy", "gemini", 10.0, 50.0),
+            sc_3p: snap(sc_3p, "agy", "3p", 5.0, 10.0),
+            sc_cl: snap(sc_cl, "claude", "default", 10.0, 30.0),
+            sc_cx: snap(sc_cx, "codex", "default", 1.0, 2.0),
+        },
+        cooldowns={},
+        sticky_blocks={},
+        global_in_use=0,
+        account_in_use={},
+        worker_in_use={},
+        scope_inflight={},
+        scope_unreconciled_ended={},
+        scope_local_recent_runs={},
+        review_inflight=0,
+        worker_last_dispatched={},
+    )
+    return cfg, state, {"gem": sc_gem, "3p": sc_3p, "cl": sc_cl, "cx": sc_cx}
+
+
+def test_routes_to_highest_remaining_quota_and_lru_tie_break() -> None:
+    cfg, state, scopes = _base_state()
+    # agy_opus_acc01 (3p bucket) has 90% remaining (85% after +1 penalty) -> highest in tier 1!
+    dec = route_turn(cfg, state, "implement")
+    assert dec.selected_worker_id == "agy_opus_acc01"
+    assert dec.announce_fallback is False
+
+    # Equalize 3p and claude remaining -> LRU breaks tie!
+    state.snapshots[scopes["cl"]] = QuotaSnapshot(
+        scopes["cl"], "claude", "default", {"5h": WindowUsage("5h", 5.0), "7d": WindowUsage("7d", 10.0)},
+        True, 1, 999.0, 1000.0
+    )
+    state.worker_last_dispatched["agy_opus_acc01"] = 500.0
+    state.worker_last_dispatched["opus_acc01"] = 100.0
+    dec2 = route_turn(cfg, state, "implement")
+    assert dec2.selected_worker_id == "opus_acc01"
+
+
+def test_planner_shared_fail_closed_and_alias_aggregation(tmp_path: Path) -> None:
+    d = yaml.safe_load(DEFAULT_CONFIG_YAML)
+    # Add second claude config account NOT marked is_planner_shared, but resolving to SAME real subject!
+    d["accounts"]["claude_acc02"] = {
+        "driver": "claude",
+        "enabled": True,
+        "is_planner_shared": False,
+        "auth_isolation": {"mode": "isolated", "env": {"CLAUDE_CONFIG_DIR": str(tmp_path / "c2")}},
+        "max_concurrency": 2,
+    }
+    d["workers"]["opus_acc02"] = {
+        "account": "claude_acc02",
+        "quota_bucket": "default",
+        "model": "claude-opus-5-5",
+        "enabled": True,
+        "weight": 1.0,
+    }
+    d["pools"]["execution"]["tiers"][0]["workers"] = ["opus_acc02"]
+    cfg = parse_and_validate_config(yaml.safe_dump(d))
+
+    now = 2000.0
+    h_same = compute_subject_hash("same-sub@example.com")
+    h_cx = compute_subject_hash("codex-1")
+    sc_cx = make_quota_scope_id("codex", h_cx, "default")
+    # Missing snapshot (unknown) for same-sub -> MUST fail-closed even via unmarked alias claude_acc02!
+    state = RuntimeRoutingState(
+        now=now,
+        account_info={
+            "claude_acc01": AccountRuntimeInfo("claude_acc01", "same-sub@example.com", h_same),
+            "claude_acc02": AccountRuntimeInfo("claude_acc02", "same-sub@example.com", h_same),
+            "codex_acc01": AccountRuntimeInfo("codex_acc01", "codex-1", h_cx),
+        },
+        snapshots={
+            sc_cx: QuotaSnapshot(sc_cx, "codex", "default", {"5h": WindowUsage("5h", 1.0), "7d": WindowUsage("7d", 1.0)}, True, 1, now - 1, now)
+        },
+        cooldowns={},
+        sticky_blocks={},
+        global_in_use=0,
+        account_in_use={},
+        worker_in_use={},
+        scope_inflight={},
+        scope_unreconciled_ended={},
+        scope_local_recent_runs={},
+        review_inflight=0,
+        worker_last_dispatched={},
+    )
+    dec = route_turn(cfg, state, "implement")
+    # opus_acc02 blocked by fail-closed -> falls back to codex_acc01!
+    assert dec.selected_worker_id == "codex_acc01"
+    assert dec.announce_fallback is True
+    op2_eval = next(e for e in dec.evaluations if e.worker_id == "opus_acc02")
+    assert op2_eval.reason == ErrorCode.QUOTA_BLOCKED
+
+
+def test_review_guaranteed_slots_protects_global_and_codex_capacity() -> None:
+    cfg, state, _ = _base_state()
+    # Global max = 4, review.guaranteed_slots = 1. Put 3 execution tasks in use.
+    state_3 = RuntimeRoutingState(**{**state.__dict__, "global_in_use": 3, "review_inflight": 0})
+    dec_exec = route_turn(cfg, state_3, "implement")
+    # 4th execution task MUST be rejected with concurrency_full to protect review slot!
+    assert dec_exec.selected_worker_id is None
+    assert dec_exec.error_code == ErrorCode.CONCURRENCY_FULL
+    assert dec_exec.review_effective_reserved == 1
+
+    # Meanwhile a review task CAN claim that 4th global slot!
+    dec_rev = route_turn(cfg, state_3, "code_review")
+    assert dec_rev.selected_worker_id == "codex_acc01"
+
+    # Once 1 review IS running, review_inflight=1 -> R_eff=0, so execution can use remaining slots if global < 4
+    state_rev_running = RuntimeRoutingState(**{**state.__dict__, "global_in_use": 3, "review_inflight": 1})
+    dec_exec2 = route_turn(cfg, state_rev_running, "implement")
+    assert dec_exec2.selected_worker_id is not None
+    assert dec_exec2.review_effective_reserved == 0
+
+
+def test_sticky_hard_block_not_cleared_by_stale_or_local_fallback() -> None:
+    cfg, state, scopes = _base_state(now=5000.0)
+    # Mark all tier 1 except neo_acc01 as cooled; give neo_acc01 a sticky block at seq 10 and stale snapshot at seq 9
+    state.cooldowns[scopes["3p"]] = CooldownState(scopes["3p"], 9999.0, 10)
+    state.cooldowns[scopes["cl"]] = CooldownState(scopes["cl"], 9999.0, 10)
+    state.sticky_blocks[scopes["gem"]] = StickyBlockState(scopes["gem"], blocked_seq=10, blocked_at=4000.0)
+    state.snapshots[scopes["gem"]] = QuotaSnapshot(
+        scopes["gem"], "agy", "gemini", {"5h": WindowUsage("5h", 10.0), "7d": WindowUsage("7d", 10.0)},
+        True, probe_seq=9, probe_started_at=4500.0, observed_at=4500.0  # stale & older seq
+    )
+    dec = route_turn(cfg, state, "implement")
+    assert dec.selected_worker_id == "codex_acc01"  # degraded because neo_acc01 still sticky-blocked
+
+    # Now fresh snapshot with seq=11 clears sticky block!
+    state.snapshots[scopes["gem"]] = QuotaSnapshot(
+        scopes["gem"], "agy", "gemini", {"5h": WindowUsage("5h", 10.0), "7d": WindowUsage("7d", 10.0)},
+        True, probe_seq=11, probe_started_at=4998.0, observed_at=4999.0
+    )
+    dec2 = route_turn(cfg, state, "implement")
+    assert dec2.selected_worker_id == "neo_acc01"
+
+
+def test_late_probe_cannot_overwrite_429_invalidated_seq(tmp_path: Path) -> None:
+    db = BrokerDB(tmp_path / "state.db")
+    cfg = db.publish_config_text(DEFAULT_CONFIG_YAML)
+    now = time.time()
+
+    # Probe 1 acquires seq=1
+    seq1 = db.acquire_probe_lease("codex_acc01", 10.0, now=now)
+    assert seq1 is not None
+    # Initial commit seq=1 so account subject is known
+    db.commit_probe_snapshot(
+        cfg,
+        "codex_acc01",
+        "codex-sub-1",
+        "fp1",
+        seq1,
+        now - 1,
+        [QuotaSnapshot("", "codex", "default", {"5h": WindowUsage("5h", 5.0), "7d": WindowUsage("7d", 5.0)}, True, seq1, now - 1, now)],
+        now=now,
+    )
+
+    # Probe 2 acquires seq=2 (will return late!)
+    seq2 = db.acquire_probe_lease("codex_acc01", 10.0, now=now + 15)
+    assert seq2 is not None and seq2 > seq1
+
+    # Meanwhile a non-retryable turn 2 hits 429 -> writes cooldown + invalidated_seq=3!
+    tid, _ = db.create_task(
+        role="code_review", mode="read_only", prompt="r1",
+        repo_root="/tmp", workdir="/tmp", target_branch="main", base_oid="0" * 40, now=now + 16
+    )
+    claim1 = db.claim_attempt(cfg, tid, 1, 100, "t0", now=now + 16)
+    assert claim1.claimed and claim1.attempt_id
+    db.cas_start_running(claim1.attempt_id, 101, "t1", 900, now=now + 16)
+    db.cas_complete_attempt(
+        claim1.attempt_id, status=db.list_tasks()[0] and __import__("agent_broker.models", fromlist=["AttemptStatus"]).AttemptStatus.COMPLETED,
+        summary={"ok": True}, session_id="sess-1", now=now + 17
+    )
+    t2 = db.reply_task(tid, 1, "r2", now=now + 18)
+    claim2 = db.claim_attempt(cfg, tid, t2, 100, "t0", now=now + 18)
+    assert claim2.claimed and claim2.attempt_id
+    db.cas_start_running(claim2.attempt_id, 102, "t2", 900, now=now + 18)
+
+    won, retry_id = db.cas_handle_429(
+        cfg, claim2.attempt_id, cooldown_until=now + 1800,
+        clean_baseline_for_retry=True, runner_pid=100, runner_start_time="t0", now=now + 19
+    )
+    assert won is True
+    assert retry_id is None  # turn 2 is NOT retryable, yet cooldown + invalidated_seq MUST be written!
+
+    # Now late probe seq2 tries to commit 5% usage -> MUST BE DROPPED because seq2 <= invalidated_seq!
+    updated = db.commit_probe_snapshot(
+        cfg,
+        "codex_acc01",
+        "codex-sub-1",
+        "fp1",
+        seq2,
+        now + 15,
+        [QuotaSnapshot("", "codex", "default", {"5h": WindowUsage("5h", 5.0), "7d": WindowUsage("7d", 5.0)}, True, seq2, now + 15, now + 20)],
+        now=now + 20,
+    )
+    assert updated == []
+
+
+def test_deterministic_mixed_rejection_order() -> None:
+    cfg, state, scopes = _base_state()
+    # In execution tier 1: neo=concurrency_full (via account_in_use), agy_opus=concurrency_full, opus=auth_error
+    state.account_in_use["agy_acc01"] = 2
+    state.account_info["claude_acc01"] = AccountRuntimeInfo(
+        "claude_acc01", None, None, auth_error=ErrorCode.AUTH_ERROR
+    )
+    # fallback_on_concurrency_full=False -> step 3(ii) stops with concurrency_full (does NOT burn codex!)
+    dec = route_turn(cfg, state, "implement")
+    assert dec.selected_worker_id is None
+    assert dec.error_code == ErrorCode.CONCURRENCY_FULL
+
+    # Now enable fallback_on_concurrency_full=True while fallback_on_non_quota_error=False -> step 3(iii) stops with auth_error!
+    d = yaml.safe_load(DEFAULT_CONFIG_YAML)
+    d["pools"]["execution"]["fallback_on_concurrency_full"] = True
+    cfg2 = parse_and_validate_config(yaml.safe_dump(d))
+    dec2 = route_turn(cfg2, state, "implement")
+    assert dec2.selected_worker_id is None
+    assert dec2.error_code == ErrorCode.AUTH_ERROR
+
+    # Now if opus is quota_blocked instead of auth_error, pure concurrency_full + quota_blocked degrades to tier 2!
+    state.account_info["claude_acc01"] = AccountRuntimeInfo(
+        "claude_acc01", "claude@example.com", compute_subject_hash("claude@example.com")
+    )
+    state.snapshots[scopes["cl"]] = QuotaSnapshot(
+        scopes["cl"], "claude", "default", {"5h": WindowUsage("5h", 95.0), "7d": WindowUsage("7d", 95.0)}, True, 1, 999.0, 1000.0
+    )
+    dec3 = route_turn(cfg2, state, "implement")
+    assert dec3.selected_worker_id == "codex_acc01"
+    assert dec3.announce_fallback is True

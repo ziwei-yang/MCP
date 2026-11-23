@@ -1,0 +1,578 @@
+"""Pure functional routing, quota projection, fail-closed, and guaranteed_slots engine (§4.1)."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import hashlib
+
+from agent_broker.models import (
+    BrokerConfig,
+    CandidateEvaluation,
+    ErrorCode,
+    Freshness,
+    RoleMode,
+    RouteDecision,
+    RuntimeRoutingState,
+    WorkerConfig,
+    is_model_forbidden,
+    pick_highest_priority_error,
+)
+
+
+def compute_subject_hash(account_subject: str) -> str:
+    return hashlib.sha256(account_subject.strip().lower().encode("utf-8")).hexdigest()[:16]
+
+
+def make_quota_scope_id(driver: str, subject_hash: str, bucket: str) -> str:
+    return f"{driver}:{subject_hash}:{bucket}"
+
+
+def resolve_worker_thresholds(config: BrokerConfig, worker: WorkerConfig) -> tuple[float, float, int]:
+    """Precedence: worker.quota_overrides > account.quota_overrides.<bucket> > defaults.quota."""
+    qd = config.quota_defaults
+    b5 = qd.block_above_5h_pct
+    b7 = qd.block_above_7d_pct
+    lbud = qd.local_window_budget
+
+    acct = config.accounts[worker.account]
+    acct_ov = acct.quota_overrides.get(worker.quota_bucket)
+    if acct_ov:
+        if acct_ov.block_above_5h_pct is not None:
+            b5 = acct_ov.block_above_5h_pct
+        if acct_ov.block_above_7d_pct is not None:
+            b7 = acct_ov.block_above_7d_pct
+        if acct_ov.local_window_budget is not None:
+            lbud = acct_ov.local_window_budget
+
+    if worker.quota_overrides:
+        if worker.quota_overrides.block_above_5h_pct is not None:
+            b5 = worker.quota_overrides.block_above_5h_pct
+        if worker.quota_overrides.block_above_7d_pct is not None:
+            b7 = worker.quota_overrides.block_above_7d_pct
+        if worker.quota_overrides.local_window_budget is not None:
+            lbud = worker.quota_overrides.local_window_budget
+
+    return b5, b7, lbud
+
+
+def aggregate_planner_shared_scopes(config: BrokerConfig, state: RuntimeRoutingState) -> tuple[set[str], set[str]]:
+    """Return (planner_shared_scope_ids, drivers_with_unresolved_planner_shared_account).
+
+    If ANY enabled account mapping to a quota_scope_id has is_planner_shared=True,
+    the entire quota_scope_id inherits planner_shared=True.
+    If ANY enabled is_planner_shared=True account has unresolved account_subject,
+    its driver is added to unresolved_drivers so unconfirmed peers cannot bypass protection.
+    """
+    shared_scopes: set[str] = set()
+    unresolved_drivers: set[str] = set()
+
+    for acct_id, acct in config.accounts.items():
+        if not acct.enabled or not acct.is_planner_shared:
+            continue
+        info = state.account_info.get(acct_id)
+        if info is None or not info.subject_hash:
+            unresolved_drivers.add(acct.driver)
+            continue
+        # Mark all buckets referenced by workers of this account (plus default)
+        buckets = {w.quota_bucket for w in config.workers.values() if w.account == acct_id}
+        buckets.add("default")
+        for b in buckets:
+            shared_scopes.add(make_quota_scope_id(acct.driver, info.subject_hash, b))
+
+    return shared_scopes, unresolved_drivers
+
+
+def _snapshot_freshness(config: BrokerConfig, observed_at: float, now: float) -> Freshness:
+    if observed_at <= 0:
+        return Freshness.UNKNOWN
+    age = max(0.0, now - observed_at)
+    if age <= config.quota_defaults.ttl_seconds:
+        return Freshness.FRESH
+    if age <= config.quota_defaults.stale_max_age_seconds:
+        return Freshness.STALE
+    return Freshness.UNKNOWN
+
+
+def _evaluate_worker_base(
+    config: BrokerConfig,
+    state: RuntimeRoutingState,
+    worker_id: str,
+    role_name: str,
+    shared_scopes: set[str],
+    unresolved_shared_drivers: set[str],
+    *,
+    check_concurrency: bool = True,
+) -> CandidateEvaluation:
+    """Evaluate a single worker candidate (without cross-pool guaranteed_slots check)."""
+    worker = config.workers.get(worker_id)
+    if worker is None:
+        return CandidateEvaluation(
+            worker_id=worker_id,
+            account_id="",
+            quota_scope_id=None,
+            eligible=False,
+            reason=ErrorCode.CONFIG_ERROR,
+            detail="unknown worker_id",
+        )
+    acct = config.accounts.get(worker.account)
+    if acct is None:
+        return CandidateEvaluation(
+            worker_id=worker_id,
+            account_id=worker.account,
+            quota_scope_id=None,
+            eligible=False,
+            reason=ErrorCode.CONFIG_ERROR,
+            detail="unknown account",
+        )
+    drv = config.drivers.get(acct.driver)
+    if drv is None:
+        return CandidateEvaluation(
+            worker_id=worker_id,
+            account_id=acct.account_id,
+            quota_scope_id=None,
+            eligible=False,
+            reason=ErrorCode.CONFIG_ERROR,
+            detail="unknown driver",
+        )
+    role = config.roles[role_name]
+
+    # Step 1a: config / capability skip
+    if not (drv.enabled and acct.enabled and worker.enabled):
+        return CandidateEvaluation(
+            worker_id=worker_id,
+            account_id=acct.account_id,
+            quota_scope_id=None,
+            eligible=False,
+            reason=ErrorCode.DISABLED,
+            detail="driver, account, or worker disabled",
+        )
+    if role.mode not in drv.capabilities:
+        return CandidateEvaluation(
+            worker_id=worker_id,
+            account_id=acct.account_id,
+            quota_scope_id=None,
+            eligible=False,
+            reason=ErrorCode.CAPABILITY_UNSUPPORTED,
+            detail=f"driver lacks capability {role.mode}",
+        )
+    if worker.roles_allowed is not None and role_name not in worker.roles_allowed:
+        return CandidateEvaluation(
+            worker_id=worker_id,
+            account_id=acct.account_id,
+            quota_scope_id=None,
+            eligible=False,
+            reason=ErrorCode.CAPABILITY_UNSUPPORTED,
+            detail=f"role {role_name} not in roles_allowed",
+        )
+
+    # Step 1b: fatal / safety / non-quota errors
+    if is_model_forbidden(worker.model, config.safety_defaults.extra_forbidden_models):
+        return CandidateEvaluation(
+            worker_id=worker_id,
+            account_id=acct.account_id,
+            quota_scope_id=None,
+            eligible=False,
+            reason=ErrorCode.SAFETY_VIOLATION,
+            detail=f"forbidden model {worker.model}",
+        )
+    if drv.allowed_models and worker.model not in drv.allowed_models:
+        return CandidateEvaluation(
+            worker_id=worker_id,
+            account_id=acct.account_id,
+            quota_scope_id=None,
+            eligible=False,
+            reason=ErrorCode.CONFIG_ERROR,
+            detail=f"model {worker.model} not in driver allowed_models",
+        )
+    if acct.driver in state.driver_extra_errors:
+        return CandidateEvaluation(
+            worker_id=worker_id,
+            account_id=acct.account_id,
+            quota_scope_id=None,
+            eligible=False,
+            reason=state.driver_extra_errors[acct.driver],
+            detail="driver runtime error",
+        )
+
+    acct_info = state.account_info.get(acct.account_id)
+    if acct_info is not None and acct_info.auth_error is not None:
+        return CandidateEvaluation(
+            worker_id=worker_id,
+            account_id=acct.account_id,
+            quota_scope_id=None,
+            eligible=False,
+            reason=acct_info.auth_error,
+            detail="account auth/identity error",
+        )
+    if acct_info is None or not acct_info.subject_hash:
+        # Subject must be resolved before claim; cannot bypass planner_shared with placeholder!
+        return CandidateEvaluation(
+            worker_id=worker_id,
+            account_id=acct.account_id,
+            quota_scope_id=None,
+            eligible=False,
+            reason=ErrorCode.AUTH_ERROR,
+            detail="account_subject unresolved before claim",
+        )
+
+    scope_id = make_quota_scope_id(acct.driver, acct_info.subject_hash, worker.quota_bucket)
+    is_planner_shared = acct.is_planner_shared or (scope_id in shared_scopes)
+
+    # If ANY planner_shared account of this driver failed subject resolution,
+    # conservatively block peers of this driver unless we know they can't collide.
+    if acct.driver in unresolved_shared_drivers:
+        return CandidateEvaluation(
+            worker_id=worker_id,
+            account_id=acct.account_id,
+            quota_scope_id=scope_id,
+            eligible=False,
+            reason=ErrorCode.QUOTA_BLOCKED,
+            detail="planner-shared account of same driver has unresolved subject (fail-closed)",
+        )
+
+    # Step 1c: Cooldown & Quota projection
+    cd = state.cooldowns.get(scope_id)
+    if cd is not None and state.now < cd.cooldown_until:
+        return CandidateEvaluation(
+            worker_id=worker_id,
+            account_id=acct.account_id,
+            quota_scope_id=scope_id,
+            eligible=False,
+            reason=ErrorCode.COOLDOWN,
+            detail=f"cooldown until {cd.cooldown_until:.0f}",
+        )
+
+    b5, b7, local_budget = resolve_worker_thresholds(config, worker)
+    inflight = state.scope_inflight.get(scope_id, 0)
+    unreconciled = state.scope_unreconciled_ended.get(scope_id, 0)
+    penalty = (inflight + unreconciled + 1) * config.quota_defaults.inflight_penalty_pct
+
+    snap = state.snapshots.get(scope_id)
+    sticky = state.sticky_blocks.get(scope_id)
+    freshness = _snapshot_freshness(config, snap.observed_at, state.now) if snap else Freshness.UNKNOWN
+
+    # Check if snapshot is usable (fresh or stale) and has no missing required windows
+    missing_required = False
+    if snap is None or freshness == Freshness.UNKNOWN:
+        missing_required = True
+    else:
+        if not snap.ordinary_usage_allowed:
+            return CandidateEvaluation(
+                worker_id=worker_id,
+                account_id=acct.account_id,
+                quota_scope_id=scope_id,
+                eligible=False,
+                reason=ErrorCode.QUOTA_BLOCKED,
+                freshness=freshness,
+                detail="ordinaryUsageAllowed is false",
+            )
+        if not snap.windows:
+            missing_required = True
+
+    if missing_required:
+        # Fail-closed for planner-shared scopes or sticky hard-blocked scopes!
+        if is_planner_shared:
+            return CandidateEvaluation(
+                worker_id=worker_id,
+                account_id=acct.account_id,
+                quota_scope_id=scope_id,
+                eligible=False,
+                reason=ErrorCode.QUOTA_BLOCKED,
+                freshness=Freshness.UNKNOWN,
+                detail="planner-shared scope missing fresh/stale snapshot (fail-closed)",
+            )
+        if sticky is not None:
+            return CandidateEvaluation(
+                worker_id=worker_id,
+                account_id=acct.account_id,
+                quota_scope_id=scope_id,
+                eligible=False,
+                reason=ErrorCode.QUOTA_BLOCKED,
+                freshness=Freshness.UNKNOWN,
+                detail="sticky hard-block cannot be cleared without fresh cloud snapshot",
+            )
+        # Non-planner-shared & non-sticky fallback to local rolling window budget
+        local_used = state.scope_local_recent_runs.get(scope_id, 0) + inflight + 1
+        if local_budget <= 0 or local_used > local_budget:
+            return CandidateEvaluation(
+                worker_id=worker_id,
+                account_id=acct.account_id,
+                quota_scope_id=scope_id,
+                eligible=False,
+                reason=ErrorCode.QUOTA_BLOCKED,
+                freshness=Freshness.UNKNOWN,
+                detail=f"local window budget exhausted ({local_used}/{local_budget})",
+            )
+        eff_rem = max(0.0, (1.0 - (local_used / float(local_budget))) * 100.0)
+    else:
+        assert snap is not None
+        # Sticky block requires a fresh snapshot no older than blocked_seq (and newer than any 429 invalidated_seq);
+        # per-worker thresholds below still enforce exact window blocking!
+        if sticky is not None and not (freshness == Freshness.FRESH and snap.probe_seq >= sticky.blocked_seq):
+            return CandidateEvaluation(
+                worker_id=worker_id,
+                account_id=acct.account_id,
+                quota_scope_id=scope_id,
+                eligible=False,
+                reason=ErrorCode.QUOTA_BLOCKED,
+                freshness=freshness,
+                detail="sticky hard-block requires newer fresh cloud snapshot",
+            )
+        # Per-window projected usage check
+        remaining_values: list[float] = []
+        for wname, wusage in snap.windows.items():
+            threshold = b5 if wname == "5h" else b7
+            projected = wusage.used_pct + penalty
+            if projected >= threshold:
+                return CandidateEvaluation(
+                    worker_id=worker_id,
+                    account_id=acct.account_id,
+                    quota_scope_id=scope_id,
+                    eligible=False,
+                    reason=ErrorCode.QUOTA_BLOCKED,
+                    freshness=freshness,
+                    detail=f"window {wname} projected {projected:.1f}% >= {threshold:.1f}%",
+                )
+            remaining_values.append(max(0.0, 100.0 - projected))
+        eff_rem = min(remaining_values) if remaining_values else 0.0
+
+    # Step 1d: Concurrency limits (global, account, worker)
+    if check_concurrency:
+        if state.global_in_use + 1 > config.execution_defaults.global_max_concurrency:
+            return CandidateEvaluation(
+                worker_id=worker_id,
+                account_id=acct.account_id,
+                quota_scope_id=scope_id,
+                eligible=False,
+                reason=ErrorCode.CONCURRENCY_FULL,
+                freshness=freshness,
+                detail="global_max_concurrency reached",
+            )
+        acct_used = state.account_in_use.get(acct.account_id, 0)
+        if acct_used + 1 > acct.max_concurrency:
+            return CandidateEvaluation(
+                worker_id=worker_id,
+                account_id=acct.account_id,
+                quota_scope_id=scope_id,
+                eligible=False,
+                reason=ErrorCode.CONCURRENCY_FULL,
+                freshness=freshness,
+                detail=f"account {acct.account_id} max_concurrency reached",
+            )
+        if worker.max_concurrency is not None:
+            w_used = state.worker_in_use.get(worker_id, 0)
+            if w_used + 1 > worker.max_concurrency:
+                return CandidateEvaluation(
+                    worker_id=worker_id,
+                    account_id=acct.account_id,
+                    quota_scope_id=scope_id,
+                    eligible=False,
+                    reason=ErrorCode.CONCURRENCY_FULL,
+                    freshness=freshness,
+                    detail=f"worker {worker_id} max_concurrency reached",
+                )
+
+    return CandidateEvaluation(
+        worker_id=worker_id,
+        account_id=acct.account_id,
+        quota_scope_id=scope_id,
+        eligible=True,
+        reason=None,
+        score=eff_rem * worker.weight,
+        effective_remaining=eff_rem,
+        freshness=freshness,
+        detail="eligible",
+    )
+
+
+def _simulate_claim(
+    state: RuntimeRoutingState,
+    worker_id: str,
+    account_id: str,
+    quota_scope_id: str,
+) -> RuntimeRoutingState:
+    new_acct = dict(state.account_in_use)
+    new_acct[account_id] = new_acct.get(account_id, 0) + 1
+    new_worker = dict(state.worker_in_use)
+    new_worker[worker_id] = new_worker.get(worker_id, 0) + 1
+    new_scope = dict(state.scope_inflight)
+    new_scope[quota_scope_id] = new_scope.get(quota_scope_id, 0) + 1
+    return replace(
+        state,
+        global_in_use=state.global_in_use + 1,
+        account_in_use=new_acct,
+        worker_in_use=new_worker,
+        scope_inflight=new_scope,
+    )
+
+
+def review_all_roles_runnable(
+    config: BrokerConfig,
+    state: RuntimeRoutingState,
+    shared_scopes: set[str],
+    unresolved_shared_drivers: set[str],
+) -> bool:
+    """True iff every role in `review` pool has >= 1 eligible candidate in tier 1."""
+    review_pool = config.pools.get("review")
+    if review_pool is None or not review_pool.tiers:
+        return False
+    review_roles = [r.role_name for r in config.roles.values() if r.pool == "review"]
+    if not review_roles:
+        return False
+    tier1_workers = review_pool.tiers[0].workers
+    for rname in review_roles:
+        ok = any(
+            _evaluate_worker_base(
+                config, state, wid, rname, shared_scopes, unresolved_shared_drivers, check_concurrency=True
+            ).eligible
+            for wid in tier1_workers
+        )
+        if not ok:
+            return False
+    return True
+
+
+def compute_review_effective_reserved(
+    config: BrokerConfig,
+    state: RuntimeRoutingState,
+    shared_scopes: set[str],
+    unresolved_shared_drivers: set[str],
+) -> int:
+    """R_eff ∈ {0, 1} per §4.1.2."""
+    review_pool = config.pools.get("review")
+    if review_pool is None or review_pool.guaranteed_slots <= 0:
+        return 0
+    if state.review_inflight > 0:
+        return 0
+    return 1 if review_all_roles_runnable(config, state, shared_scopes, unresolved_shared_drivers) else 0
+
+
+def route_turn(config: BrokerConfig, state: RuntimeRoutingState, role_name: str) -> RouteDecision:
+    """Deterministic 4-step tier arbitration & routing (§4.1.2 & §4.1.3)."""
+    role = config.roles.get(role_name)
+    if role is None:
+        return RouteDecision(
+            selected_worker_id=None,
+            selected_tier_index=None,
+            selected_tier_name=None,
+            announce_fallback=False,
+            error_code=ErrorCode.CONFIG_ERROR,
+            evaluations=(),
+            fallback_reason=f"unknown role {role_name}",
+        )
+    pool = config.pools.get(role.pool)
+    if pool is None or not pool.tiers:
+        return RouteDecision(
+            selected_worker_id=None,
+            selected_tier_index=None,
+            selected_tier_name=None,
+            announce_fallback=False,
+            error_code=ErrorCode.CONFIG_ERROR,
+            evaluations=(),
+            fallback_reason=f"unknown or empty pool {role.pool}",
+        )
+
+    shared_scopes, unresolved_shared_drivers = aggregate_planner_shared_scopes(config, state)
+    r_eff = compute_review_effective_reserved(config, state, shared_scopes, unresolved_shared_drivers)
+    is_review_pool = pool.pool_name == "review"
+
+    all_evals: list[CandidateEvaluation] = []
+    degraded_reasons: list[str] = []
+
+    for tier_idx, tier in enumerate(pool.tiers):
+        tier_evals: list[CandidateEvaluation] = []
+        for wid in tier.workers:
+            ev = _evaluate_worker_base(
+                config, state, wid, role_name, shared_scopes, unresolved_shared_drivers, check_concurrency=True
+            )
+            # Enforce review guaranteed_slots on non-review claims!
+            if ev.eligible and not is_review_pool and r_eff > 0:
+                assert ev.quota_scope_id is not None
+                state_after = _simulate_claim(state, ev.worker_id, ev.account_id, ev.quota_scope_id)
+                global_ok = state_after.global_in_use <= (
+                    config.execution_defaults.global_max_concurrency - r_eff
+                )
+                review_ok = review_all_roles_runnable(
+                    config, state_after, shared_scopes, unresolved_shared_drivers
+                )
+                if not (global_ok and review_ok):
+                    ev = replace(
+                        ev,
+                        eligible=False,
+                        reason=ErrorCode.CONCURRENCY_FULL,
+                        score=None,
+                        detail="blocked by review.guaranteed_slots reservation",
+                    )
+            tier_evals.append(ev)
+        all_evals.extend(tier_evals)
+
+        # Step 2: Select winner if >= 1 eligible
+        eligible = [e for e in tier_evals if e.eligible]
+        if eligible:
+            # Sort: highest score DESC, oldest last_dispatched_at ASC (LRU), worker_id ASC
+            eligible.sort(
+                key=lambda e: (
+                    -(e.score if e.score is not None else -1.0),
+                    state.worker_last_dispatched.get(e.worker_id, 0.0),
+                    e.worker_id,
+                )
+            )
+            winner = eligible[0]
+            return RouteDecision(
+                selected_worker_id=winner.worker_id,
+                selected_tier_index=tier_idx,
+                selected_tier_name=tier.name,
+                announce_fallback=tier.announce_fallback or tier_idx > 0,
+                error_code=None,
+                evaluations=tuple(all_evals),
+                fallback_reason="; ".join(degraded_reasons) if degraded_reasons else None,
+                review_effective_reserved=r_eff,
+            )
+
+        # Step 3: Stay vs Degrade (strict total order)
+        reasons = [e.reason for e in tier_evals if e.reason is not None]
+
+        # 3(i): config_error > safety_violation -> STOP immediately, never degrade
+        if ErrorCode.CONFIG_ERROR in reasons:
+            return RouteDecision(
+                None, None, None, False, ErrorCode.CONFIG_ERROR, tuple(all_evals), None, r_eff
+            )
+        if ErrorCode.SAFETY_VIOLATION in reasons:
+            return RouteDecision(
+                None, None, None, False, ErrorCode.SAFETY_VIOLATION, tuple(all_evals), None, r_eff
+            )
+
+        # 3(ii): concurrency_full & fallback_on_concurrency_full == False -> STOP
+        if ErrorCode.CONCURRENCY_FULL in reasons and not pool.fallback_on_concurrency_full:
+            return RouteDecision(
+                None, None, None, False, ErrorCode.CONCURRENCY_FULL, tuple(all_evals), None, r_eff
+            )
+
+        # 3(iii): non-quota errors & fallback_on_non_quota_error == False -> STOP
+        non_quota_present = [
+            c
+            for c in (ErrorCode.AUTH_ERROR, ErrorCode.AUTH_IDENTITY_MISMATCH, ErrorCode.PROTOCOL_ERROR)
+            if c in reasons
+        ]
+        if non_quota_present and not pool.fallback_on_non_quota_error:
+            return RouteDecision(
+                None, None, None, False, non_quota_present[0], tuple(all_evals), None, r_eff
+            )
+
+        # 3(iv): Degrade to next tier
+        degraded_reasons.append(
+            f"tier {tier.name} unavailable ({','.join(sorted({r.value for r in reasons}))})"
+        )
+
+    # Step 4: Exhausted all tiers
+    all_reasons = [e.reason for e in all_evals if e.reason is not None]
+    return RouteDecision(
+        selected_worker_id=None,
+        selected_tier_index=None,
+        selected_tier_name=None,
+        announce_fallback=False,
+        error_code=pick_highest_priority_error(all_reasons),
+        evaluations=tuple(all_evals),
+        fallback_reason="; ".join(degraded_reasons) if degraded_reasons else None,
+        review_effective_reserved=r_eff,
+    )
