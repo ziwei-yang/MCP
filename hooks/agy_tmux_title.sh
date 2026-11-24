@@ -1,30 +1,13 @@
-#!/usr/bin/env bash
-# Antigravity (agy) lifecycle hook: sync current conversation title to tmux pane_title
-# so tmux window tabs display the conversation topic (matching Claude Code's behavior).
-# Fires on SessionStart, PreInvocation, and Stop; strictly no-op inside workers or outside tmux.
-set -euo pipefail
+#!/usr/bin/env python3
+"""Antigravity (agy) lifecycle hook: sync conversation title to tmux pane_title.
 
-# Never touch tmux titles inside agent-broker worker subprocesses.
-if [ "${AGENT_BROKER_WORKER:-0}" = "1" ] || [ -z "${TMUX_PANE:-}" ]; then
-  # Still emit valid hook response matching event contract.
-  /usr/bin/python3 -B -c '
-import json, sys
-try:
-    ev = json.loads(sys.stdin.read() or "{}")
-except Exception:
-    ev = {}
-name = str(ev.get("hookEventName") or "")
-if name == "Stop":
-    print(json.dumps({"decision": "allow"}))
-elif name == "PreInvocation":
-    print(json.dumps({"injectSteps": [], "terminationBehavior": ""}))
-else:
-    print(json.dumps({"injectSteps": []}))
-'
-  exit 0
-fi
+Fires on SessionStart, PreInvocation, and Stop so tmux window tabs display the
+conversation topic just like Claude Code. Strictly a no-op inside agent-broker
+workers (AGENT_BROKER_WORKER=1) or outside tmux.
+"""
 
-/usr/bin/python3 -B - <<'PY'
+from __future__ import annotations
+
 import json
 import os
 import re
@@ -33,20 +16,17 @@ import subprocess
 import sys
 import urllib.parse
 
-raw = sys.stdin.read()
-try:
-    ev = json.loads(raw) if raw.strip() else {}
-except Exception:
-    ev = {}
 
-hook_event = str(ev.get("hookEventName") or "")
-conv_id = str(ev.get("conversationId") or "").strip()
-last_input = str(ev.get("lastUserInput") or "")
-cwd = str(ev.get("cwd") or "")
-pane = os.environ.get("TMUX_PANE", "").strip()
+def _emit_response(hook_event: str) -> None:
+    if hook_event == "Stop":
+        print(json.dumps({"decision": "allow"}))
+    elif hook_event == "PreInvocation":
+        print(json.dumps({"injectSteps": [], "terminationBehavior": ""}))
+    else:
+        print(json.dumps({"injectSteps": []}))
 
 
-def clean_title(text: str, max_len: int = 40) -> str:
+def _clean_title(text: str, max_len: int = 40) -> str:
     if not text:
         return ""
     for line in re.split(r"[\r\n]+", text):
@@ -58,7 +38,7 @@ def clean_title(text: str, max_len: int = 40) -> str:
     return ""
 
 
-def lookup_summary_title(conversation_id: str) -> str:
+def _lookup_summary_title(conversation_id: str) -> str:
     if not conversation_id:
         return ""
     db_path = os.path.expanduser("~/.gemini/antigravity-cli/conversation_summaries.db")
@@ -85,28 +65,41 @@ def lookup_summary_title(conversation_id: str) -> str:
     return ""
 
 
-try:
-    title = clean_title(lookup_summary_title(conv_id))
-    if not title:
-        title = clean_title(last_input, max_len=28)
-    if not title and cwd:
-        title = clean_title(os.path.basename(cwd.rstrip("/")), max_len=28)
-    if title and pane:
-        subprocess.run(
-            ["tmux", "select-pane", "-t", pane, "-T", f"\u2733 {title}"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=0.5,
-            check=False,
-        )
-except Exception:
-    pass
+def main() -> int:
+    raw = sys.stdin.read()
+    try:
+        ev = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        ev = {}
 
-if hook_event == "Stop":
-    print(json.dumps({"decision": "allow"}))
-elif hook_event == "PreInvocation":
-    print(json.dumps({"injectSteps": [], "terminationBehavior": ""}))
-else:
-    print(json.dumps({"injectSteps": []}))
-PY
+    hook_event = str(ev.get("hookEventName") or "")
+    pane = os.environ.get("TMUX_PANE", "").strip()
+
+    if os.environ.get("AGENT_BROKER_WORKER") != "1" and pane:
+        conv_id = str(ev.get("conversationId") or "").strip()
+        last_input = str(ev.get("lastUserInput") or "")
+        cwd = str(ev.get("cwd") or "")
+        try:
+            title = _clean_title(_lookup_summary_title(conv_id))
+            if not title:
+                title = _clean_title(last_input, max_len=28)
+            if not title and cwd:
+                title = _clean_title(os.path.basename(cwd.rstrip("/")), max_len=28)
+            if title:
+                subprocess.run(
+                    ["tmux", "select-pane", "-t", pane, "-T", f"\u2733 {title}"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=0.5,
+                    check=False,
+                )
+        except Exception:
+            pass
+
+    _emit_response(hook_event)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
