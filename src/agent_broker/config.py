@@ -750,13 +750,24 @@ workers:
     weight: 1.0
 
 roles:
-  explore:     { pool: "execution", mode: "read_only" }
-  implement:   { pool: "execution", mode: "write" }
-  test:        { pool: "execution", mode: "write" }
-  plan_review: { pool: "review",    mode: "read_only" }
-  code_review: { pool: "review",    mode: "read_only" }
+  explore:     { pool: "large_context", mode: "read_only" }
+  implement:   { pool: "execution",     mode: "write" }
+  test:        { pool: "execution",     mode: "write" }
+  plan_review: { pool: "large_context", mode: "read_only" }
+  code_review: { pool: "review",        mode: "read_only" }
 
 pools:
+  large_context:
+    fallback_on_non_quota_error: false
+    fallback_on_concurrency_full: false
+    tiers:
+      - name: "primary"
+        strategy: "remaining_weighted"
+        workers: ["neo_acc01", "agy_opus_acc01", "opus_acc01"]
+      - name: "fallback"
+        strategy: "remaining_weighted"
+        workers: ["codex_acc01"]
+        announce_fallback: true
   execution:
     fallback_on_non_quota_error: false
     fallback_on_concurrency_full: false

@@ -373,6 +373,14 @@ def _remaining_ratio(windows: Any, now: float) -> float | None:
     if not used_values:
         return None
     effective_used = min(100.0, max(0.0, max(used_values)))
+    # Align 0% / 100% endpoints with pct_style() (int(round(pct))):
+    # e.g. 99.99% renders as "100%" and must show a fully drained bar (0 filled cols),
+    # while 0.01% renders as "0%" and must show a fully filled bar.
+    rounded_used = int(round(effective_used))
+    if rounded_used >= 100:
+        return 0.0
+    if rounded_used <= 0:
+        return 1.0
     return (100.0 - effective_used) / 100.0
 
 

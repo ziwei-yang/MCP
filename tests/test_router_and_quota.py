@@ -277,3 +277,31 @@ def test_deterministic_mixed_rejection_order() -> None:
     dec3 = route_turn(cfg2, state, "implement")
     assert dec3.selected_worker_id == "codex_acc01"
     assert dec3.announce_fallback is True
+
+
+def test_plan_review_and_explore_prefer_large_context_pool() -> None:
+    cfg, state, scopes = _base_state()
+    assert cfg.roles["plan_review"].pool == "large_context"
+    assert cfg.roles["explore"].pool == "large_context"
+    assert cfg.roles["code_review"].pool == "review"
+
+    # Even when codex has the highest remaining quota (98%), plan_review & explore pick 1M-context tier 1!
+    for role in ("plan_review", "explore"):
+        dec = route_turn(cfg, state, role)
+        assert dec.selected_worker_id in {"neo_acc01", "agy_opus_acc01", "opus_acc01"}
+        assert dec.selected_tier_name == "primary"
+        assert dec.announce_fallback is False
+
+    # code_review still stays on review pool -> codex_acc01 primary
+    dec_cr = route_turn(cfg, state, "code_review")
+    assert dec_cr.selected_worker_id == "codex_acc01"
+    assert dec_cr.selected_tier_name == "primary"
+
+    # If all 1M-context workers are quota-blocked/cooled, plan_review falls back to codex_acc01
+    state.cooldowns[scopes["gem"]] = CooldownState(scopes["gem"], 9999.0, 10)
+    state.cooldowns[scopes["3p"]] = CooldownState(scopes["3p"], 9999.0, 10)
+    state.cooldowns[scopes["cl"]] = CooldownState(scopes["cl"], 9999.0, 10)
+    dec_fb = route_turn(cfg, state, "plan_review")
+    assert dec_fb.selected_worker_id == "codex_acc01"
+    assert dec_fb.selected_tier_name == "fallback"
+    assert dec_fb.announce_fallback is True

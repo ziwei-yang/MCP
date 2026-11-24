@@ -764,6 +764,22 @@ def test_dual_bg_full_remaining_and_full_used() -> None:
     assert "".join(c for c, _ in cols_empty) == " Codex 2H100% "
     assert all(bg == EMPTY_BG for _, bg in cols_empty)
 
+    # 99.99% rounds to "100%" -> must also render fully drained (0 filled cols), not 1 clamped col.
+    p_near_empty = {
+        "workers": [_worker("a", "agy", "agy_acc01", "3p", w5=(0.0, NOW + 2 * H), w7=(99.99, NOW + 5 * D))]
+    }
+    pill_near_empty = render_tmux_status(p_near_empty, now=NOW)
+    assert strip_tmux_tags(pill_near_empty) == " AGY-3P 5H0% 5D100% "
+    assert "#[bg=colour117]" not in pill_near_empty
+    assert all(bg == EMPTY_BG for _, bg in _pill_bg_per_col(pill_near_empty))
+
+    # Symmetrically, 0.01% rounds to "0%" -> must render fully filled (0 empty cols).
+    p_near_full = {"workers": [_worker("c", "codex", "codex_acc01", "default", w7=(0.01, NOW + 2 * H))]}
+    pill_near_full = render_tmux_status(p_near_full, now=NOW)
+    assert strip_tmux_tags(pill_near_full) == " Codex 2H0% "
+    assert f"#[bg={EMPTY_BG}]" not in pill_near_full
+    assert all(bg == "colour111" for _, bg in _pill_bg_per_col(pill_near_full))
+
 
 def test_dual_bg_partial_usage_exact_split_and_clamping() -> None:
     cases = [
