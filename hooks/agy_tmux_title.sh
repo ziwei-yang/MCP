@@ -44,10 +44,10 @@ def _lookup_summary_title(conversation_id: str) -> str:
     db_path = os.path.expanduser("~/.gemini/antigravity-cli/conversation_summaries.db")
     if not os.path.isfile(db_path):
         return ""
-    uri = "file:" + urllib.parse.quote(db_path, safe="/") + "?mode=ro"
     conn = None
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=0.3)
+        conn = sqlite3.connect(db_path, timeout=0.3)
+        conn.execute("PRAGMA query_only = ON")
         row = conn.execute(
             "SELECT title FROM conversation_summaries WHERE conversation_id = ?",
             (conversation_id,),
