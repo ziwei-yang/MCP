@@ -386,11 +386,30 @@ def test_narrow_keeps_orphan_3p_bucket_as_own_pill() -> None:
 
 def test_visible_width_limits_for_four_worker_dataset() -> None:
     wide, narrow = render_tmux_pair(_payload(), now=NOW)
-    assert visible_width(wide) <= 105
+    assert visible_width(wide) <= 97
     assert visible_width(narrow) <= 88
     assert visible_width(narrow) < visible_width(wide)
     assert len(strip_tmux_tags(wide)) == visible_width(wide)
     assert re.search(r"#\[", strip_tmux_tags(wide)) is None
+
+    # Absolute worst-case 4 registered models: all 100%, <1H reset, all stale (~)
+    worst = {
+        "workers": [
+            _worker("g", "agy", "agy_acc01", "gemini", w5=(100, NOW + H), w7=(100, NOW + 1800), freshness="stale"),
+            _worker("p", "agy", "agy_acc01", "3p", w5=(100, NOW + H), w7=(100, NOW + 1800), freshness="stale"),
+            _worker("c", "claude", "claude_acc01", "default", w5=(100, NOW + H), w7=(100, NOW + 1800), freshness="stale"),
+            _worker("x", "codex", "codex_acc01", "default", w5=(100, NOW + H), w7=(100, NOW + 1800), freshness="stale"),
+        ]
+    }
+    w_max, n_max = render_tmux_pair(worst, now=NOW)
+    assert visible_width(w_max) == 97
+    assert visible_width(n_max) == 78
+
+
+def test_write_tmux_cache_files_records_exact_wide_width(tmp_path: Path) -> None:
+    wide, narrow = render_tmux_pair(_payload(), now=NOW)
+    write_tmux_cache_files(tmp_path, wide, narrow)
+    assert (tmp_path / "wide_width.txt").read_text(encoding="utf-8").strip() == str(visible_width(wide))
 
 
 def test_render_pair_matches_individual_renders() -> None:
@@ -495,6 +514,7 @@ def test_write_tmux_cache_files_atomic(tmp_path: Path) -> None:
         "active_count.txt",
         "rendered_narrow.txt",
         "rendered_wide.txt",
+        "wide_width.txt",
     ]
 
 
@@ -1469,6 +1489,7 @@ def test_write_tmux_cache_files_has_active_marker(tmp_path: Path) -> None:
         "active_count.txt",
         "rendered_narrow.txt",
         "rendered_wide.txt",
+        "wide_width.txt",
     ]
 
 
@@ -2005,7 +2026,7 @@ def test_script_sync_tmux_layout(tmp_path: Path) -> None:
 
     def _sub_fmt(i: int, cmd: str = str(script)) -> str:
         return (
-            "#[align=left]#{?#{e|<:#{client_width},105},"
+            "#[align=left]#{?#{e|<:#{client_width},97},"
             f"#({cmd} subagent {i} narrow),"
             f"#({cmd} subagent {i} wide)"
             "}"

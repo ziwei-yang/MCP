@@ -1,115 +1,248 @@
-# agent-broker
+# agent-broker — 多引擎 × 多账号 Subagent 负载均衡调度器 (MCP)
 
-Local, vendor-agnostic, **multi-engine × multi-account Subagent Broker** (MCP + native background shell auto-wakeup) for Claude Code, Antigravity (`agy` / Neo), Codex, and future CLI planners/workers.
+`agent-broker` 是一个运行在本地的 **Subagent（子代理）负载均衡与调度中间件（MCP Server + CLI）**。
 
-- Architecture & spec: [REQUIREMENTS.md](./REQUIREMENTS.md)
-- Verified CLI contracts: [STAGE0_CONTRACT.md](./STAGE0_CONTRACT.md)
-- Concise prompt card for Planner AIs: [PLANNER_GUIDE.md](./PLANNER_GUIDE.md)
+当你同时拥有多个 AI 编程订阅/账号（例如 **Claude Code**、**Antigravity / Gemini**、**Codex**，或者同一平台的多个隔离账号）时，`agent-broker` 会把**主对话（Planner）**和**干活的子代理（Subagent）**彻底解耦：主脑只负责拆解任务与验收，所有调研、规划评审、编码、测试、代码审查都通过 `agent-broker` **按云端实时剩余额度自动负载均衡**地分发到最合适、余量最充足的引擎和账号上执行。
 
-## How It Works (Scheme B+)
+> 本文档前半部分**给人看**（介绍核心能力、安装、日常用法与 tmux 状态栏）；后半部分**[给 AI 看](#给-ai-看的planner--agent-接入与调度协议)**（可直接粘贴进 `CLAUDE.md` / `GEMINI.md` / `AGENTS.md` 的标准化调用协议）。
 
-1. **MCP Server (`agent-broker-mcp`)** exposes 7 lightweight control-plane tools (`create_task`, `reply_task`, `get_result`, `list_tasks`, `cancel_task`, `worktree_action`, `engine_status`). `create_task` accepts optional `title` (concise task goal shown in tmux/logs) and `caller` (override for the auto-detected tmux/planner caller label such as `W5:mcp(Neon)`). When running inside a worker (`AGENT_BROKER_WORKER=1`), it exposes **0 tools** to prevent recursive nesting.
-2. **CLI Runner (`agent-broker run <task_id> <turn_id>`)** is launched by the Planner via its native background shell so the host automatically wakes the Planner on completion (no polling).
-3. **Real-Time 0-Token Quota Routing** probes cloud remaining quotas (`agy`, `claude`, `codex`) with 3-minute TTL caching, fail-closed planner protection, hardcoded Fable ban, 429 cooldown fallback, and guaranteed review slots.
-4. **Isolated Git Worktree + Review Gate**: every write task runs in a clean worktree pinned to `base_oid`, produces an immutable patch artifact (`patch.diff` + `manifest.json` + `post_files/`), and requires a matching `approved` `code_review` before `worktree_action("apply")` merges it into the main repo with crash-recoverable journaling.
+---
 
-## Daily Commands
+## 一、核心解决什么问题？
+
+1. **多引擎 × 多账号实时负载均衡（0-token 额度探测）**
+   - 直接调用各家 CLI 的 0-token 云端用量接口（带 3 分钟 TTL 缓存与在途预留），实时掌握每个账号 / 配额桶的 **5h / 7d 剩余额度**。
+   - 按 `remaining_weighted`（剩余额度加权）+ LRU 轮转自动挑最空闲、余量最多的 worker；遇到 429 限流自动冷却并降级切换备用引擎（Fallback），防止单账号额度被打爆。
+   - 默认不设人为并发上限，支持同时拉起多个子代理并行干活。
+2. **按角色分池调度（好钢用在刀刃上）**
+   - `explore` / `plan_review` → **`large_context` 池**：优先派给大上下文模型（如 1M 上下文的 Gemini / Claude Opus），余量不足时自动降级到 Codex。
+   - `implement` / `test` → **`execution` 池**：主备分层，优先走余量最足的执行模型。
+   - `code_review` → **`review` 池**：优先由 Codex 做交叉审查，避免“自己审自己”。
+3. **Git Worktree 隔离写入 + 原子合入**
+   - 所有写入型任务（`implement` / `test`）都在独立的 `git worktree` 中执行，**绝不直接污染你的主工作区**。
+   - 完成后自动生成不可变补丁包（`patch.diff` + `manifest.json`），支持一键 `apply` 合入、`discard` 丢弃、冲突恢复，以及按需开启的 `code_review` 强门禁。
+4. **后台异步执行 + 自动唤醒（零轮询）**
+   - MCP Server 只承担轻量的控制面（建任务、查结果、合入/丢弃）；真正执行通过主脑原生后台 shell 跑 `agent-broker run <task_id> <turn_id>`。
+   - 子代理跑完后由宿主自动唤醒主脑，不浪费轮询 token，也支持多轮 `reply_task` 续接同一子代理会话。
+5. **开箱即用的多账号隔离与安全边界**
+   - 支持单引擎多账号目录隔离（`auth_isolation: isolated`）+ `0400` 凭据快照，绝不串号、绝不落盘明文密钥。
+   - 子代理内部强制注入 `AGENT_BROKER_WORKER=1`，暴露 **0 个 MCP 工具**，彻底杜绝无限套娃；同时自动内联仓库 `AGENTS.md` / `CLAUDE.md` 规范，确保所有子代理遵守项目规则。
+6. **tmux 实时多行状态栏**
+   - 顶部动态展示所有正在运行的 Subagent（模型、角色、来源窗口、任务标题、实时进度），下方以双层余量进度条展示所有账号的 5h / 7d 用量与重置倒计时，纯缓存读取仅 ~2ms。
+
+```mermaid
+flowchart LR
+    U["用户"] --> P["主脑 Planner<br/>(Claude Code / Antigravity / Codex)"]
+    P -- "1. MCP create_task" --> M["agent-broker-mcp<br/>(控制面 / SQLite)"]
+    P -- "2. 后台执行 agent-broker run" --> R["实时额度路由器<br/>(0-token 探测 + 剩余额度负载均衡)"]
+    R --> W1["AGY / Gemini<br/>(gemini / 3p 桶)"]
+    R --> W2["Claude Code<br/>(acc01 / acc02...)"]
+    R --> W3["Codex<br/>(acc01 / acc02...)"]
+    W1 & W2 & W3 -- "只读调研 / 独立 Git Worktree 写入" --> A["结构化结果 + patch.diff"]
+    A -- "3. 自动唤醒主脑 -> get_result / worktree_action(apply)" --> P
+```
+
+---
+
+## 二、快速安装与配置
+
+### 1. 环境要求
+- macOS / Linux，**Python 3.12+**、[`uv`](https://docs.astral.sh/uv/)、`git`
+- 至少安装并登录以下任意一个或多个 CLI：
+  - `claude`（Claude Code CLI）
+  - `agy`（Antigravity CLI）
+  - `codex`（OpenAI Codex CLI）
+
+### 2. 克隆与安装
+```bash
+git clone https://github.com/ziwei-yang/MCP.git ~/Proj/mcp
+cd ~/Proj/mcp
+uv sync
+
+# 链接 CLI、MCP Server 与 tmux 状态栏脚本到 ~/.local/bin
+mkdir -p ~/.local/bin
+ln -sf "$PWD/.venv/bin/agent-broker" ~/.local/bin/agent-broker
+ln -sf "$PWD/.venv/bin/agent-broker-mcp" ~/.local/bin/agent-broker-mcp
+ln -sf "$PWD/scripts/tmux-ai-usage" ~/.local/bin/tmux-ai-usage
+```
+
+### 3. 初始化配置文件并验证额度探针
+```bash
+# 生成 ~/.config/agent-broker/config.yaml（自动设置 0600 权限）
+agent-broker init-config
+
+# 0-token 探测各家云端实时余量与账号状态
+agent-broker status --refresh
+```
+> 配置文件支持**热加载（hot-reload）**：修改 `~/.config/agent-broker/config.yaml` 后保存即自动校验并原子生效，若语法有误会自动拒绝并保留上一份有效配置。
+
+### 4. 在主脑中注册 MCP Server
+
+- **Claude Code**：
+  ```bash
+  claude mcp add -s user agent-broker -- ~/.local/bin/agent-broker-mcp
+  ```
+- **Antigravity (`agy`)**：在 `~/.gemini/config/mcp_config.json` 中添加：
+  ```json
+  {
+    "mcpServers": {
+      "agent-broker": {
+        "command": "/你的HOME目录/.local/bin/agent-broker-mcp"
+      }
+    }
+  }
+  ```
+- **（可选）拦截主脑自带的原生子代理工具**：若希望主脑**强制**走 `agent-broker` 做负载均衡而不是调用单厂商原生子代理，可将仓库自带的 `PreToolUse` Hook 挂到配置中：
+  - Claude Code：`hooks/claude_block_native_agent.sh`
+  - Antigravity：`hooks/agy_block_native_subagent.sh`
+  - 调试时可通过环境变量临时放行：`AGENT_BROKER_ALLOW_NATIVE_SUBAGENT=1 claude`（或 `agy`）。
+
+- **让主脑学会调用协议**：把本文档最下方的 **[给 AI 看的协议](#给-ai-看的planner--agent-接入与调度协议)** 复制进你的全局规则文件（如 `~/.claude/CLAUDE.md` 或 `~/.gemini/config/GEMINI.md`）。
+
+---
+
+## 三、日常用法
+
+### 1. 对人来说怎么用？
+接好之后，你**不需要手动敲调度命令**，直接像平时一样跟主脑对话即可，例如：
+- “帮我开 3 个并行 subagent 分别调研模块 A、B、C 的实现逻辑。”
+- “先做一个 `plan_review` 评审一下这个重构方案，再派子代理去写代码并跑单测。”
+- “这个改动涉及核心交易链路，写完后用 Codex 做一次 `code_review`，通过再合入。”
+
+主脑会自动通过 `agent-broker` 创建任务、挑选当前余量最足的引擎执行、在独立 worktree 里完成修改并把结果汇总给你。
+
+### 2. 常用观测与运维命令
 
 ```bash
-# Check real-time remaining quota & worker eligibility (0 tokens)
+# 0-token 刷新并查看所有引擎/账号的 5h/7d 实时剩余额度与可用状态
 agent-broker status --refresh
 
-# List recent tasks
-agent-broker list
+# 实时看板：盯住所有运行中及最近的子代理（模型、角色、标题、实时进度）
+agent-broker watch
 
-# Garbage-collect expired logs, worktrees, and artifacts
+# 追踪某个子代理的实时输出（-p 自动把 NDJSON 事件格式化为人类可读进度）
+agent-broker tail <task_id> -f -p
+
+# 手动中止某个卡住或不再需要的子代理（安全清理整个进程组）
+agent-broker cancel <task_id>
+
+# 手动合入 / 丢弃某个写入任务的 worktree 补丁
+agent-broker apply <task_id> --no-review-check
+agent-broker discard <task_id>
+
+# 手动解决合入冲突后解除任务锁定
+agent-broker resolve-conflict <task_id> --resolution applied
+
+# 手动清除 429 冷却期 / 粘性封禁
+agent-broker clear-cooldown
+
+# 清理过期日志、已结束的 worktree 与补丁产物
 agent-broker gc
-
-# Temporarily bypass native-subagent PreToolUse block in a debug session
-AGENT_BROKER_ALLOW_NATIVE_SUBAGENT=1 claude
-AGENT_BROKER_ALLOW_NATIVE_SUBAGENT=1 agy
 ```
 
-## Installed Locations
+### 3. tmux 多行实时状态栏（强烈推荐）
 
-- Binaries (symlinks to `.venv/bin/`):
-  - `~/.local/bin/agent-broker`
-  - `~/.local/bin/agent-broker-mcp`
-- Config (mode `0600`): `~/.config/agent-broker/config.yaml`
-- State / SQLite / worktrees / artifacts / logs: `~/.local/state/agent-broker/`
-- MCP registrations:
-  - Claude Code: `~/.claude.json` (`claude mcp list`)
-  - Antigravity (`agy`): `~/.gemini/config/mcp_config.json` (`agy mcp list`)
-- Anti-native-subagent `PreToolUse` hooks:
-  - Claude Code: `~/.claude/settings.json` → `hooks/claude_block_native_agent.sh`
-  - Antigravity (`agy`): `~/.gemini/config/hooks.json` → `hooks/agy_block_native_subagent.sh`
-- Global Planner rules:
-  - Claude Code: `~/.claude/CLAUDE.md`
-  - Antigravity (`agy`): `~/.gemini/config/GEMINI.md`
+`agent-broker` 内置了零卡顿（~2ms 缓存读取）的 tmux 状态栏集成：
+- **没有子代理运行时**：显示 2 行（AI 额度胶囊行 + 原有底部状态栏）。
+- **有子代理运行时**：自动在顶部动态扩展 **1～3 行**实时子代理状态行（最多扩至 5 行，格式为 `subagt 模型(角色) 来源-任务标题 实时进度`），运行结束后自动缩回 2 行。
+- **双层余量进度条**：每个账号/桶的彩色胶囊填充宽度即当前真实剩余额度比例，并支持根据终端宽度自动切换宽屏 / 窄屏（`--narrow`）。
 
-## Use Cases
-
-### Use Case 1: tmux Status Bar
-
-Show every registered AI's compact 5h (only while active, e.g. `5H11%`) and 7d quota (reset countdown glued directly to usage: whole days `6D12%` when >48h, hours `48H98%` / `<1H98%` when ≤48h, or `7D12%` when reset time is absent) as distinct colored pills in tmux, e.g. `AGY-G 5H11% 6D12%` · `AGY-3P 6D0%` · `Claude 5H34% 48H98%` · `Codex 5H5% 5D60%`.
-
-- Each quota scope gets its own dual-layer background progress-bar pill styled in a light-terminal soft pastel palette whose left-to-right filled portion reflects the binding remaining quota (`100% − max(active 5h, 7d)`) in a distinct pastel hue (AGY-G soft aqua `colour116`/deep teal `colour23`, AGY-3P soft sky blue `colour117`/deep steel-blue `colour24`, AGY-A soft sage `colour114`/deep forest `colour22`, Claude soft rose-pink `colour218`/deep plum `colour89`, Codex soft periwinkle `colour111`/deep navy `colour18`, unknown drivers `colour250`) over a uniform soft light cool gray drained background (`colour253`) with deep charcoal text (`colour235`) and no extra width; percentages are deep forest green (≤50%, `colour22`), deep amber-ochre (51–80%, `colour130`) or bold crimson red (>80%, `colour160`); a subtle `~` (`colour243`) after the label marks stale data or a failed probe; `#2`, `#3`… are appended only when a driver has multiple accounts.
-- `--narrow` uses short labels (`AGY`, `CL`, `CX`) and folds AGY's 3P bucket inline as `(3P 5h%/7d%)` to fit ~88 columns.
-- Fresher passive Claude Code data from `~/.cache/claude_usage/rate_limits.json` is merged into the planner-shared Claude account.
-- While one or more agent-broker subagents are running (`starting`/`running`/`cancelling` attempts in `state.db`), each active subagent gets its own dedicated soft warm apricot (`colour223`, deep amber-ochre accent `colour130`) status row (up to 3 rows above the AI quota row and original bottom row, scaling tmux `status` dynamically between `2` and `5`), keeping the AI quota row clean and strictly dedicated to quota pills. Rows render compactly as `subagt {model}({role_short}) {caller}-{title} {progress}` (or `subagt {model}({role_short}) {title} {progress}` when no caller is recorded), with bold plum `{model}({role_short})` (`colour89`, using `impl`/`expl`/`crev`/`prev`/`test`), steel-blue `{caller}` (`colour24`), charcoal `{title}` (`colour235`, preferring explicit `create_task(..., title=...)`), and teal live `{progress}` (`colour23`, stripping redundant `tool: ` prefix); narrow mode dynamically budgets full CJK display columns within ≤88 cols. When >3 subagents are active, `(+N)` is appended to the 3rd row. Worker text is terminal-sanitized and `#` is escaped as `##` so untrusted text can never inject tmux directives. Use `--show-subagents` to print active subagent rows one per line, `--state-dir DIR` to point at another broker state dir (default `$AGENT_BROKER_STATE_DIR` or `~/.local/state/agent-broker`), `--inline-active` for the legacy inline pill on the quota row, or `--no-active` to hide active subagents.
-- Formatting lives in `src/agent_broker/tmux_status.py` (single source of truth).
-
-```bash
-# Render quota row directly (wide by default; --narrow for small screens)
-agent-broker tmux-status [--wide|--narrow] [--refresh]
-
-# Inspect dedicated per-subagent rows one per line
-agent-broker tmux-status --show-subagents [--wide|--narrow]
-
-# Render from a pre-fetched `agent-broker status` JSON and atomically write
-# rendered_{wide,narrow}.txt, subagent_{0..2}_{wide,narrow}.txt, and active_count.txt
-agent-broker tmux-status --from-json status.json --write-cache-dir ~/.cache/agent-broker-tmux --quiet
-```
-
-The cached wrapper [`scripts/tmux-ai-usage`](./scripts/tmux-ai-usage) prints pre-rendered lines with plain `cat` (~2 ms, no Python per tick — including `tmux-ai-usage subagent <0|1|2> <wide|narrow>`) and refreshes in the background under a lock (quota probe every 180 s, re-render every 60 s or when `state.db` / Claude's `rate_limits.json` changes; while a subagent is active — marker `~/.cache/agent-broker-tmux/has_active` — it re-renders every 3 s locally without extra quota probes). When both `@ai_quota_format` and `@ai_bottom_format` are configured in `~/.tmux.conf`, it atomically scales tmux `status` between `2` (0 active subagents) and `5` (3+ active subagents), placing subagents in `status-format[0..k-1]`, `@ai_quota_format` in `status-format[k]` (2nd-to-last row), and `@ai_bottom_format` in `status-format[k+1]` (last row). Set `TMUX_AI_SYNC_LAYOUT=0` to disable dynamic row syncing.
-
-`~/.tmux.conf` snippet:
+在 `~/.tmux.conf` 中加入：
 
 ```tmux
 set -g status 2
 set -g status-interval 1
 
-# Dynamic 2..5 status rows (0..3 active subagent rows + AI quota row + bottom row).
-# Substitute your existing status-format[0] into @ai_bottom_format if customized.
-set -g @ai_quota_format '#[align=left]#{?#{e|<:#{client_width},105},#(~/.local/bin/tmux-ai-usage narrow),#(~/.local/bin/tmux-ai-usage wide)}'
+# 动态 2..5 行布局（0..3 行活跃 subagent + AI 额度行 + 原始底部行）
+# 若你自定义过底部 status-format，请把你的原格式填进 @ai_bottom_format
+set -g @ai_quota_format '#[align=left]#{?#{e|<:#{client_width},#{?#{@ai_wide_width},#{@ai_wide_width},97}},#(~/.local/bin/tmux-ai-usage narrow),#(~/.local/bin/tmux-ai-usage wide)}'
 set -g @ai_bottom_format '#[align=left]#{T:status-left}#[align=centre]#{W:#{T:window-status-format},#{T:window-status-current-format}}#[align=right]#{T:status-right}'
-set -g status-format[0] '#[align=left]#{?#{e|<:#{client_width},105},#(~/.local/bin/tmux-ai-usage narrow),#(~/.local/bin/tmux-ai-usage wide)}'
+set -g status-format[0] '#[align=left]#{?#{e|<:#{client_width},#{?#{@ai_wide_width},#{@ai_wide_width},97}},#(~/.local/bin/tmux-ai-usage narrow),#(~/.local/bin/tmux-ai-usage wide)}'
 set -g status-format[1] '#[align=left]#{T:status-left}#[align=centre]#{W:#{T:window-status-format},#{T:window-status-current-format}}#[align=right]#{T:status-right}'
 ```
 
-Force an immediate quota probe and print the result: `scripts/tmux-ai-usage --refresh [wide|narrow|<width>]`.
+手动强制刷新一次状态栏缓存：
+```bash
+tmux-ai-usage --refresh wide
+```
 
-## Extending: Adding Another Account (`acc02`) or New Engine
+### 4. 进阶：零代码扩展多账号（`acc02`）或自定义路由
 
-### Add a second account (config-only, zero code changes)
-Edit `~/.config/agent-broker/config.yaml`:
-1. Add a new entry under `accounts:` (e.g. `claude_acc02` or `codex_acc02`) with `auth_isolation.mode: isolated` and a dedicated directory (e.g. `~/.config/agent-broker/auth/claude_acc02` with `0700` permissions containing its credentials).
-2. Add a corresponding worker under `workers:` (e.g. `opus_acc02`).
-3. Add that worker ID into the desired `pools.<pool>.tiers` list.
-4. Run `agent-broker status --refresh` to validate config and verify the new account's `account_subject` and quota.
+直接编辑 `~/.config/agent-broker/config.yaml`：
+1. 在 `accounts:` 下新增一个隔离账号（例如 `claude_acc02` 或 `codex_acc02`），设置 `auth_isolation.mode: "isolated"` 并指向独立的凭据目录（如 `~/.config/agent-broker/auth/claude_acc02`，权限 `0700`）：
+   ```yaml
+   accounts:
+     claude_acc02:
+       driver: "claude"
+       enabled: true
+       label: "Claude 账户 02"
+       auth_isolation:
+         mode: "isolated"
+         env:
+           CLAUDE_CONFIG_DIR: "~/.config/agent-broker/auth/claude_acc02"
+   ```
+2. 在 `workers:` 下新增对应的 worker（如 `opus_acc02`），可以按需设置权重 `weight`。
+3. 把该 worker ID 加入目标 `pools.<pool>.tiers` 列表中。
+4. 运行 `agent-broker status --refresh` 验证热加载与新账号额度。
 
-### Add a new AI CLI engine
-1. Implement a `CliAdapter` subclass in `src/agent_broker/adapters/` (`probe_quota`, `prepare_pinned_execution`, `parse_output`).
-2. Register it in `src/agent_broker/adapters/__init__.py`.
-3. Add its `drivers`, `accounts`, and `workers` entries in `~/.config/agent-broker/config.yaml`.
+> 如需扩展全新的 AI CLI 引擎，只需在 `src/agent_broker/adapters/` 下实现一个 `CliAdapter` 子类（`probe_quota`、`prepare_pinned_execution`、`parse_output`）并注册到 `src/agent_broker/adapters/__init__.py`。
 
-### Connect a new Planner (e.g. Codex / Cursor / Windsurf)
-1. Register `~/.local/bin/agent-broker-mcp` as a stdio MCP server in that Planner.
-2. Include or reference [PLANNER_GUIDE.md](./PLANNER_GUIDE.md) in its system/global rules.
+### 5. 目录结构与开发测试
 
-## Development & Tests
+- 配置文件（`0600`）：`~/.config/agent-broker/config.yaml`
+- 运行状态 / SQLite / worktrees / 补丁产物 / 日志：`~/.local/state/agent-broker/`
+- 详细架构与契约文档：[REQUIREMENTS.md](./REQUIREMENTS.md) · [STAGE0_CONTRACT.md](./STAGE0_CONTRACT.md) · [PLANNER_GUIDE.md](./PLANNER_GUIDE.md)
 
 ```bash
-cd /Users/hft/Proj/mcp
-~/.local/bin/uv run pytest -v
+uv run pytest -q
 ```
+
+---
+
+## 给 AI 看的：Planner / Agent 接入与调度协议
+
+> **致接入本 MCP Server 的主脑 AI（Claude Code / Antigravity / Codex 等）**：请严格遵循以下协议委派子代理任务。你可以将本节直接纳入全局 System Rule（如 `~/.claude/CLAUDE.md`、`~/.gemini/config/GEMINI.md` 或 `AGENTS.md`）。
+
+### 1. MCP 工具清单（`agent-broker`）
+
+| 工具名 | 作用 | 关键参数 |
+| :--- | :--- | :--- |
+| `create_task` | 创建子代理任务，返回 `task_id`、`turn_id` 与可执行命令 | `role`, `prompt`, `workdir`, `title`(推荐), `caller`(可选), `source_task_id`(用于绑定评审) |
+| `reply_task` | 向已完成/失败/取消的任务追加续轮（复用原会话与模型） | `task_id`, `expected_turn_id`, `prompt` |
+| `get_result` | 幂等获取任务结构化结果、改动文件列表、`patch_sha256`、`review_verdict` 与日志路径 | `task_id`, `turn_id`(可选) |
+| `list_tasks` | 列出最近任务及其最新轮次与合入状态 | `limit` |
+| `cancel_task` | 中止排队中或运行中的任务并清理进程组 | `task_id` |
+| `worktree_action` | 对写入型任务的独立 worktree 执行 `diff` / `apply` / `discard` / `resolve_conflict` | `task_id`, `action`, `require_review_match`(默认 `false`), `expected_patch_sha256` |
+| `engine_status` | 查看所有引擎/账号的 5h/7d 实时云端额度、冷却期与可用性 | `refresh`(设为 `true` 触发 0-token 实时探测) |
+
+### 2. 标准执行协议（Scheme B+）
+
+1. **禁止使用宿主原生子代理工具**：委派调研、规划评审、实现、测试、代码审查时，统一使用 `agent-broker` MCP，不要调用宿主原生的 `Agent` / `Task` / `invoke_subagent` / `define_subagent`。
+2. **创建任务（`create_task`）**：
+   - **只读角色**（直接在目标仓库只读运行，可任意并行）：
+     - `explore`：代码调研、架构梳理、日志排查（路由至 `large_context` 池，优先 1M 上下文模型）。
+     - `plan_review`：复杂任务开工前的方案评审（路由至 `large_context` 池）。
+     - `code_review`：针对改动或 `source_task_id` 的代码审查（路由至 `review` 池，优先 Codex 交叉审查）。
+   - **写入角色**（在独立 `git worktree` 中隔离执行，不直接修改主工作区）：
+     - `implement`：功能开发、重构、Bug 修复。
+     - `test`：编写与运行测试。
+   - 调用 `create_task` 时尽量传入简洁的 `title`（展示在 tmux 状态栏与看板中）和 `caller`（主脑来源标识）。
+3. **后台执行并被动等待唤醒（严禁轮询）**：
+   - 将 `create_task` 或 `reply_task` 返回的 `agent-broker run <task_id> <turn_id>` 通过宿主原生后台 shell 启动。
+   - **禁止** `sleep` 循环或反复轮询状态；启动后可继续并行处理其他工作，或直接结束本轮，等待系统在后台命令结束时自动唤醒。
+   - 多个相互独立的只读任务或互不冲突的写入任务可同时发起。
+4. **读取结果与多轮续接**：
+   - 收到完成通知后调用 `get_result(task_id)` 获取结构化摘要。
+   - 若需在同一子代理上下文中继续追问或返工，调用 `reply_task(task_id, expected_turn_id, prompt)` 并后台执行返回的新一轮 `agent-broker run`。
+5. **规划先审、按需代码评审与 Worktree 合入**：
+   - 非平凡或多步骤改动，建议先运行一次 `plan_review` 锁定架构与步骤。
+   - 写入型任务完成且测试通过后，`code_review` 默认按需开启：
+     - 常规任务可直接调用 `worktree_action(task_id, action="apply", require_review_match=False)` 合入主仓库，或 `action="discard"` 丢弃。
+     - 若用户明确要求 code review，或涉及高风险/核心生产代码，先创建绑定 `source_task_id` 的 `code_review` 任务，待 `review_verdict == "approved"` 后再调用 `worktree_action(task_id, action="apply", require_review_match=True)`。
+   - 若 `apply` 报冲突，人工或主脑检查并解决冲突后，调用 `worktree_action(task_id, action="resolve_conflict", resolution="applied" | "aborted")` 解锁。
+6. **异常与安全准则**：
+   - 若路由返回 `quota_blocked` 或 `auth_error`，立即调用 `engine_status(refresh=True)`（0-token）获取精确状态并如实向用户汇报。
+   - 禁止在任务 prompt 中粘贴明文 API Key / Token / 密码。
+   - 处于子代理环境（`AGENT_BROKER_WORKER=1`）时，MCP 与 CLI 调度命令均被硬阻断，严禁尝试绕过或嵌套委派。
+
+更精简的英文提示词卡片见 [PLANNER_GUIDE.md](./PLANNER_GUIDE.md)。

@@ -69,7 +69,6 @@ class ClaudeAdapter:
     ) -> ProbeResult:
         cfg_dir = _claude_config_dir(account)
         cred_file = cfg_dir / ".credentials.json"
-        cjson_file = _claude_json_source(account, cfg_dir)
         if not cred_file.is_file():
             return ProbeResult(
                 account_id=account.account_id,
@@ -80,8 +79,8 @@ class ClaudeAdapter:
                 error_code=ErrorCode.AUTH_ERROR,
                 error_detail=f"Missing Claude credentials at {cred_file}",
             )
-        cred_paths = [cred_file] + ([cjson_file] if cjson_file.is_file() else [])
-        fp = compute_cred_fingerprint(cred_paths)
+        # Fingerprint only .credentials.json, not mutable runtime state in .claude.json.
+        fp = compute_cred_fingerprint([cred_file])
         # In default mode, do NOT override CLAUDE_CONFIG_DIR so Claude reads ~/.claude.json alongside ~/.claude/.credentials.json.
         pinned_ov = {"CLAUDE_CONFIG_DIR": str(cfg_dir)} if account.auth_isolation.mode == "isolated" else None
         env = build_isolated_env(
@@ -312,11 +311,18 @@ class ClaudeAdapter:
             if dst_cjson.exists() or dst_cjson.is_symlink():
                 dst_cjson.unlink()
             shutil.copy2(src_cjson, dst_cjson)
-            os.chmod(dst_cjson, 0o400)
-            cred_paths.append(dst_cjson)
+            os.chmod(dst_cjson, 0o600)
 
+        # Pin only .credentials.json: Claude Code atomically rewrites .claude.json on
+        # every startup (numStartups, statsig cache, projects), which must not trip
+        # post-run auth_identity_mismatch.
         fp = compute_cred_fingerprint(cred_paths)
         (pin_dir / "projects").mkdir(parents=True, exist_ok=True)
+        # Expose user's ~/.ssh inside isolated HOME so non-interactive ssh/nucsync works.
+        src_ssh = Path.home() / ".ssh"
+        dst_ssh = pin_dir / ".ssh"
+        if src_ssh.is_dir() and not dst_ssh.exists() and not dst_ssh.is_symlink():
+            os.symlink(src_ssh, dst_ssh)
 
         if role_mode == RoleMode.READ_ONLY:
             tool_args = [
@@ -324,8 +330,7 @@ class ClaudeAdapter:
                 "Read,Glob,Grep",
                 "--disallowedTools",
                 "Agent,Task,Write,Edit,Bash,NotebookEdit",
-                "--permission-mode",
-                "dontAsk",
+                "--dangerously-skip-permissions",
             ]
         else:
             tool_args = [
@@ -333,8 +338,7 @@ class ClaudeAdapter:
                 "Read,Glob,Grep,Edit,Write,Bash",
                 "--disallowedTools",
                 "Agent,Task,EnterWorktree,ExitWorktree,CronCreate,ScheduleWakeup",
-                "--permission-mode",
-                "acceptEdits",
+                "--dangerously-skip-permissions",
             ]
 
         cmd = [

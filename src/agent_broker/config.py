@@ -88,6 +88,14 @@ def _require_pos_int(val: Any, ctx: str, *, min_val: int = 1) -> int:
     return val
 
 
+def _require_optional_concurrency(val: Any, ctx: str) -> int | None:
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ConfigValidationError(f"{ctx} must be null, 0 (unlimited), or an integer >= 1")
+    return None if val == 0 else val
+
+
 def _require_pct(val: Any, ctx: str) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0 < float(val) <= 100.0):
         raise ConfigValidationError(f"{ctx} must be a number in (0, 100]")
@@ -238,14 +246,14 @@ def parse_and_validate_config(
         "defaults.execution",
     )
     ed = ExecutionDefaults(
-        global_max_concurrency=_require_pos_int(
-            e_raw.get("global_max_concurrency", 4), "defaults.execution.global_max_concurrency"
+        global_max_concurrency=_require_optional_concurrency(
+            e_raw.get("global_max_concurrency"), "defaults.execution.global_max_concurrency"
         ),
         startup_lease_seconds=_require_pos_int(
             e_raw.get("startup_lease_seconds", 30), "defaults.execution.startup_lease_seconds"
         ),
         turn_timeout_seconds=_require_pos_int(
-            e_raw.get("turn_timeout_seconds", 900), "defaults.execution.turn_timeout_seconds"
+            e_raw.get("turn_timeout_seconds", 3600), "defaults.execution.turn_timeout_seconds"
         ),
         kill_grace_seconds=_require_pos_int(
             e_raw.get("kill_grace_seconds", 5), "defaults.execution.kill_grace_seconds"
@@ -354,7 +362,7 @@ def parse_and_validate_config(
         is_ps = d.get("is_planner_shared", False)
         if not isinstance(is_ps, bool):
             raise ConfigValidationError(f"accounts.{acct_id}.is_planner_shared must be boolean")
-        max_c = _require_pos_int(d.get("max_concurrency", 2), f"accounts.{acct_id}.max_concurrency")
+        max_c = _require_optional_concurrency(d.get("max_concurrency"), f"accounts.{acct_id}.max_concurrency")
 
         iso_raw = _require_dict(d.get("auth_isolation", {"mode": "default"}), f"accounts.{acct_id}.auth_isolation")
         _reject_unknown_keys(iso_raw, {"mode", "env", "extra_args"}, f"accounts.{acct_id}.auth_isolation")
@@ -465,11 +473,7 @@ def parse_and_validate_config(
         weight = d.get("weight", 1.0)
         if isinstance(weight, bool) or not isinstance(weight, (int, float)) or float(weight) <= 0:
             raise ConfigValidationError(f"workers.{wid}.weight must be > 0")
-        max_c = (
-            _require_pos_int(d["max_concurrency"], f"workers.{wid}.max_concurrency")
-            if "max_concurrency" in d and d["max_concurrency"] is not None
-            else None
-        )
+        max_c = _require_optional_concurrency(d.get("max_concurrency"), f"workers.{wid}.max_concurrency")
         roles_allowed_raw = d.get("roles_allowed")
         roles_allowed: tuple[str, ...] | None = None
         if roles_allowed_raw is not None:
@@ -518,7 +522,7 @@ def parse_and_validate_config(
         g_slots = d.get("guaranteed_slots", 0)
         if isinstance(g_slots, bool) or not isinstance(g_slots, int) or g_slots not in (0, 1):
             raise ConfigValidationError(f"pools.{pname}.guaranteed_slots must be 0 or 1 in v1")
-        if g_slots == 1 and g_slots >= ed.global_max_concurrency:
+        if g_slots == 1 and ed.global_max_concurrency is not None and g_slots >= ed.global_max_concurrency:
             raise ConfigValidationError(
                 "pools.review.guaranteed_slots (1) must be strictly less than defaults.execution.global_max_concurrency"
             )
@@ -649,9 +653,8 @@ defaults:
     block_above_7d_pct: 92
     inflight_penalty_pct: 5
   execution:
-    global_max_concurrency: 4
     startup_lease_seconds: 30
-    turn_timeout_seconds: 900
+    turn_timeout_seconds: 3600
     kill_grace_seconds: 5
     log_retention_days: 3
     max_log_bytes: 10485760
@@ -695,7 +698,6 @@ accounts:
     label: "Google/AGY 账户 01"
     auth_isolation:
       mode: "default"
-    max_concurrency: 2
     quota_overrides:
       gemini:
         block_above_7d_pct: 90
@@ -710,7 +712,6 @@ accounts:
     auth_isolation:
       mode: "default"
     passive_quota_cache: "~/.cache/claude_usage/rate_limits.json"
-    max_concurrency: 2
     quota_overrides:
       default:
         block_above_7d_pct: 88
@@ -721,7 +722,6 @@ accounts:
     label: "Codex 账户 01"
     auth_isolation:
       mode: "default"
-    max_concurrency: 2
 
 workers:
   neo_acc01:
@@ -782,7 +782,6 @@ pools:
   review:
     fallback_on_non_quota_error: false
     fallback_on_concurrency_full: false
-    guaranteed_slots: 1
     tiers:
       - name: "primary"
         strategy: "remaining_weighted"

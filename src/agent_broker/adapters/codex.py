@@ -252,16 +252,30 @@ class CodexAdapter:
         if src_mc.exists() and not dst_mc.exists() and not dst_mc.is_symlink():
             os.symlink(src_mc, dst_mc)
 
-        sandbox_mode = "read-only" if role_mode == RoleMode.READ_ONLY else "workspace-write"
+        if role_mode == RoleMode.READ_ONLY:
+            perm_args_resume = [
+                "-c",
+                'sandbox_mode="read-only"',
+                "-c",
+                'sandbox_permissions=["disk-full-read-access"]',
+            ]
+            perm_args_fresh = [
+                "-s",
+                "read-only",
+                "-c",
+                'sandbox_permissions=["disk-full-read-access"]',
+            ]
+        else:
+            perm_args_resume = ["--dangerously-bypass-approvals-and-sandbox"]
+            perm_args_fresh = ["--dangerously-bypass-approvals-and-sandbox"]
+
         if session_id:
-            # Stage 0: `codex exec resume` takes `-c sandbox_mode="..."`, NOT `-s`
             cmd = [
                 driver.binary,
                 "exec",
                 "resume",
                 session_id,
-                "-c",
-                f'sandbox_mode="{sandbox_mode}"',
+                *perm_args_resume,
                 "--ignore-user-config",
                 "-m",
                 worker.model,
@@ -275,8 +289,7 @@ class CodexAdapter:
                 "exec",
                 "-C",
                 str(workdir),
-                "-s",
-                sandbox_mode,
+                *perm_args_fresh,
                 "--ignore-user-config",
                 "-m",
                 worker.model,

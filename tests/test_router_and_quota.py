@@ -142,8 +142,31 @@ def test_planner_shared_fail_closed_and_alias_aggregation(tmp_path: Path) -> Non
     assert op2_eval.reason == ErrorCode.QUOTA_BLOCKED
 
 
-def test_review_guaranteed_slots_protects_global_and_codex_capacity() -> None:
+def test_unlimited_concurrency_by_default() -> None:
     cfg, state, _ = _base_state()
+    busy = RuntimeRoutingState(
+        **{
+            **state.__dict__,
+            "global_in_use": 20,
+            "account_in_use": {"agy_acc01": 10, "claude_acc01": 10, "codex_acc01": 10},
+            "worker_in_use": {"neo_acc01": 10, "agy_opus_acc01": 10, "opus_acc01": 10, "codex_acc01": 10},
+            "review_inflight": 0,
+        }
+    )
+    for role in ("implement", "explore", "plan_review", "code_review"):
+        dec = route_turn(cfg, busy, role)
+        assert dec.selected_worker_id is not None
+        assert dec.error_code is None
+        assert dec.review_effective_reserved == 0
+        assert all(ev.reason != ErrorCode.CONCURRENCY_FULL for ev in dec.evaluations)
+
+
+def test_review_guaranteed_slots_protects_global_and_codex_capacity() -> None:
+    _, state, _ = _base_state()
+    d = yaml.safe_load(DEFAULT_CONFIG_YAML)
+    d["defaults"]["execution"]["global_max_concurrency"] = 4
+    d["pools"]["review"]["guaranteed_slots"] = 1
+    cfg = parse_and_validate_config(yaml.safe_dump(d))
     # Global max = 4, review.guaranteed_slots = 1. Put 3 execution tasks in use.
     state_3 = RuntimeRoutingState(**{**state.__dict__, "global_in_use": 3, "review_inflight": 0})
     dec_exec = route_turn(cfg, state_3, "implement")
@@ -248,7 +271,10 @@ def test_late_probe_cannot_overwrite_429_invalidated_seq(tmp_path: Path) -> None
 
 
 def test_deterministic_mixed_rejection_order() -> None:
-    cfg, state, scopes = _base_state()
+    _, state, scopes = _base_state()
+    d = yaml.safe_load(DEFAULT_CONFIG_YAML)
+    d["accounts"]["agy_acc01"]["max_concurrency"] = 2
+    cfg = parse_and_validate_config(yaml.safe_dump(d))
     # In execution tier 1: neo=concurrency_full (via account_in_use), agy_opus=concurrency_full, opus=auth_error
     state.account_in_use["agy_acc01"] = 2
     state.account_info["claude_acc01"] = AccountRuntimeInfo(
@@ -260,7 +286,6 @@ def test_deterministic_mixed_rejection_order() -> None:
     assert dec.error_code == ErrorCode.CONCURRENCY_FULL
 
     # Now enable fallback_on_concurrency_full=True while fallback_on_non_quota_error=False -> step 3(iii) stops with auth_error!
-    d = yaml.safe_load(DEFAULT_CONFIG_YAML)
     d["pools"]["execution"]["fallback_on_concurrency_full"] = True
     cfg2 = parse_and_validate_config(yaml.safe_dump(d))
     dec2 = route_turn(cfg2, state, "implement")

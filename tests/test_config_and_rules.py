@@ -27,7 +27,39 @@ def test_default_config_is_valid() -> None:
     assert set(cfg.drivers.keys()) == {"agy", "claude", "codex"}
     assert set(cfg.accounts.keys()) == {"agy_acc01", "claude_acc01", "codex_acc01"}
     assert set(cfg.workers.keys()) == {"neo_acc01", "agy_opus_acc01", "opus_acc01", "codex_acc01"}
-    assert cfg.pools["review"].guaranteed_slots == 1
+    assert cfg.execution_defaults.global_max_concurrency is None
+    assert all(a.max_concurrency is None for a in cfg.accounts.values())
+    assert cfg.pools["review"].guaranteed_slots == 0
+
+
+def test_optional_concurrency_accepts_null_zero_and_positive_rejects_negative() -> None:
+    d = _load_default_dict()
+    d["defaults"]["execution"]["global_max_concurrency"] = 0
+    d["accounts"]["agy_acc01"]["max_concurrency"] = 0
+    d["workers"]["neo_acc01"]["max_concurrency"] = 0
+    cfg = parse_and_validate_config(yaml.safe_dump(d))
+    assert cfg.execution_defaults.global_max_concurrency is None
+    assert cfg.accounts["agy_acc01"].max_concurrency is None
+    assert cfg.workers["neo_acc01"].max_concurrency is None
+
+    d2 = _load_default_dict()
+    d2["defaults"]["execution"]["global_max_concurrency"] = 6
+    d2["accounts"]["agy_acc01"]["max_concurrency"] = 3
+    d2["workers"]["neo_acc01"]["max_concurrency"] = 2
+    cfg2 = parse_and_validate_config(yaml.safe_dump(d2))
+    assert cfg2.execution_defaults.global_max_concurrency == 6
+    assert cfg2.accounts["agy_acc01"].max_concurrency == 3
+    assert cfg2.workers["neo_acc01"].max_concurrency == 2
+
+    d3 = _load_default_dict()
+    d3["defaults"]["execution"]["global_max_concurrency"] = -1
+    with pytest.raises(ConfigValidationError, match="global_max_concurrency"):
+        parse_and_validate_config(yaml.safe_dump(d3))
+
+    d4 = _load_default_dict()
+    d4["accounts"]["agy_acc01"]["max_concurrency"] = True
+    with pytest.raises(ConfigValidationError, match="max_concurrency"):
+        parse_and_validate_config(yaml.safe_dump(d4))
 
 
 def test_rejects_duplicate_yaml_keys() -> None:
@@ -147,23 +179,32 @@ def test_rules_discovery_precedence_and_large_file_outline(tmp_path: Path) -> No
     repo = tmp_path / "repo"
     sub = repo / "pkg"
     sub.mkdir(parents=True)
-    # Root has large CLAUDE.md (> 4KB)
-    big_md = "# Architecture\n\n" + ("x" * 5000) + "\n## Testing\nDetails\n"
+    rules_dir = repo / "rules"
+    rules_dir.mkdir(parents=True)
+    (rules_dir / "01_collab.md").write_text("# Collab\nRules here\n", encoding="utf-8")
+    # Root has large CLAUDE.md (> 12KB)
+    big_md = "# Architecture\n\n" + ("x" * 13000) + "\n## Testing\nDetails\n"
     (repo / "CLAUDE.md").write_text(big_md, encoding="utf-8")
-    # Subdir has BOTH AGENTS.md and CLAUDE.md -> AGENTS.md wins (native read, no duplicate inject)
-    (sub / "AGENTS.md").write_text("Use agents rules", encoding="utf-8")
+    # Subdir has BOTH AGENTS.md and CLAUDE.md -> AGENTS.md wins and is INLINED for ALL drivers
+    (sub / "AGENTS.md").write_text("Use agents rules strictly", encoding="utf-8")
     (sub / "CLAUDE.md").write_text("Should be skipped", encoding="utf-8")
 
     found = discover_repo_rules(sub, repo)
-    assert len(found) == 2
+    assert len(found) == 3
     assert found[0].kind == "CLAUDE.md" and found[0].inline_content is None
     assert "# Architecture" in found[0].headings and "## Testing" in found[0].headings
-    assert found[1].kind == "AGENTS.md" and found[1].skipped_native is True
+    assert found[1].kind == "AGENTS.md" and found[1].skipped_native is False
+    assert found[1].inline_content == "Use agents rules strictly"
+    assert found[2].kind == "rules_doc" and found[2].path == rules_dir / "01_collab.md"
 
-    pre = build_rules_preamble(found, driver="codex")
-    assert "Large Repository Instructions" in pre
-    assert "# Architecture" in pre
-    assert "Should be skipped" not in pre
+    for drv in ("claude", "agy", "codex"):
+        pre = build_rules_preamble(found, driver=drv)
+        assert "Large Repository Instructions" in pre
+        assert "# Architecture" in pre
+        assert "Use agents rules strictly" in pre
+        assert "Should be skipped" not in pre
+        assert "01_collab.md" in pre
+        assert "MUST strictly obey AGENTS.md" in pre
 
 
 def test_worker_recursion_guard_blocks_cli_and_mcp(monkeypatch: pytest.MonkeyPatch) -> None:

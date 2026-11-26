@@ -336,9 +336,12 @@ def _evaluate_worker_base(
             remaining_values.append(max(0.0, 100.0 - projected))
         eff_rem = min(remaining_values) if remaining_values else 0.0
 
-    # Step 1d: Concurrency limits (global, account, worker)
+    # Step 1d: Concurrency limits (global, account, worker) — None means unlimited
     if check_concurrency:
-        if state.global_in_use + 1 > config.execution_defaults.global_max_concurrency:
+        if (
+            config.execution_defaults.global_max_concurrency is not None
+            and state.global_in_use + 1 > config.execution_defaults.global_max_concurrency
+        ):
             return CandidateEvaluation(
                 worker_id=worker_id,
                 account_id=acct.account_id,
@@ -348,17 +351,18 @@ def _evaluate_worker_base(
                 freshness=freshness,
                 detail="global_max_concurrency reached",
             )
-        acct_used = state.account_in_use.get(acct.account_id, 0)
-        if acct_used + 1 > acct.max_concurrency:
-            return CandidateEvaluation(
-                worker_id=worker_id,
-                account_id=acct.account_id,
-                quota_scope_id=scope_id,
-                eligible=False,
-                reason=ErrorCode.CONCURRENCY_FULL,
-                freshness=freshness,
-                detail=f"account {acct.account_id} max_concurrency reached",
-            )
+        if acct.max_concurrency is not None:
+            acct_used = state.account_in_use.get(acct.account_id, 0)
+            if acct_used + 1 > acct.max_concurrency:
+                return CandidateEvaluation(
+                    worker_id=worker_id,
+                    account_id=acct.account_id,
+                    quota_scope_id=scope_id,
+                    eligible=False,
+                    reason=ErrorCode.CONCURRENCY_FULL,
+                    freshness=freshness,
+                    detail=f"account {acct.account_id} max_concurrency reached",
+                )
         if worker.max_concurrency is not None:
             w_used = state.worker_in_use.get(worker_id, 0)
             if w_used + 1 > worker.max_concurrency:
@@ -489,9 +493,8 @@ def route_turn(config: BrokerConfig, state: RuntimeRoutingState, role_name: str)
             if ev.eligible and not is_review_pool and r_eff > 0:
                 assert ev.quota_scope_id is not None
                 state_after = _simulate_claim(state, ev.worker_id, ev.account_id, ev.quota_scope_id)
-                global_ok = state_after.global_in_use <= (
-                    config.execution_defaults.global_max_concurrency - r_eff
-                )
+                gmax = config.execution_defaults.global_max_concurrency
+                global_ok = True if gmax is None else (state_after.global_in_use <= (gmax - r_eff))
                 review_ok = review_all_roles_runnable(
                     config, state_after, shared_scopes, unresolved_shared_drivers
                 )

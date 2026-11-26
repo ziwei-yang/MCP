@@ -954,6 +954,7 @@ def write_tmux_cache_files(
     narrow_path = cache_dir / "rendered_narrow.txt"
     _atomic_write_text(wide_path, wide + "\n")
     _atomic_write_text(narrow_path, narrow + "\n")
+    _atomic_write_text(cache_dir / "wide_width.txt", f"{visible_width(wide)}\n")
 
     rows_w = list(subagent_rows_wide) if subagent_rows_wide is not None else []
     rows_n = list(subagent_rows_narrow) if subagent_rows_narrow is not None else []

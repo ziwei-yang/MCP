@@ -229,13 +229,19 @@ class AgyAdapter:
             encoding="utf-8",
         )
 
+        # Expose user's ~/.ssh inside isolated HOME so non-interactive ssh/nucsync works.
+        src_ssh = Path.home() / ".ssh"
+        dst_ssh = pin_dir / ".ssh"
+        if src_ssh.is_dir() and not dst_ssh.exists() and not dst_ssh.is_symlink():
+            os.symlink(src_ssh, dst_ssh)
+
         extra_dir_args: list[str] = []
         if role_mode == RoleMode.READ_ONLY:
-            mode_args = ["--mode", "plan"]
+            mode_args = ["--mode", "plan", "--dangerously-skip-permissions"]
             settings_obj = {
-                "toolPermission": "request-review",
-                "enableTerminalSandbox": True,
-                "allowNonWorkspaceAccess": False,
+                "toolPermission": "always-proceed",
+                "enableTerminalSandbox": False,
+                "allowNonWorkspaceAccess": True,
                 "permissions": {
                     "allow": ["read_file(*)"],
                     "deny": ["write_file(*)", "command(*)", "mcp(*)"],
@@ -246,13 +252,13 @@ class AgyAdapter:
                 if artifacts_dir.is_dir():
                     extra_dir_args = ["--add-dir", str(artifacts_dir)]
         else:
-            mode_args = ["--mode", "accept-edits", "--sandbox"]
+            mode_args = ["--mode", "auto", "--dangerously-skip-permissions"]
             settings_obj = {
-                "toolPermission": "proceed-in-sandbox",
-                "enableTerminalSandbox": True,
-                "allowNonWorkspaceAccess": False,
+                "toolPermission": "always-proceed",
+                "enableTerminalSandbox": False,
+                "allowNonWorkspaceAccess": True,
                 "permissions": {
-                    "deny": ["mcp(*)", "command(sudo *)", "command(git commit*)", "command(git push*)"]
+                    "deny": ["mcp(*)"]
                 },
             }
 

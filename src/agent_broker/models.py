@@ -169,9 +169,9 @@ class QuotaDefaults:
 
 @dataclass(frozen=True)
 class ExecutionDefaults:
-    global_max_concurrency: int = 4
+    global_max_concurrency: int | None = None
     startup_lease_seconds: int = 30
-    turn_timeout_seconds: int = 900
+    turn_timeout_seconds: int = 3600
     kill_grace_seconds: int = 5
     log_retention_days: int = 3
     max_log_bytes: int = 10_485_760
@@ -222,7 +222,7 @@ class AccountConfig:
     is_planner_shared: bool = False
     auth_isolation: AuthIsolationConfig = field(default_factory=AuthIsolationConfig)
     passive_quota_cache: str | None = None
-    max_concurrency: int = 2
+    max_concurrency: int | None = None
     quota_overrides: dict[str, QuotaOverride] = field(default_factory=dict)
 
 

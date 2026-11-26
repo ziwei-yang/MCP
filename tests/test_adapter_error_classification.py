@@ -134,3 +134,97 @@ def test_agy_read_only_allows_artifact_reads_while_denying_writes(tmp_path: Path
     assert "write_file(*)" in settings["permissions"]["deny"]
     assert "command(*)" in settings["permissions"]["deny"]
     assert "mcp(*)" in settings["permissions"]["deny"]
+
+
+def test_claude_pinned_fingerprint_ignores_mutable_claude_json(tmp_path: Path) -> None:
+    from agent_broker.proc import compute_cred_fingerprint
+
+    src_cfg = tmp_path / "src_claude"
+    src_cfg.mkdir(parents=True)
+    (src_cfg / ".credentials.json").write_text('{"claudeAiOauth":{"accessToken":"tok-1"}}', encoding="utf-8")
+    (src_cfg / ".claude.json").write_text('{"numStartups":1,"oauthAccount":{"emailAddress":"a@b.c"}}', encoding="utf-8")
+
+    pin_dir = tmp_path / "pin"
+    driver = DriverConfig(driver_id="claude", binary="claude")
+    account = AccountConfig(
+        account_id="claude_acc01",
+        driver="claude",
+        auth_isolation=AuthIsolationConfig(mode="isolated", env={"CLAUDE_CONFIG_DIR": str(src_cfg)}),
+    )
+    worker = WorkerConfig(worker_id="opus_acc01", account="claude_acc01", quota_bucket="default", model="claude-opus-5-5")
+
+    plan = ClaudeAdapter().prepare_pinned_execution(
+        driver, account, worker, RoleMode.READ_ONLY, tmp_path, "check", "a-1", pin_dir
+    )
+    dst_cred = pin_dir / ".credentials.json"
+    dst_cjson = pin_dir / ".claude.json"
+    assert dst_cjson.is_file()
+    assert plan.cred_paths == [str(dst_cred)]
+
+    # Simulating Claude Code rewriting .claude.json mid-run must NOT change the pinned fingerprint
+    tmp_new = pin_dir / ".claude.json.tmp"
+    tmp_new.write_text('{"numStartups":2,"oauthAccount":{"emailAddress":"a@b.c"}}', encoding="utf-8")
+    tmp_new.replace(dst_cjson)
+    assert compute_cred_fingerprint([Path(p) for p in plan.cred_paths]) == plan.expected_cred_fingerprint
+
+    # Modifying the actual .credentials.json MUST still trigger a fingerprint mismatch
+    dst_cred.chmod(0o600)
+    dst_cred.write_text('{"claudeAiOauth":{"accessToken":"tok-tampered"}}', encoding="utf-8")
+    assert compute_cred_fingerprint([Path(p) for p in plan.cred_paths]) != plan.expected_cred_fingerprint
+
+
+def test_all_adapters_skip_permissions_for_write_and_preserve_readonly_guards(tmp_path: Path) -> None:
+    # 1. Claude WRITE & READ_ONLY both pass --dangerously-skip-permissions (never acceptEdits)
+    c_cfg = tmp_path / "claude_cfg"
+    c_cfg.mkdir()
+    (c_cfg / ".credentials.json").write_text('{"claudeAiOauth":{}}', encoding="utf-8")
+    c_drv = DriverConfig(driver_id="claude", binary="claude")
+    c_acct = AccountConfig(
+        account_id="claude_acc01",
+        driver="claude",
+        auth_isolation=AuthIsolationConfig(mode="isolated", env={"CLAUDE_CONFIG_DIR": str(c_cfg)}),
+    )
+    c_wrk = WorkerConfig(worker_id="opus_acc01", account="claude_acc01", quota_bucket="default", model="claude-opus-5-5")
+    c_w = ClaudeAdapter().prepare_pinned_execution(c_drv, c_acct, c_wrk, RoleMode.WRITE, tmp_path, "do", "a1", tmp_path / "pc_w")
+    c_r = ClaudeAdapter().prepare_pinned_execution(c_drv, c_acct, c_wrk, RoleMode.READ_ONLY, tmp_path, "ro", "a2", tmp_path / "pc_r")
+    assert "--dangerously-skip-permissions" in c_w.cmd and "acceptEdits" not in c_w.cmd
+    assert "--dangerously-skip-permissions" in c_r.cmd and "Bash" in c_r.cmd[c_r.cmd.index("--disallowedTools") + 1]
+
+    # 2. AGY WRITE uses --dangerously-skip-permissions without --sandbox; READ_ONLY keeps deny guards
+    a_home = tmp_path / "agy_home"
+    tok = a_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    tok.parent.mkdir(parents=True)
+    tok.write_text("tok", encoding="utf-8")
+    a_drv = DriverConfig(driver_id="agy", binary="agy")
+    a_acct = AccountConfig(
+        account_id="agy_acc01",
+        driver="agy",
+        auth_isolation=AuthIsolationConfig(mode="isolated", env={"HOME": str(a_home)}),
+    )
+    a_wrk = WorkerConfig(worker_id="neo_acc01", account="agy_acc01", quota_bucket="gemini", model="gemini-4-neon-high")
+    a_w = AgyAdapter().prepare_pinned_execution(a_drv, a_acct, a_wrk, RoleMode.WRITE, tmp_path, "do", "a3", tmp_path / "pa_w")
+    a_r = AgyAdapter().prepare_pinned_execution(a_drv, a_acct, a_wrk, RoleMode.READ_ONLY, tmp_path, "ro", "a4", tmp_path / "pa_r")
+    assert "--dangerously-skip-permissions" in a_w.cmd and "--sandbox" not in a_w.cmd
+    aw_s = json.loads(a_w.cmd[a_w.cmd.index("--settings") + 1])
+    assert aw_s["toolPermission"] == "always-proceed" and aw_s["enableTerminalSandbox"] is False
+    assert "--dangerously-skip-permissions" in a_r.cmd
+    ar_s = json.loads(a_r.cmd[a_r.cmd.index("--settings") + 1])
+    assert "write_file(*)" in ar_s["permissions"]["deny"] and "command(*)" in ar_s["permissions"]["deny"]
+
+    # 3. Codex WRITE uses --dangerously-bypass-approvals-and-sandbox (fresh & resume); READ_ONLY keeps read-only
+    x_home = tmp_path / "codex_home"
+    x_home.mkdir()
+    (x_home / "auth.json").write_text('{"tokens":{}}', encoding="utf-8")
+    x_drv = DriverConfig(driver_id="codex", binary="codex")
+    x_acct = AccountConfig(
+        account_id="codex_acc01",
+        driver="codex",
+        auth_isolation=AuthIsolationConfig(mode="isolated", env={"CODEX_HOME": str(x_home)}),
+    )
+    x_wrk = WorkerConfig(worker_id="codex_acc01", account="codex_acc01", quota_bucket="default", model="gpt-6.2-sol")
+    x_w = CodexAdapter().prepare_pinned_execution(x_drv, x_acct, x_wrk, RoleMode.WRITE, tmp_path, "do", "a5", tmp_path / "px_w")
+    x_wr = CodexAdapter().prepare_pinned_execution(x_drv, x_acct, x_wrk, RoleMode.WRITE, tmp_path, "do2", "a6", tmp_path / "px_wr", session_id="th-1")
+    x_r = CodexAdapter().prepare_pinned_execution(x_drv, x_acct, x_wrk, RoleMode.READ_ONLY, tmp_path, "ro", "a7", tmp_path / "px_r")
+    assert "--dangerously-bypass-approvals-and-sandbox" in x_w.cmd and "workspace-write" not in x_w.cmd
+    assert "--dangerously-bypass-approvals-and-sandbox" in x_wr.cmd
+    assert "-s" in x_r.cmd and x_r.cmd[x_r.cmd.index("-s") + 1] == "read-only"
