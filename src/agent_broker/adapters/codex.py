@@ -51,7 +51,12 @@ class CodexAdapter:
     ) -> ProbeResult:
         codex_home = _codex_home_dir(account)
         auth_file = codex_home / "auth.json"
-        if not auth_file.is_file():
+        if auth_file.is_file():
+            fp = compute_cred_fingerprint([auth_file])
+        elif account.auth_isolation.mode == "default":
+            # In default mode, let `codex` authenticate natively without pre-gating on auth.json path.
+            fp = compute_cred_fingerprint([])
+        else:
             return ProbeResult(
                 account_id=account.account_id,
                 driver=self.driver_id,
@@ -61,7 +66,6 @@ class CodexAdapter:
                 error_code=ErrorCode.AUTH_ERROR,
                 error_detail=f"Missing Codex auth.json at {auth_file}",
             )
-        fp = compute_cred_fingerprint([auth_file])
         env = build_isolated_env(
             account,
             pinned_overrides={"CODEX_HOME": str(codex_home)},

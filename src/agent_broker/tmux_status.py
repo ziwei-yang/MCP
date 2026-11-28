@@ -49,6 +49,7 @@ _PALETTE: dict[tuple[str, str], tuple[str, str, str, str, str]] = {
     ("agy", "3p"): ("AGY-3P", "AGY-3P", "colour117", EMPTY_BG, "colour24"),
     ("agy", "argon"): ("AGY-A", "AGY-A", "colour114", EMPTY_BG, "colour22"),
     ("claude", "default"): ("Claude", "CL", "colour218", EMPTY_BG, "colour89"),
+    ("claude", "fable"): ("Fable", "Fable", "colour183", EMPTY_BG, "colour54"),
     ("codex", "default"): ("Codex", "CX", "colour111", EMPTY_BG, "colour18"),
 }
 # Driver-level defaults for known drivers with an unlisted bucket.
@@ -95,7 +96,7 @@ ROLE_SHORT: dict[str, str] = {
     "test": "test",
 }
 
-_BUCKET_SHORT = {"gemini": "G", "3p": "3P", "argon": "A"}
+_BUCKET_SHORT = {"gemini": "G", "3p": "3P", "argon": "A", "fable": "Fable"}
 
 _TMUX_TAG_RE = re.compile(r"#\[[^\]]*\]")
 _ISO_TZ_NOCOLON_RE = re.compile(r"([+-]\d{2})(\d{2})$")
@@ -312,7 +313,7 @@ def _build_entries(
 
         windows = w.get("windows") if isinstance(w.get("windows"), dict) else {}
         observed_at = _to_float(w.get("observed_at")) or 0.0
-        if driver == "claude" and w.get("planner_shared") and claude_passive is not None:
+        if driver == "claude" and bucket == "default" and w.get("planner_shared") and claude_passive is not None:
             windows = _merge_claude_passive(windows, observed_at, claude_passive)
 
         freshness = str(w.get("freshness") or "")
@@ -325,6 +326,46 @@ def _build_entries(
                 "stale": freshness not in ("fresh", "") or bool(w.get("last_probe_error")),
             }
         )
+
+    # Insert display-only quotas (e.g. Claude Fable weekly cap) right after the matching
+    # account's worker entry so related pills stay visually grouped.
+    raw_display = status_payload.get("display_quotas") if isinstance(status_payload, dict) else None
+    display_items = raw_display if isinstance(raw_display, list) else []
+    for dq in display_items:
+        if not isinstance(dq, dict):
+            continue
+        driver = str(dq.get("driver") or "")
+        account = str(dq.get("account") or "")
+        bucket = str(dq.get("bucket") or "")
+        qkey = str(dq.get("quota_key") or (f"{account}:{bucket}" if account and bucket else ""))
+        if not qkey or qkey in seen:
+            continue
+        seen.add(qkey)
+        if not bucket and ":" in qkey:
+            bucket = qkey.split(":", 1)[1]
+        if not account and ":" in qkey:
+            account = qkey.split(":", 1)[0]
+        accts = driver_accounts.setdefault(driver, [])
+        if account and account not in accts:
+            accts.append(account)
+        windows = dq.get("windows") if isinstance(dq.get("windows"), dict) else {}
+        freshness = str(dq.get("freshness") or "")
+        entry = {
+            "driver": driver,
+            "account": account,
+            "bucket": bucket or "default",
+            "windows": windows,
+            "stale": freshness not in ("fresh", "") or bool(dq.get("last_probe_error")),
+        }
+        insert_at: int | None = None
+        for idx, existing in enumerate(entries):
+            if existing["driver"] == driver and existing["account"] == account:
+                insert_at = idx + 1
+        if insert_at is not None:
+            entries.insert(insert_at, entry)
+        else:
+            entries.append(entry)
+
     return entries, driver_accounts
 
 
@@ -412,6 +453,17 @@ def _fmt_3p_inline(windows: dict, now: float) -> str:
     if has_active_5h(w5, now):
         p5 = _window_pct(w5)
         return f" {open_}{pct_style(p5)}#[fg={SUBTLE_FG}]/#[fg={BASE_FG}]{pct_style(p7)}{close}"  # type: ignore[arg-type]
+    return f" {open_}{pct_style(p7)}{close}"
+
+
+def _fmt_fable_inline(windows: dict, now: float) -> str:
+    if not isinstance(windows, dict):
+        return ""
+    p7 = _window_pct(windows.get("7d"))
+    if p7 is None:
+        return ""
+    open_ = f"#[fg={SUBTLE_FG}](#[fg=colour54]F#[fg={BASE_FG}] "
+    close = f"#[fg={SUBTLE_FG}])#[fg={BASE_FG}]"
     return f" {open_}{pct_style(p7)}{close}"
 
 
@@ -738,20 +790,50 @@ def _find_attempt_log(state_dir: Path, task_id: str, turn_id: Any, attempt_id: s
         return None
 
 
+def _attempt_row_is_live(row: sqlite3.Row, now: float) -> bool:
+    """Return False for obviously dead/expired attempts so stuck zombies never crowd the status bar."""
+    try:
+        cols = row.keys()
+    except Exception:
+        cols = ()
+    if "turn_deadline_at" in cols:
+        deadline = _to_float(row["turn_deadline_at"])
+        if deadline is not None and now > deadline + 60.0:
+            return False
+    if "runner_pid" in cols:
+        rpid = row["runner_pid"]
+        if isinstance(rpid, int) and not isinstance(rpid, bool) and rpid > 1:
+            try:
+                os.kill(rpid, 0)
+            except ProcessLookupError:
+                return False
+            except OSError:
+                pass
+    return True
+
+
 def count_active_subagents(state_dir: Path) -> int:
-    """Return total count of currently active broker attempts (never raises)."""
+    """Return total count of currently live active broker attempts (never raises)."""
     try:
         state_dir = Path(state_dir).expanduser()
         db_path = state_dir / "state.db"
         if not db_path.is_file():
             return 0
         placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
-        sql = f"SELECT COUNT(*) FROM attempts WHERE status IN ({placeholders})"
         conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
         try:
+            conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout=1000;")
-            row = conn.execute(sql, ACTIVE_STATUSES).fetchone()
-            return int(row[0]) if row and row[0] is not None else 0
+            att_cols = {r["name"] for r in conn.execute("PRAGMA table_info(attempts)").fetchall()}
+            sel = ["status"]
+            if "runner_pid" in att_cols:
+                sel.append("runner_pid")
+            if "turn_deadline_at" in att_cols:
+                sel.append("turn_deadline_at")
+            sql = f"SELECT {', '.join(sel)} FROM attempts WHERE status IN ({placeholders})"
+            rows = conn.execute(sql, ACTIVE_STATUSES).fetchall()
+            now = time.time()
+            return sum(1 for r in rows if _attempt_row_is_live(r, now))
         finally:
             conn.close()
     except (sqlite3.Error, OSError, ValueError, TypeError):
@@ -759,11 +841,12 @@ def count_active_subagents(state_dir: Path) -> int:
 
 
 def collect_active_subagents(state_dir: Path, *, limit: int = ACTIVE_QUERY_LIMIT) -> list[dict[str, Any]]:
-    """Return currently active broker attempts (oldest first) for the tmux pill.
+    """Return currently live active broker attempts (oldest first) for the tmux pill.
 
     Opens ``state_dir / "state.db"`` strictly read-only and never raises: a
     missing, locked or malformed database yields ``[]``. Every string field is
-    terminal-sanitized and tmux-escaped (``#`` -> ``##``).
+    terminal-sanitized and tmux-escaped (``#`` -> ``##``). Dead-runner or
+    deadline-expired zombie rows are filtered out.
     """
     try:
         if limit <= 0:
@@ -778,26 +861,35 @@ def collect_active_subagents(state_dir: Path, *, limit: int = ACTIVE_QUERY_LIMIT
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout=1000;")
             task_cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+            att_cols = {r["name"] for r in conn.execute("PRAGMA table_info(attempts)").fetchall()}
             title_sel = "t.title AS task_title" if "title" in task_cols else "NULL AS task_title"
             caller_sel = "t.caller AS task_caller" if "caller" in task_cols else "NULL AS task_caller"
             workdir_sel = "t.workdir AS workdir" if "workdir" in task_cols else "NULL AS workdir"
+            rpid_sel = "a.runner_pid AS runner_pid" if "runner_pid" in att_cols else "NULL AS runner_pid"
+            dead_sel = (
+                "a.turn_deadline_at AS turn_deadline_at"
+                if "turn_deadline_at" in att_cols
+                else "NULL AS turn_deadline_at"
+            )
             sql = (
                 "SELECT a.attempt_id AS attempt_id, a.task_id AS task_id, a.turn_id AS turn_id, "
                 "a.status AS status, a.worker_id AS worker_id, a.model_id AS model_id, "
-                f"a.started_at AS started_at, t.role AS role, tu.prompt AS prompt, "
+                f"a.started_at AS started_at, {rpid_sel}, {dead_sel}, t.role AS role, tu.prompt AS prompt, "
                 f"{title_sel}, {caller_sel}, {workdir_sel} "
                 "FROM attempts a "
                 "LEFT JOIN tasks t ON t.task_id = a.task_id "
                 "LEFT JOIN turns tu ON tu.task_id = a.task_id AND tu.turn_id = a.turn_id "
                 f"WHERE a.status IN ({placeholders}) "
-                "ORDER BY a.started_at ASC, a.attempt_id ASC "
-                "LIMIT ?"
+                "ORDER BY a.started_at ASC, a.attempt_id ASC"
             )
-            rows = conn.execute(sql, (*ACTIVE_STATUSES, limit)).fetchall()
+            all_rows = conn.execute(sql, ACTIVE_STATUSES).fetchall()
         finally:
             conn.close()
     except (sqlite3.Error, OSError, ValueError):
         return []
+
+    now = time.time()
+    rows = [r for r in all_rows if _attempt_row_is_live(r, now)][:limit]
 
     out: list[dict[str, Any]] = []
     for row in rows:
@@ -871,12 +963,16 @@ def render_tmux_status(
 
     agy_gemini_accounts = {e["account"] for e in entries if e["driver"] == "agy" and e["bucket"] == "gemini"}
     agy_3p = {e["account"]: e for e in entries if e["driver"] == "agy" and e["bucket"] == "3p"}
+    claude_default_accounts = {e["account"] for e in entries if e["driver"] == "claude" and e["bucket"] == "default"}
+    claude_fable = {e["account"]: e for e in entries if e["driver"] == "claude" and e["bucket"] == "fable"}
 
     pills: list[str] = []
     for e in entries:
         d, b = e["driver"], e["bucket"]
         if narrow and d == "agy" and b == "3p" and e["account"] in agy_gemini_accounts:
             continue  # folded into the AGY gemini pill below
+        if narrow and d == "claude" and b == "fable" and e["account"] in claude_default_accounts:
+            continue  # folded into the Claude default pill below
         _, _, filled_bg, empty_bg, label_fg = _palette(d, b)
         body = _fmt_windows(e["windows"], now)
         stale = e["stale"]
@@ -884,6 +980,10 @@ def render_tmux_status(
             e3 = agy_3p[e["account"]]
             body += _fmt_3p_inline(e3["windows"], now)
             stale = stale or e3["stale"]
+        if narrow and d == "claude" and b == "default" and e["account"] in claude_fable:
+            ef = claude_fable[e["account"]]
+            body += _fmt_fable_inline(ef["windows"], now)
+            stale = stale or ef["stale"]
         ratio = _remaining_ratio(e["windows"], now)
         pills.append(_pill(filled_bg, empty_bg, label_fg, _label(d, b, suffix(e), narrow), stale, body, ratio))
 

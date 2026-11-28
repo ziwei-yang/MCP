@@ -2027,8 +2027,8 @@ def test_script_sync_tmux_layout(tmp_path: Path) -> None:
     def _sub_fmt(i: int, cmd: str = str(script)) -> str:
         return (
             "#[align=left]#{?#{e|<:#{client_width},97},"
-            f"#({cmd} subagent {i} narrow),"
-            f"#({cmd} subagent {i} wide)"
+            f"#(bash {cmd} subagent {i} narrow),"
+            f"#(bash {cmd} subagent {i} wide)"
             "}"
         )
 
@@ -2493,3 +2493,156 @@ def test_seventeen_active_attempts_exact_overflow_badge(
     assert (cache_dir / "active_count.txt").read_text(encoding="utf-8") == "3\n"
     assert "(+14)" in (cache_dir / "subagent_2_wide.txt").read_text(encoding="utf-8")
     assert "(+14)" in (cache_dir / "subagent_2_narrow.txt").read_text(encoding="utf-8")
+
+
+def test_claude_fable_display_quota_wide_and_narrow_and_passive_isolation() -> None:
+    payload = _payload()
+    payload["display_quotas"] = [
+        {
+            "account": "claude_acc01",
+            "driver": "claude",
+            "bucket": "fable",
+            "quota_key": "claude_acc01:fable",
+            "planner_shared": True,
+            "display_only": True,
+            "freshness": "fresh",
+            "observed_at": NOW - 60,
+            "windows": {"7d": {"used_pct": 30, "resets_at": NOW + 6 * D + 1 * H}},
+            "last_probe_error": None,
+        }
+    ]
+    # Fresher passive cache only has weekly_all (20%) — MUST update Claude default only, NOT Fable (30%)!
+    passive = (
+        NOW - 5,
+        {"seven_day": {"used_percentage": 20, "resets_at": NOW + 6 * D + 1 * H}},
+    )
+
+    wide = render_tmux_status(payload, now=NOW, narrow=False, claude_passive=passive)
+    pills = _pills(wide)
+    assert len(pills) == 5
+    # Fable sits immediately after Claude (index 3) with lavender fill & deep violet label
+    assert strip_tmux_tags(pills[2]) == " Claude 5H34% 6D20% "
+    assert strip_tmux_tags(pills[3]) == " Fable 6D30% "
+    assert pills[3].startswith("#[bg=colour183]#[fg=colour235] ")
+    assert "#[fg=colour54]#[bright]Fable#[nobright]" in re.sub(r"#\[bg=[^\]]*\]", "", pills[3])
+    assert f"#[bg={EMPTY_BG}]" in pills[3]  # 70% remaining -> dual-layer split bar
+
+    # Narrow mode folds Fable inline into CL as (F 30%)
+    narrow = render_tmux_status(payload, now=NOW, narrow=True, claude_passive=passive)
+    npills = _pills(narrow)
+    assert len(npills) == 3  # AGY (with 3P inline), CL (with F inline), CX
+    assert strip_tmux_tags(npills[1]) == " CL 5H34% 6D20% (F 30%) "
+    assert "#[fg=colour54]F" in npills[1]
+
+
+def test_engine_status_exposes_fable_only_in_display_quotas_not_workers(tmp_path: Path) -> None:
+    from agent_broker.config import DEFAULT_CONFIG_YAML
+    from agent_broker.models import QuotaSnapshot, WindowUsage
+    from agent_broker.runner import BrokerService
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(DEFAULT_CONFIG_YAML, encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+    svc = BrokerService(config_path=cfg_path, state_dir=tmp_path / "state")
+    cfg, _ = svc.load_config()
+    now = time.time()
+    pseq = svc.db.acquire_probe_lease("claude_acc01", 10.0, now=now)
+    assert pseq is not None
+    svc.db.commit_probe_snapshot(
+        cfg,
+        "claude_acc01",
+        "u@example.com:org-1",
+        "fp1",
+        pseq,
+        now - 1,
+        [
+            QuotaSnapshot(
+                "",
+                "claude",
+                "default",
+                {"7d": WindowUsage("7d", 20.0, now + 6 * D), "5h": WindowUsage("5h", 0.0, None, False)},
+                True,
+                pseq,
+                now - 1,
+                now,
+            ),
+            QuotaSnapshot(
+                "",
+                "claude",
+                "fable",
+                {"7d": WindowUsage("7d", 30.0, now + 6 * D)},
+                True,
+                pseq,
+                now - 1,
+                now,
+            ),
+        ],
+        now=now,
+    )
+    st = svc.engine_status(refresh=False)
+    # Never appears in routable workers!
+    assert all("fable" not in str(w.get("quota_key", "")).lower() for w in st["workers"])
+    assert all("fable" not in str(w.get("model", "")).lower() for w in st["workers"])
+    # Appears in display_quotas!
+    assert len(st["display_quotas"]) == 1
+    dq = st["display_quotas"][0]
+    assert dq["driver"] == "claude"
+    assert dq["bucket"] == "fable"
+    assert dq["display_only"] is True
+    assert dq["windows"]["7d"]["used_pct"] == 30.0
+
+
+def test_collect_and_count_active_subagents_filter_out_dead_runner_and_expired_zombies(tmp_path: Path) -> None:
+    import sqlite3
+
+    state_dir = tmp_path / "state_zombies"
+    db_path = _make_state(state_dir)
+    now = time.time()
+    # Live attempt: runner_pid = current process, future deadline
+    _insert_attempt(
+        db_path,
+        task_id="t-live",
+        attempt_id="a-live",
+        status="running",
+        model_id="claude-opus-5-5",
+        started_at=now - 10,
+        prompt="Real active work",
+    )
+    # Dead-runner zombie: nonexistent PID 999999
+    _insert_attempt(
+        db_path,
+        task_id="t-dead",
+        attempt_id="a-dead",
+        status="running",
+        model_id="gemini-4-neon-high",
+        started_at=now - 5000,
+        prompt="Dead runner zombie",
+    )
+    # Expired-deadline zombie: live PID (current proc), but turn_deadline_at expired > 60s ago
+    _insert_attempt(
+        db_path,
+        task_id="t-exp",
+        attempt_id="a-exp",
+        status="running",
+        model_id="gemini-4-neon-high",
+        started_at=now - 5000,
+        prompt="Expired deadline zombie",
+    )
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE attempts SET runner_pid=?, turn_deadline_at=? WHERE attempt_id='a-live'",
+            (os.getpid(), now + 1800),
+        )
+        conn.execute(
+            "UPDATE attempts SET runner_pid=?, turn_deadline_at=? WHERE attempt_id='a-dead'",
+            (999999, now + 1800),
+        )
+        conn.execute(
+            "UPDATE attempts SET runner_pid=?, turn_deadline_at=? WHERE attempt_id='a-exp'",
+            (os.getpid(), now - 300),
+        )
+        conn.commit()
+
+    assert count_active_subagents(state_dir) == 1
+    active = collect_active_subagents(state_dir)
+    assert [a["task_id"] for a in active] == ["t-live"]

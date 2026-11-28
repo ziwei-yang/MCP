@@ -269,3 +269,62 @@ def test_exec_gate_blocks_on_eof_expired_deadline_and_cred_switch(tmp_path: Path
         text=True, capture_output=True, timeout=5
     )
     assert r4.returncode == 0 and marker.read_text() == "RAN"
+
+
+def test_inspect_pgid_recognizes_orphaned_macos_security_helper_for_reaping(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import agent_broker.proc as proc_mod
+
+    my_uid = os.getuid()
+    monkeypatch.setattr(proc_mod.os, "kill", lambda pid, sig: None)
+
+    def _fake_run(cmd, capture_output=True, text=True, timeout=3):
+        if cmd[:2] == ["ps", "-g"]:
+            # Leader pgid=54189 is gone; only orphaned /usr/bin/security (ppid=1) remains!
+            out = f"19401     1   {my_uid} Thu Nov 26 14:30:04 2026     /usr/bin/security\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        if cmd[:2] == ["ps", "eww"]:
+            # SIP strips all env vars (no '=' in last line)
+            out = "  PID   TT  STAT      TIME COMMAND\n19401   ??  S      0:00.01 /usr/bin/security -i\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(proc_mod.subprocess, "run", _fake_run)
+    # Orphan started after worker_start_time -> confirmed alive so reaper can SIGTERM & reap it!
+    assert (
+        proc_mod.inspect_pgid(54189, "Thu Nov 26 14:11:28 2026", "a-test")
+        == ProcessState.CONFIRMED_ALIVE
+    )
+    # If member started BEFORE worker_start_time -> stays UNVERIFIABLE (never kill unrelated proc)
+    assert (
+        proc_mod.inspect_pgid(54189, "Thu Nov 26 15:00:00 2026", "a-test")
+        == ProcessState.UNVERIFIABLE
+    )
+
+
+def test_drain_owned_pgid_terminates_lingering_grandchild_cleanly() -> None:
+    import os
+    import agent_broker.proc as proc_mod
+
+    # Spawn a leader in a new session that spawns a sleeping grandchild and exits immediately.
+    code = (
+        "import subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        "print(p.pid, flush=True)"
+    )
+    leader = subprocess.Popen(
+        [sys.executable, "-c", code],
+        start_new_session=True,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    pgid = leader.pid
+    assert leader.stdout is not None
+    child_pid = int(leader.stdout.readline().strip())
+    leader.wait(timeout=5)
+    # Grandchild is still alive in pgid even though leader has exited!
+    os.kill(-pgid, 0)
+    assert proc_mod.drain_owned_pgid(pgid, kill_grace_seconds=2.0) == ProcessState.CONFIRMED_GONE
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)

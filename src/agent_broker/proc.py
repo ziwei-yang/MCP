@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -14,6 +15,21 @@ from typing import Callable
 
 from agent_broker.db import BrokerDB
 from agent_broker.models import BrokerConfig, ProcessState
+
+# SIP-protected macOS helper binaries that CLI workers (e.g. `agy`) may leave behind
+# as orphaned (ppid == 1) descendants in worker_pgid after the leader exits.
+_ORPHANED_SIP_HELPER_BASENAMES = frozenset({"security"})
+
+
+def _parse_lstart_epoch(lstart: str) -> float | None:
+    """Parse POSIX/macOS `ps -o lstart=` (e.g. 'Thu Nov 26 14:30:04 2026') to local epoch."""
+    norm = " ".join((lstart or "").split())
+    if not norm:
+        return None
+    try:
+        return datetime.strptime(norm, "%a %b %d %H:%M:%S %Y").timestamp()
+    except ValueError:
+        return None
 
 
 def get_process_start_time(pid: int) -> str | None:
@@ -93,7 +109,7 @@ def inspect_pgid(pgid: int, worker_start_time: str, attempt_id: str) -> ProcessS
 
     try:
         r = subprocess.run(
-            ["ps", "-g", str(pgid), "-o", "pid=,uid=,lstart="],
+            ["ps", "-g", str(pgid), "-o", "pid=,ppid=,uid=,lstart=,comm="],
             capture_output=True,
             text=True,
             timeout=3,
@@ -113,17 +129,28 @@ def inspect_pgid(pgid: int, worker_start_time: str, attempt_id: str) -> ProcessS
 
     my_uid = os.getuid()
     marker = f"AGENT_BROKER_ATTEMPT_ID={attempt_id}"
-    saw_unverifiable = False
+    worker_start_ts = _parse_lstart_epoch(worker_start_time)
 
+    parsed_rows: list[tuple[int, int, int, str, str]] = []
     for ln in lines:
-        parts = ln.split(None, 2)
-        if len(parts) < 3:
+        parts = ln.split(None, 8)
+        if len(parts) < 9:
             return ProcessState.UNVERIFIABLE
         try:
             pid = int(parts[0])
-            uid = int(parts[1])
+            ppid = int(parts[1])
+            uid = int(parts[2])
         except ValueError:
             return ProcessState.UNVERIFIABLE
+        lstart = " ".join(parts[3:8])
+        comm = parts[8].strip()
+        parsed_rows.append((pid, ppid, uid, lstart, comm))
+
+    leader_present = any(pid == pgid for pid, _, _, _, _ in parsed_rows)
+    saw_unverifiable = False
+    saw_orphaned_sip_helper = False
+
+    for pid, ppid, uid, lstart, comm in parsed_rows:
         if uid != my_uid:
             continue
         # Inspect environment separately (`ps eww -p <pid>` without `-o`, Stage 0 verified!)
@@ -149,14 +176,96 @@ def inspect_pgid(pgid: int, worker_start_time: str, attempt_id: str) -> ProcessS
         if marker in out:
             return ProcessState.CONFIRMED_ALIVE
         # If this is a system binary under /bin or /usr/bin (SIP strips env on macOS),
-        # check if ps eww omitted env vars completely; conservatively mark unverifiable
-        # unless leader has exited and no env at all is visible.
-        if "=" not in out.splitlines()[-1] if out.splitlines() else True:
-            saw_unverifiable = True
+        # check whether it is a known orphaned helper (e.g. `/usr/bin/security -i` left
+        # behind by `agy` after the leader exited) started at/after worker_start_time.
+        env_stripped = ("=" not in out.splitlines()[-1]) if out.splitlines() else True
+        if env_stripped:
+            base_comm = os.path.basename(comm)
+            member_ts = _parse_lstart_epoch(lstart)
+            started_with_worker = (
+                worker_start_ts is None
+                or member_ts is None
+                or member_ts >= worker_start_ts - 2.0
+            )
+            if (
+                not leader_present
+                and ppid == 1
+                and base_comm in _ORPHANED_SIP_HELPER_BASENAMES
+                and started_with_worker
+            ):
+                saw_orphaned_sip_helper = True
+            else:
+                saw_unverifiable = True
 
     if saw_unverifiable:
         return ProcessState.UNVERIFIABLE
+    if saw_orphaned_sip_helper:
+        return ProcessState.CONFIRMED_ALIVE
     return ProcessState.CONFIRMED_GONE
+
+
+def drain_owned_pgid(pgid: int, kill_grace_seconds: float) -> ProcessState:
+    """Drain a process group owned by this runner right after its leader exited.
+
+    Because the runner created ``pgid`` via ``start_new_session=True`` and just
+    reaped the leader, any surviving member still holding ``pgid`` (including
+    SIP-protected grandchildren such as macOS ``/usr/bin/security -i`` whose
+    environment is hidden from ``ps eww``) is guaranteed to belong to this
+    attempt and prevents kernel PGID reuse until it exits.
+    """
+    def _pgid_gone() -> bool:
+        try:
+            os.kill(-pgid, 0)
+            return False
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            # On macOS (XNU), `kill(-pgid, 0)` briefly returns EPERM while an
+            # orphaned child in the group is transitioning through exit/reap by PID 1.
+            return False
+
+    try:
+        if _pgid_gone():
+            return ProcessState.CONFIRMED_GONE
+    except OSError:
+        return ProcessState.UNVERIFIABLE
+
+    time.sleep(0.2)
+    try:
+        os.kill(-pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return ProcessState.CONFIRMED_GONE
+    except PermissionError:
+        pass
+    except OSError:
+        return ProcessState.UNVERIFIABLE
+
+    deadline = time.monotonic() + max(0.2, float(kill_grace_seconds))
+    while time.monotonic() < deadline:
+        try:
+            if _pgid_gone():
+                return ProcessState.CONFIRMED_GONE
+        except OSError:
+            return ProcessState.UNVERIFIABLE
+        time.sleep(0.05)
+
+    try:
+        os.kill(-pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return ProcessState.CONFIRMED_GONE
+    except PermissionError:
+        pass
+    except OSError:
+        return ProcessState.UNVERIFIABLE
+
+    for _ in range(40):
+        try:
+            if _pgid_gone():
+                return ProcessState.CONFIRMED_GONE
+        except OSError:
+            return ProcessState.UNVERIFIABLE
+        time.sleep(0.05)
+    return ProcessState.UNVERIFIABLE
 
 
 def terminate_runner(

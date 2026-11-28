@@ -39,6 +39,7 @@ from agent_broker.models import (
 )
 from agent_broker.proc import (
     compute_cred_fingerprint,
+    drain_owned_pgid,
     get_process_start_time,
     inspect_pgid,
     reap_stale_attempts,
@@ -48,6 +49,7 @@ from agent_broker.proc import (
 from agent_broker.progress import IncrementalLogTailer, _sanitize_terminal_text, derive_task_title
 from agent_broker.router import (
     _evaluate_worker_base,
+    _snapshot_freshness,
     aggregate_planner_shared_scopes,
     compute_review_effective_reserved,
     make_quota_scope_id,
@@ -753,16 +755,14 @@ class BrokerService:
                 except Exception:
                     pass
 
-                # Drain entire -worker_pgid process group before capturing patch or releasing slots (§3.2 item 3)
-                pg_state = inspect_pgid(worker_pgid, worker_start, attempt_id)
-                if pg_state == ProcessState.CONFIRMED_ALIVE:
-                    time.sleep(0.5)
-                    pg_state = terminate_pgid(
-                        worker_pgid,
-                        worker_start,
-                        attempt_id,
-                        float(config.execution_defaults.kill_grace_seconds),
-                    )
+                # Drain entire -worker_pgid process group before capturing patch or releasing slots (§3.2 item 3).
+                # Since this runner owns worker_pgid and just reaped its leader (`helper.wait()`),
+                # drain_owned_pgid also cleans up SIP-protected grandchildren (e.g. `/usr/bin/security -i`)
+                # whose environment is hidden from `ps eww` on macOS.
+                pg_state = drain_owned_pgid(
+                    worker_pgid,
+                    float(config.execution_defaults.kill_grace_seconds),
+                )
                 if pg_state == ProcessState.UNVERIFIABLE:
                     _emit_finished("unverifiable")
                     return {
@@ -770,7 +770,7 @@ class BrokerService:
                         "turn_id": turn_id,
                         "attempt_id": attempt_id,
                         "status": "unverifiable",
-                        "detail": "Process group identity unverifiable; retained slot and skipped patch capture",
+                        "detail": "Process group could not be drained; retained slot and skipped patch capture",
                     }
 
                 # Truncate oversized logs for reading safety
@@ -982,6 +982,47 @@ class BrokerService:
                 }
             )
 
+        # Display-only quotas (e.g. Claude Fable weekly cap): exposed for status bar
+        # observability only and never registered as routable subagent workers/pools.
+        display_quotas_out: list[dict[str, Any]] = []
+        for aid, acfg in config.accounts.items():
+            dcfg = config.drivers.get(acfg.driver)
+            if not acfg.enabled or dcfg is None or not dcfg.enabled:
+                continue
+            adapter = self.registry.get(acfg.driver)
+            extra_buckets = getattr(adapter, "display_only_buckets", frozenset()) if adapter else frozenset()
+            if not extra_buckets:
+                continue
+            ainfo = state.account_info.get(aid)
+            if not ainfo or not ainfo.subject_hash:
+                continue
+            for bucket in sorted(extra_buckets):
+                scope_id = make_quota_scope_id(acfg.driver, ainfo.subject_hash, bucket)
+                snap = state.snapshots.get(scope_id)
+                if snap is None:
+                    continue
+                windows_out = {
+                    wn: {"used_pct": round(wu.used_pct, 2), "resets_at": wu.resets_at}
+                    for wn, wu in snap.windows.items()
+                }
+                display_quotas_out.append(
+                    {
+                        "account": aid,
+                        "account_subject": ainfo.account_subject,
+                        "driver": acfg.driver,
+                        "bucket": bucket,
+                        "quota_key": f"{aid}:{bucket}",
+                        "quota_scope_id": scope_id,
+                        "planner_shared": bool(acfg.is_planner_shared),
+                        "display_only": True,
+                        "freshness": _snapshot_freshness(config, snap.observed_at, now).value,
+                        "observed_at": snap.observed_at,
+                        "probe_seq": snap.probe_seq,
+                        "windows": windows_out,
+                        "last_probe_error": lease_errors.get(aid),
+                    }
+                )
+
         review_pool = config.pools.get("review")
         return {
             "config_generation": config.config_generation,
@@ -994,6 +1035,7 @@ class BrokerService:
             "refresh_info": refresh_info,
             "warnings": warnings,
             "workers": workers_out,
+            "display_quotas": display_quotas_out,
         }
 
     def gc(self, *, now: float | None = None) -> dict[str, Any]:

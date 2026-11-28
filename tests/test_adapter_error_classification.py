@@ -228,3 +228,233 @@ def test_all_adapters_skip_permissions_for_write_and_preserve_readonly_guards(tm
     assert "--dangerously-bypass-approvals-and-sandbox" in x_w.cmd and "workspace-write" not in x_w.cmd
     assert "--dangerously-bypass-approvals-and-sandbox" in x_wr.cmd
     assert "-s" in x_r.cmd and x_r.cmd[x_r.cmd.index("-s") + 1] == "read-only"
+
+
+def test_claude_probe_extracts_display_only_fable_weekly_and_falls_back_to_passive(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import agent_broker.adapters.claude as claude_mod
+    from agent_broker.config import ConfigValidationError, DEFAULT_CONFIG_YAML, parse_and_validate_config
+    import pytest
+    import yaml
+
+    src_cfg = tmp_path / "src_claude"
+    src_cfg.mkdir(parents=True)
+    (src_cfg / ".credentials.json").write_text('{"claudeAiOauth":{"accessToken":"tok-1"}}', encoding="utf-8")
+    passive_path = tmp_path / "rate_limits.json"
+    passive_path.write_text(
+        json.dumps(
+            {
+                "ts": 9_999_999_999,
+                "rate_limits": {"seven_day": {"used_percentage": 22, "resets_at": 1_800_500_000}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    driver = DriverConfig(driver_id="claude", binary="claude")
+    account = AccountConfig(
+        account_id="claude_acc01",
+        driver="claude",
+        is_planner_shared=True,
+        auth_isolation=AuthIsolationConfig(mode="isolated", env={"CLAUDE_CONFIG_DIR": str(src_cfg)}),
+        passive_quota_cache=str(passive_path),
+    )
+
+    usage_line = json.dumps(
+        {
+            "type": "user",
+            "usage_report": {
+                "rate_limits": {
+                    "limits": [
+                        {
+                            "kind": "weekly_all",
+                            "group": "weekly",
+                            "percent": 20,
+                            "resets_at": "2026-12-03T01:59:59+00:00",
+                            "scope": None,
+                        },
+                        {
+                            "kind": "weekly_scoped",
+                            "group": "weekly",
+                            "percent": 30,
+                            "resets_at": "2026-12-03T01:59:59+00:00",
+                            "scope": {"model": {"display_name": "Fable"}, "surface": None},
+                        },
+                    ]
+                }
+            },
+        }
+    )
+
+    def _fake_probe_ok(cmd, env, timeout_s):
+        if "auth" in cmd:
+            return 0, json.dumps({"loggedIn": True, "email": "u@example.com", "orgId": "org-1"}), ""
+        return 0, usage_line + "\n", ""
+
+    monkeypatch.setattr(claude_mod, "run_probe_subprocess", _fake_probe_ok)
+    adapter = ClaudeAdapter()
+    assert adapter.declared_buckets == frozenset({"default"})
+    assert adapter.display_only_buckets == frozenset({"fable"})
+
+    res = adapter.probe_quota(driver, account, timeout_s=6.0)
+    assert res.error_code is None
+    assert set(res.snapshots_by_bucket.keys()) == {"default", "fable"}
+    assert res.snapshots_by_bucket["default"].windows["7d"].used_pct == 20.0
+    assert res.snapshots_by_bucket["fable"].windows["7d"].used_pct == 30.0
+    assert "5h" not in res.snapshots_by_bucket["fable"].windows
+
+    # Fallback to passive cache when CLI /usage probe fails
+    def _fake_probe_fail(cmd, env, timeout_s):
+        if "auth" in cmd:
+            return 0, json.dumps({"loggedIn": True, "email": "u@example.com", "orgId": "org-1"}), ""
+        return 1, "", "PROBE_TIMEOUT"
+
+    monkeypatch.setattr(claude_mod, "run_probe_subprocess", _fake_probe_fail)
+    res_fb = adapter.probe_quota(driver, account, timeout_s=6.0)
+    assert res_fb.error_code is None
+    assert list(res_fb.snapshots_by_bucket.keys()) == ["default"]
+    assert res_fb.snapshots_by_bucket["default"].windows["7d"].used_pct == 22.0
+    assert res_fb.snapshots_by_bucket["default"].source == "passive_cache"
+
+    # Fable bucket MUST NOT be bindable to any subagent worker in config.yaml
+    cfg_dict = yaml.safe_load(DEFAULT_CONFIG_YAML)
+    cfg_dict["workers"]["opus_acc01"]["quota_bucket"] = "fable"
+    with pytest.raises(ConfigValidationError, match="quota_bucket"):
+        parse_and_validate_config(yaml.safe_dump(cfg_dict))
+
+
+def test_agy_default_mode_supports_macos_keychain_without_legacy_token_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import agent_broker.adapters.agy as agy_mod
+    from agent_broker.proc import compute_cred_fingerprint
+
+    fake_home = tmp_path / "home"
+    (fake_home / "Library" / "Keychains").mkdir(parents=True)
+    monkeypatch.setattr(agy_mod, "_account_home_dir", lambda acct: fake_home)
+
+    def _fake_probe(cmd, env, timeout_s):
+        # Write applyAuthResult to the --log-file passed in cmd
+        log_idx = cmd.index("--log-file")
+        Path(cmd[log_idx + 1]).write_text(
+            "I1128 04:18:10 keyring.go:64] keyringAuth: loaded token\n"
+            "I1128 04:18:10 server_oauth.go:221] applyAuthResult: email=user@example.com, authMethod=consumer\n",
+            encoding="utf-8",
+        )
+        payload = {
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"window": "weekly", "remaining_fraction": 0.72, "reset_time": "2026-12-03T07:03:39Z"},
+                                {"window": "5h", "remaining_fraction": 0.99, "reset_time": "2026-11-28T00:50:12Z"},
+                            ],
+                        }
+                    ]
+                }
+            }
+        }
+        return 0, json.dumps(payload), ""
+
+    monkeypatch.setattr(agy_mod, "run_probe_subprocess", _fake_probe)
+
+    drv = DriverConfig(driver_id="agy", binary="agy")
+    acct_default = AccountConfig(
+        account_id="agy_acc01",
+        driver="agy",
+        auth_isolation=AuthIsolationConfig(mode="default"),
+    )
+    wrk = WorkerConfig(worker_id="neo_acc01", account="agy_acc01", quota_bucket="gemini", model="gemini-4-neon-high")
+    adapter = AgyAdapter()
+
+    # 1. probe_quota succeeds via macOS Keychain when legacy token file is absent
+    res = adapter.probe_quota(drv, acct_default, timeout_s=6.0)
+    assert res.error_code is None
+    assert res.account_subject == "user@example.com"
+    assert "gemini" in res.snapshots_by_bucket
+    assert round(res.snapshots_by_bucket["gemini"].windows["7d"].used_pct) == 28
+
+    # 2. prepare_pinned_execution symlinks Library/Keychains and keeps cred_paths empty (never unlinks Keychain!)
+    pin_dir = tmp_path / "pin"
+    plan = adapter.prepare_pinned_execution(drv, acct_default, wrk, RoleMode.READ_ONLY, tmp_path, "hi", "a-1", pin_dir)
+    assert (pin_dir / "Library" / "Keychains").is_symlink()
+    assert plan.cred_paths == []
+    assert plan.expected_cred_fingerprint == compute_cred_fingerprint([])
+
+    # 3. isolated mode without token file MUST still fail closed (never fall back to Keychain)
+    acct_iso = AccountConfig(
+        account_id="agy_acc02",
+        driver="agy",
+        auth_isolation=AuthIsolationConfig(mode="isolated", env={"HOME": str(fake_home)}),
+    )
+    res_iso = adapter.probe_quota(drv, acct_iso, timeout_s=6.0)
+    assert res_iso.error_code == ErrorCode.AUTH_ERROR
+
+    # 4. default mode probe_quota works even without Library/Keychains or token file (delegates auth to CLI)
+    #    and supports fallback email log format + renamed future group names (e.g. "Gemini 5 Models").
+    empty_home = tmp_path / "empty_home"
+    empty_home.mkdir()
+    monkeypatch.setattr(agy_mod, "_account_home_dir", lambda acct: empty_home)
+
+    def _fake_probe_future(cmd, env, timeout_s):
+        log_idx = cmd.index("--log-file")
+        Path(cmd[log_idx + 1]).write_text(
+            "I1128 04:20:00 server_oauth.go:226] OAuth: authenticated successfully as future@example.com\n",
+            encoding="utf-8",
+        )
+        payload = {
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini 5 Models",
+                            "buckets": [
+                                {"window": "weekly", "remaining_fraction": 0.60, "reset_time": "2026-12-03T07:03:39Z"},
+                            ],
+                        }
+                    ]
+                }
+            }
+        }
+        return 0, json.dumps(payload), ""
+
+    monkeypatch.setattr(agy_mod, "run_probe_subprocess", _fake_probe_future)
+    res_fut = adapter.probe_quota(drv, acct_default, timeout_s=6.0)
+    assert res_fut.error_code is None
+    assert res_fut.account_subject == "future@example.com"
+    assert round(res_fut.snapshots_by_bucket["gemini"].windows["7d"].used_pct) == 40
+
+
+def test_claude_default_mode_uses_macos_keychain_instead_of_stale_credentials_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from agent_broker.proc import compute_cred_fingerprint
+
+    fake_home = tmp_path / "home"
+    (fake_home / "Library" / "Keychains").mkdir(parents=True)
+    (fake_home / ".claude").mkdir(parents=True)
+    (fake_home / ".claude" / ".credentials.json").write_text('{"stale":"revoked"}', encoding="utf-8")
+    (fake_home / ".claude.json").write_text('{"oauthAccount":{"emailAddress":"u@example.com"}}', encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    drv = DriverConfig(driver_id="claude", binary="claude")
+    acct = AccountConfig(
+        account_id="claude_acc01",
+        driver="claude",
+        auth_isolation=AuthIsolationConfig(mode="default"),
+    )
+    wrk = WorkerConfig(worker_id="opus_acc01", account="claude_acc01", quota_bucket="default", model="claude-opus-5-5")
+    pin_dir = tmp_path / "pin"
+    plan = ClaudeAdapter().prepare_pinned_execution(drv, acct, wrk, RoleMode.READ_ONLY, tmp_path, "hi", "a-1", pin_dir)
+
+    # Must symlink Library/Keychains, NOT copy stale .credentials.json, and NOT set CLAUDE_CONFIG_DIR
+    assert (pin_dir / "Library" / "Keychains").is_symlink()
+    assert not (pin_dir / ".credentials.json").exists()
+    assert (pin_dir / ".claude" / "projects").is_dir()
+    assert "CLAUDE_CONFIG_DIR" not in plan.env
+    assert plan.env["HOME"] == str(pin_dir)
+    assert plan.cred_paths == []
+    assert plan.expected_cred_fingerprint == compute_cred_fingerprint([])

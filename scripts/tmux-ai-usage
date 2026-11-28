@@ -15,6 +15,17 @@
 # ACTIVE_RENDER_TTL seconds locally without extra cloud probes, and
 # `sync_tmux_layout` atomically scales tmux `status` between 2 and 5 when both
 # `@ai_quota_format` and `@ai_bottom_format` are configured.
+#
+# macOS kernel leak (AppleSystemPolicy, seen on 15.7.7): every exec of a
+# *script file* (shebang exec, including venv console scripts such as
+# `agent-broker`) leaks 1 KB of kernel memory in zone data.kalloc.1024 that is
+# only freed by a reboot; at status-interval=1 that panics the machine after a
+# few weeks ("zone map exhausted"). Running the same file as an argument of its
+# interpreter (`bash script`, `python script`) does not leak. So:
+#   - tmux must call this script as `#(bash ~/.local/bin/tmux-ai-usage ...)`,
+#   - this script re-invokes itself as `"$BASH" "$0"`,
+#   - the broker console script is run through its shebang interpreter
+#     (run_broker), never exec'ed directly.
 set -euo pipefail
 
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/agent-broker-tmux"
@@ -80,6 +91,27 @@ ACTIVE_RENDER_TTL=3
 
 mkdir -p "$CACHE_DIR" 2>/dev/null || true
 
+# Run $BROKER_BIN without exec'ing a script file (see the kernel-leak note at
+# the top): when it starts with a shebang, run "<interpreter...> $BROKER_BIN"
+# instead. A real binary (no shebang) is exec'ed as is.
+BROKER_CMD=()
+run_broker() {
+    if [ "${#BROKER_CMD[@]}" -eq 0 ]; then
+        local first=""
+        local -a interp=()
+        { IFS= read -r first < "$BROKER_BIN" || true; } 2>/dev/null
+        case "$first" in
+            '#!'*) read -r -a interp <<< "${first:2}" || true ;;
+        esac
+        if [ "${#interp[@]}" -gt 0 ] && command -v "${interp[0]}" >/dev/null 2>&1; then
+            BROKER_CMD=("${interp[@]}" "$BROKER_BIN")
+        else
+            BROKER_CMD=("$BROKER_BIN")
+        fi
+    fi
+    "${BROKER_CMD[@]}" "$@"
+}
+
 file_mtime() {
     [ -e "$1" ] && stat -f %m "$1" 2>/dev/null || echo 0
 }
@@ -107,7 +139,7 @@ os.execvp(cmd[0], cmd)
 
 render_cache() {
     # Single source of truth: src/agent_broker/tmux_status.py (via `agent-broker tmux-status`).
-    if [ -x "$BROKER_BIN" ] && "$BROKER_BIN" tmux-status --from-json "$STATUS_JSON" \
+    if [ -x "$BROKER_BIN" ] && run_broker tmux-status --from-json "$STATUS_JSON" \
             --write-cache-dir "$CACHE_DIR" --claude-cache "$CLAUDE_CACHE" \
             --state-dir "$STATE_DIR" --quiet 2>/dev/null; then
         return 0
@@ -121,7 +153,7 @@ render_cache() {
     # Legacy broker without --state-dir: quota pills only (no active subagent pill).
     rm -f "$ACTIVE_MARKER"
     [ -x "$BROKER_BIN" ] || return 1
-    "$BROKER_BIN" tmux-status --from-json "$STATUS_JSON" \
+    run_broker tmux-status --from-json "$STATUS_JSON" \
         --write-cache-dir "$CACHE_DIR" --claude-cache "$CLAUDE_CACHE" --quiet
 }
 
@@ -173,10 +205,11 @@ sync_tmux_layout() {
         self_cmd_q="'${self_cmd//\'/\'\\\'\'}'"
     fi
 
+    # `bash <script>`, not `<script>`: a direct script exec leaks kernel memory on macOS.
     local i sub_fmt has_args=0
     local -a args=()
     for ((i = 0; i < count; i++)); do
-        sub_fmt="#[align=left]#{?#{e|<:#{client_width},${NARROW_BREAKPOINT}},#(${self_cmd_q} subagent ${i} narrow),#(${self_cmd_q} subagent ${i} wide)}"
+        sub_fmt="#[align=left]#{?#{e|<:#{client_width},${NARROW_BREAKPOINT}},#(bash ${self_cmd_q} subagent ${i} narrow),#(bash ${self_cmd_q} subagent ${i} wide)}"
         if [ "$has_args" -eq 1 ]; then
             args+=(";")
         fi
@@ -246,13 +279,13 @@ do_update() {
 
     if [ "$force_refresh" = "1" ] || [ ! -s "$STATUS_JSON" ] || [ $((now - last_ref_mtime)) -ge "$REFRESH_TTL" ]; then
         touch "$LAST_REFRESH" 2>/dev/null || true
-        if "$BROKER_BIN" status --refresh > "$STATUS_JSON.tmp.$$" 2>/dev/null && [ -s "$STATUS_JSON.tmp.$$" ]; then
+        if run_broker status --refresh > "$STATUS_JSON.tmp.$$" 2>/dev/null && [ -s "$STATUS_JSON.tmp.$$" ]; then
             mv -f "$STATUS_JSON.tmp.$$" "$STATUS_JSON"
         else
             rm -f "$STATUS_JSON.tmp.$$"
         fi
     elif [ "$db_mtime" -gt "$json_mtime" ]; then
-        if "$BROKER_BIN" status > "$STATUS_JSON.tmp.$$" 2>/dev/null && [ -s "$STATUS_JSON.tmp.$$" ]; then
+        if run_broker status > "$STATUS_JSON.tmp.$$" 2>/dev/null && [ -s "$STATUS_JSON.tmp.$$" ]; then
             mv -f "$STATUS_JSON.tmp.$$" "$STATUS_JSON"
         else
             rm -f "$STATUS_JSON.tmp.$$"

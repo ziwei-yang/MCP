@@ -57,9 +57,54 @@ def _claude_json_source(account: AccountConfig, cfg_dir: Path) -> Path:
     return (Path.home() / ".claude.json").resolve()
 
 
+def _read_passive_quota_cache(account: AccountConfig, started: float) -> QuotaSnapshot | None:
+    if not account.passive_quota_cache:
+        return None
+    pcache = Path(os.path.expanduser(account.passive_quota_cache))
+    if not pcache.is_file():
+        return None
+    try:
+        cdata = json.loads(pcache.read_text(encoding="utf-8"))
+        cts = float(cdata.get("ts", 0))
+        rlim = cdata.get("rate_limits", {})
+        if (time.time() - cts) <= 120 and "seven_day" in rlim:
+            windows: dict[str, WindowUsage] = {
+                "7d": WindowUsage(
+                    window="7d",
+                    used_pct=float(rlim["seven_day"]["used_percentage"]),
+                    resets_at=_parse_iso_ts(rlim["seven_day"].get("resets_at")),
+                    required=True,
+                )
+            }
+            if "five_hour" in rlim and rlim["five_hour"].get("used_percentage") is not None:
+                windows["5h"] = WindowUsage(
+                    window="5h",
+                    used_pct=float(rlim["five_hour"]["used_percentage"]),
+                    resets_at=_parse_iso_ts(rlim["five_hour"].get("resets_at")),
+                    required=False,
+                )
+            else:
+                windows["5h"] = WindowUsage(window="5h", used_pct=0.0, resets_at=None, required=False)
+            return QuotaSnapshot(
+                quota_scope_id="",
+                driver="claude",
+                bucket="default",
+                windows=windows,
+                ordinary_usage_allowed=True,
+                probe_started_at=started,
+                observed_at=cts,
+                source="passive_cache",
+            )
+    except Exception:
+        return None
+    return None
+
+
 class ClaudeAdapter:
     driver_id = "claude"
     declared_buckets = frozenset({"default"})
+    # Probed & displayed in status bar only — never bindable to any subagent worker/pool.
+    display_only_buckets = frozenset({"fable"})
 
     def probe_quota(
         self,
@@ -69,7 +114,13 @@ class ClaudeAdapter:
     ) -> ProbeResult:
         cfg_dir = _claude_config_dir(account)
         cred_file = cfg_dir / ".credentials.json"
-        if not cred_file.is_file():
+        if cred_file.is_file():
+            # Fingerprint only .credentials.json, not mutable runtime state in .claude.json.
+            fp = compute_cred_fingerprint([cred_file])
+        elif account.auth_isolation.mode == "default":
+            # In default mode, let `claude` authenticate natively without pre-gating on file paths.
+            fp = compute_cred_fingerprint([])
+        else:
             return ProbeResult(
                 account_id=account.account_id,
                 driver=self.driver_id,
@@ -79,8 +130,6 @@ class ClaudeAdapter:
                 error_code=ErrorCode.AUTH_ERROR,
                 error_detail=f"Missing Claude credentials at {cred_file}",
             )
-        # Fingerprint only .credentials.json, not mutable runtime state in .claude.json.
-        fp = compute_cred_fingerprint([cred_file])
         # In default mode, do NOT override CLAUDE_CONFIG_DIR so Claude reads ~/.claude.json alongside ~/.claude/.credentials.json.
         pinned_ov = {"CLAUDE_CONFIG_DIR": str(cfg_dir)} if account.auth_isolation.mode == "isolated" else None
         env = build_isolated_env(
@@ -138,54 +187,8 @@ class ClaudeAdapter:
                 error_detail="Missing email/orgId in claude auth status (ensure .claude.json present)",
             )
 
-        # 2. Check verified per-account passive_quota_cache if fresh & has required seven_day
-        if account.passive_quota_cache:
-            pcache = Path(os.path.expanduser(account.passive_quota_cache))
-            if pcache.is_file():
-                try:
-                    cdata = json.loads(pcache.read_text(encoding="utf-8"))
-                    cts = float(cdata.get("ts", 0))
-                    rlim = cdata.get("rate_limits", {})
-                    if (time.time() - cts) <= 120 and "seven_day" in rlim:
-                        windows: dict[str, WindowUsage] = {
-                            "7d": WindowUsage(
-                                window="7d",
-                                used_pct=float(rlim["seven_day"]["used_percentage"]),
-                                resets_at=_parse_iso_ts(rlim["seven_day"].get("resets_at")),
-                                required=True,
-                            )
-                        }
-                        if "five_hour" in rlim and rlim["five_hour"].get("used_percentage") is not None:
-                            windows["5h"] = WindowUsage(
-                                window="5h",
-                                used_pct=float(rlim["five_hour"]["used_percentage"]),
-                                resets_at=_parse_iso_ts(rlim["five_hour"].get("resets_at")),
-                                required=False,
-                            )
-                        else:
-                            windows["5h"] = WindowUsage(window="5h", used_pct=0.0, resets_at=None, required=False)
-                        return ProbeResult(
-                            account_id=account.account_id,
-                            driver=self.driver_id,
-                            account_subject=subject,
-                            cred_fingerprint=fp,
-                            snapshots_by_bucket={
-                                "default": QuotaSnapshot(
-                                    quota_scope_id="",
-                                    driver=self.driver_id,
-                                    bucket="default",
-                                    windows=windows,
-                                    ordinary_usage_allowed=True,
-                                    probe_started_at=started,
-                                    observed_at=cts,
-                                    source="passive_cache",
-                                )
-                            },
-                        )
-                except Exception:
-                    pass
-
-        # 3. Active 0-token CLI probe: claude -p --safe-mode --no-session-persistence --output-format stream-json --verbose "/usage"
+        # 2. Active 0-token CLI probe: claude -p --safe-mode --no-session-persistence --output-format stream-json --verbose "/usage"
+        # Runs before passive cache so scoped weekly limits (e.g. Fable) are captured; passive cache acts as fallback on error.
         rc_u, out_u, err_u = run_probe_subprocess(
             [
                 driver.binary,
@@ -202,6 +205,15 @@ class ClaudeAdapter:
         )
         now = time.time()
         if rc_u != 0:
+            passive_snap = _read_passive_quota_cache(account, started)
+            if passive_snap is not None:
+                return ProbeResult(
+                    account_id=account.account_id,
+                    driver=self.driver_id,
+                    account_subject=subject,
+                    cred_fingerprint=fp,
+                    snapshots_by_bucket={"default": passive_snap},
+                )
             code = ErrorCode.TIMEOUT if "PROBE_TIMEOUT" in err_u else ErrorCode.PROTOCOL_ERROR
             return ProbeResult(
                 account_id=account.account_id,
@@ -226,14 +238,16 @@ class ClaudeAdapter:
             except Exception:
                 continue
 
-        windows = {}
+        windows: dict[str, WindowUsage] = {}
+        fable_window: WindowUsage | None = None
         for item in limits_list:
             kind = str(item.get("kind", "")).lower()
             grp = str(item.get("group", "")).lower()
             pct = item.get("percent")
             if pct is None:
                 continue
-            if kind == "weekly_all" or (grp == "weekly" and item.get("scope") is None):
+            scope = item.get("scope")
+            if kind == "weekly_all" or (grp == "weekly" and scope is None):
                 windows["7d"] = WindowUsage(
                     window="7d",
                     used_pct=float(pct),
@@ -247,8 +261,33 @@ class ClaudeAdapter:
                     resets_at=_parse_iso_ts(item.get("resets_at")),
                     required=False,
                 )
+            elif grp == "weekly" and isinstance(scope, dict):
+                model_info = scope.get("model")
+                model_name = ""
+                if isinstance(model_info, dict):
+                    model_name = str(
+                        model_info.get("display_name") or model_info.get("name") or model_info.get("id") or ""
+                    )
+                elif isinstance(model_info, str):
+                    model_name = model_info
+                if "fable" in model_name.lower():
+                    fable_window = WindowUsage(
+                        window="7d",
+                        used_pct=float(pct),
+                        resets_at=_parse_iso_ts(item.get("resets_at")),
+                        required=True,
+                    )
 
         if "7d" not in windows:
+            passive_snap = _read_passive_quota_cache(account, started)
+            if passive_snap is not None:
+                return ProbeResult(
+                    account_id=account.account_id,
+                    driver=self.driver_id,
+                    account_subject=subject,
+                    cred_fingerprint=fp,
+                    snapshots_by_bucket={"default": passive_snap},
+                )
             return ProbeResult(
                 account_id=account.account_id,
                 driver=self.driver_id,
@@ -262,23 +301,36 @@ class ClaudeAdapter:
             # Optional unactivated 5h window defaults to 0% (§4.1.1)
             windows["5h"] = WindowUsage(window="5h", used_pct=0.0, resets_at=None, required=False)
 
+        snapshots_by_bucket: dict[str, QuotaSnapshot] = {
+            "default": QuotaSnapshot(
+                quota_scope_id="",
+                driver=self.driver_id,
+                bucket="default",
+                windows=windows,
+                ordinary_usage_allowed=True,
+                probe_started_at=started,
+                observed_at=now,
+                source="cli_probe",
+            )
+        }
+        if fable_window is not None:
+            snapshots_by_bucket["fable"] = QuotaSnapshot(
+                quota_scope_id="",
+                driver=self.driver_id,
+                bucket="fable",
+                windows={"7d": fable_window},
+                ordinary_usage_allowed=True,
+                probe_started_at=started,
+                observed_at=now,
+                source="cli_probe",
+            )
+
         return ProbeResult(
             account_id=account.account_id,
             driver=self.driver_id,
             account_subject=subject,
             cred_fingerprint=fp,
-            snapshots_by_bucket={
-                "default": QuotaSnapshot(
-                    quota_scope_id="",
-                    driver=self.driver_id,
-                    bucket="default",
-                    windows=windows,
-                    ordinary_usage_allowed=True,
-                    probe_started_at=started,
-                    observed_at=now,
-                    source="cli_probe",
-                )
-            },
+            snapshots_by_bucket=snapshots_by_bucket,
         )
 
     def prepare_pinned_execution(
@@ -297,14 +349,33 @@ class ClaudeAdapter:
         src_cfg = _claude_config_dir(account)
         src_cred = src_cfg / ".credentials.json"
         src_cjson = _claude_json_source(account, src_cfg)
+        src_keychains = Path.home() / "Library" / "Keychains"
+        use_macos_keychain = account.auth_isolation.mode == "default" and src_keychains.is_dir()
 
         pin_dir.mkdir(parents=True, exist_ok=True)
-        dst_cred = pin_dir / ".credentials.json"
-        if dst_cred.exists() or dst_cred.is_symlink():
-            dst_cred.unlink()
-        shutil.copy2(src_cred, dst_cred)
-        os.chmod(dst_cred, 0o400)
-        cred_paths = [dst_cred]
+        cred_paths: list[Path] = []
+        if use_macos_keychain:
+            # On macOS, Claude Code stores its live auto-refreshed OAuth token in
+            # macOS Keychain (`Claude Code-credentials`); ~/.claude/.credentials.json
+            # may be a stale/revoked leftover file. Keep HOME isolated in pin_dir and
+            # leave CLAUDE_CONFIG_DIR unset so Claude reads Keychain natively while
+            # isolating session state under pin_dir/.claude/projects.
+            pin_lib = pin_dir / "Library"
+            pin_lib.mkdir(parents=True, exist_ok=True)
+            dst_kc = pin_lib / "Keychains"
+            if not dst_kc.exists() and not dst_kc.is_symlink():
+                os.symlink(src_keychains, dst_kc)
+            (pin_dir / ".claude" / "projects").mkdir(parents=True, exist_ok=True)
+            pinned_overrides: dict[str, str] = {"HOME": str(pin_dir)}
+        else:
+            dst_cred = pin_dir / ".credentials.json"
+            if dst_cred.exists() or dst_cred.is_symlink():
+                dst_cred.unlink()
+            shutil.copy2(src_cred, dst_cred)
+            os.chmod(dst_cred, 0o400)
+            cred_paths = [dst_cred]
+            (pin_dir / "projects").mkdir(parents=True, exist_ok=True)
+            pinned_overrides = {"CLAUDE_CONFIG_DIR": str(pin_dir), "HOME": str(pin_dir)}
 
         if src_cjson.is_file():
             dst_cjson = pin_dir / ".claude.json"
@@ -313,11 +384,10 @@ class ClaudeAdapter:
             shutil.copy2(src_cjson, dst_cjson)
             os.chmod(dst_cjson, 0o600)
 
-        # Pin only .credentials.json: Claude Code atomically rewrites .claude.json on
-        # every startup (numStartups, statsig cache, projects), which must not trip
+        # Pin only .credentials.json (empty list for macOS Keychain): Claude Code
+        # atomically rewrites .claude.json on every startup, which must not trip
         # post-run auth_identity_mismatch.
         fp = compute_cred_fingerprint(cred_paths)
-        (pin_dir / "projects").mkdir(parents=True, exist_ok=True)
         # Expose user's ~/.ssh inside isolated HOME so non-interactive ssh/nucsync works.
         src_ssh = Path.home() / ".ssh"
         dst_ssh = pin_dir / ".ssh"
@@ -362,7 +432,7 @@ class ClaudeAdapter:
 
         env = build_isolated_env(
             account,
-            pinned_overrides={"CLAUDE_CONFIG_DIR": str(pin_dir), "HOME": str(pin_dir)},
+            pinned_overrides=pinned_overrides,
             attempt_id=attempt_id,
             worker_mode=True,
         )

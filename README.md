@@ -95,6 +95,7 @@ agent-broker status --refresh
 - **（可选）拦截主脑自带的原生子代理工具**：若希望主脑**强制**走 `agent-broker` 做负载均衡而不是调用单厂商原生子代理，可将仓库自带的 `PreToolUse` Hook 挂到配置中：
   - Claude Code：`hooks/claude_block_native_agent.sh`
   - Antigravity：`hooks/agy_block_native_subagent.sh`
+  - macOS 上请把 Hook 命令写成 `bash /路径/hooks/xxx.sh`（经解释器调用），不要直接写脚本路径，原因见下文 tmux 一节的「macOS 内核泄漏」说明。
   - 调试时可通过环境变量临时放行：`AGENT_BROKER_ALLOW_NATIVE_SUBAGENT=1 claude`（或 `agy`）。
 
 - **让主脑学会调用协议**：把本文档最下方的 **[给 AI 看的协议](#给-ai-看的planner--agent-接入与调度协议)** 复制进你的全局规则文件（如 `~/.claude/CLAUDE.md` 或 `~/.gemini/config/GEMINI.md`）。
@@ -155,11 +156,16 @@ set -g status-interval 1
 
 # 动态 2..5 行布局（0..3 行活跃 subagent + AI 额度行 + 原始底部行）
 # 若你自定义过底部 status-format，请把你的原格式填进 @ai_bottom_format
-set -g @ai_quota_format '#[align=left]#{?#{e|<:#{client_width},#{?#{@ai_wide_width},#{@ai_wide_width},97}},#(~/.local/bin/tmux-ai-usage narrow),#(~/.local/bin/tmux-ai-usage wide)}'
+set -g @ai_quota_format '#[align=left]#{?#{e|<:#{client_width},#{?#{@ai_wide_width},#{@ai_wide_width},97}},#(bash ~/.local/bin/tmux-ai-usage narrow),#(bash ~/.local/bin/tmux-ai-usage wide)}'
 set -g @ai_bottom_format '#[align=left]#{T:status-left}#[align=centre]#{W:#{T:window-status-format},#{T:window-status-current-format}}#[align=right]#{T:status-right}'
-set -g status-format[0] '#[align=left]#{?#{e|<:#{client_width},#{?#{@ai_wide_width},#{@ai_wide_width},97}},#(~/.local/bin/tmux-ai-usage narrow),#(~/.local/bin/tmux-ai-usage wide)}'
+set -g status-format[0] '#[align=left]#{?#{e|<:#{client_width},#{?#{@ai_wide_width},#{@ai_wide_width},97}},#(bash ~/.local/bin/tmux-ai-usage narrow),#(bash ~/.local/bin/tmux-ai-usage wide)}'
 set -g status-format[1] '#[align=left]#{T:status-left}#[align=centre]#{W:#{T:window-status-format},#{T:window-status-current-format}}#[align=right]#{T:status-right}'
 ```
+
+> **macOS 内核泄漏（必须用 `bash` 调用）**：macOS（实测 15.7.7 / Intel）的 `AppleSystemPolicy` 内核扩展有 bug，每次**直接执行脚本文件**（shebang 方式，包括 venv 生成的 `agent-broker` 入口脚本）都会在内核区 `data.kalloc.1024` 泄漏 1 KB，只有重启才释放。`status-interval 1` 下每秒执行数次，几周后内核 zone map 耗尽并 panic（`zone map exhausted`）。把同一个文件作为解释器的参数来运行（`bash 脚本`、`python 脚本`）则不泄漏。因此：
+> - 上面的 `#()` 一律写成 `#(bash ~/.local/bin/tmux-ai-usage ...)`；状态栏里你自己的其他脚本同理。
+> - `tmux-ai-usage` 内部已处理：动态生成的子代理行使用 `#(bash ...)`，调用 `agent-broker` 时经其 shebang 解释器运行（`run_broker`）。
+> - 查看当前泄漏量：`zprint | grep data.kalloc.1024`（无需 sudo）。
 
 手动强制刷新一次状态栏缓存：
 ```bash

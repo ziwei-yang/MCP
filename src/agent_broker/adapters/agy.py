@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import tempfile
 import time
@@ -54,6 +55,10 @@ def _oauth_token_path(home_dir: Path) -> Path:
     return home_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
 
 
+def _keychains_dir(home_dir: Path) -> Path:
+    return home_dir / "Library" / "Keychains"
+
+
 class AgyAdapter:
     driver_id = "agy"
     declared_buckets = frozenset({"gemini", "3p", "argon"})
@@ -66,7 +71,13 @@ class AgyAdapter:
     ) -> ProbeResult:
         home_dir = _account_home_dir(account)
         token_path = _oauth_token_path(home_dir)
-        if not token_path.is_file():
+        if token_path.is_file():
+            fp = compute_cred_fingerprint([token_path])
+        elif account.auth_isolation.mode == "default":
+            # In default mode, never pre-gate on internal CLI credential storage paths:
+            # let `agy` authenticate natively (file, macOS Keychain, or future backends).
+            fp = compute_cred_fingerprint([])
+        else:
             return ProbeResult(
                 account_id=account.account_id,
                 driver=self.driver_id,
@@ -76,7 +87,6 @@ class AgyAdapter:
                 error_code=ErrorCode.AUTH_ERROR,
                 error_detail=f"Missing agy oauth token at {token_path}",
             )
-        fp = compute_cred_fingerprint([token_path])
         env = build_isolated_env(account, pinned_overrides={"HOME": str(home_dir)}, worker_mode=False)
 
         with tempfile.TemporaryDirectory(prefix="broker_agy_probe_") as tmp:
@@ -90,7 +100,10 @@ class AgyAdapter:
             now = time.time()
             email: str | None = None
             if log_file.is_file():
-                m = re.search(r"applyAuthResult:\s*email=([^\s,]+)", log_file.read_text(errors="replace"))
+                log_text = log_file.read_text(errors="replace")
+                m = re.search(r"applyAuthResult:\s*email=([^\s,]+)", log_text)
+                if not m:
+                    m = re.search(r"authenticated successfully as\s+([^\s,]+)", log_text)
                 if m:
                     email = m.group(1).strip()
 
@@ -140,6 +153,13 @@ class AgyAdapter:
         for grp in groups:
             gname = str(grp.get("name", "")).strip().lower()
             bkey = group_to_bucket.get(gname)
+            if not bkey:
+                if "argon" in gname:
+                    bkey = "argon"
+                elif "claude" in gname or "gpt" in gname or "3p" in gname:
+                    bkey = "3p"
+                elif "gemini" in gname:
+                    bkey = "gemini"
             if not bkey:
                 continue
             windows: dict[str, WindowUsage] = {}
@@ -198,13 +218,28 @@ class AgyAdapter:
         pin_cli.mkdir(parents=True, exist_ok=True)
         pin_cfg.mkdir(parents=True, exist_ok=True)
 
-        # Immutable 0400 copy of OAuth token (task session state stays cleanly isolated inside pin_dir)
+        # Pin credentials inside pin_dir:
+        # 1) Legacy / isolated file token -> immutable 0400 copy.
+        # 2) agy >= 1.5.18 macOS Keychain (`keyringAuth`) in default mode -> symlink ~/Library/Keychains
+        #    so task session state & hooks stay isolated in pin_dir while keyringAuth can read Keychain.
         dst_tok = pin_cli / "antigravity-oauth-token"
-        if dst_tok.exists() or dst_tok.is_symlink():
-            dst_tok.unlink()
-        shutil.copy2(src_tok, dst_tok)
-        os.chmod(dst_tok, 0o400)
-        fp = compute_cred_fingerprint([dst_tok])
+        cred_paths: list[str] = []
+        if src_tok.is_file():
+            if dst_tok.exists() or dst_tok.is_symlink():
+                dst_tok.unlink()
+            shutil.copy2(src_tok, dst_tok)
+            os.chmod(dst_tok, 0o400)
+            cred_paths = [str(dst_tok)]
+            fp = compute_cred_fingerprint([dst_tok])
+        elif account.auth_isolation.mode == "default" and _keychains_dir(src_home).is_dir():
+            pin_lib = pin_dir / "Library"
+            pin_lib.mkdir(parents=True, exist_ok=True)
+            dst_kc = pin_lib / "Keychains"
+            if not dst_kc.exists() and not dst_kc.is_symlink():
+                os.symlink(_keychains_dir(src_home), dst_kc)
+            fp = compute_cred_fingerprint([])
+        else:
+            raise FileNotFoundError(f"Missing agy oauth token at {src_tok}")
 
         # Install Stage 0 verified PreToolUse hook denying nested delegation
         deny_script = pin_cfg / "deny_subagent.sh"
@@ -220,7 +255,11 @@ class AgyAdapter:
                         "PreToolUse": [
                             {
                                 "matcher": "invoke_subagent|define_subagent|run_workflow|swarm",
-                                "hooks": [{"type": "command", "command": str(deny_script), "timeout": 5}],
+                                # `/bin/sh <script>`, not `<script>`: a direct script exec leaks kernel memory on macOS
+                                # (see issues/2026-11-28-macos-asp-script-exec-kernel-leak.md).
+                                "hooks": [
+                                    {"type": "command", "command": f"/bin/sh {shlex.quote(str(deny_script))}", "timeout": 5}
+                                ],
                             }
                         ]
                     }
@@ -292,7 +331,7 @@ class AgyAdapter:
             cmd=cmd,
             cwd=str(workdir),
             env=env,
-            cred_paths=[str(dst_tok)],
+            cred_paths=cred_paths,
             expected_cred_fingerprint=fp,
             pinned_dir=str(pin_dir),
         )
