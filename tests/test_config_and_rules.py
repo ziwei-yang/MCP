@@ -30,6 +30,24 @@ def test_default_config_is_valid() -> None:
     assert cfg.execution_defaults.global_max_concurrency is None
     assert all(a.max_concurrency is None for a in cfg.accounts.values())
     assert cfg.pools["review"].guaranteed_slots == 0
+    assert cfg.pools["execution"].spillover is not None
+    assert cfg.pools["execution"].spillover.workers == ("codex_acc01",)
+    assert cfg.pools["large_context"].spillover is None
+
+    # Explicit spillover: null disables it; custom thresholds validate cleanly.
+    d_off = _load_default_dict()
+    d_off["pools"]["execution"]["spillover"] = None
+    assert parse_and_validate_config(yaml.safe_dump(d_off)).pools["execution"].spillover is None
+
+    d_custom = _load_default_dict()
+    d_custom["pools"]["execution"]["spillover"] = {
+        "workers": ["codex_acc01"],
+        "when_primary_below_pct_per_hour": 0.45,
+        "min_remaining_pct": 15,
+        "max_hours_to_reset": 48,
+    }
+    sp_c = parse_and_validate_config(yaml.safe_dump(d_custom)).pools["execution"].spillover
+    assert sp_c is not None and sp_c.max_hours_to_reset == 48.0 and sp_c.min_remaining_pct == 15.0
 
 
 def test_optional_concurrency_accepts_null_zero_and_positive_rejects_negative() -> None:

@@ -93,6 +93,49 @@ def _snapshot_freshness(config: BrokerConfig, observed_at: float, now: float) ->
     return Freshness.UNKNOWN
 
 
+WEEKLY_WINDOW_HOURS = 168.0
+MIN_HOURS_TO_RESET_FLOOR = 1.0
+FIVE_HOUR_HEADROOM_PCT = 30.0
+
+
+def _weekly_hours_left(w7: WindowUsage, now: float) -> float | None:
+    """Return exact positive hours until 7d reset, or None if unknown/expired."""
+    if w7.resets_at is None or w7.resets_at <= now:
+        return None
+    return (w7.resets_at - now) / 3600.0
+
+
+def _raw_hourly_rate_7d(snap: QuotaSnapshot | None, now: float) -> float | None:
+    """Unpenalized 7d remaining quota per hour (`%/h`) using exact hours until reset."""
+    if snap is None:
+        return None
+    w7 = snap.windows.get("7d")
+    if w7 is None:
+        return None
+    hours_left = _weekly_hours_left(w7, now)
+    denom = max(hours_left, MIN_HOURS_TO_RESET_FLOOR) if hours_left is not None else WEEKLY_WINDOW_HOURS
+    return max(0.0, 100.0 - w7.used_pct) / denom
+
+
+def _hourly_effective_remaining(snap: QuotaSnapshot, now: float, penalty: float) -> float:
+    """Compute time-normalized remaining quota score (`%/h`) with inflight penalty and 5h headroom guard."""
+    w7 = snap.windows.get("7d")
+    if w7 is not None:
+        hours_left = _weekly_hours_left(w7, now)
+        denom = max(hours_left, MIN_HOURS_TO_RESET_FLOOR) if hours_left is not None else WEEKLY_WINDOW_HOURS
+        base_rate = max(0.0, 100.0 - (w7.used_pct + penalty)) / denom
+    else:
+        rem_vals = [max(0.0, 100.0 - (wu.used_pct + penalty)) for wu in snap.windows.values()]
+        base_rate = (min(rem_vals) / WEEKLY_WINDOW_HOURS) if rem_vals else 0.0
+
+    w5 = snap.windows.get("5h")
+    if w5 is not None and (w5.used_pct > 0.0 or (w5.resets_at is not None and w5.resets_at > now)):
+        rem_5h = max(0.0, 100.0 - (w5.used_pct + penalty))
+        headroom = min(1.0, rem_5h / FIVE_HOUR_HEADROOM_PCT)
+        return base_rate * headroom
+    return base_rate
+
+
 def _evaluate_worker_base(
     config: BrokerConfig,
     state: RuntimeRoutingState,
@@ -303,7 +346,7 @@ def _evaluate_worker_base(
                 freshness=Freshness.UNKNOWN,
                 detail=f"local window budget exhausted ({local_used}/{local_budget})",
             )
-        eff_rem = max(0.0, (1.0 - (local_used / float(local_budget))) * 100.0)
+        eff_rem = max(0.0, (1.0 - (local_used / float(local_budget))) * 100.0) / WEEKLY_WINDOW_HOURS
     else:
         assert snap is not None
         # Sticky block requires a fresh snapshot no older than blocked_seq (and newer than any 429 invalidated_seq);
@@ -319,9 +362,8 @@ def _evaluate_worker_base(
                 detail="sticky hard-block requires newer fresh cloud snapshot",
             )
         # Per-window hard block uses actual reported cloud usage; inflight_penalty_pct
-        # only lowers the load-balancing score so parallel claims spread across workers
-        # without falsely tripping hard quota blocks below threshold.
-        remaining_values: list[float] = []
+        # only lowers the load-balancing score (`%/h`, normalized by exact hours until reset)
+        # so parallel claims spread across workers without falsely tripping hard quota blocks.
         for wname, wusage in snap.windows.items():
             threshold = b5 if wname == "5h" else b7
             if wusage.used_pct >= threshold:
@@ -334,9 +376,7 @@ def _evaluate_worker_base(
                     freshness=freshness,
                     detail=f"window {wname} used {wusage.used_pct:.1f}% >= {threshold:.1f}%",
                 )
-            projected = wusage.used_pct + penalty
-            remaining_values.append(max(0.0, 100.0 - projected))
-        eff_rem = min(remaining_values) if remaining_values else 0.0
+        eff_rem = _hourly_effective_remaining(snap, state.now, penalty)
 
     # Step 1d: Concurrency limits (global, account, worker) — None means unlimited
     if check_concurrency:
@@ -485,30 +525,76 @@ def route_turn(config: BrokerConfig, state: RuntimeRoutingState, role_name: str)
     all_evals: list[CandidateEvaluation] = []
     degraded_reasons: list[str] = []
 
-    for tier_idx, tier in enumerate(pool.tiers):
-        tier_evals: list[CandidateEvaluation] = []
-        for wid in tier.workers:
-            ev = _evaluate_worker_base(
-                config, state, wid, role_name, shared_scopes, unresolved_shared_drivers, check_concurrency=True
+    def _eval_candidate(wid: str) -> CandidateEvaluation:
+        ev = _evaluate_worker_base(
+            config, state, wid, role_name, shared_scopes, unresolved_shared_drivers, check_concurrency=True
+        )
+        # Enforce review guaranteed_slots on non-review claims!
+        if ev.eligible and not is_review_pool and r_eff > 0:
+            assert ev.quota_scope_id is not None
+            state_after = _simulate_claim(state, ev.worker_id, ev.account_id, ev.quota_scope_id)
+            gmax = config.execution_defaults.global_max_concurrency
+            global_ok = True if gmax is None else (state_after.global_in_use <= (gmax - r_eff))
+            review_ok = review_all_roles_runnable(
+                config, state_after, shared_scopes, unresolved_shared_drivers
             )
-            # Enforce review guaranteed_slots on non-review claims!
-            if ev.eligible and not is_review_pool and r_eff > 0:
-                assert ev.quota_scope_id is not None
-                state_after = _simulate_claim(state, ev.worker_id, ev.account_id, ev.quota_scope_id)
-                gmax = config.execution_defaults.global_max_concurrency
-                global_ok = True if gmax is None else (state_after.global_in_use <= (gmax - r_eff))
-                review_ok = review_all_roles_runnable(
-                    config, state_after, shared_scopes, unresolved_shared_drivers
+            if not (global_ok and review_ok):
+                ev = replace(
+                    ev,
+                    eligible=False,
+                    reason=ErrorCode.CONCURRENCY_FULL,
+                    score=None,
+                    detail="blocked by review.guaranteed_slots reservation",
                 )
-                if not (global_ok and review_ok):
-                    ev = replace(
-                        ev,
-                        eligible=False,
-                        reason=ErrorCode.CONCURRENCY_FULL,
-                        score=None,
-                        detail="blocked by review.guaranteed_slots reservation",
-                    )
-            tier_evals.append(ev)
+        return ev
+
+    for tier_idx, tier in enumerate(pool.tiers):
+        tier_evals: list[CandidateEvaluation] = [_eval_candidate(wid) for wid in tier.workers]
+        promoted_reasons: dict[str, str] = {}
+
+        # Optional spillover promotion at primary tier (e.g. Codex helping `execution`
+        # ONLY when primary hourly budget is tight AND spillover worker has ample quota
+        # expiring soon).
+        sp = pool.spillover
+        if tier_idx == 0 and sp is not None and sp.enabled and sp.workers:
+            primary_eligible = [e for e in tier_evals if e.eligible]
+            primary_raw_rates = [
+                rate
+                for e in primary_eligible
+                if e.quota_scope_id is not None
+                and (rate := _raw_hourly_rate_7d(state.snapshots.get(e.quota_scope_id), state.now)) is not None
+            ]
+            if primary_raw_rates and max(primary_raw_rates) < sp.when_primary_below_pct_per_hour:
+                tier_wids = set(tier.workers)
+                for swid in sp.workers:
+                    if swid in tier_wids:
+                        continue
+                    sev = _eval_candidate(swid)
+                    if not sev.eligible or sev.quota_scope_id is None:
+                        continue
+                    # Gentle spillover cap: never pile multiple spillover tasks onto a smaller-tier worker.
+                    if state.scope_inflight.get(sev.quota_scope_id, 0) >= sp.max_inflight:
+                        continue
+                    snap = state.snapshots.get(sev.quota_scope_id)
+                    w7 = snap.windows.get("7d") if snap else None
+                    if w7 is None:
+                        continue
+                    raw_rem = max(0.0, 100.0 - w7.used_pct)
+                    h_left = _weekly_hours_left(w7, state.now)
+                    if (
+                        raw_rem >= sp.min_remaining_pct
+                        and h_left is not None
+                        and 0.0 < h_left <= sp.max_hours_to_reset
+                    ):
+                        reason = (
+                            f"spillover: primary max {max(primary_raw_rates):.2f}%/h < "
+                            f"{sp.when_primary_below_pct_per_hour:.2f}%/h & {swid} has "
+                            f"{raw_rem:.0f}% rem resetting in {h_left:.1f}h"
+                        )
+                        promoted_reasons[swid] = reason
+                        scaled_score = (sev.score * sp.score_weight) if sev.score is not None else None
+                        tier_evals.append(replace(sev, score=scaled_score, detail=f"eligible ({reason})"))
+
         all_evals.extend(tier_evals)
 
         # Step 2: Select winner if >= 1 eligible
@@ -523,6 +609,9 @@ def route_turn(config: BrokerConfig, state: RuntimeRoutingState, role_name: str)
                 )
             )
             winner = eligible[0]
+            fb_reason = promoted_reasons.get(winner.worker_id) or (
+                "; ".join(degraded_reasons) if degraded_reasons else None
+            )
             return RouteDecision(
                 selected_worker_id=winner.worker_id,
                 selected_tier_index=tier_idx,
@@ -530,7 +619,7 @@ def route_turn(config: BrokerConfig, state: RuntimeRoutingState, role_name: str)
                 announce_fallback=tier.announce_fallback or tier_idx > 0,
                 error_code=None,
                 evaluations=tuple(all_evals),
-                fallback_reason="; ".join(degraded_reasons) if degraded_reasons else None,
+                fallback_reason=fb_reason,
                 review_effective_reserved=r_eff,
             )
 

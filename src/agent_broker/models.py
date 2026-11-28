@@ -260,12 +260,24 @@ class TierConfig:
 
 
 @dataclass(frozen=True)
+class SpilloverConfig:
+    workers: tuple[str, ...]
+    when_primary_below_pct_per_hour: float = 0.55
+    min_remaining_pct: float = 20.0
+    max_hours_to_reset: float = 36.0
+    max_inflight: int = 1
+    score_weight: float = 0.25
+    enabled: bool = True
+
+
+@dataclass(frozen=True)
 class PoolConfig:
     pool_name: str
     tiers: tuple[TierConfig, ...]
     fallback_on_non_quota_error: bool = False
     fallback_on_concurrency_full: bool = False
     guaranteed_slots: int = 0
+    spillover: SpilloverConfig | None = None
 
 
 @dataclass(frozen=True)

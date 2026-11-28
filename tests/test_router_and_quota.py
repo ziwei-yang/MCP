@@ -368,3 +368,109 @@ def test_inflight_penalty_only_affects_score_not_hard_block_and_codex_threshold_
     assert cx_ev.eligible is False
     assert cx_ev.reason == ErrorCode.QUOTA_BLOCKED
     assert dec_100.selected_worker_id != "codex_acc01"
+
+
+def test_hourly_remaining_score_prefers_soon_resetting_worker_and_attenuates_tight_5h() -> None:
+    cfg, state, scopes = _base_state(now=10_000.0)
+    H = 3600.0
+    # Block agy_opus_acc01 so neo_acc01 vs opus_acc01 compete cleanly.
+    state.snapshots[scopes["3p"]] = QuotaSnapshot(
+        scopes["3p"], "agy", "3p", {"7d": WindowUsage("7d", 98.0, 10_000.0 + 70 * H)}, True, 1, 9999.0, 10_000.0
+    )
+    # neo_acc01 has LOWER raw remaining (35%) than opus_acc01 (50%),
+    # BUT neo resets in 24h (30/24 = 1.25%/h) vs opus in 120h (45/120 = 0.375%/h) -> neo MUST win!
+    state.snapshots[scopes["gem"]] = QuotaSnapshot(
+        scopes["gem"], "agy", "gemini",
+        {"5h": WindowUsage("5h", 5.0, 10_000.0 + 3 * H), "7d": WindowUsage("7d", 65.0, 10_000.0 + 24 * H)},
+        True, 1, 9999.0, 10_000.0,
+    )
+    state.snapshots[scopes["cl"]] = QuotaSnapshot(
+        scopes["cl"], "claude", "default",
+        {"5h": WindowUsage("5h", 0.0, None, False), "7d": WindowUsage("7d", 50.0, 10_000.0 + 120 * H)},
+        True, 1, 9999.0, 10_000.0,
+    )
+    dec = route_turn(cfg, state, "implement")
+    assert dec.selected_worker_id == "neo_acc01"
+
+    # Now push neo_acc01's 5h window to 88% used (rem_5h after 5% penalty = 7% -> headroom = 7/30 = 0.233 -> 0.29%/h < 0.375%/h)
+    # -> opus_acc01 wins to avoid tripping neo's tight 5h window!
+    state.snapshots[scopes["gem"]] = QuotaSnapshot(
+        scopes["gem"], "agy", "gemini",
+        {"5h": WindowUsage("5h", 88.0, 10_000.0 + 3 * H), "7d": WindowUsage("7d", 65.0, 10_000.0 + 24 * H)},
+        True, 2, 9999.0, 10_000.0,
+    )
+    dec2 = route_turn(cfg, state, "implement")
+    assert dec2.selected_worker_id == "opus_acc01"
+
+
+def test_codex_execution_spillover_requires_both_low_primary_and_expiring_codex() -> None:
+    cfg, state, scopes = _base_state(now=20_000.0)
+    H = 3600.0
+    # Today's exact scenario: primary tight (Opus 47%/99.5h=0.47%/h, Neo 30%/104.6h=0.29%/h, 3P blocked)
+    # AND Codex has 31% remaining resetting in 30h (1.03%/h)!
+    state.snapshots[scopes["3p"]] = QuotaSnapshot(
+        scopes["3p"], "agy", "3p", {"7d": WindowUsage("7d", 98.4, 20_000.0 + 71.5 * H)}, True, 1, 19999.0, 20_000.0
+    )
+    state.snapshots[scopes["gem"]] = QuotaSnapshot(
+        scopes["gem"], "agy", "gemini",
+        {"5h": WindowUsage("5h", 6.0, 20_000.0 + 3 * H), "7d": WindowUsage("7d", 70.1, 20_000.0 + 104.6 * H)},
+        True, 1, 19999.0, 20_000.0,
+    )
+    state.snapshots[scopes["cl"]] = QuotaSnapshot(
+        scopes["cl"], "claude", "default",
+        {"5h": WindowUsage("5h", 0.0, None, False), "7d": WindowUsage("7d", 53.0, 20_000.0 + 99.5 * H)},
+        True, 1, 19999.0, 20_000.0,
+    )
+    state.snapshots[scopes["cx"]] = QuotaSnapshot(
+        scopes["cx"], "codex", "default",
+        {"5h": WindowUsage("5h", 27.0, 20_000.0 + 4 * H), "7d": WindowUsage("7d", 69.0, 20_000.0 + 30.1 * H)},
+        True, 1, 19999.0, 20_000.0,
+    )
+
+    # 1. Both conditions met -> when primary has active load, `implement` gently spills over 1 task to codex_acc01,
+    #    and the 2nd concurrent `implement` does NOT pile onto $20 Codex (max_inflight=1)!
+    state.scope_inflight[scopes["cl"]] = 5
+    state.scope_inflight[scopes["gem"]] = 3
+    dec_impl = route_turn(cfg, state, "implement")
+    assert dec_impl.selected_worker_id == "codex_acc01"
+    assert dec_impl.fallback_reason and "spillover:" in dec_impl.fallback_reason
+
+    # With 1 Codex task already running, next `implement` goes back to primary (never hammers $20 Codex)
+    state.scope_inflight[scopes["cx"]] = 1
+    dec_impl2 = route_turn(cfg, state, "implement")
+    assert dec_impl2.selected_worker_id in {"opus_acc01", "neo_acc01"}
+    state.scope_inflight[scopes["cx"]] = 0
+
+    # 2. `large_context` roles (`explore`, `plan_review`) NEVER spill over to Codex when primary is eligible!
+    for role in ("explore", "plan_review"):
+        dec_lc = route_turn(cfg, state, role)
+        assert dec_lc.selected_worker_id in {"opus_acc01", "neo_acc01"}
+
+    # 3. Condition 2b fails (Codex resets in 72h > 36h) -> NO spillover!
+    state.snapshots[scopes["cx"]] = QuotaSnapshot(
+        scopes["cx"], "codex", "default",
+        {"5h": WindowUsage("5h", 10.0, 20_000.0 + 4 * H), "7d": WindowUsage("7d", 20.0, 20_000.0 + 72.0 * H)},
+        True, 2, 19999.0, 20_000.0,
+    )
+    assert route_turn(cfg, state, "implement").selected_worker_id in {"opus_acc01", "neo_acc01"}
+
+    # 4. Condition 2a fails (Codex only 15% remaining < 20%, even resetting in 12h) -> NO spillover!
+    state.snapshots[scopes["cx"]] = QuotaSnapshot(
+        scopes["cx"], "codex", "default",
+        {"5h": WindowUsage("5h", 10.0, 20_000.0 + 4 * H), "7d": WindowUsage("7d", 85.0, 20_000.0 + 12.0 * H)},
+        True, 3, 19999.0, 20_000.0,
+    )
+    assert route_turn(cfg, state, "implement").selected_worker_id in {"opus_acc01", "neo_acc01"}
+
+    # 5. Condition 1 fails (Opus has plenty: 75% rem / 99.5h = 0.75%/h >= 0.55%/h) -> NO spillover!
+    state.snapshots[scopes["cx"]] = QuotaSnapshot(
+        scopes["cx"], "codex", "default",
+        {"5h": WindowUsage("5h", 10.0, 20_000.0 + 4 * H), "7d": WindowUsage("7d", 69.0, 20_000.0 + 30.1 * H)},
+        True, 4, 19999.0, 20_000.0,
+    )
+    state.snapshots[scopes["cl"]] = QuotaSnapshot(
+        scopes["cl"], "claude", "default",
+        {"5h": WindowUsage("5h", 0.0, None, False), "7d": WindowUsage("7d", 25.0, 20_000.0 + 99.5 * H)},
+        True, 2, 19999.0, 20_000.0,
+    )
+    assert route_turn(cfg, state, "implement").selected_worker_id in {"opus_acc01", "neo_acc01"}

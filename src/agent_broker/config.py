@@ -23,6 +23,7 @@ from agent_broker.models import (
     RoleConfig,
     RoleMode,
     SafetyDefaults,
+    SpilloverConfig,
     TierConfig,
     WorkerConfig,
     is_model_forbidden,
@@ -512,6 +513,7 @@ def parse_and_validate_config(
                 "fallback_on_non_quota_error",
                 "fallback_on_concurrency_full",
                 "guaranteed_slots",
+                "spillover",
             },
             f"pools.{pname}",
         )
@@ -558,12 +560,88 @@ def parse_and_validate_config(
                     announce_fallback=bool(td.get("announce_fallback", False)),
                 )
             )
+        spillover_cfg: SpilloverConfig | None = None
+        if "spillover" in d:
+            sp_raw = d["spillover"]
+            if sp_raw is None or sp_raw is False:
+                spillover_cfg = None
+            else:
+                sp = _require_dict(sp_raw, f"pools.{pname}.spillover")
+                _reject_unknown_keys(
+                    sp,
+                    {
+                        "enabled",
+                        "workers",
+                        "when_primary_below_pct_per_hour",
+                        "min_remaining_pct",
+                        "max_hours_to_reset",
+                        "max_inflight",
+                        "score_weight",
+                    },
+                    f"pools.{pname}.spillover",
+                )
+                sp_enabled = sp.get("enabled", True)
+                if not isinstance(sp_enabled, bool):
+                    raise ConfigValidationError(f"pools.{pname}.spillover.enabled must be boolean")
+                sp_workers = sp.get("workers")
+                if not isinstance(sp_workers, list) or not sp_workers:
+                    raise ConfigValidationError(f"pools.{pname}.spillover.workers must be a non-empty list")
+                for wid in sp_workers:
+                    if wid not in workers:
+                        raise ConfigValidationError(
+                            f"pools.{pname}.spillover.workers references unknown worker {wid!r}"
+                        )
+                sp_primary = sp.get("when_primary_below_pct_per_hour", 0.55)
+                if isinstance(sp_primary, bool) or not isinstance(sp_primary, (int, float)) or float(sp_primary) <= 0:
+                    raise ConfigValidationError(
+                        f"pools.{pname}.spillover.when_primary_below_pct_per_hour must be > 0"
+                    )
+                sp_min_rem = _require_pct(
+                    sp.get("min_remaining_pct", 20.0), f"pools.{pname}.spillover.min_remaining_pct"
+                )
+                sp_max_h = sp.get("max_hours_to_reset", 36.0)
+                if isinstance(sp_max_h, bool) or not isinstance(sp_max_h, (int, float)) or float(sp_max_h) <= 0:
+                    raise ConfigValidationError(f"pools.{pname}.spillover.max_hours_to_reset must be > 0")
+                sp_max_in = _require_pos_int(
+                    sp.get("max_inflight", 1), f"pools.{pname}.spillover.max_inflight"
+                )
+                sp_weight = sp.get("score_weight", 0.25)
+                if isinstance(sp_weight, bool) or not isinstance(sp_weight, (int, float)) or float(sp_weight) <= 0:
+                    raise ConfigValidationError(f"pools.{pname}.spillover.score_weight must be > 0")
+                spillover_cfg = (
+                    SpilloverConfig(
+                        workers=tuple(sp_workers),
+                        when_primary_below_pct_per_hour=float(sp_primary),
+                        min_remaining_pct=float(sp_min_rem),
+                        max_hours_to_reset=float(sp_max_h),
+                        max_inflight=sp_max_in,
+                        score_weight=float(sp_weight),
+                        enabled=True,
+                    )
+                    if sp_enabled
+                    else None
+                )
+        elif pname == "execution" and len(tiers) >= 2:
+            # Built-in default spillover for `execution` pool when omitted from config.yaml
+            # (keeps existing config.yaml 100% compatible with already-running MCP servers).
+            # Gentle cap (max_inflight=1, score_weight=0.25) respects $20 Codex vs $100/$200 primary tiers.
+            spillover_cfg = SpilloverConfig(
+                workers=tiers[1].workers,
+                when_primary_below_pct_per_hour=0.55,
+                min_remaining_pct=20.0,
+                max_hours_to_reset=36.0,
+                max_inflight=1,
+                score_weight=0.25,
+                enabled=True,
+            )
+
         pools[pname] = PoolConfig(
             pool_name=pname,
             tiers=tuple(tiers),
             fallback_on_non_quota_error=bool(d.get("fallback_on_non_quota_error", False)),
             fallback_on_concurrency_full=bool(d.get("fallback_on_concurrency_full", False)),
             guaranteed_slots=g_slots,
+            spillover=spillover_cfg,
         )
 
     # --- roles ---
