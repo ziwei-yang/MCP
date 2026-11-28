@@ -318,12 +318,13 @@ def _evaluate_worker_base(
                 freshness=freshness,
                 detail="sticky hard-block requires newer fresh cloud snapshot",
             )
-        # Per-window projected usage check
+        # Per-window hard block uses actual reported cloud usage; inflight_penalty_pct
+        # only lowers the load-balancing score so parallel claims spread across workers
+        # without falsely tripping hard quota blocks below threshold.
         remaining_values: list[float] = []
         for wname, wusage in snap.windows.items():
             threshold = b5 if wname == "5h" else b7
-            projected = wusage.used_pct + penalty
-            if projected >= threshold:
+            if wusage.used_pct >= threshold:
                 return CandidateEvaluation(
                     worker_id=worker_id,
                     account_id=acct.account_id,
@@ -331,8 +332,9 @@ def _evaluate_worker_base(
                     eligible=False,
                     reason=ErrorCode.QUOTA_BLOCKED,
                     freshness=freshness,
-                    detail=f"window {wname} projected {projected:.1f}% >= {threshold:.1f}%",
+                    detail=f"window {wname} used {wusage.used_pct:.1f}% >= {threshold:.1f}%",
                 )
+            projected = wusage.used_pct + penalty
             remaining_values.append(max(0.0, 100.0 - projected))
         eff_rem = min(remaining_values) if remaining_values else 0.0
 

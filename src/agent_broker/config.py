@@ -722,6 +722,10 @@ accounts:
     label: "Codex 账户 01"
     auth_isolation:
       mode: "default"
+    quota_overrides:
+      default:
+        block_above_5h_pct: 100
+        block_above_7d_pct: 100
 
 workers:
   neo_acc01:

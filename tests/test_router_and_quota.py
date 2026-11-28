@@ -330,3 +330,41 @@ def test_plan_review_and_explore_prefer_large_context_pool() -> None:
     assert dec_fb.selected_worker_id == "codex_acc01"
     assert dec_fb.selected_tier_name == "fallback"
     assert dec_fb.announce_fallback is True
+
+
+def test_inflight_penalty_only_affects_score_not_hard_block_and_codex_threshold_is_100() -> None:
+    cfg, state, scopes = _base_state()
+    # Codex at 82% 5h with 5 inflight + 2 unreconciled -> penalty=40% would project 122%,
+    # but real usage (82%) < 100% threshold so code_review MUST still route to codex_acc01!
+    state.snapshots[scopes["cx"]] = QuotaSnapshot(
+        scopes["cx"], "codex", "default",
+        {"5h": WindowUsage("5h", 82.0), "7d": WindowUsage("7d", 53.0)},
+        True, 1, 999.0, 1000.0,
+    )
+    state.scope_inflight[scopes["cx"]] = 5
+    state.scope_unreconciled_ended[scopes["cx"]] = 2
+
+    dec = route_turn(cfg, state, "code_review")
+    assert dec.selected_worker_id == "codex_acc01"
+    assert dec.error_code is None
+
+    # At 99.5% real usage, Codex is still allowed (< 100%)
+    state.snapshots[scopes["cx"]] = QuotaSnapshot(
+        scopes["cx"], "codex", "default",
+        {"5h": WindowUsage("5h", 99.5), "7d": WindowUsage("7d", 53.0)},
+        True, 2, 999.0, 1000.0,
+    )
+    dec_99 = route_turn(cfg, state, "code_review")
+    assert dec_99.selected_worker_id == "codex_acc01"
+
+    # At 100.0% real usage, Codex is exhausted and degrades to fallback tier
+    state.snapshots[scopes["cx"]] = QuotaSnapshot(
+        scopes["cx"], "codex", "default",
+        {"5h": WindowUsage("5h", 100.0), "7d": WindowUsage("7d", 53.0)},
+        True, 3, 999.0, 1000.0,
+    )
+    dec_100 = route_turn(cfg, state, "code_review")
+    cx_ev = next(e for e in dec_100.evaluations if e.worker_id == "codex_acc01")
+    assert cx_ev.eligible is False
+    assert cx_ev.reason == ErrorCode.QUOTA_BLOCKED
+    assert dec_100.selected_worker_id != "codex_acc01"

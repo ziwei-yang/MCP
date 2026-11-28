@@ -1226,16 +1226,16 @@ def test_active_pill_multiple_subagents_wide_and_narrow() -> None:
     base_w, base_n = render_tmux_pair(_payload(), now=NOW)
     pill_w = _split_active(wide, base_w)
     pill_n = _split_active(narrow, base_n)
-    assert pill_w.startswith("#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]>2 claude-opus-5-5-high#[nobright]")
-    assert _tmux_tokens(pill_w)[1] == " >2 claude-opus-5-5-high | Review patch: tool: Bash pytest "
+    assert pill_w.startswith("#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]>2 Opus 5.5#[nobright]")
+    assert _tmux_tokens(pill_w)[1] == " >2 Opus 5.5 | Review patch: tool: Bash pytest "
     # Narrow keeps title (<=14) and compact progress (<=14) even when n > 1.
-    assert _tmux_tokens(pill_n)[1] == " >2 claude-opus-5-5-high Review patch: tool: Bash p.. "
+    assert _tmux_tokens(pill_n)[1] == " >2 Opus 5.5 Review patch: tool: Bash p.. "
     assert pill_n.endswith(PILL_END)
     assert "gemini-4-neon-high" not in wide
     actives.append(_active(model="m3"))
-    assert _tmux_tokens(_split_active(render_tmux_status(_payload(), narrow=True, now=NOW, active_subagents=actives), base_n))[1] == " >3 claude-opus-5-5-high Review patch: tool: Bash p.. "
+    assert _tmux_tokens(_split_active(render_tmux_status(_payload(), narrow=True, now=NOW, active_subagents=actives), base_n))[1] == " >3 Opus 5.5 Review patch: tool: Bash p.. "
     actives[0] = _active(model="claude-opus-5-5-high", title="Review patch", progress=None)
-    assert _tmux_tokens(_split_active(render_tmux_status(_payload(), narrow=True, now=NOW, active_subagents=actives), base_n))[1] == " >3 claude-opus-5-5-high Review patch "
+    assert _tmux_tokens(_split_active(render_tmux_status(_payload(), narrow=True, now=NOW, active_subagents=actives), base_n))[1] == " >3 Opus 5.5 Review patch "
 
 
 def test_active_pill_narrow_single_subagent() -> None:
@@ -1576,9 +1576,10 @@ def test_cli_tmux_status_default_state_dir_from_env(
         == 0
     )
     out = capsys.readouterr().out
-    assert "subagt gemini-4-neon-high(code) r-" in strip_tmux_tags(out)
+    assert "subagt 1/2 gemini-4-neon-high(code) r-" in strip_tmux_tags(out)
     assert "gemini-4-neon-high(code)" in out
-    assert "claude-opus-5-5-high(revi)" in out
+    assert "subagt 2/2 Opus 5.5(revi)" in strip_tmux_tags(out)
+    assert "Opus 5.5(revi)" in out
     assert (
         cli.main(["tmux-status", "--from-json", str(cli_env), "--claude-cache", str(tmp_path / "x.json"), "--inline-active"])
         == 0
@@ -1770,6 +1771,16 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
         n_no = render_subagent_row(_active(role="explore", progress=prog), narrow=True)
         assert _tmux_tokens(n_no)[1] == " subagt gpt-6.2-sol(expl) Fix tmux bar "
 
+    # Verbose claude-* model IDs shorten to "Opus 5.5" / "Sonnet 5.5" / "Haiku 5.5"
+    for raw_m, short_m in (
+        ("claude-opus-5-5", "Opus 5.5"),
+        ("claude-opus-5-5-high", "Opus 5.5"),
+        ("claude-sonnet-5-5-high", "Sonnet 5.5"),
+        ("claude-haiku-5-5", "Haiku 5.5"),
+    ):
+        row_cl = render_subagent_row(_active(model=raw_m, role="implement", title="Build", progress=None), index=1, total=5)
+        assert _tmux_tokens(row_cl)[1] == f" subagt 1/5 {short_m}(impl) Build "
+
     # Overflow badge (+N) rendered in bold colour130 when extra_count > 0.
     w_extra = render_subagent_row(_active(role="test", progress=None), narrow=False, extra_count=2)
     assert "#[fg=colour130]#[bright](+2)#[nobright]#[fg=colour235]" in w_extra
@@ -1819,23 +1830,22 @@ def test_render_subagent_rows_counts_and_overflow() -> None:
         assert len(rows_w) == count
         assert len(rows_n) == count
         for idx in range(count):
-            expected_vis = f" subagt model-{idx}(impl) W{idx}:mcp-Task {idx} step {idx} "
+            expected_vis = f" subagt {idx + 1}/{count} model-{idx}(impl) W{idx}:mcp-Task {idx} step {idx} "
             assert _tmux_tokens(rows_w[idx])[1] == expected_vis
             assert _tmux_tokens(rows_n[idx])[1] == expected_vis
             assert "(+" not in rows_w[idx]
             assert "(+" not in rows_n[idx]
 
-    # 5 active subagents -> 3 rows with (+2) overflow badge on the last row only.
+    # 5 active subagents -> 3 rows showing 1/5, 2/5, 3/5.
     rows5_w = render_subagent_rows(subs, narrow=False)
     rows5_n = render_subagent_rows(subs, narrow=True)
     assert len(rows5_w) == 3
     assert len(rows5_n) == 3
-    assert "(+" not in rows5_w[0] and "(+" not in rows5_w[1]
-    assert "(+" not in rows5_n[0] and "(+" not in rows5_n[1]
-    assert "#[fg=colour130]#[bright](+2)#[nobright]#[fg=colour235]" in rows5_w[2]
-    assert "#[fg=colour130]#[bright](+2)#[nobright]#[fg=colour235]" in rows5_n[2]
-    assert _tmux_tokens(rows5_w[2])[1] == " subagt model-2(impl) W2:mcp-Task 2 step 2 (+2) "
-    assert _tmux_tokens(rows5_n[2])[1] == " subagt model-2(impl) W2:mcp-Task 2 step 2 (+2) "
+    for idx in range(3):
+        expected_vis = f" subagt {idx + 1}/5 model-{idx}(impl) W{idx}:mcp-Task {idx} step {idx} "
+        assert f"#[fg=colour130]#[bright]subagt {idx + 1}/5#[nobright]" in rows5_w[idx]
+        assert _tmux_tokens(rows5_w[idx])[1] == expected_vis
+        assert _tmux_tokens(rows5_n[idx])[1] == expected_vis
     assert "model-3" not in "".join(rows5_w)
     assert "model-4" not in "".join(rows5_w)
 
@@ -2471,8 +2481,9 @@ def test_seventeen_active_attempts_exact_overflow_badge(
 
     rows_direct = render_subagent_rows(active_top3, narrow=False, total_active=count_active_subagents(state_dir))
     assert len(rows_direct) == 3
-    assert "(+14)" in rows_direct[2]
-    assert "(+13)" not in rows_direct[2]
+    assert "subagt 1/17 " in strip_tmux_tags(rows_direct[0])
+    assert "subagt 2/17 " in strip_tmux_tags(rows_direct[1])
+    assert "subagt 3/17 " in strip_tmux_tags(rows_direct[2])
 
     cache_dir = tmp_path / "cache17"
     rc = cli.main(
@@ -2488,11 +2499,11 @@ def test_seventeen_active_attempts_exact_overflow_badge(
     assert rc == 0
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 3
-    assert "(+14)" in lines[2]
-    assert "(+13)" not in lines[2]
+    assert "subagt 1/17 " in strip_tmux_tags(lines[0])
+    assert "subagt 3/17 " in strip_tmux_tags(lines[2])
     assert (cache_dir / "active_count.txt").read_text(encoding="utf-8") == "3\n"
-    assert "(+14)" in (cache_dir / "subagent_2_wide.txt").read_text(encoding="utf-8")
-    assert "(+14)" in (cache_dir / "subagent_2_narrow.txt").read_text(encoding="utf-8")
+    assert "subagt 3/17 " in strip_tmux_tags((cache_dir / "subagent_2_wide.txt").read_text(encoding="utf-8"))
+    assert "subagt 3/17 " in strip_tmux_tags((cache_dir / "subagent_2_narrow.txt").read_text(encoding="utf-8"))
 
 
 def test_claude_fable_display_quota_wide_and_narrow_and_passive_isolation() -> None:

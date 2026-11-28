@@ -595,7 +595,10 @@ def _render_active_pill(active_subagents: list[dict[str, Any]], narrow: bool) ->
     primary = items[0]
     n = len(items)
     prefix = ">" if n == 1 else f">{n}"
-    model = _active_field(primary.get("model_id") or primary.get("model") or primary.get("worker_id"), ACTIVE_MODEL_MAX)
+    model = _active_field(
+        _short_model(primary.get("model_id") or primary.get("model") or primary.get("worker_id")),
+        ACTIVE_MODEL_MAX,
+    )
     model = model or "?"
     head = (
         f"#[bg={ACTIVE_BG}]#[fg={BASE_FG}] "
@@ -614,6 +617,26 @@ def _render_active_pill(active_subagents: list[dict[str, Any]], narrow: bool) ->
         if progress:
             body += f"#[fg={SUBTLE_FG}]:#[fg={BASE_FG}] {progress}"
     return f"{head}{body} {PILL_END}"
+
+
+_CLAUDE_MODEL_RE = re.compile(
+    r"^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?(?:-(?:high|medium|low))?$",
+    re.IGNORECASE,
+)
+
+
+def _short_model(model: Any) -> str:
+    """Shorten verbose ``claude-*`` model IDs (e.g. ``claude-opus-5-5`` -> ``Opus 5.5``)."""
+    raw = _clean_unescaped(model)
+    if not raw:
+        return "?"
+    m = _CLAUDE_MODEL_RE.match(raw)
+    if m:
+        family = m.group(1).title()
+        major = m.group(2)
+        minor = m.group(3)
+        return f"{family} {major}.{minor}" if minor is not None else f"{family} {major}"
+    return raw
 
 
 def _short_role(role: Any) -> str:
@@ -641,21 +664,34 @@ def render_subagent_row(
     *,
     narrow: bool = False,
     extra_count: int = 0,
+    index: int | None = None,
+    total: int | None = None,
 ) -> str:
     """Render one active subagent as a dedicated full-row tmux status badge.
 
     Format:
-      `` subagt {model}({role_short}) {caller}-{title} {progress} `` (+ `` (+N)`` if overflow)
-      or `` subagt {model}({role_short}) {title} {progress} `` when ``caller`` is empty.
+      `` subagt {index}/{total} {model}({role_short}) {caller}-{title} {progress} ``
+      (or `` subagt {model}({role_short}) ... `` when ``index``/``total`` are omitted;
+      verbose ``claude-*`` model IDs are shortened, e.g. ``claude-opus-5-5`` -> ``Opus 5.5``).
     Narrow mode budgets all fields by terminal display width (CJK = 2 cols) within ``<= 88`` cols.
     """
     if not isinstance(subagent, dict):
         return ""
     raw_caller = _clean_unescaped(subagent.get("caller"))
-    raw_model = _clean_unescaped(subagent.get("model_id") or subagent.get("model") or subagent.get("worker_id")) or "?"
+    raw_model = _short_model(subagent.get("model_id") or subagent.get("model") or subagent.get("worker_id"))
     role_short = _short_role(subagent.get("role"))
     raw_title = _clean_unescaped(subagent.get("title")) or "(untitled)"
     raw_progress = _strip_tool_prefix(_clean_unescaped(subagent.get("latest_progress")))
+
+    has_pos = (
+        isinstance(index, int)
+        and not isinstance(index, bool)
+        and isinstance(total, int)
+        and not isinstance(total, bool)
+        and index > 0
+        and total > 0
+    )
+    badge_text = f"subagt {index}/{total}" if has_pos else "subagt"
 
     has_extra = isinstance(extra_count, int) and not isinstance(extra_count, bool) and extra_count > 0
     extra_text = f" (+{extra_count})" if has_extra else ""
@@ -668,8 +704,8 @@ def render_subagent_row(
         def _fixed_width(c_str: str) -> int:
             # When caller is present: " {caller}-" adds (display_width(caller) + 1) cols before title.
             c_cols = (_display_width(c_str) + 1) if c_str else 0
-            # " " (1) + "subagt" (6) + " " (1) + model(role) + caller- + optional " (+N)" + trailing " " (1)
-            return 1 + 6 + 1 + _display_width(model_role_raw) + c_cols + _display_width(extra_text) + 1
+            # " " (1) + badge + " " (1) + model(role) + caller- + optional " (+N)" + trailing " " (1)
+            return 1 + _display_width(badge_text) + 1 + _display_width(model_role_raw) + c_cols + _display_width(extra_text) + 1
 
         fixed_cols = _fixed_width(clipped_caller)
         if fixed_cols > SUBAGENT_ROW_NARROW_MAX_COLS and clipped_caller:
@@ -721,7 +757,7 @@ def render_subagent_row(
 
     head = (
         f"#[bg={ACTIVE_BG}]#[fg={BASE_FG}] "
-        f"#[fg={ACTIVE_ACCENT_FG}]#[bright]subagt#[nobright] "
+        f"#[fg={ACTIVE_ACCENT_FG}]#[bright]{badge_text}#[nobright] "
         f"#[fg={SUBAGENT_MODEL_FG}]#[bright]{model_role}#[nobright]#[fg={BASE_FG}]"
     )
     if caller and title:
@@ -752,9 +788,9 @@ def render_subagent_rows(
 ) -> list[str]:
     """Render up to ``max_lines`` dedicated per-subagent tmux status rows.
 
-    When more than ``max_lines`` subagents are active (using ``total_active``
-    when provided and larger than ``len(active_subagents)``), attaches
-    ``(+extra)`` to the last returned row.
+    Each row displays its 1-based position out of ``effective_total`` (e.g.
+    ``subagt 1/5``, ``subagt 2/5``, ``subagt 3/5``) so overflow beyond
+    ``max_lines`` is immediately visible on every row.
     """
     if not active_subagents or max_lines <= 0:
         return []
@@ -765,11 +801,16 @@ def render_subagent_rows(
     effective_total = len(items)
     if isinstance(total_active, int) and not isinstance(total_active, bool) and total_active > effective_total:
         effective_total = total_active
-    extra = max(0, effective_total - len(visible))
     rows: list[str] = []
     for idx, item in enumerate(visible):
-        row_extra = extra if idx == len(visible) - 1 else 0
-        rows.append(render_subagent_row(item, narrow=narrow, extra_count=row_extra))
+        rows.append(
+            render_subagent_row(
+                item,
+                narrow=narrow,
+                index=idx + 1,
+                total=effective_total,
+            )
+        )
     return rows
 
 
