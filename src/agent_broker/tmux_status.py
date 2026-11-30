@@ -236,6 +236,21 @@ def fmt_left(resets_at: Any, now: float) -> str:
     return "<1H"
 
 
+def fmt_5h_left(resets_at: Any, now: float) -> str:
+    """Compact remaining countdown for the 5h window: ``{h}H`` (>=100m) / ``{m}M`` (1–99m)."""
+    r = _parse_timestamp(resets_at)
+    if r is None:
+        return ""
+    delta = r - now
+    if delta <= 0:
+        return ""
+    mins = int(delta // 60)
+    if mins < 100:
+        return f"{max(1, mins)}M"
+    hours = max(2, int(round(delta / 3600.0)))
+    return f"{hours}H"
+
+
 def _window_pct(win: Any) -> float | None:
     if not isinstance(win, dict):
         return None
@@ -437,7 +452,9 @@ def _fmt_windows(windows: dict, now: float) -> str:
     parts: list[str] = []
     w5 = windows.get("5h")
     if has_active_5h(w5, now):
-        parts.append(f"5H{pct_style(_window_pct(w5))}")  # type: ignore[arg-type]
+        left5 = fmt_5h_left(w5.get("resets_at"), now)
+        prefix5 = left5 if left5 else "5H"
+        parts.append(f"{prefix5}{pct_style(_window_pct(w5))}")  # type: ignore[arg-type]
     w7 = windows.get("7d")
     p7 = _window_pct(w7)
     if p7 is not None:
@@ -632,33 +649,41 @@ _CLAUDE_MODEL_RE = re.compile(
     r"^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?(?:-(?:high|medium|low))?$",
     re.IGNORECASE,
 )
+_GEMINI_MODEL_RE = re.compile(
+    r"^gemini-\d+-(neon|argon)(?:-(high|medium|low))?$",
+    re.IGNORECASE,
+)
 
 
 def _short_model(model: Any, *, driver: Any = None) -> str:
-    """Shorten verbose ``claude-*`` model IDs and optionally prepend compact provider tag.
+    """Shorten verbose model IDs; prepend provider tag only for multi-provider Claude models.
 
     Examples:
       - ``claude-opus-5-5-high`` + ``driver="agy"``    -> ``AGY:Opus 5.5``
       - ``claude-opus-5-5``      + ``driver="claude"`` -> ``CLD:Opus 5.5``
-      - ``gpt-6.2-sol``          + ``driver="codex"``  -> ``CDX:gpt-6.2-sol``
+      - ``gemini-4-neon-high``   + ``driver="agy"``    -> ``Neon High``
+      - ``gpt-6.2-sol``          + ``driver="codex"``  -> ``gpt-6.2-sol``
     """
     raw = _clean_unescaped(model)
     if not raw:
-        short = "?"
-    else:
-        m = _CLAUDE_MODEL_RE.match(raw)
-        if m:
-            family = m.group(1).title()
-            major = m.group(2)
-            minor = m.group(3)
-            short = f"{family} {major}.{minor}" if minor is not None else f"{family} {major}"
-        else:
-            short = raw
-    drv = _clean_unescaped(driver)
-    if drv and drv != "-":
-        prov = PROVIDER_SHORT.get(drv.lower(), drv.upper())
-        return f"{prov}:{short}"
-    return short
+        return "?"
+    m = _CLAUDE_MODEL_RE.match(raw)
+    if m:
+        family = m.group(1).title()
+        major = m.group(2)
+        minor = m.group(3)
+        short = f"{family} {major}.{minor}" if minor is not None else f"{family} {major}"
+        drv = _clean_unescaped(driver)
+        if drv and drv != "-":
+            prov = PROVIDER_SHORT.get(drv.lower(), drv.upper())
+            return f"{prov}:{short}"
+        return short
+    gm = _GEMINI_MODEL_RE.match(raw)
+    if gm:
+        name = gm.group(1).title()
+        tier = gm.group(2)
+        return f"{name} {tier.title()}" if tier else name
+    return raw
 
 
 def _short_role(role: Any) -> str:
