@@ -80,13 +80,19 @@ SUBAGENT_ROW_WIDE_PROGRESS_MAX = 52
 SUBAGENT_ROW_NARROW_CALLER_MAX = 14
 SUBAGENT_ROW_NARROW_TITLE_MAX = 20
 SUBAGENT_ROW_NARROW_PROGRESS_MAX = 24
-SUBAGENT_ROW_NARROW_MODEL_MAX = 20
+SUBAGENT_ROW_NARROW_MODEL_MAX = 22
 SUBAGENT_ROW_NARROW_MAX_COLS = 88
 SUBAGENT_ROW_ROLE_MAX = 20
 ACTIVE_COLLECT_TITLE_MAX = 48
 ACTIVE_STATUSES = ("starting", "running", "cancelling")
 #: Upper bound on rows (and log tails) inspected per render.
 ACTIVE_QUERY_LIMIT = 16
+
+PROVIDER_SHORT: dict[str, str] = {
+    "agy": "AGY",
+    "claude": "CLD",
+    "codex": "CDX",
+}
 
 ROLE_SHORT: dict[str, str] = {
     "implement": "impl",
@@ -596,7 +602,10 @@ def _render_active_pill(active_subagents: list[dict[str, Any]], narrow: bool) ->
     n = len(items)
     prefix = ">" if n == 1 else f">{n}"
     model = _active_field(
-        _short_model(primary.get("model_id") or primary.get("model") or primary.get("worker_id")),
+        _short_model(
+            primary.get("model_id") or primary.get("model") or primary.get("worker_id"),
+            driver=primary.get("driver"),
+        ),
         ACTIVE_MODEL_MAX,
     )
     model = model or "?"
@@ -625,18 +634,31 @@ _CLAUDE_MODEL_RE = re.compile(
 )
 
 
-def _short_model(model: Any) -> str:
-    """Shorten verbose ``claude-*`` model IDs (e.g. ``claude-opus-5-5`` -> ``Opus 5.5``)."""
+def _short_model(model: Any, *, driver: Any = None) -> str:
+    """Shorten verbose ``claude-*`` model IDs and optionally prepend compact provider tag.
+
+    Examples:
+      - ``claude-opus-5-5-high`` + ``driver="agy"``    -> ``AGY:Opus 5.5``
+      - ``claude-opus-5-5``      + ``driver="claude"`` -> ``CLD:Opus 5.5``
+      - ``gpt-6.2-sol``          + ``driver="codex"``  -> ``CDX:gpt-6.2-sol``
+    """
     raw = _clean_unescaped(model)
     if not raw:
-        return "?"
-    m = _CLAUDE_MODEL_RE.match(raw)
-    if m:
-        family = m.group(1).title()
-        major = m.group(2)
-        minor = m.group(3)
-        return f"{family} {major}.{minor}" if minor is not None else f"{family} {major}"
-    return raw
+        short = "?"
+    else:
+        m = _CLAUDE_MODEL_RE.match(raw)
+        if m:
+            family = m.group(1).title()
+            major = m.group(2)
+            minor = m.group(3)
+            short = f"{family} {major}.{minor}" if minor is not None else f"{family} {major}"
+        else:
+            short = raw
+    drv = _clean_unescaped(driver)
+    if drv and drv != "-":
+        prov = PROVIDER_SHORT.get(drv.lower(), drv.upper())
+        return f"{prov}:{short}"
+    return short
 
 
 def _short_role(role: Any) -> str:
@@ -670,15 +692,19 @@ def render_subagent_row(
     """Render one active subagent as a dedicated full-row tmux status badge.
 
     Format:
-      `` subagt {index}/{total} {model}({role_short}) {caller}-{title} {progress} ``
-      (or `` subagt {model}({role_short}) ... `` when ``index``/``total`` are omitted;
-      verbose ``claude-*`` model IDs are shortened, e.g. ``claude-opus-5-5`` -> ``Opus 5.5``).
+      ``{index}/{total} {provider}:{model}({role_short}) {caller}-{title} {progress} ``
+      (or ``{provider}:{model}({role_short}) ... `` when ``index``/``total`` are omitted;
+      verbose ``claude-*`` model IDs are shortened, e.g. ``claude-opus-5-5`` -> ``CLD:Opus 5.5``
+      and ``claude-opus-5-5-high`` on AGY -> ``AGY:Opus 5.5``).
     Narrow mode budgets all fields by terminal display width (CJK = 2 cols) within ``<= 88`` cols.
     """
     if not isinstance(subagent, dict):
         return ""
     raw_caller = _clean_unescaped(subagent.get("caller"))
-    raw_model = _short_model(subagent.get("model_id") or subagent.get("model") or subagent.get("worker_id"))
+    raw_model = _short_model(
+        subagent.get("model_id") or subagent.get("model") or subagent.get("worker_id"),
+        driver=subagent.get("driver"),
+    )
     role_short = _short_role(subagent.get("role"))
     raw_title = _clean_unescaped(subagent.get("title")) or "(untitled)"
     raw_progress = _strip_tool_prefix(_clean_unescaped(subagent.get("latest_progress")))
@@ -691,7 +717,7 @@ def render_subagent_row(
         and index > 0
         and total > 0
     )
-    badge_text = f"subagt {index}/{total}" if has_pos else "subagt"
+    badge_text = f"{index}/{total}" if has_pos else ""
 
     has_extra = isinstance(extra_count, int) and not isinstance(extra_count, bool) and extra_count > 0
     extra_text = f" (+{extra_count})" if has_extra else ""
@@ -704,8 +730,10 @@ def render_subagent_row(
         def _fixed_width(c_str: str) -> int:
             # When caller is present: " {caller}-" adds (display_width(caller) + 1) cols before title.
             c_cols = (_display_width(c_str) + 1) if c_str else 0
-            # " " (1) + badge + " " (1) + model(role) + caller- + optional " (+N)" + trailing " " (1)
-            return 1 + _display_width(badge_text) + 1 + _display_width(model_role_raw) + c_cols + _display_width(extra_text) + 1
+            # Optional "{index}/{total} " adds (display_width(badge) + 1) cols before model(role).
+            b_cols = (_display_width(badge_text) + 1) if badge_text else 0
+            # [badge + " "] + model(role) + caller- + optional " (+N)" + trailing " " (1)
+            return b_cols + _display_width(model_role_raw) + c_cols + _display_width(extra_text) + 1
 
         fixed_cols = _fixed_width(clipped_caller)
         if fixed_cols > SUBAGENT_ROW_NARROW_MAX_COLS and clipped_caller:
@@ -755,9 +783,10 @@ def render_subagent_row(
     title = escape_tmux(clipped_title)
     progress = escape_tmux(clipped_progress)
 
+    badge_part = f"#[fg={ACTIVE_ACCENT_FG}]#[bright]{badge_text}#[nobright] " if badge_text else ""
     head = (
-        f"#[bg={ACTIVE_BG}]#[fg={BASE_FG}] "
-        f"#[fg={ACTIVE_ACCENT_FG}]#[bright]{badge_text}#[nobright] "
+        f"#[bg={ACTIVE_BG}]#[fg={BASE_FG}]"
+        f"{badge_part}"
         f"#[fg={SUBAGENT_MODEL_FG}]#[bright]{model_role}#[nobright]#[fg={BASE_FG}]"
     )
     if caller and title:
@@ -789,8 +818,8 @@ def render_subagent_rows(
     """Render up to ``max_lines`` dedicated per-subagent tmux status rows.
 
     Each row displays its 1-based position out of ``effective_total`` (e.g.
-    ``subagt 1/5``, ``subagt 2/5``, ``subagt 3/5``) so overflow beyond
-    ``max_lines`` is immediately visible on every row.
+    ``1/5``, ``2/5``, ``3/5``) so overflow beyond ``max_lines`` is immediately
+    visible on every row.
     """
     if not active_subagents or max_lines <= 0:
         return []
@@ -907,6 +936,7 @@ def collect_active_subagents(state_dir: Path, *, limit: int = ACTIVE_QUERY_LIMIT
             caller_sel = "t.caller AS task_caller" if "caller" in task_cols else "NULL AS task_caller"
             workdir_sel = "t.workdir AS workdir" if "workdir" in task_cols else "NULL AS workdir"
             rpid_sel = "a.runner_pid AS runner_pid" if "runner_pid" in att_cols else "NULL AS runner_pid"
+            driver_sel = "a.driver AS driver" if "driver" in att_cols else "NULL AS driver"
             dead_sel = (
                 "a.turn_deadline_at AS turn_deadline_at"
                 if "turn_deadline_at" in att_cols
@@ -914,7 +944,7 @@ def collect_active_subagents(state_dir: Path, *, limit: int = ACTIVE_QUERY_LIMIT
             )
             sql = (
                 "SELECT a.attempt_id AS attempt_id, a.task_id AS task_id, a.turn_id AS turn_id, "
-                "a.status AS status, a.worker_id AS worker_id, a.model_id AS model_id, "
+                f"a.status AS status, a.worker_id AS worker_id, {driver_sel}, a.model_id AS model_id, "
                 f"a.started_at AS started_at, {rpid_sel}, {dead_sel}, t.role AS role, tu.prompt AS prompt, "
                 f"{title_sel}, {caller_sel}, {workdir_sel} "
                 "FROM attempts a "
@@ -963,6 +993,7 @@ def collect_active_subagents(state_dir: Path, *, limit: int = ACTIVE_QUERY_LIMIT
                     "attempt_id": escape_tmux(_clean_text(attempt_id)),
                     "role": escape_tmux(_clean_text(row["role"])) or "-",
                     "worker_id": escape_tmux(_clean_text(row["worker_id"])) or "-",
+                    "driver": escape_tmux(_clean_text(row["driver"])),
                     "model_id": escape_tmux(_clean_text(row["model_id"])) or "-",
                     "status": escape_tmux(_clean_text(row["status"])),
                     "started_at": _to_float(row["started_at"]),

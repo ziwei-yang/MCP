@@ -1396,6 +1396,7 @@ def test_collect_active_subagents_reads_db_and_logs(tmp_path: Path) -> None:
 
     first, second = active
     assert first["model_id"] == "gemini-4-neon-high"
+    assert first["driver"] == "agy"
     assert first["role"] == "coder"
     assert first["worker_id"] == "worker_x"
     assert first["status"] == "running"
@@ -1403,6 +1404,7 @@ def test_collect_active_subagents_reads_db_and_logs(tmp_path: Path) -> None:
     assert first["latest_progress"] == "tool: read_file src/app.py"
 
     assert second["model_id"] == "claude-opus-5-5-high"
+    assert second["driver"] == "agy"
     assert second["role"] == "reviewer"
     assert second["status"] == "starting"
     assert second["title"] == "Review ##[fg=red] patch"
@@ -1413,7 +1415,7 @@ def test_collect_active_subagents_reads_db_and_logs(tmp_path: Path) -> None:
     directives, visible = _tmux_tokens(pill)
     assert set(directives) <= _ACTIVE_DIRECTIVES
     # latest_progress is clipped to 24 visible chars with an ASCII ".." in the pill.
-    assert visible == " >2 gemini-4-neon-high | Fix #42 tmux status: tool: read_file src/ap.. "
+    assert visible == " >2 AGY:gemini-4-neon-high | Fix #42 tmux status: tool: read_file src/ap.. "
 
 
 def test_collect_active_subagents_reads_only_exact_attempt_log(tmp_path: Path) -> None:
@@ -1576,15 +1578,16 @@ def test_cli_tmux_status_default_state_dir_from_env(
         == 0
     )
     out = capsys.readouterr().out
-    assert "subagt 1/2 gemini-4-neon-high(code) r-" in strip_tmux_tags(out)
-    assert "gemini-4-neon-high(code)" in out
-    assert "subagt 2/2 Opus 5.5(revi)" in strip_tmux_tags(out)
-    assert "Opus 5.5(revi)" in out
+    assert "1/2 AGY:gemini-4-neon-high(code) r-" in strip_tmux_tags(out)
+    assert "AGY:gemini-4-neon-high(code)" in out
+    assert "2/2 AGY:Opus 5.5(revi)" in strip_tmux_tags(out)
+    assert "AGY:Opus 5.5(revi)" in out
+    assert "subagt" not in strip_tmux_tags(out)
     assert (
         cli.main(["tmux-status", "--from-json", str(cli_env), "--claude-cache", str(tmp_path / "x.json"), "--inline-active"])
         == 0
     )
-    assert ">2 gemini-4-neon-high" in capsys.readouterr().out
+    assert ">2 AGY:gemini-4-neon-high" in capsys.readouterr().out
 
 
 def test_script_active_marker_shortens_render_ttl(tmp_path: Path) -> None:
@@ -1694,7 +1697,7 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
     )
     row_exact = render_subagent_row(exact, narrow=False)
     assert row_exact.startswith(
-        "#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]subagt#[nobright] "
+        "#[bg=colour223]#[fg=colour235]"
         "#[fg=colour89]#[bright]gemini-4-neon-high(impl)#[nobright]#[fg=colour235] "
         "#[fg=colour24]W5:mcp(Neon)#[fg=colour243]-#[fg=colour235]優化子代理狀態欄"
     )
@@ -1702,7 +1705,7 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
     assert row_exact.endswith(" " + PILL_END)
     directives_ex, vis_ex = _tmux_tokens(row_exact)
     assert set(directives_ex) <= _SUBAGENT_ROW_DIRECTIVES
-    assert vis_ex == " subagt gemini-4-neon-high(impl) W5:mcp(Neon)-優化子代理狀態欄 edit_file tmux_status.py "
+    assert vis_ex == "gemini-4-neon-high(impl) W5:mcp(Neon)-優化子代理狀態欄 edit_file tmux_status.py "
 
     # Without caller -> plain "{title}"; without role -> plain "{model}".
     no_caller = _active(
@@ -1712,11 +1715,11 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
         progress="tool: run_command pytest -v",
     )
     assert _tmux_tokens(render_subagent_row(no_caller, narrow=False))[1] == (
-        " subagt gemini-4-neon-high(impl) Fix bug run_command pytest -v "
+        "gemini-4-neon-high(impl) Fix bug run_command pytest -v "
     )
     no_role = _active(model="gemini-4-neon-high", role="", title="Fix bug", progress="cmd: git status")
     assert _tmux_tokens(render_subagent_row(no_role, narrow=False))[1] == (
-        " subagt gemini-4-neon-high Fix bug cmd: git status "
+        "gemini-4-neon-high Fix bug cmd: git status "
     )
 
     # Wide and narrow clipping with long fields.
@@ -1732,18 +1735,18 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
     assert wide.endswith(" " + PILL_END)
     directives_w, vis_w = _tmux_tokens(wide)
     assert set(directives_w) <= _SUBAGENT_ROW_DIRECTIVES
-    assert vis_w.startswith(" subagt gemini-4-neon-high(crev) W5:mcp/feature-branch(Neon)-")
+    assert vis_w.startswith("gemini-4-neon-high(crev) W5:mcp/feature-branch(Neon)-")
     assert "tool: " not in vis_w
     assert "run_command pytest" in vis_w
     assert vis_w.isascii()
 
-    # Narrow clips caller <= 14, model <= 20, title & progress dynamically, and fits <= 88 columns.
+    # Narrow clips caller <= 14, model <= 22, title & progress dynamically, and fits <= 88 columns.
     narrow = render_subagent_row(sub, narrow=True)
     assert narrow.endswith(" " + PILL_END)
     directives_n, vis_n = _tmux_tokens(narrow)
     assert set(directives_n) <= _SUBAGENT_ROW_DIRECTIVES
-    assert vis_n.startswith(" subagt gemini-4-neon-high(crev) ")
-    rest_n = vis_n[len(" subagt gemini-4-neon-high(crev) "):]
+    assert vis_n.startswith("gemini-4-neon-high(crev) ")
+    rest_n = vis_n[len("gemini-4-neon-high(crev) "):]
     caller_n = rest_n.split("-", 1)[0]
     assert _display_width(caller_n) <= 14 and caller_n.endswith("..")
     assert "tool: " not in vis_n
@@ -1760,31 +1763,38 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
     narrow_huge = render_subagent_row(huge, narrow=True, extra_count=12)
     assert visible_width(narrow_huge) <= 88
     assert "#[fg=colour130]#[bright](+12)#[nobright]#[fg=colour235]" in narrow_huge
-    assert strip_tmux_tags(narrow_huge).startswith(" subagt ")
+    assert strip_tmux_tags(narrow_huge).startswith("mmm")
     assert "(impl)" in strip_tmux_tags(narrow_huge)
     assert narrow_huge.endswith(" " + PILL_END)
 
     # Progress omitted cleanly when None, empty, or bare "tool: ".
     for prog in (None, "", "tool: "):
         w_no = render_subagent_row(_active(role="explore", progress=prog), narrow=False)
-        assert _tmux_tokens(w_no)[1] == " subagt gpt-6.2-sol(expl) Fix tmux bar "
+        assert _tmux_tokens(w_no)[1] == "gpt-6.2-sol(expl) Fix tmux bar "
         n_no = render_subagent_row(_active(role="explore", progress=prog), narrow=True)
-        assert _tmux_tokens(n_no)[1] == " subagt gpt-6.2-sol(expl) Fix tmux bar "
+        assert _tmux_tokens(n_no)[1] == "gpt-6.2-sol(expl) Fix tmux bar "
 
-    # Verbose claude-* model IDs shorten to "Opus 5.5" / "Sonnet 5.5" / "Haiku 5.5"
-    for raw_m, short_m in (
-        ("claude-opus-5-5", "Opus 5.5"),
-        ("claude-opus-5-5-high", "Opus 5.5"),
-        ("claude-sonnet-5-5-high", "Sonnet 5.5"),
-        ("claude-haiku-5-5", "Haiku 5.5"),
+    # Verbose claude-* model IDs shorten and prepend compact provider tag (AGY / CLD / CDX).
+    for raw_m, drv, short_m in (
+        ("claude-opus-5-5", None, "Opus 5.5"),
+        ("claude-opus-5-5", "claude", "CLD:Opus 5.5"),
+        ("claude-opus-5-5-high", "agy", "AGY:Opus 5.5"),
+        ("claude-sonnet-5-5-high", "claude", "CLD:Sonnet 5.5"),
+        ("claude-haiku-5-5", "agy", "AGY:Haiku 5.5"),
+        ("gemini-4-neon-high", "agy", "AGY:gemini-4-neon-high"),
+        ("gpt-6.2-sol", "codex", "CDX:gpt-6.2-sol"),
     ):
-        row_cl = render_subagent_row(_active(model=raw_m, role="implement", title="Build", progress=None), index=1, total=5)
-        assert _tmux_tokens(row_cl)[1] == f" subagt 1/5 {short_m}(impl) Build "
+        row_cl = render_subagent_row(
+            _active(model=raw_m, driver=drv, role="implement", title="Build", progress=None),
+            index=1,
+            total=5,
+        )
+        assert _tmux_tokens(row_cl)[1] == f"1/5 {short_m}(impl) Build "
 
     # Overflow badge (+N) rendered in bold colour130 when extra_count > 0.
     w_extra = render_subagent_row(_active(role="test", progress=None), narrow=False, extra_count=2)
     assert "#[fg=colour130]#[bright](+2)#[nobright]#[fg=colour235]" in w_extra
-    assert _tmux_tokens(w_extra)[1] == " subagt gpt-6.2-sol(test) Fix tmux bar (+2) "
+    assert _tmux_tokens(w_extra)[1] == "gpt-6.2-sol(test) Fix tmux bar (+2) "
 
 
 def test_render_subagent_row_escapes_tmux_and_strips_ansi() -> None:
@@ -1803,7 +1813,7 @@ def test_render_subagent_row_escapes_tmux_and_strips_ansi() -> None:
         assert "fg=red" not in directives and "bg=red" not in directives
         assert "evil##[fg=red]" in row
         assert "##(rm -rf ~)" in row
-        assert vis.startswith(" subagt evil#[fg=red](")
+        assert vis.startswith("evil#[fg=red](")
         assert "W1:#[bg=red]" in vis
         assert row.endswith(" " + PILL_END)
 
@@ -1830,7 +1840,7 @@ def test_render_subagent_rows_counts_and_overflow() -> None:
         assert len(rows_w) == count
         assert len(rows_n) == count
         for idx in range(count):
-            expected_vis = f" subagt {idx + 1}/{count} model-{idx}(impl) W{idx}:mcp-Task {idx} step {idx} "
+            expected_vis = f"{idx + 1}/{count} model-{idx}(impl) W{idx}:mcp-Task {idx} step {idx} "
             assert _tmux_tokens(rows_w[idx])[1] == expected_vis
             assert _tmux_tokens(rows_n[idx])[1] == expected_vis
             assert "(+" not in rows_w[idx]
@@ -1842,8 +1852,8 @@ def test_render_subagent_rows_counts_and_overflow() -> None:
     assert len(rows5_w) == 3
     assert len(rows5_n) == 3
     for idx in range(3):
-        expected_vis = f" subagt {idx + 1}/5 model-{idx}(impl) W{idx}:mcp-Task {idx} step {idx} "
-        assert f"#[fg=colour130]#[bright]subagt {idx + 1}/5#[nobright]" in rows5_w[idx]
+        expected_vis = f"{idx + 1}/5 model-{idx}(impl) W{idx}:mcp-Task {idx} step {idx} "
+        assert f"#[fg=colour130]#[bright]{idx + 1}/5#[nobright]" in rows5_w[idx]
         assert _tmux_tokens(rows5_w[idx])[1] == expected_vis
         assert _tmux_tokens(rows5_n[idx])[1] == expected_vis
     assert "model-3" not in "".join(rows5_w)
@@ -2481,9 +2491,9 @@ def test_seventeen_active_attempts_exact_overflow_badge(
 
     rows_direct = render_subagent_rows(active_top3, narrow=False, total_active=count_active_subagents(state_dir))
     assert len(rows_direct) == 3
-    assert "subagt 1/17 " in strip_tmux_tags(rows_direct[0])
-    assert "subagt 2/17 " in strip_tmux_tags(rows_direct[1])
-    assert "subagt 3/17 " in strip_tmux_tags(rows_direct[2])
+    assert strip_tmux_tags(rows_direct[0]).startswith("1/17 AGY:")
+    assert strip_tmux_tags(rows_direct[1]).startswith("2/17 AGY:")
+    assert strip_tmux_tags(rows_direct[2]).startswith("3/17 AGY:")
 
     cache_dir = tmp_path / "cache17"
     rc = cli.main(
@@ -2499,11 +2509,11 @@ def test_seventeen_active_attempts_exact_overflow_badge(
     assert rc == 0
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 3
-    assert "subagt 1/17 " in strip_tmux_tags(lines[0])
-    assert "subagt 3/17 " in strip_tmux_tags(lines[2])
+    assert strip_tmux_tags(lines[0]).startswith("1/17 AGY:")
+    assert strip_tmux_tags(lines[2]).startswith("3/17 AGY:")
     assert (cache_dir / "active_count.txt").read_text(encoding="utf-8") == "3\n"
-    assert "subagt 3/17 " in strip_tmux_tags((cache_dir / "subagent_2_wide.txt").read_text(encoding="utf-8"))
-    assert "subagt 3/17 " in strip_tmux_tags((cache_dir / "subagent_2_narrow.txt").read_text(encoding="utf-8"))
+    assert strip_tmux_tags((cache_dir / "subagent_2_wide.txt").read_text(encoding="utf-8")).startswith("3/17 AGY:")
+    assert strip_tmux_tags((cache_dir / "subagent_2_narrow.txt").read_text(encoding="utf-8")).startswith("3/17 AGY:")
 
 
 def test_claude_fable_display_quota_wide_and_narrow_and_passive_isolation() -> None:
