@@ -171,7 +171,7 @@ class QuotaDefaults:
 class ExecutionDefaults:
     global_max_concurrency: int | None = None
     startup_lease_seconds: int = 30
-    turn_timeout_seconds: int = 3600
+    turn_timeout_seconds: int = 10800
     kill_grace_seconds: int = 5
     log_retention_days: int = 3
     max_log_bytes: int = 10_485_760

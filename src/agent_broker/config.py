@@ -297,7 +297,7 @@ def parse_and_validate_config(
             e_raw.get("startup_lease_seconds", 30), "defaults.execution.startup_lease_seconds"
         ),
         turn_timeout_seconds=_require_pos_int(
-            e_raw.get("turn_timeout_seconds", 3600), "defaults.execution.turn_timeout_seconds"
+            e_raw.get("turn_timeout_seconds", 10800), "defaults.execution.turn_timeout_seconds"
         ),
         kill_grace_seconds=_require_pos_int(
             e_raw.get("kill_grace_seconds", 5), "defaults.execution.kill_grace_seconds"
@@ -811,7 +811,7 @@ defaults:
     inflight_penalty_pct: 5
   execution:
     startup_lease_seconds: 30
-    turn_timeout_seconds: 3600
+    turn_timeout_seconds: 10800
     kill_grace_seconds: 5
     log_retention_days: 3
     max_log_bytes: 10485760
