@@ -282,6 +282,10 @@ def parse_and_validate_config(
             "kill_grace_seconds",
             "log_retention_days",
             "max_log_bytes",
+            "session_retention_hours",
+            "worktree_retention_hours",
+            "max_sessions_mb",
+            "auto_gc_interval_seconds",
         },
         "defaults.execution",
     )
@@ -303,6 +307,18 @@ def parse_and_validate_config(
         ),
         max_log_bytes=_require_pos_int(
             e_raw.get("max_log_bytes", 10_485_760), "defaults.execution.max_log_bytes", min_val=1024
+        ),
+        session_retention_hours=_require_pos_int(
+            e_raw.get("session_retention_hours", 72), "defaults.execution.session_retention_hours"
+        ),
+        worktree_retention_hours=_require_pos_int(
+            e_raw.get("worktree_retention_hours", 72), "defaults.execution.worktree_retention_hours"
+        ),
+        max_sessions_mb=_require_pos_int(
+            e_raw.get("max_sessions_mb", 3072), "defaults.execution.max_sessions_mb", min_val=0
+        ),
+        auto_gc_interval_seconds=_require_pos_int(
+            e_raw.get("auto_gc_interval_seconds", 3600), "defaults.execution.auto_gc_interval_seconds", min_val=0
         ),
     )
 

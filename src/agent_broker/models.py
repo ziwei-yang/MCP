@@ -175,6 +175,10 @@ class ExecutionDefaults:
     kill_grace_seconds: int = 5
     log_retention_days: int = 3
     max_log_bytes: int = 10_485_760
+    session_retention_hours: int = 72
+    worktree_retention_hours: int = 72
+    max_sessions_mb: int = 3072
+    auto_gc_interval_seconds: int = 3600
 
 
 @dataclass(frozen=True)

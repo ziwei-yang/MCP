@@ -101,6 +101,11 @@ def _cmd_tmux_status(ns: argparse.Namespace, svc: BrokerService | None) -> int:
     else:
         assert svc is not None
         payload = svc.engine_status(refresh=ns.refresh)
+        if ns.refresh:
+            try:
+                svc.maybe_auto_gc()
+            except Exception:
+                pass
 
     passive = load_claude_passive_cache(Path(ns.claude_cache) if ns.claude_cache else None)
     active: list[dict] = []

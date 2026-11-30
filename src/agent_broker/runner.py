@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import fcntl
 import hashlib
 import json
 import os
@@ -55,6 +56,44 @@ from agent_broker.router import (
     make_quota_scope_id,
 )
 from agent_broker.rules import build_rules_preamble, discover_repo_rules
+
+
+_MANAGED_TASK_DIR_RE = re.compile(r"^t-[0-9a-f]{8,}$")
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    for dp, _, fns in os.walk(path):
+        for fn in fns:
+            fp = os.path.join(dp, fn)
+            try:
+                if not os.path.islink(fp):
+                    total += os.path.getsize(fp)
+            except OSError:
+                pass
+    return total
+
+
+def _effective_mtime(path: Path, task_updated_at: float | None) -> float:
+    try:
+        st_mtime = path.stat().st_mtime
+    except OSError:
+        st_mtime = 0.0
+    if task_updated_at is not None:
+        return max(st_mtime, task_updated_at)
+    return st_mtime
+
+
+def _safe_remove_worktree_dir(repo_root: str | None, wt_dir: Path) -> None:
+    if repo_root:
+        rp = Path(repo_root)
+        if rp.is_dir() and (rp / ".git").exists():
+            try:
+                remove_worktree(rp, wt_dir)
+                return
+            except Exception:
+                pass
+    shutil.rmtree(wt_dir, ignore_errors=True)
 
 
 def default_config_path() -> Path:
@@ -444,6 +483,10 @@ class BrokerService:
             title=clean_title,
             caller=resolved_caller,
         )
+        try:
+            self.maybe_auto_gc()
+        except Exception:
+            pass
         return {
             "task_id": task_id,
             "turn_id": turn_id,
@@ -1038,25 +1081,72 @@ class BrokerService:
             "display_quotas": display_quotas_out,
         }
 
-    def gc(self, *, now: float | None = None) -> dict[str, Any]:
-        """Two-phase GC: Phase A reap_stale_attempts, Phase B prune_artifacts with strict exemptions."""
+    def maybe_auto_gc(self, *, now: float | None = None) -> dict[str, Any] | None:
+        """Run throttled GC at most once per ``auto_gc_interval_seconds`` across processes."""
         config, _ = self.load_config()
-        ts = time.time() if now is None else now
+        interval = config.execution_defaults.auto_gc_interval_seconds
+        if interval <= 0:
+            return None
+        ts = time.time() if now is None else float(now)
+        marker = self.state_dir / "last_gc_at"
+        try:
+            if marker.is_file() and (ts - marker.stat().st_mtime) < interval:
+                return None
+        except OSError:
+            pass
+
+        lock_path = self.state_dir / "gc.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None
+            try:
+                try:
+                    if marker.is_file() and (ts - marker.stat().st_mtime) < interval:
+                        return None
+                except OSError:
+                    pass
+                res = self.gc(now=ts)
+                try:
+                    marker.write_text(f"{ts:.3f}\n", encoding="utf-8")
+                    os.utime(marker, (ts, ts))
+                except OSError:
+                    pass
+                return res
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+    def gc(self, *, now: float | None = None) -> dict[str, Any]:
+        """Two-phase GC: Phase A reap_stale_attempts, Phase B prune logs/artifacts/worktrees/sessions."""
+        config, _ = self.load_config()
+        ts = time.time() if now is None else float(now)
         reaped = reap_stale_attempts(self.db, config, now=ts)
 
-        cutoff = ts - (config.execution_defaults.log_retention_days * 86400)
+        ed = config.execution_defaults
+        log_cutoff = ts - (ed.log_retention_days * 86400)
+        sess_cutoff = ts - (ed.session_retention_hours * 3600)
+        wt_cutoff = ts - (ed.worktree_retention_hours * 3600)
+
         protected_tasks: set[str] = set()
+        task_meta: dict[str, tuple[str | None, str | None, float | None]] = {}
         with self.db.readonly() as conn:
-            # Exempt active attempts, unapplied write tasks, unresolved journals, conflict_manual, and review-referenced tasks
+            for r in conn.execute("SELECT task_id, repo_root, apply_status, mode, updated_at FROM tasks"):
+                tid = r["task_id"]
+                updated_at = float(r["updated_at"]) if r["updated_at"] is not None else None
+                task_meta[tid] = (r["repo_root"], r["apply_status"], updated_at)
+                # Protect active apply/conflict states unconditionally; protect unapplied write tasks within retention window.
+                if r["mode"] == "write":
+                    if r["apply_status"] in ("applying", "conflict_manual"):
+                        protected_tasks.add(tid)
+                    elif r["apply_status"] == "none" and (updated_at is None or updated_at >= wt_cutoff):
+                        protected_tasks.add(tid)
             for r in conn.execute(
                 "SELECT DISTINCT task_id FROM attempts WHERE status IN ('starting','running','cancelling')"
             ):
                 protected_tasks.add(r["task_id"])
             for r in conn.execute("SELECT DISTINCT task_id FROM turns WHERE status = 'queued'"):
-                protected_tasks.add(r["task_id"])
-            for r in conn.execute(
-                "SELECT task_id FROM tasks WHERE apply_status IN ('none','applying','conflict_manual') AND mode='write'"
-            ):
                 protected_tasks.add(r["task_id"])
             for r in conn.execute(
                 "SELECT DISTINCT task_id FROM apply_journals WHERE status IN ('applying','conflict_manual')"
@@ -1066,7 +1156,6 @@ class BrokerService:
                 protected_tasks.add(r["source_task_id"])
 
         pruned_logs = 0
-        pruned_artifacts = 0
         log_dir = self.state_dir / "logs"
         if log_dir.is_dir():
             for p in log_dir.iterdir():
@@ -1075,10 +1164,14 @@ class BrokerService:
                 tid = p.name.split("_t", 1)[0]
                 if tid in protected_tasks:
                     continue
-                if p.stat().st_mtime < cutoff:
-                    p.unlink(missing_ok=True)
-                    pruned_logs += 1
+                try:
+                    if p.stat().st_mtime < log_cutoff:
+                        p.unlink(missing_ok=True)
+                        pruned_logs += 1
+                except OSError:
+                    pass
 
+        pruned_artifacts = 0
         art_root = self.state_dir / "artifacts"
         if art_root.is_dir():
             for d in art_root.iterdir():
@@ -1087,26 +1180,87 @@ class BrokerService:
                 tid = d.name.split("_t", 1)[0]
                 if tid in protected_tasks:
                     continue
-                if d.stat().st_mtime < cutoff:
+                meta = task_meta.get(tid)
+                if _effective_mtime(d, meta[2] if meta else None) < log_cutoff:
                     shutil.rmtree(d, ignore_errors=True)
                     pruned_artifacts += 1
 
+        pruned_worktrees = 0
+        pruned_wt_tids: list[str] = []
+        wt_root = self.state_dir / "worktrees"
+        if wt_root.is_dir():
+            for d in wt_root.iterdir():
+                if not d.is_dir():
+                    continue
+                tid = d.name
+                # Never touch non-broker sibling directories placed alongside worktrees (e.g. build deps).
+                if tid not in task_meta and not _MANAGED_TASK_DIR_RE.match(tid):
+                    continue
+                if tid in protected_tasks:
+                    continue
+                meta = task_meta.get(tid)
+                repo_root = meta[0] if meta else None
+                apply_status = meta[1] if meta else None
+                updated_at = meta[2] if meta else None
+                should_prune = (
+                    apply_status in ("applied", "discarded")
+                    or _effective_mtime(d, updated_at) < wt_cutoff
+                )
+                if should_prune:
+                    _safe_remove_worktree_dir(repo_root, d)
+                    pruned_worktrees += 1
+                    if tid in task_meta:
+                        pruned_wt_tids.append(tid)
+
+        if pruned_wt_tids:
+            with self.db.immediate() as conn:
+                conn.executemany(
+                    "UPDATE tasks SET worktree_path = NULL WHERE task_id = ?",
+                    [(tid,) for tid in pruned_wt_tids],
+                )
+
         pruned_sessions = 0
+        pruned_sessions_cap = 0
         sess_root = self.state_dir / "task_sessions"
         if sess_root.is_dir():
+            remaining_sessions: list[tuple[float, int, Path, bool]] = []
             for d in sess_root.iterdir():
                 if not d.is_dir():
                     continue
-                if d.name in protected_tasks:
+                tid = d.name
+                if tid not in task_meta and not _MANAGED_TASK_DIR_RE.match(tid):
                     continue
-                if d.stat().st_mtime < cutoff:
+                meta = task_meta.get(tid)
+                eff_mtime = _effective_mtime(d, meta[2] if meta else None)
+                is_prot = tid in protected_tasks
+                if not is_prot and eff_mtime < sess_cutoff:
                     shutil.rmtree(d, ignore_errors=True)
                     pruned_sessions += 1
+                    continue
+                if ed.max_sessions_mb > 0:
+                    remaining_sessions.append((eff_mtime, _dir_size_bytes(d), d, is_prot))
+
+            if ed.max_sessions_mb > 0 and remaining_sessions:
+                cap_bytes = ed.max_sessions_mb * 1024 * 1024
+                total_bytes = sum(sz for _, sz, _, _ in remaining_sessions)
+                if total_bytes > cap_bytes:
+                    evictable = sorted(
+                        (item for item in remaining_sessions if not item[3]),
+                        key=lambda x: x[0],
+                    )
+                    for _, sz, d, _ in evictable:
+                        if total_bytes <= cap_bytes:
+                            break
+                        shutil.rmtree(d, ignore_errors=True)
+                        total_bytes -= sz
+                        pruned_sessions_cap += 1
 
         return {
             "reaped_attempts": reaped,
             "pruned_logs": pruned_logs,
             "pruned_artifacts": pruned_artifacts,
             "pruned_sessions": pruned_sessions,
+            "pruned_sessions_cap": pruned_sessions_cap,
+            "pruned_worktrees": pruned_worktrees,
             "protected_tasks_count": len(protected_tasks),
         }
