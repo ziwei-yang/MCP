@@ -915,7 +915,8 @@ roles:
   explore:     { pool: "large_context", mode: "read_only" }
   implement:   { pool: "execution",     mode: "write" }
   test:        { pool: "execution",     mode: "write" }
-  plan_review: { pool: "large_context", mode: "read_only" }
+  review:      { pool: "review",        mode: "read_only" }
+  plan_review: { pool: "review",        mode: "read_only" }
   code_review: { pool: "review",        mode: "read_only" }
 
 pools:

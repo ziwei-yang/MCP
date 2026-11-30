@@ -702,8 +702,13 @@ class BrokerDB:
                 "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES (?, 1, ?, 'queued', ?)",
                 (tid, prompt, ts),
             )
-            # Persist pending review immediately on code_review task creation (§4.2)
-            if role == "code_review" and source_task_id and source_turn_id is not None and source_patch_sha256:
+            # Persist pending review immediately on patch-bound review task creation (§4.2)
+            if (
+                role in ("review", "code_review", "plan_review")
+                and source_task_id
+                and source_turn_id is not None
+                and source_patch_sha256
+            ):
                 conn.execute(
                     "INSERT INTO reviews("
                     "review_task_id, review_turn_id, source_task_id, source_turn_id, patch_sha256, verdict, review_seq"
@@ -775,7 +780,7 @@ class BrokerDB:
                 (task_id, next_turn, prompt, ts),
             )
             if (
-                task["role"] == "code_review"
+                task["role"] in ("review", "code_review", "plan_review")
                 and task["source_task_id"]
                 and task["source_turn_id"] is not None
                 and task["source_patch_sha256"]
@@ -1256,7 +1261,7 @@ class BrokerDB:
                     (worktree_path, ts, att["task_id"]),
                 )
 
-            if task["role"] == "code_review":
+            if task["role"] in ("review", "code_review", "plan_review"):
                 final_v = review_verdict
                 if final_v is None:
                     final_v = ReviewVerdict.FAILED if status != AttemptStatus.COMPLETED else ReviewVerdict.FAILED

@@ -304,29 +304,40 @@ def test_deterministic_mixed_rejection_order() -> None:
     assert dec3.announce_fallback is True
 
 
-def test_plan_review_and_explore_prefer_large_context_pool() -> None:
+def test_explore_uses_large_context_and_reviews_prefer_codex() -> None:
     cfg, state, scopes = _base_state()
-    assert cfg.roles["plan_review"].pool == "large_context"
     assert cfg.roles["explore"].pool == "large_context"
+    assert cfg.roles["review"].pool == "review"
+    assert cfg.roles["plan_review"].pool == "review"
     assert cfg.roles["code_review"].pool == "review"
 
-    # Even when codex has the highest remaining quota (98%), plan_review & explore pick 1M-context tier 1!
-    for role in ("plan_review", "explore"):
-        dec = route_turn(cfg, state, role)
-        assert dec.selected_worker_id in {"neo_acc01", "agy_opus_acc01", "opus_acc01"}
-        assert dec.selected_tier_name == "primary"
-        assert dec.announce_fallback is False
+    # Even when codex has the highest remaining quota (98%), explore picks 1M-context tier 1!
+    dec_expl = route_turn(cfg, state, "explore")
+    assert dec_expl.selected_worker_id in {"neo_acc01", "agy_opus_acc01", "opus_acc01"}
+    assert dec_expl.selected_tier_name == "primary"
+    assert dec_expl.announce_fallback is False
 
-    # code_review still stays on review pool -> codex_acc01 primary
-    dec_cr = route_turn(cfg, state, "code_review")
-    assert dec_cr.selected_worker_id == "codex_acc01"
-    assert dec_cr.selected_tier_name == "primary"
+    # Unified `review` and legacy aliases (`plan_review`, `code_review`) all route to review pool -> codex_acc01 primary
+    for role in ("review", "plan_review", "code_review"):
+        dec_rev = route_turn(cfg, state, role)
+        assert dec_rev.selected_worker_id == "codex_acc01"
+        assert dec_rev.selected_tier_name == "primary"
+        assert dec_rev.announce_fallback is False
 
-    # If all 1M-context workers are quota-blocked/cooled, plan_review falls back to codex_acc01
+    # If codex is cooled/quota-blocked, review/plan_review fall back to Opus / Neon
+    state.cooldowns[scopes["cx"]] = CooldownState(scopes["cx"], 9999.0, 10)
+    for role in ("review", "plan_review"):
+        dec_pr_fb = route_turn(cfg, state, role)
+        assert dec_pr_fb.selected_worker_id in {"agy_opus_acc01", "neo_acc01", "opus_acc01"}
+        assert dec_pr_fb.selected_tier_name == "fallback"
+        assert dec_pr_fb.announce_fallback is True
+    state.cooldowns.pop(scopes["cx"], None)
+
+    # If all 1M-context workers are quota-blocked/cooled, explore falls back to codex_acc01
     state.cooldowns[scopes["gem"]] = CooldownState(scopes["gem"], 9999.0, 10)
     state.cooldowns[scopes["3p"]] = CooldownState(scopes["3p"], 9999.0, 10)
     state.cooldowns[scopes["cl"]] = CooldownState(scopes["cl"], 9999.0, 10)
-    dec_fb = route_turn(cfg, state, "plan_review")
+    dec_fb = route_turn(cfg, state, "explore")
     assert dec_fb.selected_worker_id == "codex_acc01"
     assert dec_fb.selected_tier_name == "fallback"
     assert dec_fb.announce_fallback is True
@@ -441,10 +452,9 @@ def test_codex_execution_spillover_requires_both_low_primary_and_expiring_codex(
     assert dec_impl2.selected_worker_id in {"opus_acc01", "neo_acc01"}
     state.scope_inflight[scopes["cx"]] = 0
 
-    # 2. `large_context` roles (`explore`, `plan_review`) NEVER spill over to Codex when primary is eligible!
-    for role in ("explore", "plan_review"):
-        dec_lc = route_turn(cfg, state, role)
-        assert dec_lc.selected_worker_id in {"opus_acc01", "neo_acc01"}
+    # 2. `large_context` role (`explore`) NEVER spills over to Codex when primary is eligible!
+    dec_lc = route_turn(cfg, state, "explore")
+    assert dec_lc.selected_worker_id in {"opus_acc01", "neo_acc01"}
 
     # 3. Condition 2b fails (Codex resets in 72h > 36h) -> NO spillover!
     state.snapshots[scopes["cx"]] = QuotaSnapshot(

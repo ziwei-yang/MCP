@@ -16,9 +16,9 @@
    - **Claude 主脑动态预留**与 **Codex `execution` 池温和顶班（`spillover`）**：既保证与主脑共享的 Claude 账号始终留有充足余量，又避免即将重置的 Codex 余量过期浪费。
    - 默认不设人为并发上限，支持同时拉起多个子代理并行干活。
 2. **按角色分池调度（好钢用在刀刃上）**
-   - `explore` / `plan_review` → **`large_context` 池**：优先派给大上下文模型（1M 上下文的 Gemini / Claude Opus），主池全部熔断时自动降级到 Codex。
+   - `explore` → **`large_context` 池**：优先派给大上下文模型（1M 上下文的 Gemini / Claude Opus），主池全部熔断时自动降级到 Codex。
    - `implement` / `test` → **`execution` 池**：主备分层，优先走余量最足的执行模型；当主池偏紧且 Codex 即将重置且有富余时，允许 Codex 温和顶班。
-   - `code_review` → **`review` 池**：优先由 Codex 做交叉审查，避免“自己审自己”。
+   - `review`（兼容旧别名 `plan_review` / `code_review`）→ **`review` 池**：统一优先由 **Codex** 做跨模型方案评审与代码审查，限额/冷却时自动回退 Opus / Neon，避免“自己审自己”。
 3. **Git Worktree 隔离写入 + 原子合入**
    - 所有写入型任务（`implement` / `test`）都在独立的 `git worktree` 中执行，**绝不直接污染你的主工作区**。
    - 完成后自动生成不可变补丁包（`patch.diff` + `manifest.json`），支持一键 `apply` 合入、`discard` 丢弃、冲突恢复，以及按需开启的 `code_review` 强门禁。
@@ -53,9 +53,9 @@ flowchart LR
 
 | 角色（`role`） | 写入模式 | 路由池（`pool`） | `primary` 主力层 | `fallback` 备选层 | 特殊策略 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `explore` / `plan_review` | 只读（直读主仓） | `large_context` | `neo_acc01`（AGY `gemini` 桶）<br/>`agy_opus_acc01`（AGY `3p` 桶）<br/>`opus_acc01`（Claude `default` 桶） | `codex_acc01`（Codex `default` 桶） | 仅当 `primary` 全部熔断/冷却时降级，**不启用** Codex 顶班 |
+| `explore` | 只读（直读主仓） | `large_context` | `neo_acc01`（AGY `gemini` 桶）<br/>`agy_opus_acc01`（AGY `3p` 桶）<br/>`opus_acc01`（Claude `default` 桶） | `codex_acc01`（Codex `default` 桶） | 仅当 `primary` 全部熔断/冷却时降级，**不启用** Codex 顶班 |
 | `implement` / `test` | 独立 `git worktree` 写入 | `execution` | `neo_acc01`、`agy_opus_acc01`、`opus_acc01` | `codex_acc01` | **启用 Codex 温和顶班（`spillover`）**，见第 4 节 |
-| `code_review` | 只读 | `review` | `codex_acc01` | `agy_opus_acc01`、`neo_acc01`、`opus_acc01` | 优先由 Codex 做跨模型交叉审查 |
+| `review`（兼容 `plan_review` / `code_review`） | 只读 | `review` | `codex_acc01` | `agy_opus_acc01`、`neo_acc01`、`opus_acc01` | 统一优先由 **Codex** 做方案评审与代码交叉审查，限额时回退 Opus / Neon |
 
 > **硬禁模型与只读展示桶**：`fable` 模型在代码层硬禁，绝不会进入任何子代理路由池；Claude 账号的 `Fable` 周用量仅作为 `display_quotas` 只读胶囊展示在 tmux 状态栏中供主脑参考。
 
@@ -344,8 +344,7 @@ uv run pytest -q
 2. **创建任务（`create_task`）**：
    - **只读角色**（直接在目标仓库只读运行，可任意并行）：
      - `explore`：代码调研、架构梳理、日志排查（路由至 `large_context` 池，优先 1M 上下文模型）。
-     - `plan_review`：复杂任务开工前的方案评审（路由至 `large_context` 池）。
-     - `code_review`：针对改动或 `source_task_id` 的代码审查（路由至 `review` 池，优先 Codex 交叉审查）。
+     - `review`：方案评审、代码审查或绑定 `source_task_id` 的补丁验收（统一路由至 `review` 池，优先 Codex 交叉审查，限额回退 Opus / Neon；旧别名 `plan_review` / `code_review` 均指向同一 `review` 池）。
    - **写入角色**（在独立 `git worktree` 中隔离执行，不直接修改主工作区）：
      - `implement`：功能开发、重构、Bug 修复。
      - `test`：编写与运行测试。

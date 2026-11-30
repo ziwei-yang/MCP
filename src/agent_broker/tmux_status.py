@@ -97,8 +97,9 @@ PROVIDER_SHORT: dict[str, str] = {
 ROLE_SHORT: dict[str, str] = {
     "implement": "impl",
     "explore": "expl",
-    "code_review": "crev",
-    "plan_review": "prev",
+    "review": "rev",
+    "code_review": "rev",
+    "plan_review": "rev",
     "test": "test",
 }
 

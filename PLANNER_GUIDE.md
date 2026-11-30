@@ -6,7 +6,7 @@ Use `agent-broker` MCP to delegate subagent work across engines/accounts with re
 
 1. **Do NOT use native subagent tools** (`Agent`, `Task`, `invoke_subagent`, `define_subagent`) when delegating work — they are blocked by PreToolUse hooks. Use `agent-broker` instead.
 2. **Create a task** via MCP `create_task(role, prompt, workdir, title=..., caller=..., ...)`:
-   - Read-only roles: `explore` (`large_context` pool: 1M-context Neon-High / Claude Opus first), `plan_review` (`large_context` pool: 1M-context Neon-High / Claude Opus first), `code_review` (`review` pool: Codex first)
+   - Read-only roles: `explore` (`large_context` pool: 1M-context Neon-High / Claude Opus first), `review` (`review` pool: Codex first, fallback Opus / Neon; legacy aliases `plan_review` / `code_review` route identically to `review`)
    - Write roles (isolated git worktree): `implement`, `test`
    - Optional `title`: concise human-readable goal/topic displayed in tmux subagent rows and progress logs (recommended whenever the prompt starts with context or instructions; otherwise derived from the first non-boilerplate prompt line).
    - Optional `caller`: override the auto-detected caller label (by default auto-detected from `$TMUX_PANE` window index/title, `workdir` project name, and parent planner process/model, e.g. `W5:mcp(Neon)`).
@@ -20,7 +20,7 @@ Use `agent-broker` MCP to delegate subagent work across engines/accounts with re
    - Call `cancel_task(task_id)` to abort a stuck or unneeded task.
 5. **Merge write tasks (Plan Review First, Optional Code Review)**:
    - Write tasks never modify the user's main working tree directly.
-   - For non-trivial / multi-step tasks, run a `plan_review` task (prefers 1M-context Neon-High / Claude Opus, fallback to Codex) during planning to lock down goals, architecture, and deterministic steps.
+   - For non-trivial / multi-step tasks, run a `review` task (prefers Codex, fallback to Opus / Neon) during planning to lock down goals, architecture, and deterministic steps.
    - After `implement` / `test` completes and tests pass, `code_review` is **optional and OFF by default** — call `worktree_action(task_id, action="apply", require_review_match=False)` to merge to the main repo (or `action="discard"` to drop it).
    - For critical / HFT production code or whenever the user explicitly asks for code review, run a `code_review` task bound to `source_task_id`, wait for `review_verdict == "approved"`, and enforce `worktree_action(task_id, action="apply", require_review_match=True)`.
    - If `apply` reports a conflict, inspect and resolve it, then call `worktree_action(task_id, action="resolve_conflict", resolution="applied" | "aborted")`.

@@ -456,7 +456,7 @@ class BrokerService:
 
         src_turn: int | None = None
         src_sha: str | None = None
-        if role == "code_review" and source_task_id:
+        if role in ("review", "code_review", "plan_review") and source_task_id:
             _, sturn = self.db.get_task_and_turn(source_task_id, source_turn_id)
             if sturn["status"] != AttemptStatus.COMPLETED.value or not sturn["patch_sha256"]:
                 raise BrokerDBError(
@@ -590,7 +590,7 @@ class BrokerService:
         preamble = build_rules_preamble(rules, driver_id)
         parts = [preamble]
 
-        if task["role"] == "code_review" and task["source_task_id"]:
+        if task["role"] in ("review", "code_review", "plan_review") and task["source_task_id"]:
             _, sturn = self.db.get_task_and_turn(task["source_task_id"], int(task["source_turn_id"]))
             adir = Path(sturn["artifact_dir"])
             patch_path = adir / "patch.diff"
@@ -859,7 +859,10 @@ class BrokerService:
                     exit_code,
                     wcfg.model,
                     config.safety_defaults.extra_forbidden_models,
-                    is_code_review=(task["role"] == "code_review"),
+                    is_code_review=(
+                        task["role"] == "code_review"
+                        or (task["role"] in ("review", "plan_review") and bool(task["source_task_id"]))
+                    ),
                 )
 
                 # 429 / quota_exceeded handling with atomic retry handoff

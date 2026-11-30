@@ -1699,8 +1699,9 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
     assert ROLE_SHORT == {
         "implement": "impl",
         "explore": "expl",
-        "code_review": "crev",
-        "plan_review": "prev",
+        "review": "rev",
+        "code_review": "rev",
+        "plan_review": "rev",
         "test": "test",
     }
 
@@ -1752,7 +1753,7 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
     assert wide.endswith(" " + PILL_END)
     directives_w, vis_w = _tmux_tokens(wide)
     assert set(directives_w) <= _SUBAGENT_ROW_DIRECTIVES
-    assert vis_w.startswith("Neon High(crev) W5:mcp/feature-branch(Neon)-")
+    assert vis_w.startswith("Neon High(rev) W5:mcp/feature-branch(Neon)-")
     assert "tool: " not in vis_w
     assert "run_command pytest" in vis_w
     assert vis_w.isascii()
@@ -1762,8 +1763,8 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
     assert narrow.endswith(" " + PILL_END)
     directives_n, vis_n = _tmux_tokens(narrow)
     assert set(directives_n) <= _SUBAGENT_ROW_DIRECTIVES
-    assert vis_n.startswith("Neon High(crev) ")
-    rest_n = vis_n[len("Neon High(crev) "):]
+    assert vis_n.startswith("Neon High(rev) ")
+    rest_n = vis_n[len("Neon High(rev) "):]
     caller_n = rest_n.split("-", 1)[0]
     assert _display_width(caller_n) <= 14 and caller_n.endswith("..")
     assert "tool: " not in vis_n
