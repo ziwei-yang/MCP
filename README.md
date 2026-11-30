@@ -4,19 +4,20 @@
 
 当你同时拥有多个 AI 编程订阅/账号（例如 **Claude Code**、**Antigravity / Gemini**、**Codex**，或者同一平台的多个隔离账号）时，`agent-broker` 会把**主对话（Planner）**和**干活的子代理（Subagent）**彻底解耦：主脑只负责拆解任务与验收，所有调研、规划评审、编码、测试、代码审查都通过 `agent-broker` **按云端实时剩余额度自动负载均衡**地分发到最合适、余量最充足的引擎和账号上执行。
 
-> 本文档前半部分**给人看**（介绍核心能力、安装、日常用法与 tmux 状态栏）；后半部分**[给 AI 看](#给-ai-看的planner--agent-接入与调度协议)**（可直接粘贴进 `CLAUDE.md` / `GEMINI.md` / `AGENTS.md` 的标准化调用协议）。
+> 本文档前半部分**给人看**（介绍核心能力、**子代理分派与负载均衡规则**、安装、日常用法与 tmux 状态栏）；后半部分**[给 AI 看](#给-ai-看的planner--agent-接入与调度协议)**（可直接粘贴进 `CLAUDE.md` / `GEMINI.md` / `AGENTS.md` 的标准化调用协议）。
 
 ---
 
 ## 一、核心解决什么问题？
 
 1. **多引擎 × 多账号实时负载均衡（0-token 额度探测）**
-   - 直接调用各家 CLI 的 0-token 云端用量接口（带 3 分钟 TTL 缓存与在途预留），实时掌握每个账号 / 配额桶的 **5h / 7d 剩余额度**。
-   - 按 `remaining_weighted`（剩余额度加权）+ LRU 轮转自动挑最空闲、余量最多的 worker；遇到 429 限流自动冷却并降级切换备用引擎（Fallback），防止单账号额度被打爆。
+   - 直接调用各家 CLI 的 0-token 云端用量接口（带 3 分钟 TTL 缓存与在途扣分），实时掌握每个账号 / 配额桶的 **5h / 7d 剩余额度与重置时间**。
+   - 统一按**精确小时剩余率（`%/h`）**自动挑出“剩余额度相对剩余时间最宽裕、最不该过期浪费”的 worker，并用 `5h` 短窗平滑保护与在途均衡扣分把并行任务分散到各可用引擎；遇到 429 限流自动冷却并切换备选引擎（Fallback）。
+   - **Claude 主脑动态预留**与 **Codex `execution` 池温和顶班（`spillover`）**：既保证与主脑共享的 Claude 账号始终留有充足余量，又避免即将重置的 Codex 余量过期浪费。
    - 默认不设人为并发上限，支持同时拉起多个子代理并行干活。
 2. **按角色分池调度（好钢用在刀刃上）**
-   - `explore` / `plan_review` → **`large_context` 池**：优先派给大上下文模型（如 1M 上下文的 Gemini / Claude Opus），余量不足时自动降级到 Codex。
-   - `implement` / `test` → **`execution` 池**：主备分层，优先走余量最足的执行模型。
+   - `explore` / `plan_review` → **`large_context` 池**：优先派给大上下文模型（1M 上下文的 Gemini / Claude Opus），主池全部熔断时自动降级到 Codex。
+   - `implement` / `test` → **`execution` 池**：主备分层，优先走余量最足的执行模型；当主池偏紧且 Codex 即将重置且有富余时，允许 Codex 温和顶班。
    - `code_review` → **`review` 池**：优先由 Codex 做交叉审查，避免“自己审自己”。
 3. **Git Worktree 隔离写入 + 原子合入**
    - 所有写入型任务（`implement` / `test`）都在独立的 `git worktree` 中执行，**绝不直接污染你的主工作区**。
@@ -44,7 +45,123 @@ flowchart LR
 
 ---
 
-## 二、快速安装与配置
+## 二、子代理分派与负载均衡规则
+
+每次主脑调用 `create_task` 派发子代理时，`agent-broker` 会按以下 5 套规则自动决定由哪一个引擎 / 账号执行，确保**高上下文任务不掉链子、即将重置的额度不浪费、主脑共享 Claude 永不被打空、并行任务自然分散**。
+
+### 1. 角色与路由池映射（Roles → Pools → Tiers）
+
+| 角色（`role`） | 写入模式 | 路由池（`pool`） | `primary` 主力层 | `fallback` 备选层 | 特殊策略 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `explore` / `plan_review` | 只读（直读主仓） | `large_context` | `neo_acc01`（AGY `gemini` 桶）<br/>`agy_opus_acc01`（AGY `3p` 桶）<br/>`opus_acc01`（Claude `default` 桶） | `codex_acc01`（Codex `default` 桶） | 仅当 `primary` 全部熔断/冷却时降级，**不启用** Codex 顶班 |
+| `implement` / `test` | 独立 `git worktree` 写入 | `execution` | `neo_acc01`、`agy_opus_acc01`、`opus_acc01` | `codex_acc01` | **启用 Codex 温和顶班（`spillover`）**，见第 4 节 |
+| `code_review` | 只读 | `review` | `codex_acc01` | `agy_opus_acc01`、`neo_acc01`、`opus_acc01` | 优先由 Codex 做跨模型交叉审查 |
+
+> **硬禁模型与只读展示桶**：`fable` 模型在代码层硬禁，绝不会进入任何子代理路由池；Claude 账号的 `Fable` 周用量仅作为 `display_quotas` 只读胶囊展示在 tmux 状态栏中供主脑参考。
+
+---
+
+### 2. 统一按「精确小时剩余率（`%/h`）」负载均衡打分
+
+同一 tier 内多个可用 worker 采用 `remaining_weighted` 策略竞争，不再按原始剩余百分比粗算，而是**统一折算成每剩余 1 小时可消耗的额度速率（`%/h`）**：
+
+```text
+hours_left   = max((resets_at - now) / 3600, 1.0)            # 浮点小时精度，下限 1h 防重置前除零；缺 resets_at 按 168h
+penalty      = (inflight + unreconciled_ended + 1) * 5%      # 每次并发在途扣 5% 均衡分（inflight_penalty_pct）
+base_rate    = max(0, 100% - (used_7d + penalty)) / hours_left
+
+# 若该账号存在活跃 5h 短窗且 5h 折算余量 < 30%，乘以平滑保护衰减：
+rem_5h       = max(0, 100% - (used_5h + penalty))
+atten_5h     = min(1.0, rem_5h / 30%)                        # 无 5h 窗（如 Claude）时恒为 1.0
+
+score        = base_rate * atten_5h * worker.weight
+```
+
+- **核心效果（防过期浪费）**：7 天窗口共 `168h`，匀速基准约为 `0.60%/h`。同样还剩 `40%` 额度，距离重置只剩 `24h` 的桶（`1.67%/h`）得分远高于还剩 `144h` 的桶（`0.28%/h`），系统会自动优先消化快到期的额度。
+- **并行自然分散**：每个正在跑的同桶子代理都会增加 `5%` 的均衡扣分，连续派发 3～5 个并行任务时会自动把流量摊开到多个可用桶。
+- **破平规则（Tie-breaker）**：得分相同（浮点误差内）时，优先选择 **LRU（最久未派发）** 的 worker，仍相同则按 `worker_id` 字典序确定性挑选。
+
+---
+
+### 3. 硬熔断阈值与 Claude 主对话动态预留
+
+- **在途扣分与硬熔断解耦**：`penalty` **只影响负载均衡打分，绝不触发硬熔断**；是否被 `QUOTA_BLOCKED` 拦截只看云端真实已用比例 `used_pct`。
+- **默认不设人为并发上限**：`global_max_concurrency`、`accounts.*.max_concurrency`、`pools.review.guaranteed_slots` 均默认关闭（不限并发 / `0` 预留槽位），只在 `config.yaml` 显式配置时才生效。
+- **Fail-closed 保护**：标记 `is_planner_shared: true`（与主脑共享）的账号若拿不到有效云端用量快照，宁可拦截也不盲派。
+
+各默认账号 / 配额桶的硬熔断线如下：
+
+| 账号 / 配额桶 | `5h` 硬熔断线 | `7d` 硬熔断线 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **AGY Gemini**（`agy_acc01:gemini` / `neo_acc01`） | `>= 90%` | `>= 90%` | 预留 10% 缓冲 |
+| **AGY 3P**（`agy_acc01:3p` / `agy_opus_acc01`） | `>= 90%` | `>= 95%` | 预留 5% 周缓冲、10% 短窗缓冲 |
+| **Codex**（`codex_acc01:default`） | `>= 100%` | `>= 100%` | 不提前熔断，用满或遇到真实 429 才冷却切换 |
+| **Claude**（`claude_acc01:default` / `opus_acc01`，与主脑共享） | 无 `5h` 窗 | **动态熔断线 `100% - reserve(h)`** | 见下方动态预留公式；缺失 `resets_at` 时退化到静态 `85%` |
+
+#### Claude 主脑共享账号的动态时间预留公式
+
+为了既在周初保护主脑对话额度，又不在周期临近重置时浪费剩余额度，`claude_acc01`（`is_planner_shared: true`）采用连续分段动态预留（默认参数：`reserve_per_hour_pct = 1.0`、`reserve_per_day_pct = 15.0`、`max_reserve_pct = 50.0`）：
+
+```text
+reserve(h)   = min(50%,  15% * floor(h / 24) + min(1% * (h mod 24), 15%))
+threshold(h) = 100% - reserve(h)      # 云端 7d 已用比例 >= threshold(h) 即对子代理硬熔断
+```
+
+直观含义：**每剩 1 小时预留 `1%`，单个自然日内最多预留 `15%`，跨天累加，总预留封顶 `50%`**。典型时间点对照：
+
+| 距离 7d 重置剩余时间 `h` | 给主脑预留的额度 `reserve(h)` | 子代理硬熔断线（已用 `>=` 即停派） |
+| :--- | :--- | :--- |
+| `5 小时` | `5%` | `95%` |
+| `15 ～ 24 小时` | `15%` | `85%` |
+| `30 小时`（1 天 + 6 小时） | `15% + 6% = 21%` | `79%` |
+| `48 小时`（2 天） | `30%` | `70%` |
+| `72 小时`（3 天） | `45%` | `55%` |
+| `>= 77 小时`（含刚重置 `168h`） | **`50%`（封顶）** | **`50%`** |
+
+> 可在 `~/.config/agent-broker/config.yaml` 中对应账号或 worker 的 `quota_overrides` 下自定义 `reserve_per_hour_pct`、`reserve_per_day_pct`、`max_reserve_pct`（热加载立即生效）。
+
+---
+
+### 4. Codex `execution` 池温和顶班规则（`spillover`）
+
+Codex 主力定位是 `code_review`，且常见订阅档位（如 `$20`）相对主力引擎（`$100 / $200`）较小；但当 Codex 临近重置且还有较多富余、同时主力引擎偏紧时，完全不用会白白过期。因此在 **`execution` 池（`implement` / `test`）** 中内置了**温和顶班机制**（`large_context` 池不启用）：
+
+只有**同时满足以下两个条件**时，才会把 `codex_acc01` 临时提升到 `primary` 层参与打分竞争：
+1. **主力层吃紧**：`primary` 层所有可用 worker 的**最高真实小时余量 `< 0.55%/h`**（低于 7 天匀速基准 `0.60%/h`）；
+2. **Codex 临期且有富余**：`codex_acc01` 真实 `7d` 剩余 **`>= 20%`**（给 `code_review` 留底）**且**距离重置 **`<= 36 小时`**。
+
+顶班时的两层防打爆保护：
+- **`max_inflight: 1`**：顶班模式下 Codex 同时最多承接 **1 个** `execution` 在途任务（不影响专职 `review` 池的 `code_review`）。
+- **`score_weight: 0.25`**：参与 `primary` 竞争时，Codex 的 `%/h` 得分乘以 `0.25` 折算权重，只在主力明显紧张或高并发时温和补位，不会瞬间抢空 Codex 额度。
+
+可在 `config.yaml` 的 `pools.execution.spillover` 中按需调整（设为 `null` 或 `enabled: false` 可关闭）：
+
+```yaml
+pools:
+  execution:
+    spillover:
+      workers: ["codex_acc01"]
+      when_primary_below_pct_per_hour: 0.55
+      min_remaining_pct: 20.0
+      max_hours_to_reset: 36.0
+      max_inflight: 1
+      score_weight: 0.25
+```
+
+---
+
+### 5. 多轮续接（Sticky Session）、降级与 429 自动切换
+
+- **同任务续轮粘性绑定（`reply_task`）**：同一任务的后续轮次固定回到**原 worker、原账号与原 CLI 会话**（`--resume` / `--conversation`），保证上下文连贯且绝不串号；续轮不做跨引擎切换。
+- **严格的错误分级与降级策略**：
+  - `config_error` / `safety_violation`：立即停止，**绝不降级**。
+  - `quota_blocked` / `cooldown`：同层无可用 worker 时，按顺序降级到下一 tier（`fallback`）。
+  - `auth_error` / 探针异常：默认**不静默降级**（`fallback_on_non_quota_error: false`），直接报错提醒排查登录或凭据问题。
+- **执行期 429 自动重试**：若首轮执行期间触发上游 429 限流，系统立即将该配额桶置入冷却期（`cooldown`）；只要工作区仍干净，会自动原子切换至备选 worker 重试，并继承原任务超时截止时间（`turn_deadline_at`）。
+
+---
+
+## 三、快速安装与配置
 
 ### 1. 环境要求
 - macOS / Linux，**Python 3.12+**、[`uv`](https://docs.astral.sh/uv/)、`git`
@@ -102,7 +219,7 @@ agent-broker status --refresh
 
 ---
 
-## 三、日常用法
+## 四、日常用法
 
 ### 1. 对人来说怎么用？
 接好之后，你**不需要手动敲调度命令**，直接像平时一样跟主脑对话即可，例如：
@@ -145,8 +262,8 @@ agent-broker gc
 
 `agent-broker` 内置了零卡顿（~2ms 缓存读取）的 tmux 状态栏集成：
 - **没有子代理运行时**：显示 2 行（AI 额度胶囊行 + 原有底部状态栏）。
-- **有子代理运行时**：自动在顶部动态扩展 **1～3 行**实时子代理状态行（最多扩至 5 行，格式为 `subagt 模型(角色) 来源-任务标题 实时进度`），运行结束后自动缩回 2 行。
-- **双层余量进度条**：每个账号/桶的彩色胶囊填充宽度即当前真实剩余额度比例，并支持根据终端宽度自动切换宽屏 / 窄屏（`--narrow`）。
+- **有子代理运行时**：自动在顶部动态扩展 **1～3 行**实时子代理状态行（最多扩至 5 行，格式为 `subagt 1/5 Opus 5.5(impl) 来源-任务标题 实时进度`），运行结束后自动缩回 2 行。
+- **双层余量进度条**：每个账号/桶的彩色胶囊填充宽度即当前真实剩余额度比例（Claude 旁还会显示只读 `Fable` 周用量胶囊，仅供主脑参考、不参与子代理调度），并支持根据终端宽度自动切换宽屏 / 窄屏（`--narrow`）。
 
 在 `~/.tmux.conf` 中加入：
 
@@ -169,7 +286,7 @@ set -g status-format[1] '#[align=left]#{T:status-left}#[align=centre]#{W:#{T:win
 
 手动强制刷新一次状态栏缓存：
 ```bash
-tmux-ai-usage --refresh wide
+bash ~/.local/bin/tmux-ai-usage --refresh wide
 ```
 
 ### 4. 进阶：零代码扩展多账号（`acc02`）或自定义路由
