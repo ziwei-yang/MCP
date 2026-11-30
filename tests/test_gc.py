@@ -236,3 +236,25 @@ def test_maybe_auto_gc_throttling_and_disable(tmp_path: Path) -> None:
     # Disabled when set to 0
     svc_off = _make_service(tmp_path / "off", extra_exec_yaml="    auto_gc_interval_seconds: 0")
     assert svc_off.maybe_auto_gc(now=t0) is None
+
+
+def test_maybe_auto_gc_skips_when_lock_held_and_respects_manual_gc(tmp_path: Path) -> None:
+    import fcntl
+
+    svc = _make_service(tmp_path, extra_exec_yaml="    auto_gc_interval_seconds: 3600")
+    t0 = 1_800_000_000.0
+
+    # Hold gc.lock from a separate fd -> maybe_auto_gc must skip immediately without blocking.
+    lock_path = svc.state_dir / "gc.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as holder:
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+        try:
+            assert svc.maybe_auto_gc(now=t0) is None
+        finally:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+
+    # Once released, manual gc() runs and updates last_gc_at, so immediate maybe_auto_gc skips.
+    svc.gc(now=t0)
+    assert svc.maybe_auto_gc(now=t0 + 60) is None
+    assert svc.maybe_auto_gc(now=t0 + 3601) is not None

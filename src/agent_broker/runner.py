@@ -483,10 +483,6 @@ class BrokerService:
             title=clean_title,
             caller=resolved_caller,
         )
-        try:
-            self.maybe_auto_gc()
-        except Exception:
-            pass
         return {
             "task_id": task_id,
             "turn_id": turn_id,
@@ -621,6 +617,15 @@ class BrokerService:
         return "\n\n---\n\n".join(parts)
 
     def run_turn(self, task_id: str, turn_id: int) -> dict[str, Any]:
+        try:
+            return self._run_turn_impl(task_id, turn_id)
+        finally:
+            try:
+                self.maybe_auto_gc()
+            except Exception:
+                pass
+
+    def _run_turn_impl(self, task_id: str, turn_id: int) -> dict[str, Any]:
         config, warnings = self.load_config()
         reap_stale_attempts(self.db, config)
 
@@ -1081,8 +1086,20 @@ class BrokerService:
             "display_quotas": display_quotas_out,
         }
 
+    def _write_last_gc_at(self, ts: float) -> None:
+        marker = self.state_dir / "last_gc_at"
+        try:
+            marker.write_text(f"{ts:.3f}\n", encoding="utf-8")
+            os.utime(marker, (ts, ts))
+        except OSError:
+            pass
+
     def maybe_auto_gc(self, *, now: float | None = None) -> dict[str, Any] | None:
-        """Run throttled GC at most once per ``auto_gc_interval_seconds`` across processes."""
+        """Run throttled GC at most once per ``auto_gc_interval_seconds`` across processes.
+
+        Uses a non-blocking ``flock`` on ``gc.lock`` so concurrent ``agent-broker run``
+        exits or a concurrent manual ``agent-broker gc`` never double-trigger GC.
+        """
         config, _ = self.load_config()
         interval = config.execution_defaults.auto_gc_interval_seconds
         if interval <= 0:
@@ -1108,20 +1125,28 @@ class BrokerService:
                         return None
                 except OSError:
                     pass
-                res = self.gc(now=ts)
-                try:
-                    marker.write_text(f"{ts:.3f}\n", encoding="utf-8")
-                    os.utime(marker, (ts, ts))
-                except OSError:
-                    pass
+                res = self._gc_unlocked(config, ts)
+                self._write_last_gc_at(ts)
                 return res
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
     def gc(self, *, now: float | None = None) -> dict[str, Any]:
-        """Two-phase GC: Phase A reap_stale_attempts, Phase B prune logs/artifacts/worktrees/sessions."""
+        """Two-phase GC serialized by ``gc.lock``: Phase A reap_stale_attempts, Phase B prune."""
         config, _ = self.load_config()
         ts = time.time() if now is None else float(now)
+        lock_path = self.state_dir / "gc.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                res = self._gc_unlocked(config, ts)
+                self._write_last_gc_at(ts)
+                return res
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+    def _gc_unlocked(self, config: BrokerConfig, ts: float) -> dict[str, Any]:
         reaped = reap_stale_attempts(self.db, config, now=ts)
 
         ed = config.execution_defaults
