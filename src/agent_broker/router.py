@@ -55,6 +55,75 @@ def resolve_worker_thresholds(config: BrokerConfig, worker: WorkerConfig) -> tup
     return b5, b7, lbud
 
 
+def compute_dynamic_reserve_pct(
+    hours_left: float,
+    per_hour_pct: float,
+    per_day_pct: float,
+    max_reserve_pct: float,
+) -> float:
+    """Continuous piecewise reserve: `per_day_pct` per full 24h day + `min(rem_hours * per_hour_pct, per_day_pct)`,
+    overall capped at `max_reserve_pct`.
+    """
+    if hours_left <= 0.0 or max_reserve_pct <= 0.0:
+        return 0.0
+    full_days = int(hours_left // 24.0)
+    rem_hours = hours_left - (full_days * 24.0)
+    raw = full_days * per_day_pct + min(rem_hours * per_hour_pct, per_day_pct)
+    return min(max_reserve_pct, max(0.0, raw))
+
+
+def resolve_dynamic_reserve_policy(
+    acct: AccountConfig,
+    bucket: str,
+    worker: WorkerConfig | None = None,
+) -> tuple[float, float, float] | None:
+    """Return `(per_hour_pct, per_day_pct, max_reserve_pct)` if dynamic reserve is enabled, else None."""
+    r_hr: float | None = None
+    r_day: float | None = None
+    r_max: float | None = None
+    acct_ov = acct.quota_overrides.get(bucket)
+    if acct_ov:
+        if acct_ov.reserve_per_hour_pct is not None:
+            r_hr = acct_ov.reserve_per_hour_pct
+        if acct_ov.reserve_per_day_pct is not None:
+            r_day = acct_ov.reserve_per_day_pct
+        if acct_ov.max_reserve_pct is not None:
+            r_max = acct_ov.max_reserve_pct
+    if worker and worker.quota_overrides:
+        if worker.quota_overrides.reserve_per_hour_pct is not None:
+            r_hr = worker.quota_overrides.reserve_per_hour_pct
+        if worker.quota_overrides.reserve_per_day_pct is not None:
+            r_day = worker.quota_overrides.reserve_per_day_pct
+        if worker.quota_overrides.max_reserve_pct is not None:
+            r_max = worker.quota_overrides.max_reserve_pct
+    if r_max is None or r_max <= 0.0:
+        return None
+    return (
+        r_hr if r_hr is not None else 1.0,
+        r_day if r_day is not None else 15.0,
+        r_max,
+    )
+
+
+def effective_window_threshold(
+    b5: float,
+    b7: float,
+    reserve_policy: tuple[float, float, float] | None,
+    wname: str,
+    wusage: WindowUsage,
+    now: float,
+) -> float:
+    """Return the effective hard-block usage % threshold for a single quota window."""
+    if wname == "5h":
+        return b5
+    if wname == "7d" and reserve_policy is not None:
+        hours_left = _weekly_hours_left(wusage, now)
+        if hours_left is not None:
+            reserve = compute_dynamic_reserve_pct(hours_left, *reserve_policy)
+            return max(0.0, 100.0 - reserve)
+    return b7
+
+
 def aggregate_planner_shared_scopes(config: BrokerConfig, state: RuntimeRoutingState) -> tuple[set[str], set[str]]:
     """Return (planner_shared_scope_ids, drivers_with_unresolved_planner_shared_account).
 
@@ -364,8 +433,9 @@ def _evaluate_worker_base(
         # Per-window hard block uses actual reported cloud usage; inflight_penalty_pct
         # only lowers the load-balancing score (`%/h`, normalized by exact hours until reset)
         # so parallel claims spread across workers without falsely tripping hard quota blocks.
+        reserve_policy = resolve_dynamic_reserve_policy(acct, worker.quota_bucket, worker)
         for wname, wusage in snap.windows.items():
-            threshold = b5 if wname == "5h" else b7
+            threshold = effective_window_threshold(b5, b7, reserve_policy, wname, wusage, state.now)
             if wusage.used_pct >= threshold:
                 return CandidateEvaluation(
                     worker_id=worker_id,

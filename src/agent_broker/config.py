@@ -115,9 +115,26 @@ def _check_no_plaintext_secrets_in_env(env: dict[str, str], ctx: str) -> None:
             raise ConfigValidationError(f"{ctx}.env[{k!r}] contains a plaintext API key / OAuth token")
 
 
+def _require_nonneg_pct(val: Any, ctx: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0.0 <= float(val) <= 100.0):
+        raise ConfigValidationError(f"{ctx} must be a number in [0, 100]")
+    return float(val)
+
+
 def _parse_quota_override(raw: Any, ctx: str) -> QuotaOverride:
     d = _require_dict(raw, ctx)
-    _reject_unknown_keys(d, {"block_above_5h_pct", "block_above_7d_pct", "local_window_budget"}, ctx)
+    _reject_unknown_keys(
+        d,
+        {
+            "block_above_5h_pct",
+            "block_above_7d_pct",
+            "local_window_budget",
+            "reserve_per_hour_pct",
+            "reserve_per_day_pct",
+            "max_reserve_pct",
+        },
+        ctx,
+    )
     b5 = _require_pct(d["block_above_5h_pct"], f"{ctx}.block_above_5h_pct") if "block_above_5h_pct" in d else None
     b7 = _require_pct(d["block_above_7d_pct"], f"{ctx}.block_above_7d_pct") if "block_above_7d_pct" in d else None
     lbud = (
@@ -125,7 +142,29 @@ def _parse_quota_override(raw: Any, ctx: str) -> QuotaOverride:
         if "local_window_budget" in d
         else None
     )
-    return QuotaOverride(block_above_5h_pct=b5, block_above_7d_pct=b7, local_window_budget=lbud)
+    r_hr = (
+        _require_nonneg_pct(d["reserve_per_hour_pct"], f"{ctx}.reserve_per_hour_pct")
+        if "reserve_per_hour_pct" in d
+        else None
+    )
+    r_day = (
+        _require_nonneg_pct(d["reserve_per_day_pct"], f"{ctx}.reserve_per_day_pct")
+        if "reserve_per_day_pct" in d
+        else None
+    )
+    r_max = (
+        _require_nonneg_pct(d["max_reserve_pct"], f"{ctx}.max_reserve_pct")
+        if "max_reserve_pct" in d
+        else None
+    )
+    return QuotaOverride(
+        block_above_5h_pct=b5,
+        block_above_7d_pct=b7,
+        local_window_budget=lbud,
+        reserve_per_hour_pct=r_hr,
+        reserve_per_day_pct=r_day,
+        max_reserve_pct=r_max,
+    )
 
 
 def _resolve_account_dir(driver: str, iso: AuthIsolationConfig) -> str:
@@ -394,6 +433,30 @@ def parse_and_validate_config(
                     f"accounts.{acct_id}.quota_overrides references unknown bucket {bname!r} for driver {drv_id!r}"
                 )
             qov[bname] = _parse_quota_override(bval, f"accounts.{acct_id}.quota_overrides.{bname}")
+
+        # Built-in dynamic reserve for planner-shared Claude account when reserve keys are omitted:
+        # 1%/hour within each day, capped at 15%/day, overall capped at 50%.
+        if drv_id == "claude" and is_ps:
+            cur = qov.get("default")
+            if cur is None:
+                qov["default"] = QuotaOverride(
+                    reserve_per_hour_pct=1.0,
+                    reserve_per_day_pct=15.0,
+                    max_reserve_pct=50.0,
+                )
+            elif (
+                cur.reserve_per_hour_pct is None
+                and cur.reserve_per_day_pct is None
+                and cur.max_reserve_pct is None
+            ):
+                qov["default"] = QuotaOverride(
+                    block_above_5h_pct=cur.block_above_5h_pct,
+                    block_above_7d_pct=cur.block_above_7d_pct,
+                    local_window_budget=cur.local_window_budget,
+                    reserve_per_hour_pct=1.0,
+                    reserve_per_day_pct=15.0,
+                    max_reserve_pct=50.0,
+                )
 
         # Collision checks for enabled accounts
         if enabled and drivers[drv_id].enabled:
@@ -792,7 +855,8 @@ accounts:
     passive_quota_cache: "~/.cache/claude_usage/rate_limits.json"
     quota_overrides:
       default:
-        block_above_7d_pct: 88
+        block_above_5h_pct: 85
+        block_above_7d_pct: 85
 
   codex_acc01:
     driver: "codex"

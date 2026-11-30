@@ -211,6 +211,9 @@ class QuotaOverride:
     block_above_5h_pct: float | None = None
     block_above_7d_pct: float | None = None
     local_window_budget: int | None = None
+    reserve_per_hour_pct: float | None = None
+    reserve_per_day_pct: float | None = None
+    max_reserve_pct: float | None = None
 
 
 @dataclass(frozen=True)

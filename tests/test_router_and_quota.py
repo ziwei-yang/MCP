@@ -377,8 +377,8 @@ def test_hourly_remaining_score_prefers_soon_resetting_worker_and_attenuates_tig
     state.snapshots[scopes["3p"]] = QuotaSnapshot(
         scopes["3p"], "agy", "3p", {"7d": WindowUsage("7d", 98.0, 10_000.0 + 70 * H)}, True, 1, 9999.0, 10_000.0
     )
-    # neo_acc01 has LOWER raw remaining (35%) than opus_acc01 (50%),
-    # BUT neo resets in 24h (30/24 = 1.25%/h) vs opus in 120h (45/120 = 0.375%/h) -> neo MUST win!
+    # neo_acc01 has LOWER raw remaining (35%) than opus_acc01 (55%),
+    # BUT neo resets in 24h (30/24 = 1.25%/h) vs opus in 120h (50/120 = 0.417%/h) -> neo MUST win!
     state.snapshots[scopes["gem"]] = QuotaSnapshot(
         scopes["gem"], "agy", "gemini",
         {"5h": WindowUsage("5h", 5.0, 10_000.0 + 3 * H), "7d": WindowUsage("7d", 65.0, 10_000.0 + 24 * H)},
@@ -386,7 +386,7 @@ def test_hourly_remaining_score_prefers_soon_resetting_worker_and_attenuates_tig
     )
     state.snapshots[scopes["cl"]] = QuotaSnapshot(
         scopes["cl"], "claude", "default",
-        {"5h": WindowUsage("5h", 0.0, None, False), "7d": WindowUsage("7d", 50.0, 10_000.0 + 120 * H)},
+        {"5h": WindowUsage("5h", 0.0, None, False), "7d": WindowUsage("7d", 45.0, 10_000.0 + 120 * H)},
         True, 1, 9999.0, 10_000.0,
     )
     dec = route_turn(cfg, state, "implement")
@@ -474,3 +474,51 @@ def test_codex_execution_spillover_requires_both_low_primary_and_expiring_codex(
         True, 2, 19999.0, 20_000.0,
     )
     assert route_turn(cfg, state, "implement").selected_worker_id in {"opus_acc01", "neo_acc01"}
+
+
+def test_claude_dynamic_reserve_hourly_daily_and_50pct_cap() -> None:
+    from agent_broker.router import compute_dynamic_reserve_pct
+
+    # Exact piecewise curve: 1%/h within each 24h day, capped at 15%/day, overall capped at 50%
+    assert compute_dynamic_reserve_pct(5.0, 1.0, 15.0, 50.0) == 5.0
+    assert compute_dynamic_reserve_pct(15.0, 1.0, 15.0, 50.0) == 15.0
+    assert compute_dynamic_reserve_pct(20.0, 1.0, 15.0, 50.0) == 15.0
+    assert compute_dynamic_reserve_pct(24.0, 1.0, 15.0, 50.0) == 15.0
+    assert compute_dynamic_reserve_pct(30.0, 1.0, 15.0, 50.0) == 21.0
+    assert compute_dynamic_reserve_pct(48.0, 1.0, 15.0, 50.0) == 30.0
+    assert compute_dynamic_reserve_pct(70.7, 1.0, 15.0, 50.0) == 45.0
+    assert compute_dynamic_reserve_pct(77.0, 1.0, 15.0, 50.0) == 50.0
+    assert compute_dynamic_reserve_pct(168.0, 1.0, 15.0, 50.0) == 50.0
+
+    cfg, state, scopes = _base_state(now=30_000.0)
+    H = 3600.0
+    # Block peers in primary so we inspect opus_acc01 directly
+    state.snapshots[scopes["gem"]] = QuotaSnapshot(
+        scopes["gem"], "agy", "gemini", {"7d": WindowUsage("7d", 95.0, 30_000.0 + 100 * H)}, True, 1, 29999.0, 30_000.0
+    )
+    state.snapshots[scopes["3p"]] = QuotaSnapshot(
+        scopes["3p"], "agy", "3p", {"7d": WindowUsage("7d", 98.0, 30_000.0 + 50 * H)}, True, 1, 29999.0, 30_000.0
+    )
+
+    for hours_left, used_ok, used_block in [
+        (168.0, 49.0, 50.0),  # cap 50% -> block >= 50%
+        (70.7, 54.0, 55.0),   # 2*15 + 15 = 45% -> block >= 55%
+        (30.0, 78.0, 79.0),   # 1*15 + 6 = 21% -> block >= 79%
+        (20.0, 84.0, 85.0),   # min(20, 15) = 15% -> block >= 85%
+        (5.0, 94.0, 95.0),    # min(5, 15) = 5% -> block >= 95%
+    ]:
+        state.snapshots[scopes["cl"]] = QuotaSnapshot(
+            scopes["cl"], "claude", "default",
+            {"5h": WindowUsage("5h", 0.0, None, False), "7d": WindowUsage("7d", used_ok, 30_000.0 + hours_left * H)},
+            True, 10, 29999.0, 30_000.0,
+        )
+        assert route_turn(cfg, state, "implement").selected_worker_id == "opus_acc01"
+
+        state.snapshots[scopes["cl"]] = QuotaSnapshot(
+            scopes["cl"], "claude", "default",
+            {"5h": WindowUsage("5h", 0.0, None, False), "7d": WindowUsage("7d", used_block, 30_000.0 + hours_left * H)},
+            True, 11, 29999.0, 30_000.0,
+        )
+        dec_b = route_turn(cfg, state, "implement")
+        op_ev = next(e for e in dec_b.evaluations if e.worker_id == "opus_acc01")
+        assert op_ev.eligible is False and op_ev.reason == ErrorCode.QUOTA_BLOCKED

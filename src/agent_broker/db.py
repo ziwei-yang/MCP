@@ -30,7 +30,13 @@ from agent_broker.models import (
     WindowUsage,
     AccountRuntimeInfo,
 )
-from agent_broker.router import compute_subject_hash, make_quota_scope_id, route_turn
+from agent_broker.router import (
+    compute_subject_hash,
+    effective_window_threshold,
+    make_quota_scope_id,
+    resolve_dynamic_reserve_policy,
+    route_turn,
+)
 
 
 SCHEMA_SQL = """
@@ -611,8 +617,9 @@ class BrokerDB:
                         b7 = ov.block_above_7d_pct
                 exceeded = not snap.ordinary_usage_allowed
                 earliest_reset: float | None = None
+                reserve_policy = resolve_dynamic_reserve_policy(acct, snap.bucket)
                 for wname, wu in snap.windows.items():
-                    th = b5 if wname == "5h" else b7
+                    th = effective_window_threshold(b5, b7, reserve_policy, wname, wu, ts)
                     if wu.used_pct >= th:
                         exceeded = True
                         if wu.resets_at is not None:
