@@ -105,6 +105,31 @@ def resolve_dynamic_reserve_policy(
     )
 
 
+FABLE_CLAUDE_SHARE_PCT = 50.0
+
+
+def _companion_fable_used_pct(
+    driver: str,
+    bucket: str,
+    subject_hash: str,
+    snapshots: dict[str, QuotaSnapshot],
+    now: float,
+) -> float | None:
+    """Return active 7d Fable usage % for a Claude default bucket, or None if unavailable/expired."""
+    if driver != "claude" or bucket != "default" or not subject_hash:
+        return None
+    fable_scope = make_quota_scope_id("claude", subject_hash, "fable")
+    fsnap = snapshots.get(fable_scope)
+    if fsnap is None:
+        return None
+    w7 = fsnap.windows.get("7d")
+    if w7 is None:
+        return None
+    if w7.resets_at is not None and w7.resets_at <= now:
+        return None
+    return max(0.0, min(100.0, float(w7.used_pct)))
+
+
 def effective_window_threshold(
     b5: float,
     b7: float,
@@ -112,14 +137,36 @@ def effective_window_threshold(
     wname: str,
     wusage: WindowUsage,
     now: float,
+    *,
+    fable_used_pct: float | None = None,
 ) -> float:
-    """Return the effective hard-block usage % threshold for a single quota window."""
+    """Return the effective hard-block usage % threshold for a single quota window.
+
+    When ``reserve_policy`` is enabled on the ``7d`` window:
+    - If companion ``fable_used_pct`` is provided (Claude accounts where Fable occupies
+      50% of total weekly quota), lock Fable's remaining share plus a planner floor:
+          ``reserve_fable = 50% * (1 - fable_used_pct / 100)``
+          ``reserve_floor = min(per_day_pct, per_hour_pct * hours_left)``
+          ``reserve       = min(max_reserve_pct, max(reserve_fable, reserve_floor))``
+    - Otherwise fall back to the pure time-based dynamic reserve formula.
+    """
     if wname == "5h":
         return b5
     if wname == "7d" and reserve_policy is not None:
+        per_hour_pct, per_day_pct, max_reserve_pct = reserve_policy
         hours_left = _weekly_hours_left(wusage, now)
+        if fable_used_pct is not None:
+            clamped_fable = max(0.0, min(100.0, float(fable_used_pct)))
+            reserve_fable = FABLE_CLAUDE_SHARE_PCT * (1.0 - clamped_fable / 100.0)
+            reserve_floor = (
+                min(per_day_pct, per_hour_pct * max(0.0, hours_left))
+                if hours_left is not None
+                else per_day_pct
+            )
+            reserve = min(max_reserve_pct, max(reserve_fable, reserve_floor))
+            return max(0.0, 100.0 - reserve)
         if hours_left is not None:
-            reserve = compute_dynamic_reserve_pct(hours_left, *reserve_policy)
+            reserve = compute_dynamic_reserve_pct(hours_left, per_hour_pct, per_day_pct, max_reserve_pct)
             return max(0.0, 100.0 - reserve)
     return b7
 
@@ -186,13 +233,19 @@ def _raw_hourly_rate_7d(snap: QuotaSnapshot | None, now: float) -> float | None:
     return max(0.0, 100.0 - w7.used_pct) / denom
 
 
-def _hourly_effective_remaining(snap: QuotaSnapshot, now: float, penalty: float) -> float:
-    """Compute time-normalized remaining quota score (`%/h`) with inflight penalty and 5h headroom guard."""
+def _hourly_effective_remaining(
+    snap: QuotaSnapshot,
+    now: float,
+    penalty: float,
+    *,
+    threshold_7d: float = 100.0,
+) -> float:
+    """Compute time-normalized disposable quota score (`%/h`) with inflight penalty and 5h headroom guard."""
     w7 = snap.windows.get("7d")
     if w7 is not None:
         hours_left = _weekly_hours_left(w7, now)
         denom = max(hours_left, MIN_HOURS_TO_RESET_FLOOR) if hours_left is not None else WEEKLY_WINDOW_HOURS
-        base_rate = max(0.0, 100.0 - (w7.used_pct + penalty)) / denom
+        base_rate = max(0.0, threshold_7d - (w7.used_pct + penalty)) / denom
     else:
         rem_vals = [max(0.0, 100.0 - (wu.used_pct + penalty)) for wu in snap.windows.values()]
         base_rate = (min(rem_vals) / WEEKLY_WINDOW_HOURS) if rem_vals else 0.0
@@ -434,8 +487,22 @@ def _evaluate_worker_base(
         # only lowers the load-balancing score (`%/h`, normalized by exact hours until reset)
         # so parallel claims spread across workers without falsely tripping hard quota blocks.
         reserve_policy = resolve_dynamic_reserve_policy(acct, worker.quota_bucket, worker)
+        fable_used = _companion_fable_used_pct(
+            acct.driver, worker.quota_bucket, acct_info.subject_hash, state.snapshots, state.now
+        )
+        eff_threshold_7d = b7
         for wname, wusage in snap.windows.items():
-            threshold = effective_window_threshold(b5, b7, reserve_policy, wname, wusage, state.now)
+            threshold = effective_window_threshold(
+                b5,
+                b7,
+                reserve_policy,
+                wname,
+                wusage,
+                state.now,
+                fable_used_pct=fable_used,
+            )
+            if wname == "7d":
+                eff_threshold_7d = threshold
             if wusage.used_pct >= threshold:
                 return CandidateEvaluation(
                     worker_id=worker_id,
@@ -446,7 +513,7 @@ def _evaluate_worker_base(
                     freshness=freshness,
                     detail=f"window {wname} used {wusage.used_pct:.1f}% >= {threshold:.1f}%",
                 )
-        eff_rem = _hourly_effective_remaining(snap, state.now, penalty)
+        eff_rem = _hourly_effective_remaining(snap, state.now, penalty, threshold_7d=eff_threshold_7d)
 
     # Step 1d: Concurrency limits (global, account, worker) — None means unlimited
     if check_concurrency:

@@ -77,15 +77,20 @@ def test_routes_to_highest_remaining_quota_and_lru_tie_break() -> None:
     assert dec.selected_worker_id == "agy_opus_acc01"
     assert dec.announce_fallback is False
 
-    # Equalize 3p and claude remaining -> LRU breaks tie!
-    state.snapshots[scopes["cl"]] = QuotaSnapshot(
-        scopes["cl"], "claude", "default", {"5h": WindowUsage("5h", 5.0), "7d": WindowUsage("7d", 10.0)},
+    # Equalize 3p (threshold=95%, used=15% -> 80% disposable) and gemini (threshold=90%, used=10% -> 80% disposable)
+    # -> LRU breaks tie!
+    state.snapshots[scopes["3p"]] = QuotaSnapshot(
+        scopes["3p"], "agy", "3p", {"5h": WindowUsage("5h", 5.0), "7d": WindowUsage("7d", 15.0)},
+        True, 1, 999.0, 1000.0
+    )
+    state.snapshots[scopes["gem"]] = QuotaSnapshot(
+        scopes["gem"], "agy", "gemini", {"5h": WindowUsage("5h", 5.0), "7d": WindowUsage("7d", 10.0)},
         True, 1, 999.0, 1000.0
     )
     state.worker_last_dispatched["agy_opus_acc01"] = 500.0
-    state.worker_last_dispatched["opus_acc01"] = 100.0
+    state.worker_last_dispatched["neo_acc01"] = 100.0
     dec2 = route_turn(cfg, state, "implement")
-    assert dec2.selected_worker_id == "opus_acc01"
+    assert dec2.selected_worker_id == "neo_acc01"
 
 
 def test_planner_shared_fail_closed_and_alias_aggregation(tmp_path: Path) -> None:
@@ -388,8 +393,8 @@ def test_hourly_remaining_score_prefers_soon_resetting_worker_and_attenuates_tig
     state.snapshots[scopes["3p"]] = QuotaSnapshot(
         scopes["3p"], "agy", "3p", {"7d": WindowUsage("7d", 98.0, 10_000.0 + 70 * H)}, True, 1, 9999.0, 10_000.0
     )
-    # neo_acc01 has LOWER raw remaining (35%) than opus_acc01 (55%),
-    # BUT neo resets in 24h (30/24 = 1.25%/h) vs opus in 120h (50/120 = 0.417%/h) -> neo MUST win!
+    # neo_acc01 has LOWER disposable remaining (90-65=25%) than opus_acc01 (50-10=40%),
+    # BUT neo resets in 24h ((25-5)/24 = 0.833%/h) vs opus in 100h ((40-5)/100 * 0.5 = 0.175%/h) -> neo MUST win!
     state.snapshots[scopes["gem"]] = QuotaSnapshot(
         scopes["gem"], "agy", "gemini",
         {"5h": WindowUsage("5h", 5.0, 10_000.0 + 3 * H), "7d": WindowUsage("7d", 65.0, 10_000.0 + 24 * H)},
@@ -397,17 +402,17 @@ def test_hourly_remaining_score_prefers_soon_resetting_worker_and_attenuates_tig
     )
     state.snapshots[scopes["cl"]] = QuotaSnapshot(
         scopes["cl"], "claude", "default",
-        {"5h": WindowUsage("5h", 0.0, None, False), "7d": WindowUsage("7d", 45.0, 10_000.0 + 120 * H)},
+        {"5h": WindowUsage("5h", 0.0, None, False), "7d": WindowUsage("7d", 10.0, 10_000.0 + 100 * H)},
         True, 1, 9999.0, 10_000.0,
     )
     dec = route_turn(cfg, state, "implement")
     assert dec.selected_worker_id == "neo_acc01"
 
-    # Now push neo_acc01's 5h window to 88% used (rem_5h after 5% penalty = 7% -> headroom = 7/30 = 0.233 -> 0.29%/h < 0.375%/h)
+    # Now push neo_acc01's 5h window to 89% used (still eligible <90%, rem_5h after 5% penalty = 6% -> headroom = 6/30 = 0.20 -> 0.167%/h < 0.175%/h)
     # -> opus_acc01 wins to avoid tripping neo's tight 5h window!
     state.snapshots[scopes["gem"]] = QuotaSnapshot(
         scopes["gem"], "agy", "gemini",
-        {"5h": WindowUsage("5h", 88.0, 10_000.0 + 3 * H), "7d": WindowUsage("7d", 65.0, 10_000.0 + 24 * H)},
+        {"5h": WindowUsage("5h", 89.0, 10_000.0 + 3 * H), "7d": WindowUsage("7d", 65.0, 10_000.0 + 24 * H)},
         True, 2, 9999.0, 10_000.0,
     )
     dec2 = route_turn(cfg, state, "implement")
@@ -532,3 +537,88 @@ def test_claude_dynamic_reserve_hourly_daily_and_50pct_cap() -> None:
         dec_b = route_turn(cfg, state, "implement")
         op_ev = next(e for e in dec_b.evaluations if e.worker_id == "opus_acc01")
         assert op_ev.eligible is False and op_ev.reason == ErrorCode.QUOTA_BLOCKED
+
+
+def test_claude_fable_share_reserve_and_disposable_scoring_with_half_weight() -> None:
+    cfg, state, scopes = _base_state(now=40_000.0)
+    H = 3600.0
+    assert cfg.workers["opus_acc01"].weight == 0.5
+    fable_scope = make_quota_scope_id("claude", compute_subject_hash("claude@example.com"), "fable")
+
+    # Block AGY peers first to verify exact Fable-aware Claude thresholds across all scenarios
+    state.snapshots[scopes["gem"]] = QuotaSnapshot(
+        scopes["gem"], "agy", "gemini", {"7d": WindowUsage("7d", 95.0, 40_000.0 + 100 * H)}, True, 1, 39999.0, 40_000.0
+    )
+    state.snapshots[scopes["3p"]] = QuotaSnapshot(
+        scopes["3p"], "agy", "3p", {"7d": WindowUsage("7d", 98.0, 40_000.0 + 50 * H)}, True, 1, 39999.0, 40_000.0
+    )
+
+    for fable_used, hours_left, used_ok, used_block in [
+        (0.0, 168.0, 49.0, 50.0),    # Fable 0% -> reserve 50% -> block >= 50%
+        (40.0, 100.0, 69.0, 70.0),   # Fable 40% (20% of total) -> reserve 30% -> block >= 70%
+        (80.0, 70.0, 84.0, 85.0),    # Fable 80% -> reserve_fable 10%, floor 15% -> block >= 85%
+        (100.0, 52.0, 84.0, 85.0),   # Fable 100% -> floor 15% -> block >= 85%
+        (100.0, 5.0, 94.0, 95.0),    # Fable 100%, 5h left -> floor 5% -> block >= 95%
+    ]:
+        state.snapshots[fable_scope] = QuotaSnapshot(
+            fable_scope, "claude", "fable",
+            {"7d": WindowUsage("7d", fable_used, 40_000.0 + hours_left * H)},
+            True, 10, 39999.0, 40_000.0,
+        )
+        state.snapshots[scopes["cl"]] = QuotaSnapshot(
+            scopes["cl"], "claude", "default",
+            {"5h": WindowUsage("5h", 0.0, None, False), "7d": WindowUsage("7d", used_ok, 40_000.0 + hours_left * H)},
+            True, 10, 39999.0, 40_000.0,
+        )
+        assert route_turn(cfg, state, "implement").selected_worker_id == "opus_acc01"
+
+        state.snapshots[scopes["cl"]] = QuotaSnapshot(
+            scopes["cl"], "claude", "default",
+            {"5h": WindowUsage("5h", 0.0, None, False), "7d": WindowUsage("7d", used_block, 40_000.0 + hours_left * H)},
+            True, 11, 39999.0, 40_000.0,
+        )
+        dec_b = route_turn(cfg, state, "implement")
+        op_ev = next(e for e in dec_b.evaluations if e.worker_id == "opus_acc01")
+        assert op_ev.eligible is False and op_ev.reason == ErrorCode.QUOTA_BLOCKED
+
+    # Week start: all 0% used, 168h left, Fable 0% -> AGY-3P (95/168) and AGY-G (90/168) easily beat
+    # Claude ((50-5)/168 * 0.5) so subagents prefer AGY first!
+    state.snapshots[fable_scope] = QuotaSnapshot(
+        fable_scope, "claude", "fable", {"7d": WindowUsage("7d", 0.0, 40_000.0 + 168 * H)}, True, 20, 39999.0, 40_000.0
+    )
+    state.snapshots[scopes["cl"]] = QuotaSnapshot(
+        scopes["cl"], "claude", "default",
+        {"5h": WindowUsage("5h", 0.0, None, False), "7d": WindowUsage("7d", 0.0, 40_000.0 + 168 * H)},
+        True, 20, 39999.0, 40_000.0,
+    )
+    state.snapshots[scopes["gem"]] = QuotaSnapshot(
+        scopes["gem"], "agy", "gemini",
+        {"5h": WindowUsage("5h", 0.0, 40_000.0 + 5 * H), "7d": WindowUsage("7d", 0.0, 40_000.0 + 168 * H)},
+        True, 20, 39999.0, 40_000.0,
+    )
+    state.snapshots[scopes["3p"]] = QuotaSnapshot(
+        scopes["3p"], "agy", "3p",
+        {"5h": WindowUsage("5h", 0.0, 40_000.0 + 5 * H), "7d": WindowUsage("7d", 0.0, 40_000.0 + 168 * H)},
+        True, 20, 39999.0, 40_000.0,
+    )
+    dec_start = route_turn(cfg, state, "implement")
+    assert dec_start.selected_worker_id == "agy_opus_acc01"
+    scores = {e.worker_id: e.score for e in dec_start.evaluations if e.eligible}
+    assert scores["agy_opus_acc01"] > scores["neo_acc01"] > scores["opus_acc01"] * 3.0
+
+    # Near reset (10h left), Fable 100%, Claude only 50% used (threshold 90% -> 40% disposable / 10h * 0.5 = 1.75)
+    # beats freshly reset AGY-G (90/168 = 0.51) so surplus Claude quota is not wasted!
+    state.snapshots[fable_scope] = QuotaSnapshot(
+        fable_scope, "claude", "fable", {"7d": WindowUsage("7d", 100.0, 40_000.0 + 10 * H)}, True, 21, 39999.0, 40_000.0
+    )
+    state.snapshots[scopes["cl"]] = QuotaSnapshot(
+        scopes["cl"], "claude", "default",
+        {"5h": WindowUsage("5h", 0.0, None, False), "7d": WindowUsage("7d", 50.0, 40_000.0 + 10 * H)},
+        True, 21, 39999.0, 40_000.0,
+    )
+    state.snapshots[scopes["3p"]] = QuotaSnapshot(
+        scopes["3p"], "agy", "3p",
+        {"5h": WindowUsage("5h", 0.0, 40_000.0 + 5 * H), "7d": WindowUsage("7d", 96.0, 40_000.0 + 100 * H)},
+        True, 21, 39999.0, 40_000.0,
+    )
+    assert route_turn(cfg, state, "implement").selected_worker_id == "opus_acc01"

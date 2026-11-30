@@ -61,29 +61,30 @@ flowchart LR
 
 ---
 
-### 2. 统一按「精确小时剩余率（`%/h`）」负载均衡打分
+### 2. 统一按「子代理可支配小时余量（`%/h`）」负载均衡打分
 
-同一 tier 内多个可用 worker 采用 `remaining_weighted` 策略竞争，不再按原始剩余百分比粗算，而是**统一折算成每剩余 1 小时可消耗的额度速率（`%/h`）**：
+同一 tier 内多个可用 worker 采用 `remaining_weighted` 策略竞争，分子直接取**扣除保留缓冲/主脑预留后的真实可支配余量（`threshold_7d - used_7d`）**，折算为每剩余 1 小时可消耗的额度速率（`%/h`），再乘以渠道权重 `weight`：
 
 ```text
-hours_left   = max((resets_at - now) / 3600, 1.0)            # 浮点小时精度，下限 1h 防重置前除零；缺 resets_at 按 168h
-penalty      = (inflight + unreconciled_ended + 1) * 5%      # 每次并发在途扣 5% 均衡分（inflight_penalty_pct）
-base_rate    = max(0, 100% - (used_7d + penalty)) / hours_left
+hours_left   = max((resets_at - now) / 3600, 1.0)                 # 浮点小时精度，下限 1h 防重置前除零；缺 resets_at 按 168h
+penalty      = (inflight + unreconciled_ended + 1) * 5%           # 每次并发在途扣 5% 均衡分（inflight_penalty_pct）
+base_rate    = max(0, threshold_7d - (used_7d + penalty)) / hours_left
 
 # 若该账号存在活跃 5h 短窗且 5h 折算余量 < 30%，乘以平滑保护衰减：
 rem_5h       = max(0, 100% - (used_5h + penalty))
-atten_5h     = min(1.0, rem_5h / 30%)                        # 无 5h 窗（如 Claude）时恒为 1.0
+atten_5h     = min(1.0, rem_5h / 30%)                             # 无 5h 窗（如 Claude）时恒为 1.0
 
 score        = base_rate * atten_5h * worker.weight
 ```
 
-- **核心效果（防过期浪费）**：7 天窗口共 `168h`，匀速基准约为 `0.60%/h`。同样还剩 `40%` 额度，距离重置只剩 `24h` 的桶（`1.67%/h`）得分远高于还剩 `144h` 的桶（`0.28%/h`），系统会自动优先消化快到期的额度。
+- **渠道默认权重**：`neo_acc01`（`AGY-G`）与 `agy_opus_acc01`（`AGY-3P`）默认 `weight = 1.0`；`opus_acc01`（Claude）默认 **`weight = 0.5`**（因 Claude Opus 单次消耗明显快于 AGY 且与主脑共享，优先消耗 AGY，仅在 AGY 高并发或 Claude 临期真有富余时自动补位）。
+- **核心效果（防过期浪费 + 平滑让流）**：同等可支配余量下，距离重置越近的桶得分越高；越逼近自身熔断线（`threshold_7d`），可支配余量越平滑趋近于 0，自然把流量提前让给其余可用引擎。
 - **并行自然分散**：每个正在跑的同桶子代理都会增加 `5%` 的均衡扣分，连续派发 3～5 个并行任务时会自动把流量摊开到多个可用桶。
 - **破平规则（Tie-breaker）**：得分相同（浮点误差内）时，优先选择 **LRU（最久未派发）** 的 worker，仍相同则按 `worker_id` 字典序确定性挑选。
 
 ---
 
-### 3. 硬熔断阈值与 Claude 主对话动态预留
+### 3. 硬熔断阈值与 Claude 主对话 / Fable 精准预留
 
 - **在途扣分与硬熔断解耦**：`penalty` **只影响负载均衡打分，绝不触发硬熔断**；是否被 `QUOTA_BLOCKED` 拦截只看云端真实已用比例 `used_pct`。
 - **默认不设人为并发上限**：`global_max_concurrency`、`accounts.*.max_concurrency`、`pools.review.guaranteed_slots` 均默认关闭（不限并发 / `0` 预留槽位），只在 `config.yaml` 显式配置时才生效。
@@ -91,34 +92,37 @@ score        = base_rate * atten_5h * worker.weight
 
 各默认账号 / 配额桶的硬熔断线如下：
 
-| 账号 / 配额桶 | `5h` 硬熔断线 | `7d` 硬熔断线 | 说明 |
-| :--- | :--- | :--- | :--- |
-| **AGY Gemini**（`agy_acc01:gemini` / `neo_acc01`） | `>= 90%` | `>= 90%` | 预留 10% 缓冲 |
-| **AGY 3P**（`agy_acc01:3p` / `agy_opus_acc01`） | `>= 90%` | `>= 95%` | 预留 5% 周缓冲、10% 短窗缓冲 |
-| **Codex**（`codex_acc01:default`） | `>= 100%` | `>= 100%` | 不提前熔断，用满或遇到真实 429 才冷却切换 |
-| **Claude**（`claude_acc01:default` / `opus_acc01`，与主脑共享） | 无 `5h` 窗 | **动态熔断线 `100% - reserve(h)`** | 见下方动态预留公式；缺失 `resets_at` 时退化到静态 `85%` |
+| 账号 / 配额桶 | 默认 `weight` | `5h` 硬熔断线 | `7d` 硬熔断线 | 说明 |
+| :--- | :---: | :--- | :--- | :--- |
+| **AGY Gemini**（`agy_acc01:gemini` / `neo_acc01`） | `1.0` | `>= 90%` | `>= 90%` | 预留 10% 缓冲 |
+| **AGY 3P**（`agy_acc01:3p` / `agy_opus_acc01`） | `1.0` | `>= 90%` | `>= 95%` | 预留 5% 周缓冲、10% 短窗缓冲 |
+| **Codex**（`codex_acc01:default`） | `1.0` | `>= 100%` | `>= 100%` | 不提前熔断，用满或遇到真实 429 才冷却切换 |
+| **Claude**（`claude_acc01:default` / `opus_acc01`，与主脑共享） | **`0.5`** | 无 `5h` 窗 | **动态熔断线 `100% - reserve`** | 见下方 Fable 50% 份额精准预留公式；缺失快照时退化到纯时间预留 / 静态 `85%` |
 
-#### Claude 主脑共享账号的动态时间预留公式
+#### Claude 主脑共享账号的精准预留公式（Fable 50% 份额锁定 + 主对话兜底）
 
-为了既在周初保护主脑对话额度，又不在周期临近重置时浪费剩余额度，`claude_acc01`（`is_planner_shared: true`）采用连续分段动态预留（默认参数：`reserve_per_hour_pct = 1.0`、`reserve_per_day_pct = 15.0`、`max_reserve_pct = 50.0`）：
+Claude 周总量中 **Fable 占总量的 50%** 且计入 Claude 整体 `7d` 用量。为确保主对话习惯使用的 Fable 始终能完整用完这 50% 份额、同时在 Fable 用完后仍给主对话留出兜底缓冲，`claude_acc01` 实时结合同账号的 `fable` 快照计算预留（默认 `reserve_per_hour_pct = 1.0`、`reserve_per_day_pct = 15.0`、`max_reserve_pct = 50.0`）：
 
 ```text
-reserve(h)   = min(50%,  15% * floor(h / 24) + min(1% * (h mod 24), 15%))
-threshold(h) = 100% - reserve(h)      # 云端 7d 已用比例 >= threshold(h) 即对子代理硬熔断
+reserve_fable    = 50% * (1 - used_fable / 100)            # Fable 尚未用完的 Claude 总额份额
+reserve_floor(h) = min(15%, 1% * hours_left)               # 主对话兜底缓冲（剩 >=15h 留 15%，最后 15h 线性释放）
+reserve          = min(50%, max(reserve_fable, reserve_floor(h)))
+threshold_7d     = 100% - reserve                          # 云端 7d 已用比例 >= threshold_7d 即对子代理硬熔断
 ```
 
-直观含义：**每剩 1 小时预留 `1%`，单个自然日内最多预留 `15%`，跨天累加，总预留封顶 `50%`**。典型时间点对照：
+> 若本次未拿到 `fable` 桶快照，自动退化为纯时间分段公式：`reserve(h) = min(50%, 15% * floor(h / 24) + min(1% * (h mod 24), 15%))`。
 
-| 距离 7d 重置剩余时间 `h` | 给主脑预留的额度 `reserve(h)` | 子代理硬熔断线（已用 `>=` 即停派） |
-| :--- | :--- | :--- |
-| `5 小时` | `5%` | `95%` |
-| `15 ～ 24 小时` | `15%` | `85%` |
-| `30 小时`（1 天 + 6 小时） | `15% + 6% = 21%` | `79%` |
-| `48 小时`（2 天） | `30%` | `70%` |
-| `72 小时`（3 天） | `45%` | `55%` |
-| `>= 77 小时`（含刚重置 `168h`） | **`50%`（封顶）** | **`50%`** |
+典型场景对照：
 
-> 可在 `~/.config/agent-broker/config.yaml` 中对应账号或 worker 的 `quota_overrides` 下自定义 `reserve_per_hour_pct`、`reserve_per_day_pct`、`max_reserve_pct`（热加载立即生效）。
+| 场景 | `Fable` 已用 | 给 Fable 留额 | 兜底缓冲 | 最终预留 `reserve` | 子代理硬熔断线 `threshold_7d` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 周初刚重置（剩 `168h`） | `0%` | `50%` | `15%` | **`50%`** | **`50%`**（完整锁定一半给 Fable） |
+| Fable 用到 40%（剩 `100h`） | `40%` | `30%` | `15%` | **`30%`** | **`70%`**（精准留 `30%` 给 Fable，Opus 可用满另一半 `50%`） |
+| Fable 用到 80%（剩 `70h`） | `80%` | `10%` | `15%` | **`15%`** | **`85%`**（覆盖 Fable 剩余 `10%` + 兜底） |
+| Fable 已用完（剩 `48h`） | `100%` | `0%` | `15%` | **`15%`** | **`85%`**（保护主对话切回 Opus 后的余量） |
+| Fable 已用完且最后 `5h` | `100%` | `0%` | `5%` | **`5%`** | **`95%`**（临近重置自动放开尾量不浪费） |
+
+> 可在 `~/.config/agent-broker/config.yaml` 中对应账号或 worker 的 `quota_overrides` 下自定义 `reserve_per_hour_pct`、`reserve_per_day_pct`、`max_reserve_pct` 或 `weight`（热加载立即生效）。
 
 ---
 

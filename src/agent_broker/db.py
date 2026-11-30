@@ -558,6 +558,15 @@ class BrokerDB:
                 (account_id, acct.driver, account_subject, shash, cred_fingerprint, config.config_generation, ts),
             )
 
+            fable_used_7d: float | None = None
+            if acct.driver == "claude":
+                for s in snapshots:
+                    if s.bucket == "fable":
+                        w7f = s.windows.get("7d")
+                        if w7f is not None and (w7f.resets_at is None or w7f.resets_at > ts):
+                            fable_used_7d = max(0.0, min(100.0, float(w7f.used_pct)))
+                            break
+
             for snap in snapshots:
                 scope_id = make_quota_scope_id(acct.driver, shash, snap.bucket)
                 # Monotonic check against invalidated_seq and last_applied_seq
@@ -618,8 +627,11 @@ class BrokerDB:
                 exceeded = not snap.ordinary_usage_allowed
                 earliest_reset: float | None = None
                 reserve_policy = resolve_dynamic_reserve_policy(acct, snap.bucket)
+                companion_fable = fable_used_7d if (acct.driver == "claude" and snap.bucket == "default") else None
                 for wname, wu in snap.windows.items():
-                    th = effective_window_threshold(b5, b7, reserve_policy, wname, wu, ts)
+                    th = effective_window_threshold(
+                        b5, b7, reserve_policy, wname, wu, ts, fable_used_pct=companion_fable
+                    )
                     if wu.used_pct >= th:
                         exceeded = True
                         if wu.resets_at is not None:

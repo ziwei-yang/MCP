@@ -903,7 +903,7 @@ workers:
     quota_bucket: "default"
     model: "claude-opus-5-5"
     enabled: true
-    weight: 1.0
+    weight: 0.5
   codex_acc01:
     account: "codex_acc01"
     quota_bucket: "default"
