@@ -113,18 +113,22 @@ def _cmd_tmux_status(ns: argparse.Namespace, svc: BrokerService | None) -> int:
             state_dir = Path(svc_state_dir) if svc_state_dir else default_state_dir()
         total_active = count_active_subagents(state_dir)
         if total_active > 0:
-            query_limit = ACTIVE_QUERY_LIMIT if getattr(ns, "inline_active", False) else MAX_SUBAGENT_LINES
-            active = collect_active_subagents(state_dir, limit=query_limit)
+            active = collect_active_subagents(state_dir, limit=ACTIVE_QUERY_LIMIT)
 
     inline_active = active if getattr(ns, "inline_active", False) else None
+    now_ts = time.time()
     wide, narrow = render_tmux_pair(
         payload,
-        now=time.time(),
+        now=now_ts,
         claude_passive=passive,
         active_subagents=inline_active,
     )
-    sub_wide = render_subagent_rows(active, narrow=False, total_active=total_active)
-    sub_narrow = render_subagent_rows(active, narrow=True, total_active=total_active)
+    sub_wide = render_subagent_rows(
+        active, narrow=False, max_lines=ACTIVE_QUERY_LIMIT, total_active=total_active, now=now_ts
+    )
+    sub_narrow = render_subagent_rows(
+        active, narrow=True, max_lines=ACTIVE_QUERY_LIMIT, total_active=total_active, now=now_ts
+    )
     if ns.write_cache_dir:
         write_tmux_cache_files(
             Path(ns.write_cache_dir),
@@ -136,7 +140,7 @@ def _cmd_tmux_status(ns: argparse.Namespace, svc: BrokerService | None) -> int:
         )
     if not ns.quiet:
         if getattr(ns, "show_subagents", False):
-            for row in (sub_narrow if ns.narrow else sub_wide):
+            for row in (sub_narrow if ns.narrow else sub_wide)[:MAX_SUBAGENT_LINES]:
                 print(row)
         else:
             print(narrow if ns.narrow else wide)

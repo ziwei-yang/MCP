@@ -27,6 +27,6 @@ Use `agent-broker` MCP to delegate subagent work across engines/accounts with re
 
 ## Quota, Safety & Hygiene
 
-- Call `engine_status(refresh=True)` (0-token cloud probe) if routing returns `quota_blocked` or `auth_error`, and report the exact status to the user.
+- **Dispatch directly — never worry about quota or capacity**: only focus on choosing the right `role` and calling `create_task`; do NOT pre-check `engine_status` or self-throttle. `agent-broker` handles quota protection, load-balancing, and fallback automatically. Only call `engine_status(refresh=True)` (0-token cloud probe) if routing actually returns `quota_blocked` or `auth_error`, and report the exact status to the user.
 - Never paste raw secrets/tokens into task prompts, and never bypass the review gate unless the user explicitly instructs you to.
-- You may launch multiple independent read-only tasks (`explore` / `plan_review`) in parallel via separate `create_task` + background `agent-broker run` calls.
+- You may launch multiple independent read-only tasks (`explore` / `review`) in parallel via separate `create_task` + background `agent-broker run` calls.

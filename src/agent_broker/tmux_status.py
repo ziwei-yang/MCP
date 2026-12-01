@@ -707,6 +707,19 @@ def _strip_tool_prefix(progress: str) -> str:
     return progress
 
 
+def _fmt_elapsed_minutes(started_at: Any, now: float) -> str:
+    """Format subagent elapsed runtime in whole minutes (min 2-digit width, capped at 999m)."""
+    ts = _parse_timestamp(started_at)
+    if ts is None:
+        return ""
+    mins = int((now - ts) // 60)
+    if mins < 0:
+        mins = 0
+    elif mins > 999:
+        mins = 999
+    return f"{mins:2d}m"
+
+
 def render_subagent_row(
     subagent: dict[str, Any],
     *,
@@ -714,18 +727,18 @@ def render_subagent_row(
     extra_count: int = 0,
     index: int | None = None,
     total: int | None = None,
+    now: float | None = None,
 ) -> str:
     """Render one active subagent as a dedicated full-row tmux status badge.
 
     Format:
-      ``{index}/{total} {provider}:{model}({role_short}) {caller}-{title} {progress} ``
-      (or ``{provider}:{model}({role_short}) ... `` when ``index``/``total`` are omitted;
-      verbose ``claude-*`` model IDs are shortened, e.g. ``claude-opus-5-5`` -> ``CLD:Opus 5.5``
-      and ``claude-opus-5-5-high`` on AGY -> ``AGY:Opus 5.5``).
+      ``{index}/{total} {mins}m {model}({role_short}) {caller}-{title} {progress} ``
+      (``{index}/{total}`` and ``{mins}m`` are omitted when absent; ``{mins}`` is capped at 999).
     Narrow mode budgets all fields by terminal display width (CJK = 2 cols) within ``<= 88`` cols.
     """
     if not isinstance(subagent, dict):
         return ""
+    now_ts = time.time() if now is None else float(now)
     raw_caller = _clean_unescaped(subagent.get("caller"))
     raw_model = _short_model(
         subagent.get("model_id") or subagent.get("model") or subagent.get("worker_id"),
@@ -744,6 +757,7 @@ def render_subagent_row(
         and total > 0
     )
     badge_text = f"{index}/{total}" if has_pos else ""
+    elapsed_text = _fmt_elapsed_minutes(subagent.get("started_at"), now_ts)
 
     has_extra = isinstance(extra_count, int) and not isinstance(extra_count, bool) and extra_count > 0
     extra_text = f" (+{extra_count})" if has_extra else ""
@@ -756,10 +770,11 @@ def render_subagent_row(
         def _fixed_width(c_str: str) -> int:
             # When caller is present: " {caller}-" adds (display_width(caller) + 1) cols before title.
             c_cols = (_display_width(c_str) + 1) if c_str else 0
-            # Optional "{index}/{total} " adds (display_width(badge) + 1) cols before model(role).
+            # Optional "{index}/{total} " and "{mins}m " before model(role).
             b_cols = (_display_width(badge_text) + 1) if badge_text else 0
-            # [badge + " "] + model(role) + caller- + optional " (+N)" + trailing " " (1)
-            return b_cols + _display_width(model_role_raw) + c_cols + _display_width(extra_text) + 1
+            e_cols = (_display_width(elapsed_text) + 1) if elapsed_text else 0
+            # [badge + " "] + [elapsed + " "] + model(role) + caller- + optional " (+N)" + trailing " " (1)
+            return b_cols + e_cols + _display_width(model_role_raw) + c_cols + _display_width(extra_text) + 1
 
         fixed_cols = _fixed_width(clipped_caller)
         if fixed_cols > SUBAGENT_ROW_NARROW_MAX_COLS and clipped_caller:
@@ -810,9 +825,11 @@ def render_subagent_row(
     progress = escape_tmux(clipped_progress)
 
     badge_part = f"#[fg={ACTIVE_ACCENT_FG}]#[bright]{badge_text}#[nobright] " if badge_text else ""
+    elapsed_part = f"#[fg={SUBTLE_FG}]{elapsed_text}#[fg={BASE_FG}] " if elapsed_text else ""
     head = (
         f"#[bg={ACTIVE_BG}]#[fg={BASE_FG}]"
         f"{badge_part}"
+        f"{elapsed_part}"
         f"#[fg={SUBAGENT_MODEL_FG}]#[bright]{model_role}#[nobright]#[fg={BASE_FG}]"
     )
     if caller and title:
@@ -840,18 +857,20 @@ def render_subagent_rows(
     narrow: bool = False,
     max_lines: int = MAX_SUBAGENT_LINES,
     total_active: int | None = None,
+    now: float | None = None,
 ) -> list[str]:
     """Render up to ``max_lines`` dedicated per-subagent tmux status rows.
 
     Each row displays its 1-based position out of ``effective_total`` (e.g.
-    ``1/5``, ``2/5``, ``3/5``) so overflow beyond ``max_lines`` is immediately
-    visible on every row.
+    ``1/5``, ``2/5``, ``3/5``) and elapsed runtime in minutes so overflow
+    and long-running tasks are immediately visible on every row.
     """
     if not active_subagents or max_lines <= 0:
         return []
     items = [a for a in active_subagents if isinstance(a, dict)]
     if not items:
         return []
+    now_ts = time.time() if now is None else float(now)
     visible = items[:max_lines]
     effective_total = len(items)
     if isinstance(total_active, int) and not isinstance(total_active, bool) and total_active > effective_total:
@@ -864,6 +883,7 @@ def render_subagent_rows(
                 narrow=narrow,
                 index=idx + 1,
                 total=effective_total,
+                now=now_ts,
             )
         )
     return rows
@@ -1175,7 +1195,13 @@ def write_tmux_cache_files(
             except FileNotFoundError:
                 pass
 
-    _atomic_write_text(cache_dir / "active_count.txt", f"{count}\n")
+    _atomic_write_text(cache_dir / "active_count.txt", f"{min(count, MAX_SUBAGENT_LINES)}\n")
+    _atomic_write_text(cache_dir / "subagent_total.txt", f"{count}\n")
+    if count == 0:
+        try:
+            (cache_dir / "subagent_page.txt").unlink()
+        except FileNotFoundError:
+            pass
 
     marker = cache_dir / "has_active"
     if has_active or count > 0:

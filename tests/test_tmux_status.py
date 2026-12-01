@@ -531,6 +531,7 @@ def test_write_tmux_cache_files_atomic(tmp_path: Path) -> None:
         "active_count.txt",
         "rendered_narrow.txt",
         "rendered_wide.txt",
+        "subagent_total.txt",
         "wide_width.txt",
     ]
 
@@ -1508,6 +1509,7 @@ def test_write_tmux_cache_files_has_active_marker(tmp_path: Path) -> None:
         "active_count.txt",
         "rendered_narrow.txt",
         "rendered_wide.txt",
+        "subagent_total.txt",
         "wide_width.txt",
     ]
 
@@ -1595,9 +1597,9 @@ def test_cli_tmux_status_default_state_dir_from_env(
         == 0
     )
     out = capsys.readouterr().out
-    assert "1/2 Neon High(code) r-" in strip_tmux_tags(out)
+    assert "1/2 999m Neon High(code) r-" in strip_tmux_tags(out)
     assert "Neon High(code)" in out
-    assert "2/2 AGY:Opus 5.5(revi)" in strip_tmux_tags(out)
+    assert "2/2 999m AGY:Opus 5.5(revi)" in strip_tmux_tags(out)
     assert "AGY:Opus 5.5(revi)" in out
     assert "subagt" not in strip_tmux_tags(out)
     assert (
@@ -1816,6 +1818,35 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
     w_extra = render_subagent_row(_active(role="test", progress=None), narrow=False, extra_count=2)
     assert "#[fg=colour130]#[bright](+2)#[nobright]#[fg=colour235]" in w_extra
     assert _tmux_tokens(w_extra)[1] == "gpt-6.2-sol(test) Fix tmux bar (+2) "
+
+    # Elapsed runtime rendered as minutes with >=2-digit alignment up to 3 digits ( 0m..999m).
+    for delta_s, expected_m in (
+        (-30, " 0m"),
+        (45, " 0m"),
+        (5 * 60, " 5m"),
+        (12 * 60 + 20, "12m"),
+        (180 * 60, "180m"),
+        (1500 * 60, "999m"),
+    ):
+        row_t = render_subagent_row(
+            _active(model="claude-opus-5-5-high", driver="agy", role="implement", title="Build", progress=None, started_at=NOW - delta_s),
+            index=1,
+            total=3,
+            now=NOW,
+        )
+        directives_t, vis_t = _tmux_tokens(row_t)
+        assert set(directives_t) <= _SUBAGENT_ROW_DIRECTIVES
+        assert vis_t == f"1/3 {expected_m} AGY:Opus 5.5(impl) Build "
+
+    huge_timed = render_subagent_row(
+        _active(caller="W99:" + "C" * 30, model="m" * 40, role="implement", title="T" * 60, progress="tool: " + "P" * 80, started_at=NOW - 999999),
+        narrow=True,
+        index=1,
+        total=12,
+        now=NOW,
+    )
+    assert visible_width(huge_timed) <= 88
+    assert strip_tmux_tags(huge_timed).startswith("1/12 999m ")
 
 
 def test_render_subagent_row_escapes_tmux_and_strips_ansi() -> None:
@@ -2067,10 +2098,10 @@ def test_script_sync_tmux_layout(tmp_path: Path) -> None:
 
     def _sub_fmt(i: int, cmd: str = str(script)) -> str:
         return (
-            "#[align=left]#{?#{e|<:#{client_width},97},"
+            "#[align=left range=user|ai_sub]#{?#{e|<:#{client_width},97},"
             f"#(bash {cmd} subagent {i} narrow),"
             f"#(bash {cmd} subagent {i} wide)"
-            "}"
+            "}#[norange]"
         )
 
     quota_fmt = "#[align=left]#(~/.local/bin/tmux-ai-usage #{client_width})"
@@ -2512,9 +2543,9 @@ def test_seventeen_active_attempts_exact_overflow_badge(
 
     rows_direct = render_subagent_rows(active_top3, narrow=False, total_active=count_active_subagents(state_dir))
     assert len(rows_direct) == 3
-    assert strip_tmux_tags(rows_direct[0]).startswith("1/17 model-00(")
-    assert strip_tmux_tags(rows_direct[1]).startswith("2/17 model-01(")
-    assert strip_tmux_tags(rows_direct[2]).startswith("3/17 model-02(")
+    assert strip_tmux_tags(rows_direct[0]).startswith("1/17 999m model-00(")
+    assert strip_tmux_tags(rows_direct[1]).startswith("2/17 999m model-01(")
+    assert strip_tmux_tags(rows_direct[2]).startswith("3/17 999m model-02(")
 
     cache_dir = tmp_path / "cache17"
     rc = cli.main(
@@ -2530,11 +2561,65 @@ def test_seventeen_active_attempts_exact_overflow_badge(
     assert rc == 0
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 3
-    assert strip_tmux_tags(lines[0]).startswith("1/17 model-00(")
-    assert strip_tmux_tags(lines[2]).startswith("3/17 model-02(")
+    assert strip_tmux_tags(lines[0]).startswith("1/17 999m model-00(")
+    assert strip_tmux_tags(lines[2]).startswith("3/17 999m model-02(")
     assert (cache_dir / "active_count.txt").read_text(encoding="utf-8") == "3\n"
-    assert strip_tmux_tags((cache_dir / "subagent_2_wide.txt").read_text(encoding="utf-8")).startswith("3/17 model-02(")
-    assert strip_tmux_tags((cache_dir / "subagent_2_narrow.txt").read_text(encoding="utf-8")).startswith("3/17 model-02(")
+    assert (cache_dir / "subagent_total.txt").read_text(encoding="utf-8") == "16\n"
+    assert strip_tmux_tags((cache_dir / "subagent_2_wide.txt").read_text(encoding="utf-8")).startswith("3/17 999m model-02(")
+    assert strip_tmux_tags((cache_dir / "subagent_15_wide.txt").read_text(encoding="utf-8")).startswith("16/17 999m model-15(")
+    assert strip_tmux_tags((cache_dir / "subagent_2_narrow.txt").read_text(encoding="utf-8")).startswith("3/17 999m model-02(")
+
+
+def test_script_subagent_click_to_page_no_auto_rotation(tmp_path: Path) -> None:
+    import subprocess
+
+    script = Path(__file__).resolve().parent.parent / "scripts" / "tmux-ai-usage"
+    xdg_cache = tmp_path / "xdg_cache"
+    cache_dir = xdg_cache / "agent-broker-tmux"
+    env = {**os.environ, "XDG_CACHE_HOME": str(xdg_cache), "TMUX_AI_SYNC_LAYOUT": "0"}
+
+    def _read_page() -> list[str]:
+        out = []
+        for idx in (0, 1, 2):
+            cp = subprocess.run(
+                ["bash", str(script), "subagent", str(idx), "wide"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            out.append(cp.stdout.strip())
+        return out
+
+    def _click() -> None:
+        subprocess.run(["bash", str(script), "subagent-next"], env=env, check=True)
+
+    # 4 subagents: stays on 123 without clicking; click -> 234 -> click -> 123
+    rows4 = [f"row-{i + 1}/4" for i in range(4)]
+    write_tmux_cache_files(cache_dir, "W", "N", has_active=True, subagent_rows_wide=rows4, subagent_rows_narrow=rows4)
+    assert _read_page() == ["row-1/4", "row-2/4", "row-3/4"]
+    assert _read_page() == ["row-1/4", "row-2/4", "row-3/4"]  # no auto-rotation
+    _click()
+    assert _read_page() == ["row-2/4", "row-3/4", "row-4/4"]
+    _click()
+    assert _read_page() == ["row-1/4", "row-2/4", "row-3/4"]
+
+    # 8 subagents: 123 -> click -> 456 -> click -> 678 -> click -> 123
+    rows8 = [f"row-{i + 1}/8" for i in range(8)]
+    write_tmux_cache_files(cache_dir, "W", "N", has_active=True, subagent_rows_wide=rows8, subagent_rows_narrow=rows8)
+    assert _read_page() == ["row-1/8", "row-2/8", "row-3/8"]
+    _click()
+    assert _read_page() == ["row-4/8", "row-5/8", "row-6/8"]
+    _click()
+    assert _read_page() == ["row-6/8", "row-7/8", "row-8/8"]
+    _click()
+    assert _read_page() == ["row-1/8", "row-2/8", "row-3/8"]
+
+    # Clearing active subagents resets page state cleanly
+    _click()
+    assert (cache_dir / "subagent_page.txt").is_file()
+    write_tmux_cache_files(cache_dir, "W", "N", has_active=False)
+    assert not (cache_dir / "subagent_page.txt").exists()
 
 
 def test_claude_fable_display_quota_wide_and_narrow_and_passive_isolation() -> None:

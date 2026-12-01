@@ -31,6 +31,46 @@ set -euo pipefail
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/agent-broker-tmux"
 NARROW_BREAKPOINT=97
 
+# Click handler: advance subagent page by 1 full page (3 rows, clamped to fill all 3 rows)
+# and trigger an immediate tmux status redraw.
+if [ "${1:-}" = "subagent-next" ]; then
+    total=0
+    if [ -r "$CACHE_DIR/subagent_total.txt" ]; then
+        raw_total=""
+        IFS= read -r raw_total < "$CACHE_DIR/subagent_total.txt" || true
+        raw_total="${raw_total//[[:space:]]/}"
+        case "$raw_total" in
+            ''|*[!0-9]*) ;;
+            *) total=$((10#$raw_total)) ;;
+        esac
+    fi
+    page=0
+    if [ -r "$CACHE_DIR/subagent_page.txt" ]; then
+        raw_page=""
+        IFS= read -r raw_page < "$CACHE_DIR/subagent_page.txt" || true
+        raw_page="${raw_page//[[:space:]]/}"
+        case "$raw_page" in
+            ''|*[!0-9]*) ;;
+            *) page=$((10#$raw_page)) ;;
+        esac
+    fi
+    next_page=0
+    if [ "$total" -gt 3 ]; then
+        pages=$(( (total + 2) / 3 ))
+        next_page=$(( (page + 1) % pages ))
+    fi
+    mkdir -p "$CACHE_DIR" 2>/dev/null || true
+    if printf '%s\n' "$next_page" > "$CACHE_DIR/subagent_page.txt.tmp.$$" 2>/dev/null; then
+        mv -f "$CACHE_DIR/subagent_page.txt.tmp.$$" "$CACHE_DIR/subagent_page.txt" 2>/dev/null || rm -f "$CACHE_DIR/subagent_page.txt.tmp.$$"
+    else
+        rm -f "$CACHE_DIR/subagent_page.txt.tmp.$$"
+    fi
+    if [ "${TMUX_AI_SYNC_LAYOUT:-1}" != "0" ] && command -v tmux >/dev/null 2>&1; then
+        tmux refresh-client -S >/dev/null 2>&1 || true
+    fi
+    exit 0
+fi
+
 # Pure-bash zero-Python fast path for per-subagent status rows:
 #   tmux-ai-usage subagent <0|1|2> [wide|narrow|<width>]
 if [ "${1:-}" = "subagent" ]; then
@@ -50,7 +90,41 @@ if [ "${1:-}" = "subagent" ]; then
             fi
             ;;
     esac
-    sub_file="$CACHE_DIR/subagent_${idx}_${mode}.txt"
+    row_idx="$idx"
+    if [ -r "$CACHE_DIR/subagent_total.txt" ]; then
+        raw_total=""
+        IFS= read -r raw_total < "$CACHE_DIR/subagent_total.txt" || true
+        raw_total="${raw_total//[[:space:]]/}"
+        case "$raw_total" in
+            ''|*[!0-9]*) ;;
+            *)
+                total=$((10#$raw_total))
+                if [ "$total" -gt 3 ]; then
+                    page=0
+                    if [ -r "$CACHE_DIR/subagent_page.txt" ]; then
+                        raw_page=""
+                        IFS= read -r raw_page < "$CACHE_DIR/subagent_page.txt" || true
+                        raw_page="${raw_page//[[:space:]]/}"
+                        case "$raw_page" in
+                            ''|*[!0-9]*) ;;
+                            *) page=$((10#$raw_page)) ;;
+                        esac
+                    fi
+                    pages=$(( (total + 2) / 3 ))
+                    page=$(( page % pages ))
+                    offset=$(( page * 3 ))
+                    if [ $((offset + 3)) -gt "$total" ]; then
+                        offset=$((total - 3))
+                    fi
+                    row_idx=$((idx + offset))
+                fi
+                ;;
+        esac
+    fi
+    sub_file="$CACHE_DIR/subagent_${row_idx}_${mode}.txt"
+    if [ ! -s "$sub_file" ]; then
+        sub_file="$CACHE_DIR/subagent_${idx}_${mode}.txt"
+    fi
     [ -s "$sub_file" ] && cat "$sub_file"
     exit 0
 fi
@@ -185,7 +259,15 @@ sync_tmux_layout() {
     fi
     current_status="$(tmux show -gv status 2>/dev/null || true)"
     current_status="${current_status//[[:space:]]/}"
-    if [ "$applied_count" = "$count" ] && [ "$current_status" = "$target_status" ]; then
+    fmt0_ok=1
+    if [ "$count" -gt 0 ]; then
+        cur_fmt0="$(tmux show -gv 'status-format[0]' 2>/dev/null || true)"
+        case "$cur_fmt0" in
+            *'range=user|ai_sub'*) ;;
+            *) fmt0_ok=0 ;;
+        esac
+    fi
+    if [ "$applied_count" = "$count" ] && [ "$current_status" = "$target_status" ] && [ "$fmt0_ok" = "1" ]; then
         return 0
     fi
 
@@ -206,10 +288,11 @@ sync_tmux_layout() {
     fi
 
     # `bash <script>`, not `<script>`: a direct script exec leaks kernel memory on macOS.
+    # Mark each subagent row with `range=user|ai_sub` so clicking it advances the page.
     local i sub_fmt has_args=0
     local -a args=()
     for ((i = 0; i < count; i++)); do
-        sub_fmt="#[align=left]#{?#{e|<:#{client_width},${NARROW_BREAKPOINT}},#(bash ${self_cmd_q} subagent ${i} narrow),#(bash ${self_cmd_q} subagent ${i} wide)}"
+        sub_fmt="#[align=left range=user|ai_sub]#{?#{e|<:#{client_width},${NARROW_BREAKPOINT}},#(bash ${self_cmd_q} subagent ${i} narrow),#(bash ${self_cmd_q} subagent ${i} wide)}#[norange]"
         if [ "$has_args" -eq 1 ]; then
             args+=(";")
         fi

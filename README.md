@@ -266,7 +266,7 @@ agent-broker gc
 
 `agent-broker` 内置了零卡顿（~2ms 缓存读取）的 tmux 状态栏集成：
 - **没有子代理运行时**：显示 2 行（AI 额度胶囊行 + 原有底部状态栏）。
-- **有子代理运行时**：自动在顶部动态扩展 **1～3 行**实时子代理状态行（最多扩至 5 行，格式为 `1/5 AGY:Opus 5.5(impl) 来源-任务标题 实时进度`；仅多渠道的 Opus/Claude 系列加 `AGY:` / `CLD:` 前缀，`gemini-4-neon-high` 简写为 `Neon High`），运行结束后自动缩回 2 行。
+- **有子代理运行时**：自动在顶部动态扩展 **1～3 行**实时子代理状态行（最多扩至 5 行，格式为 `1/5 12m AGY:Opus 5.5(impl) 来源-任务标题 实时进度`；含已运行分钟数 `0m..999m`，仅多渠道的 Opus/Claude 系列加 `AGY:` / `CLD:` 前缀，`gemini-4-neon-high` 简写为 `Neon High`；超过 3 个子代理时不自动晃动，**鼠标左键点击任意子代理行即手动翻下一页**并铺满 3 行，如 4 个呈 `123 → 234`、8 个呈 `123 → 456 → 678`），运行结束后自动缩回 2 行。
 - **双层余量进度条**：每个账号/桶的彩色胶囊填充宽度即当前真实剩余额度比例（Claude 旁还会显示只读 `Fable` 周用量胶囊，仅供主脑参考、不参与子代理调度），并支持根据终端宽度自动切换宽屏 / 窄屏（`--narrow`）。
 
 在 `~/.tmux.conf` 中加入：
@@ -281,6 +281,8 @@ set -g @ai_quota_format '#[align=left]#{?#{e|<:#{client_width},#{?#{@ai_wide_wid
 set -g @ai_bottom_format '#[align=left]#{T:status-left}#[align=centre]#{W:#{T:window-status-format},#{T:window-status-current-format}}#[align=right]#{T:status-right}'
 set -g status-format[0] '#[align=left]#{?#{e|<:#{client_width},#{?#{@ai_wide_width},#{@ai_wide_width},97}},#(bash ~/.local/bin/tmux-ai-usage narrow),#(bash ~/.local/bin/tmux-ai-usage wide)}'
 set -g status-format[1] '#[align=left]#{T:status-left}#[align=centre]#{W:#{T:window-status-format},#{T:window-status-current-format}}#[align=right]#{T:status-right}'
+# 左键点击顶部子代理行翻页（其他区域保持原有切换窗口行为）
+bind-key -T root MouseDown1Status if-shell -F '#{==:#{mouse_status_range},ai_sub}' "run-shell -b 'bash ~/.local/bin/tmux-ai-usage subagent-next'" "switch-client -t ="
 ```
 
 > **macOS 内核泄漏（必须用 `bash` 调用）**：macOS（实测 15.7.7 / Intel）的 `AppleSystemPolicy` 内核扩展有 bug，每次**直接执行脚本文件**（shebang 方式，包括 venv 生成的 `agent-broker` 入口脚本）都会在内核区 `data.kalloc.1024` 泄漏 1 KB，只有重启才释放。`status-interval 1` 下每秒执行数次，几周后内核 zone map 耗尽并 panic（`zone map exhausted`）。把同一个文件作为解释器的参数来运行（`bash 脚本`、`python 脚本`）则不泄漏。因此：
@@ -367,7 +369,7 @@ uv run pytest -q
      - 若用户明确要求 code review，或涉及高风险/核心生产代码，先创建绑定 `source_task_id` 的 `code_review` 任务，待 `review_verdict == "approved"` 后再调用 `worktree_action(task_id, action="apply", require_review_match=True)`。
    - 若 `apply` 报冲突，人工或主脑检查并解决冲突后，调用 `worktree_action(task_id, action="resolve_conflict", resolution="applied" | "aborted")` 解锁。
 6. **异常与安全准则**：
-   - 若路由返回 `quota_blocked` 或 `auth_error`，立即调用 `engine_status(refresh=True)`（0-token）获取精确状态并如实向用户汇报。
+   - **不要提前操心额度与容量**：主脑只需选对 `role` 直接调用 `create_task` 派发，不要派前预查 `engine_status` 或自行限流/犹豫——额度保护、负载均衡与自动降级全部由 `agent-broker` 接管；只有当 `agent-broker` 真正返回 `quota_blocked` 或 `auth_error` 时，再调用 `engine_status(refresh=True)`（0-token）核实并如实向用户汇报。
    - 禁止在任务 prompt 中粘贴明文 API Key / Token / 密码。
    - 处于子代理环境（`AGENT_BROKER_WORKER=1`）时，MCP 与 CLI 调度命令均被硬阻断，严禁尝试绕过或嵌套委派。
 
