@@ -1244,16 +1244,16 @@ def test_active_pill_multiple_subagents_wide_and_narrow() -> None:
     base_w, base_n = render_tmux_pair(_payload(), now=NOW)
     pill_w = _split_active(wide, base_w)
     pill_n = _split_active(narrow, base_n)
-    assert pill_w.startswith("#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]>2 Opus 5.5#[nobright]")
-    assert _tmux_tokens(pill_w)[1] == " >2 Opus 5.5 | Review patch: tool: Bash pytest "
+    assert pill_w.startswith("#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]>2 Opus 5.5高#[nobright]")
+    assert _tmux_tokens(pill_w)[1] == " >2 Opus 5.5高 | Review patch: tool: Bash pytest "
     # Narrow keeps title (<=14) and compact progress (<=14) even when n > 1.
-    assert _tmux_tokens(pill_n)[1] == " >2 Opus 5.5 Review patch: tool: Bash p.. "
+    assert _tmux_tokens(pill_n)[1] == " >2 Opus 5.5高 Review patch: tool: Bash p.. "
     assert pill_n.endswith(PILL_END)
     assert "gemini-4-neon-high" not in wide
     actives.append(_active(model="m3"))
-    assert _tmux_tokens(_split_active(render_tmux_status(_payload(), narrow=True, now=NOW, active_subagents=actives), base_n))[1] == " >3 Opus 5.5 Review patch: tool: Bash p.. "
+    assert _tmux_tokens(_split_active(render_tmux_status(_payload(), narrow=True, now=NOW, active_subagents=actives), base_n))[1] == " >3 Opus 5.5高 Review patch: tool: Bash p.. "
     actives[0] = _active(model="claude-opus-5-5-high", title="Review patch", progress=None)
-    assert _tmux_tokens(_split_active(render_tmux_status(_payload(), narrow=True, now=NOW, active_subagents=actives), base_n))[1] == " >3 Opus 5.5 Review patch "
+    assert _tmux_tokens(_split_active(render_tmux_status(_payload(), narrow=True, now=NOW, active_subagents=actives), base_n))[1] == " >3 Opus 5.5高 Review patch "
 
 
 def test_active_pill_narrow_single_subagent() -> None:
@@ -1263,10 +1263,10 @@ def test_active_pill_narrow_single_subagent() -> None:
         active_subagents=[_active(model="gemini-4-neon-high", title="Refactor the router module")],
     )
     pill = _split_active(line, base_n)
-    assert pill.startswith("#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]> Neon High#[nobright]")
+    assert pill.startswith("#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]> Neon高#[nobright]")
     visible = _tmux_tokens(pill)[1]
-    assert visible == " > Neon High Refactor the..: tool: read_f.. "
-    title_part, prog_part = visible[len(" > Neon High "):-1].split(": ", 1)
+    assert visible == " > Neon高 Refactor the..: tool: read_f.. "
+    title_part, prog_part = visible[len(" > Neon高 "):-1].split(": ", 1)
     assert len(title_part) <= 14 and len(prog_part) <= 14
     # Progress omitted cleanly when absent.
     for prog in (None, ""):
@@ -1274,7 +1274,7 @@ def test_active_pill_narrow_single_subagent() -> None:
             _payload(), narrow=True, now=NOW,
             active_subagents=[_active(model="gemini-4-neon-high", title="Short", progress=prog)],
         )
-        assert _tmux_tokens(_split_active(no_prog, base_n))[1] == " > Neon High Short "
+        assert _tmux_tokens(_split_active(no_prog, base_n))[1] == " > Neon高 Short "
 
 
 def test_active_pill_escapes_tmux_directives_in_untrusted_text() -> None:
@@ -1433,7 +1433,7 @@ def test_collect_active_subagents_reads_db_and_logs(tmp_path: Path) -> None:
     directives, visible = _tmux_tokens(pill)
     assert set(directives) <= _ACTIVE_DIRECTIVES
     # latest_progress is clipped to 24 visible chars with an ASCII ".." in the pill.
-    assert visible == " >2 Neon High | Fix #42 tmux status: tool: read_file src/ap.. "
+    assert visible == " >2 Neon高 | Fix #42 tmux status: tool: read_file src/ap.. "
 
 
 def test_collect_active_subagents_reads_only_exact_attempt_log(tmp_path: Path) -> None:
@@ -1554,7 +1554,7 @@ def test_cli_tmux_status_with_state_dir_writes_separate_subagent_rows(
     inline_wide, _ = render_tmux_pair(_payload(), now=NOW, active_subagents=active)
     assert inline_out == inline_wide + "\n"
     assert "#[bg=colour223]" in inline_out
-    assert "Neon High" in inline_out
+    assert "Neon高" in inline_out
 
     assert cli.main([*common, "--state-dir", str(state_dir), "--narrow", "--quiet"]) == 0
     assert capsys.readouterr().out == ""
@@ -1597,16 +1597,16 @@ def test_cli_tmux_status_default_state_dir_from_env(
         == 0
     )
     out = capsys.readouterr().out
-    assert "1/2 999m Neon High(code) r-" in strip_tmux_tags(out)
-    assert "Neon High(code)" in out
-    assert "2/2 999m AGY:Opus 5.5(revi)" in strip_tmux_tags(out)
-    assert "AGY:Opus 5.5(revi)" in out
+    assert "1/2 999m Neon高-code r-" in strip_tmux_tags(out)
+    assert "Neon高-code" in out
+    assert "2/2 999m AGY:Opus 5.5高-revi" in strip_tmux_tags(out)
+    assert "AGY:Opus 5.5高-revi" in out
     assert "subagt" not in strip_tmux_tags(out)
     assert (
         cli.main(["tmux-status", "--from-json", str(cli_env), "--claude-cache", str(tmp_path / "x.json"), "--inline-active"])
         == 0
     )
-    assert ">2 Neon High" in capsys.readouterr().out
+    assert ">2 Neon高" in capsys.readouterr().out
 
 
 def test_script_active_marker_shortens_render_ttl(tmp_path: Path) -> None:
@@ -1699,15 +1699,15 @@ def test_script_active_marker_shortens_render_ttl(tmp_path: Path) -> None:
 
 def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
     assert ROLE_SHORT == {
-        "implement": "impl",
-        "explore": "expl",
-        "review": "rev",
-        "code_review": "rev",
-        "plan_review": "rev",
-        "test": "test",
+        "implement": "作业",
+        "explore": "调研",
+        "review": "审核",
+        "code_review": "审核",
+        "plan_review": "审核",
+        "test": "测试",
     }
 
-    # Exact target format with caller, compact role, CJK title, and stripped "tool: " prefix.
+    # Exact target format with caller, compact Chinese role, CJK title, and stripped "tool: " prefix.
     exact = _active(
         caller="W5:mcp(Neon)",
         model="gemini-4-neon-high",
@@ -1718,14 +1718,14 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
     row_exact = render_subagent_row(exact, narrow=False)
     assert row_exact.startswith(
         "#[bg=colour223]#[fg=colour235]"
-        "#[fg=colour89]#[bright]Neon High(impl)#[nobright]#[fg=colour235] "
+        "#[fg=colour89]#[bright]Neon高-作业#[nobright]#[fg=colour235] "
         "#[fg=colour24]W5:mcp(Neon)#[fg=colour243]-#[fg=colour235]優化子代理狀態欄"
     )
     assert "#[fg=colour23]edit_file tmux_status.py#[fg=colour235]" in row_exact
     assert row_exact.endswith(" " + PILL_END)
     directives_ex, vis_ex = _tmux_tokens(row_exact)
     assert set(directives_ex) <= _SUBAGENT_ROW_DIRECTIVES
-    assert vis_ex == "Neon High(impl) W5:mcp(Neon)-優化子代理狀態欄 edit_file tmux_status.py "
+    assert vis_ex == "Neon高-作业 W5:mcp(Neon)-優化子代理狀態欄 edit_file tmux_status.py "
 
     # Without caller -> plain "{title}"; without role -> plain "{model}".
     no_caller = _active(
@@ -1735,11 +1735,11 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
         progress="tool: run_command pytest -v",
     )
     assert _tmux_tokens(render_subagent_row(no_caller, narrow=False))[1] == (
-        "Neon High(impl) Fix bug run_command pytest -v "
+        "Neon高-作业 Fix bug run_command pytest -v "
     )
     no_role = _active(model="gemini-4-neon-high", role="", title="Fix bug", progress="cmd: git status")
     assert _tmux_tokens(render_subagent_row(no_role, narrow=False))[1] == (
-        "Neon High Fix bug cmd: git status "
+        "Neon高 Fix bug cmd: git status "
     )
 
     # Wide and narrow clipping with long fields.
@@ -1755,18 +1755,17 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
     assert wide.endswith(" " + PILL_END)
     directives_w, vis_w = _tmux_tokens(wide)
     assert set(directives_w) <= _SUBAGENT_ROW_DIRECTIVES
-    assert vis_w.startswith("Neon High(rev) W5:mcp/feature-branch(Neon)-")
+    assert vis_w.startswith("Neon高-审核 W5:mcp/feature-branch(Neon)-")
     assert "tool: " not in vis_w
     assert "run_command pytest" in vis_w
-    assert vis_w.isascii()
 
     # Narrow clips caller <= 14, model <= 22, title & progress dynamically, and fits <= 88 columns.
     narrow = render_subagent_row(sub, narrow=True)
     assert narrow.endswith(" " + PILL_END)
     directives_n, vis_n = _tmux_tokens(narrow)
     assert set(directives_n) <= _SUBAGENT_ROW_DIRECTIVES
-    assert vis_n.startswith("Neon High(rev) ")
-    rest_n = vis_n[len("Neon High(rev) "):]
+    assert vis_n.startswith("Neon高-审核 ")
+    rest_n = vis_n[len("Neon高-审核 "):]
     caller_n = rest_n.split("-", 1)[0]
     assert _display_width(caller_n) <= 14 and caller_n.endswith("..")
     assert "tool: " not in vis_n
@@ -1784,26 +1783,31 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
     assert visible_width(narrow_huge) <= 88
     assert "#[fg=colour130]#[bright](+12)#[nobright]#[fg=colour235]" in narrow_huge
     assert strip_tmux_tags(narrow_huge).startswith("mmm")
-    assert "(impl)" in strip_tmux_tags(narrow_huge)
+    assert "-作业" in strip_tmux_tags(narrow_huge)
     assert narrow_huge.endswith(" " + PILL_END)
 
     # Progress omitted cleanly when None, empty, or bare "tool: ".
     for prog in (None, "", "tool: "):
         w_no = render_subagent_row(_active(role="explore", progress=prog), narrow=False)
-        assert _tmux_tokens(w_no)[1] == "gpt-6.2-sol(expl) Fix tmux bar "
+        assert _tmux_tokens(w_no)[1] == "gpt-6.2-sol-调研 Fix tmux bar "
         n_no = render_subagent_row(_active(role="explore", progress=prog), narrow=True)
-        assert _tmux_tokens(n_no)[1] == "gpt-6.2-sol(expl) Fix tmux bar "
+        assert _tmux_tokens(n_no)[1] == "gpt-6.2-sol-调研 Fix tmux bar "
 
     # Provider prefix applies ONLY to multi-provider Claude models (AGY / CLD);
-    # Gemini Neon/Argon shorten cleanly without provider prefix; Codex stays bare.
+    # Gemini Neon/Argon & Claude tier suffixes use compact Simplified Chinese 高/中/低; Codex stays bare.
     for raw_m, drv, short_m in (
         ("claude-opus-5-5", None, "Opus 5.5"),
         ("claude-opus-5-5", "claude", "CLD:Opus 5.5"),
-        ("claude-opus-5-5-high", "agy", "AGY:Opus 5.5"),
-        ("claude-sonnet-5-5-high", "claude", "CLD:Sonnet 5.5"),
+        ("claude-opus-5-5-high", "agy", "AGY:Opus 5.5高"),
+        ("claude-opus-5-5-medium", "agy", "AGY:Opus 5.5中"),
+        ("claude-opus-5-5-low", "agy", "AGY:Opus 5.5低"),
+        ("claude-sonnet-5-5-high", "claude", "CLD:Sonnet 5.5高"),
         ("claude-haiku-5-5", "agy", "AGY:Haiku 5.5"),
-        ("gemini-4-neon-high", "agy", "Neon High"),
+        ("gemini-4-neon-high", "agy", "Neon高"),
+        ("gemini-4-neon-medium", "agy", "Neon中"),
+        ("gemini-4-neon-low", "agy", "Neon低"),
         ("gemini-4-neon", "agy", "Neon"),
+        ("gemini-4-argon-high", "agy", "Argon高"),
         ("gemini-4-argon", "agy", "Argon"),
         ("gpt-6.2-sol", "codex", "gpt-6.2-sol"),
     ):
@@ -1812,19 +1816,19 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
             index=1,
             total=5,
         )
-        assert _tmux_tokens(row_cl)[1] == f"1/5 {short_m}(impl) Build "
+        assert _tmux_tokens(row_cl)[1] == f"1/5 {short_m}-作业 Build "
 
     # Overflow badge (+N) rendered in bold colour130 when extra_count > 0.
     w_extra = render_subagent_row(_active(role="test", progress=None), narrow=False, extra_count=2)
     assert "#[fg=colour130]#[bright](+2)#[nobright]#[fg=colour235]" in w_extra
-    assert _tmux_tokens(w_extra)[1] == "gpt-6.2-sol(test) Fix tmux bar (+2) "
+    assert _tmux_tokens(w_extra)[1] == "gpt-6.2-sol-测试 Fix tmux bar (+2) "
 
-    # Elapsed runtime rendered as minutes with >=2-digit alignment up to 3 digits ( 0m..999m).
+    # Elapsed runtime rendered as 3-digit right-aligned minutes (  0m..999m).
     for delta_s, expected_m in (
-        (-30, " 0m"),
-        (45, " 0m"),
-        (5 * 60, " 5m"),
-        (12 * 60 + 20, "12m"),
+        (-30, "  0m"),
+        (45, "  0m"),
+        (5 * 60, "  5m"),
+        (12 * 60 + 20, " 12m"),
         (180 * 60, "180m"),
         (1500 * 60, "999m"),
     ):
@@ -1836,7 +1840,7 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
         )
         directives_t, vis_t = _tmux_tokens(row_t)
         assert set(directives_t) <= _SUBAGENT_ROW_DIRECTIVES
-        assert vis_t == f"1/3 {expected_m} AGY:Opus 5.5(impl) Build "
+        assert vis_t == f"1/3 {expected_m} AGY:Opus 5.5高-作业 Build "
 
     huge_timed = render_subagent_row(
         _active(caller="W99:" + "C" * 30, model="m" * 40, role="implement", title="T" * 60, progress="tool: " + "P" * 80, started_at=NOW - 999999),
@@ -1865,7 +1869,7 @@ def test_render_subagent_row_escapes_tmux_and_strips_ansi() -> None:
         assert "fg=red" not in directives and "bg=red" not in directives
         assert "evil##[fg=red]" in row
         assert "##(rm -rf ~)" in row
-        assert vis.startswith("evil#[fg=red](")
+        assert vis.startswith("evil#[fg=red]-")
         assert "W1:#[bg=red]" in vis
         assert row.endswith(" " + PILL_END)
 
@@ -1892,7 +1896,7 @@ def test_render_subagent_rows_counts_and_overflow() -> None:
         assert len(rows_w) == count
         assert len(rows_n) == count
         for idx in range(count):
-            expected_vis = f"{idx + 1}/{count} model-{idx}(impl) W{idx}:mcp-Task {idx} step {idx} "
+            expected_vis = f"{idx + 1}/{count} model-{idx}-作业 W{idx}:mcp-Task {idx} step {idx} "
             assert _tmux_tokens(rows_w[idx])[1] == expected_vis
             assert _tmux_tokens(rows_n[idx])[1] == expected_vis
             assert "(+" not in rows_w[idx]
@@ -1904,7 +1908,7 @@ def test_render_subagent_rows_counts_and_overflow() -> None:
     assert len(rows5_w) == 3
     assert len(rows5_n) == 3
     for idx in range(3):
-        expected_vis = f"{idx + 1}/5 model-{idx}(impl) W{idx}:mcp-Task {idx} step {idx} "
+        expected_vis = f"{idx + 1}/5 model-{idx}-作业 W{idx}:mcp-Task {idx} step {idx} "
         assert f"#[fg=colour130]#[bright]{idx + 1}/5#[nobright]" in rows5_w[idx]
         assert _tmux_tokens(rows5_w[idx])[1] == expected_vis
         assert _tmux_tokens(rows5_n[idx])[1] == expected_vis
@@ -2543,9 +2547,9 @@ def test_seventeen_active_attempts_exact_overflow_badge(
 
     rows_direct = render_subagent_rows(active_top3, narrow=False, total_active=count_active_subagents(state_dir))
     assert len(rows_direct) == 3
-    assert strip_tmux_tags(rows_direct[0]).startswith("1/17 999m model-00(")
-    assert strip_tmux_tags(rows_direct[1]).startswith("2/17 999m model-01(")
-    assert strip_tmux_tags(rows_direct[2]).startswith("3/17 999m model-02(")
+    assert strip_tmux_tags(rows_direct[0]).startswith("1/17 999m model-00-")
+    assert strip_tmux_tags(rows_direct[1]).startswith("2/17 999m model-01-")
+    assert strip_tmux_tags(rows_direct[2]).startswith("3/17 999m model-02-")
 
     cache_dir = tmp_path / "cache17"
     rc = cli.main(
@@ -2561,13 +2565,13 @@ def test_seventeen_active_attempts_exact_overflow_badge(
     assert rc == 0
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 3
-    assert strip_tmux_tags(lines[0]).startswith("1/17 999m model-00(")
-    assert strip_tmux_tags(lines[2]).startswith("3/17 999m model-02(")
+    assert strip_tmux_tags(lines[0]).startswith("1/17 999m model-00-")
+    assert strip_tmux_tags(lines[2]).startswith("3/17 999m model-02-")
     assert (cache_dir / "active_count.txt").read_text(encoding="utf-8") == "3\n"
     assert (cache_dir / "subagent_total.txt").read_text(encoding="utf-8") == "16\n"
-    assert strip_tmux_tags((cache_dir / "subagent_2_wide.txt").read_text(encoding="utf-8")).startswith("3/17 999m model-02(")
-    assert strip_tmux_tags((cache_dir / "subagent_15_wide.txt").read_text(encoding="utf-8")).startswith("16/17 999m model-15(")
-    assert strip_tmux_tags((cache_dir / "subagent_2_narrow.txt").read_text(encoding="utf-8")).startswith("3/17 999m model-02(")
+    assert strip_tmux_tags((cache_dir / "subagent_2_wide.txt").read_text(encoding="utf-8")).startswith("3/17 999m model-02-")
+    assert strip_tmux_tags((cache_dir / "subagent_15_wide.txt").read_text(encoding="utf-8")).startswith("16/17 999m model-15-")
+    assert strip_tmux_tags((cache_dir / "subagent_2_narrow.txt").read_text(encoding="utf-8")).startswith("3/17 999m model-02-")
 
 
 def test_script_subagent_click_to_page_no_auto_rotation(tmp_path: Path) -> None:

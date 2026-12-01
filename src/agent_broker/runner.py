@@ -767,6 +767,13 @@ class BrokerService:
                     # Supervise until completion, turn_deadline_at, or cancel_task
                     timed_out = False
                     while helper.poll() is None:
+                        with self.db.readonly() as conn:
+                            st_row = conn.execute(
+                                "SELECT status, turn_deadline_at FROM attempts WHERE attempt_id=?",
+                                (attempt_id,),
+                            ).fetchone()
+                        if st_row and st_row["turn_deadline_at"] is not None:
+                            turn_deadline = float(st_row["turn_deadline_at"])
                         if turn_deadline is not None and time.time() >= turn_deadline:
                             timed_out = True
                             terminate_pgid(
@@ -776,10 +783,6 @@ class BrokerService:
                                 float(config.execution_defaults.kill_grace_seconds),
                             )
                             break
-                        with self.db.readonly() as conn:
-                            st_row = conn.execute(
-                                "SELECT status FROM attempts WHERE attempt_id=?", (attempt_id,)
-                            ).fetchone()
                         if st_row and st_row["status"] == "cancelling":
                             terminate_pgid(
                                 worker_pgid,

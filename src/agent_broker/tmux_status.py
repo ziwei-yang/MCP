@@ -94,13 +94,19 @@ PROVIDER_SHORT: dict[str, str] = {
     "codex": "CDX",
 }
 
+TIER_SHORT: dict[str, str] = {
+    "high": "高",
+    "medium": "中",
+    "low": "低",
+}
+
 ROLE_SHORT: dict[str, str] = {
-    "implement": "impl",
-    "explore": "expl",
-    "review": "rev",
-    "code_review": "rev",
-    "plan_review": "rev",
-    "test": "test",
+    "implement": "作业",
+    "explore": "调研",
+    "review": "审核",
+    "code_review": "审核",
+    "plan_review": "审核",
+    "test": "测试",
 }
 
 _BUCKET_SHORT = {"gemini": "G", "3p": "3P", "argon": "A", "fable": "Fable"}
@@ -647,7 +653,7 @@ def _render_active_pill(active_subagents: list[dict[str, Any]], narrow: bool) ->
 
 
 _CLAUDE_MODEL_RE = re.compile(
-    r"^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?(?:-(?:high|medium|low))?$",
+    r"^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?(?:-(high|medium|low))?$",
     re.IGNORECASE,
 )
 _GEMINI_MODEL_RE = re.compile(
@@ -660,9 +666,9 @@ def _short_model(model: Any, *, driver: Any = None) -> str:
     """Shorten verbose model IDs; prepend provider tag only for multi-provider Claude models.
 
     Examples:
-      - ``claude-opus-5-5-high`` + ``driver="agy"``    -> ``AGY:Opus 5.5``
+      - ``claude-opus-5-5-high`` + ``driver="agy"``    -> ``AGY:Opus 5.5高``
       - ``claude-opus-5-5``      + ``driver="claude"`` -> ``CLD:Opus 5.5``
-      - ``gemini-4-neon-high``   + ``driver="agy"``    -> ``Neon High``
+      - ``gemini-4-neon-high``   + ``driver="agy"``    -> ``Neon高``
       - ``gpt-6.2-sol``          + ``driver="codex"``  -> ``gpt-6.2-sol``
     """
     raw = _clean_unescaped(model)
@@ -673,7 +679,9 @@ def _short_model(model: Any, *, driver: Any = None) -> str:
         family = m.group(1).title()
         major = m.group(2)
         minor = m.group(3)
-        short = f"{family} {major}.{minor}" if minor is not None else f"{family} {major}"
+        tier = m.group(4)
+        tier_zh = TIER_SHORT.get(tier.lower(), "") if tier else ""
+        short = f"{family} {major}.{minor}{tier_zh}" if minor is not None else f"{family} {major}{tier_zh}"
         drv = _clean_unescaped(driver)
         if drv and drv != "-":
             prov = PROVIDER_SHORT.get(drv.lower(), drv.upper())
@@ -683,7 +691,8 @@ def _short_model(model: Any, *, driver: Any = None) -> str:
     if gm:
         name = gm.group(1).title()
         tier = gm.group(2)
-        return f"{name} {tier.title()}" if tier else name
+        tier_zh = TIER_SHORT.get(tier.lower(), "") if tier else ""
+        return f"{name}{tier_zh}"
     return raw
 
 
@@ -708,7 +717,7 @@ def _strip_tool_prefix(progress: str) -> str:
 
 
 def _fmt_elapsed_minutes(started_at: Any, now: float) -> str:
-    """Format subagent elapsed runtime in whole minutes (min 2-digit width, capped at 999m)."""
+    """Format subagent elapsed runtime in whole minutes (3-digit right-aligned, capped at 999m)."""
     ts = _parse_timestamp(started_at)
     if ts is None:
         return ""
@@ -717,7 +726,7 @@ def _fmt_elapsed_minutes(started_at: Any, now: float) -> str:
         mins = 0
     elif mins > 999:
         mins = 999
-    return f"{mins:2d}m"
+    return f"{mins:3d}m"
 
 
 def render_subagent_row(
@@ -732,7 +741,7 @@ def render_subagent_row(
     """Render one active subagent as a dedicated full-row tmux status badge.
 
     Format:
-      ``{index}/{total} {mins}m {model}({role_short}) {caller}-{title} {progress} ``
+      ``{index}/{total} {mins:3d}m {model}-{role_short} {caller}-{title} {progress} ``
       (``{index}/{total}`` and ``{mins}m`` are omitted when absent; ``{mins}`` is capped at 999).
     Narrow mode budgets all fields by terminal display width (CJK = 2 cols) within ``<= 88`` cols.
     """
@@ -765,7 +774,7 @@ def render_subagent_row(
     if narrow:
         clipped_caller = _clip_display_width(raw_caller, SUBAGENT_ROW_NARROW_CALLER_MAX) if raw_caller else ""
         clipped_model = _clip_display_width(raw_model, SUBAGENT_ROW_NARROW_MODEL_MAX) or "?"
-        model_role_raw = f"{clipped_model}({role_short})" if role_short else clipped_model
+        model_role_raw = f"{clipped_model}-{role_short}" if role_short else clipped_model
 
         def _fixed_width(c_str: str) -> int:
             # When caller is present: " {caller}-" adds (display_width(caller) + 1) cols before title.
@@ -813,7 +822,7 @@ def render_subagent_row(
     else:
         clipped_caller = _clip_display_width(raw_caller, SUBAGENT_ROW_WIDE_CALLER_MAX) if raw_caller else ""
         clipped_model = _clip_display_width(raw_model, ACTIVE_MODEL_MAX) or "?"
-        model_role_raw = f"{clipped_model}({role_short})" if role_short else clipped_model
+        model_role_raw = f"{clipped_model}-{role_short}" if role_short else clipped_model
         clipped_title = _clip_display_width(raw_title, SUBAGENT_ROW_WIDE_TITLE_MAX)
         clipped_progress = (
             _clip_display_width(raw_progress, SUBAGENT_ROW_WIDE_PROGRESS_MAX) if raw_progress else ""
