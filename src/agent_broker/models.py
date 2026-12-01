@@ -179,6 +179,7 @@ class ExecutionDefaults:
     worktree_retention_hours: int = 72
     max_sessions_mb: int = 3072
     auto_gc_interval_seconds: int = 3600
+    min_free_disk_gb: int = 15
 
 
 @dataclass(frozen=True)

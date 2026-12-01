@@ -84,6 +84,15 @@ def _effective_mtime(path: Path, task_updated_at: float | None) -> float:
     return st_mtime
 
 
+def _free_disk_bytes(path: Path) -> int | None:
+    """Return available bytes on the filesystem containing ``path`` (or None on error)."""
+    try:
+        target = path if path.exists() else path.parent
+        return int(shutil.disk_usage(target).free)
+    except OSError:
+        return None
+
+
 def _safe_remove_worktree_dir(repo_root: str | None, wt_dir: Path) -> None:
     if repo_root:
         rp = Path(repo_root)
@@ -1160,6 +1169,7 @@ class BrokerService:
         sess_cutoff = ts - (ed.session_retention_hours * 3600)
         wt_cutoff = ts - (ed.worktree_retention_hours * 3600)
 
+        in_use_tasks: set[str] = set()
         protected_tasks: set[str] = set()
         task_meta: dict[str, tuple[str | None, str | None, float | None]] = {}
         with self.db.readonly() as conn:
@@ -1170,21 +1180,22 @@ class BrokerService:
                 # Protect active apply/conflict states unconditionally; protect unapplied write tasks within retention window.
                 if r["mode"] == "write":
                     if r["apply_status"] in ("applying", "conflict_manual"):
-                        protected_tasks.add(tid)
+                        in_use_tasks.add(tid)
                     elif r["apply_status"] == "none" and (updated_at is None or updated_at >= wt_cutoff):
                         protected_tasks.add(tid)
             for r in conn.execute(
                 "SELECT DISTINCT task_id FROM attempts WHERE status IN ('starting','running','cancelling')"
             ):
-                protected_tasks.add(r["task_id"])
+                in_use_tasks.add(r["task_id"])
             for r in conn.execute("SELECT DISTINCT task_id FROM turns WHERE status = 'queued'"):
-                protected_tasks.add(r["task_id"])
+                in_use_tasks.add(r["task_id"])
             for r in conn.execute(
                 "SELECT DISTINCT task_id FROM apply_journals WHERE status IN ('applying','conflict_manual')"
             ):
-                protected_tasks.add(r["task_id"])
+                in_use_tasks.add(r["task_id"])
             for r in conn.execute("SELECT DISTINCT source_task_id FROM reviews WHERE verdict = 'pending'"):
-                protected_tasks.add(r["source_task_id"])
+                in_use_tasks.add(r["source_task_id"])
+        protected_tasks |= in_use_tasks
 
         pruned_logs = 0
         log_dir = self.state_dir / "logs"
@@ -1286,6 +1297,39 @@ class BrokerService:
                         total_bytes -= sz
                         pruned_sessions_cap += 1
 
+        pruned_worktrees_low_disk = 0
+        low_disk_evicted_task_id: str | None = None
+        if ed.min_free_disk_gb > 0 and wt_root.is_dir():
+            free_bytes = _free_disk_bytes(wt_root)
+            min_free_bytes = ed.min_free_disk_gb * (1024 ** 3)
+            if free_bytes is not None and free_bytes <= min_free_bytes:
+                low_disk_candidates: list[tuple[float, str, str | None, Path]] = []
+                for d in wt_root.iterdir():
+                    if not d.is_dir():
+                        continue
+                    tid = d.name
+                    if tid not in task_meta and not _MANAGED_TASK_DIR_RE.match(tid):
+                        continue
+                    if tid in in_use_tasks:
+                        continue
+                    meta = task_meta.get(tid)
+                    repo_root = meta[0] if meta else None
+                    updated_at = meta[2] if meta else None
+                    low_disk_candidates.append((_effective_mtime(d, updated_at), tid, repo_root, d))
+                if low_disk_candidates:
+                    low_disk_candidates.sort(key=lambda x: (x[0], x[1]))
+                    _, evict_tid, evict_repo_root, evict_dir = low_disk_candidates[0]
+                    _safe_remove_worktree_dir(evict_repo_root, evict_dir)
+                    pruned_worktrees += 1
+                    pruned_worktrees_low_disk = 1
+                    low_disk_evicted_task_id = evict_tid
+                    if evict_tid in task_meta:
+                        with self.db.immediate() as conn:
+                            conn.execute(
+                                "UPDATE tasks SET worktree_path = NULL WHERE task_id = ?",
+                                (evict_tid,),
+                            )
+
         return {
             "reaped_attempts": reaped,
             "pruned_logs": pruned_logs,
@@ -1293,5 +1337,7 @@ class BrokerService:
             "pruned_sessions": pruned_sessions,
             "pruned_sessions_cap": pruned_sessions_cap,
             "pruned_worktrees": pruned_worktrees,
+            "pruned_worktrees_low_disk": pruned_worktrees_low_disk,
+            "low_disk_evicted_task_id": low_disk_evicted_task_id,
             "protected_tasks_count": len(protected_tasks),
         }

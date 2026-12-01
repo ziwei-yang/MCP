@@ -7,6 +7,9 @@ from pathlib import Path
 import subprocess
 import time
 
+import pytest
+
+from agent_broker import runner as runner_mod
 from agent_broker.config import DEFAULT_CONFIG_YAML
 from agent_broker.runner import BrokerService
 
@@ -77,7 +80,9 @@ def _touch_age(path: Path, ts: float) -> None:
 
 def test_gc_prunes_expired_unapplied_worktrees_sessions_and_protects_recent_and_non_task_dirs(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(runner_mod, "_free_disk_bytes", lambda _p: 100 * (1024 ** 3))
     svc = _make_service(tmp_path)
     repo = tmp_path / "repo"
     base_oid = _init_git_repo(repo)
@@ -258,3 +263,115 @@ def test_maybe_auto_gc_skips_when_lock_held_and_respects_manual_gc(tmp_path: Pat
     svc.gc(now=t0)
     assert svc.maybe_auto_gc(now=t0 + 60) is None
     assert svc.maybe_auto_gc(now=t0 + 3601) is not None
+
+
+def test_gc_low_disk_force_evicts_single_oldest_unused_worktree(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    svc = _make_service(tmp_path)  # default min_free_disk_gb = 15
+    repo = tmp_path / "repo"
+    base_oid = _init_git_repo(repo)
+    now = 1_800_000_000.0
+    wt_root = svc.state_dir / "worktrees"
+    wt_root.mkdir(parents=True, exist_ok=True)
+
+    def _add_wt(
+        tid: str,
+        age_h: float,
+        *,
+        apply_status: str = "none",
+        attempt_status: str = "completed",
+        git_wt: bool = False,
+    ) -> Path:
+        ts = now - age_h * 3600
+        d = wt_root / tid
+        if git_wt:
+            subprocess.run(["git", "worktree", "add", "--detach", str(d), base_oid], cwd=repo, check=True)
+        else:
+            d.mkdir(parents=True, exist_ok=True)
+        _touch_age(d, ts)
+        _seed_task(
+            svc,
+            task_id=tid,
+            mode="write",
+            apply_status=apply_status,
+            updated_at=ts,
+            repo_root=str(repo),
+            attempt_status=attempt_status,
+            worktree_path=str(d),
+        )
+        return d
+
+    # In-use tasks (older than unused ones, MUST still stay protected even under low disk):
+    wt_running = _add_wt("t-1111111111", 50, attempt_status="running")
+    with svc.db.immediate() as conn:
+        conn.execute(
+            "UPDATE attempts SET runner_pid = ?, lease_expires_at = ?, turn_deadline_at = ? WHERE task_id = 't-1111111111'",
+            (os.getpid(), now + 3600, now + 3600),
+        )
+    wt_conflict = _add_wt("t-2222222222", 48, apply_status="conflict_manual")
+    wt_queued = _add_wt("t-3333333333", 45, attempt_status="queued")
+    wt_review = _add_wt("t-4444444444", 44)
+    with svc.db.immediate() as conn:
+        conn.execute(
+            """
+            INSERT INTO reviews(review_task_id, review_turn_id, source_task_id, source_turn_id, patch_sha256, verdict)
+            VALUES ('t-rev1111111', 1, 't-4444444444', 1, 'sha', 'pending')
+            """
+        )
+    # Non-broker sibling dir (oldest of all, MUST NEVER be touched):
+    sibling = wt_root / "01_shared_headers"
+    sibling.mkdir(parents=True, exist_ok=True)
+    _touch_age(sibling, now - 60 * 3600)
+
+    # Two recent (< 72h) UNUSED worktrees:
+    wt_oldest_unused = _add_wt("t-aaaaaaaaaa", 20, git_wt=True)
+    wt_newer_unused = _add_wt("t-bbbbbbbbbb", 5, git_wt=True)
+
+    # 1. Free disk > 15 GiB -> no forced eviction.
+    monkeypatch.setattr(runner_mod, "_free_disk_bytes", lambda _p: 16 * (1024 ** 3))
+    r_ok = svc.gc(now=now)
+    assert r_ok["pruned_worktrees"] == 0
+    assert r_ok["pruned_worktrees_low_disk"] == 0
+    assert r_ok["low_disk_evicted_task_id"] is None
+    assert wt_oldest_unused.exists() and wt_newer_unused.exists()
+
+    # 2. Free disk == 15 GiB -> force-evicts ONLY the single oldest unused worktree (t-aaaaaaaaaa).
+    monkeypatch.setattr(runner_mod, "_free_disk_bytes", lambda _p: 15 * (1024 ** 3))
+    r_low1 = svc.gc(now=now)
+    assert r_low1["pruned_worktrees"] == 1
+    assert r_low1["pruned_worktrees_low_disk"] == 1
+    assert r_low1["low_disk_evicted_task_id"] == "t-aaaaaaaaaa"
+    assert not wt_oldest_unused.exists()
+    assert wt_newer_unused.exists()
+    assert wt_running.exists() and wt_conflict.exists() and wt_queued.exists() and wt_review.exists() and sibling.exists()
+    with svc.db.readonly() as conn:
+        assert conn.execute("SELECT worktree_path FROM tasks WHERE task_id='t-aaaaaaaaaa'").fetchone()["worktree_path"] is None
+
+    # 3. Trigger cadence of maybe_auto_gc is unchanged even under low disk (still throttled within 3600s).
+    monkeypatch.setattr(runner_mod, "_free_disk_bytes", lambda _p: 5 * (1024 ** 3))
+    assert svc.maybe_auto_gc(now=now + 60) is None
+    assert wt_newer_unused.exists()
+
+    # 4. Next GC call while still <= 15 GiB evicts the next-oldest unused worktree (t-bbbbbbbbbb).
+    r_low2 = svc.gc(now=now + 60)
+    assert r_low2["pruned_worktrees_low_disk"] == 1
+    assert r_low2["low_disk_evicted_task_id"] == "t-bbbbbbbbbb"
+    assert not wt_newer_unused.exists()
+
+    # 5. Another GC call when only in-use worktrees remain -> evicts 0.
+    r_low3 = svc.gc(now=now + 120)
+    assert r_low3["pruned_worktrees_low_disk"] == 0
+    assert r_low3["low_disk_evicted_task_id"] is None
+    assert wt_running.exists() and wt_conflict.exists() and wt_queued.exists() and wt_review.exists() and sibling.exists()
+
+    # 6. Disabled when min_free_disk_gb = 0.
+    svc_off = _make_service(tmp_path / "off", extra_exec_yaml="    min_free_disk_gb: 0")
+    wt_off = svc_off.state_dir / "worktrees" / "t-cccccccccc"
+    wt_off.mkdir(parents=True, exist_ok=True)
+    _touch_age(wt_off, now - 10 * 3600)
+    _seed_task(svc_off, task_id="t-cccccccccc", mode="write", apply_status="none", updated_at=now - 10 * 3600, worktree_path=str(wt_off))
+    r_off = svc_off.gc(now=now)
+    assert r_off["pruned_worktrees_low_disk"] == 0
+    assert wt_off.exists()

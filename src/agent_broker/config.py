@@ -286,6 +286,7 @@ def parse_and_validate_config(
             "worktree_retention_hours",
             "max_sessions_mb",
             "auto_gc_interval_seconds",
+            "min_free_disk_gb",
         },
         "defaults.execution",
     )
@@ -319,6 +320,9 @@ def parse_and_validate_config(
         ),
         auto_gc_interval_seconds=_require_pos_int(
             e_raw.get("auto_gc_interval_seconds", 3600), "defaults.execution.auto_gc_interval_seconds", min_val=0
+        ),
+        min_free_disk_gb=_require_pos_int(
+            e_raw.get("min_free_disk_gb", 15), "defaults.execution.min_free_disk_gb", min_val=0
         ),
     )
 
