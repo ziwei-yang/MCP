@@ -18,6 +18,7 @@ from agent_broker.adapters.base import (
     classify_error_message,
     parse_review_verdict_from_text,
     run_probe_subprocess,
+    safe_int,
 )
 from agent_broker.models import (
     AccountConfig,
@@ -461,6 +462,9 @@ class ClaudeAdapter:
         is_error = False
         model_usage_keys: list[str] = []
         raw_usage: dict[str, Any] = {}
+        last_msg_usage: dict[str, Any] = {}
+        context_window: int | None = None
+        num_steps: int | None = None
 
         for line in stdout_text.splitlines():
             line = line.strip()
@@ -473,6 +477,10 @@ class ClaudeAdapter:
             if ev.get("type") == "system" and ev.get("subtype") == "init":
                 sid = ev.get("session_id") or sid
                 resolved_model = ev.get("model") or resolved_model
+            elif ev.get("type") == "assistant":
+                msg = ev.get("message") or {}
+                if isinstance(msg, dict) and isinstance(msg.get("usage"), dict) and msg["usage"]:
+                    last_msg_usage = msg["usage"]
             elif ev.get("type") == "result":
                 sid = ev.get("session_id") or sid
                 is_error = bool(ev.get("is_error"))
@@ -480,7 +488,44 @@ class ClaudeAdapter:
                 mu = ev.get("modelUsage") or {}
                 if isinstance(mu, dict):
                     model_usage_keys = list(mu.keys())
-                raw_usage = ev.get("usage", {}) or {}
+                    for m_info in mu.values():
+                        if isinstance(m_info, dict):
+                            cw = safe_int(m_info.get("contextWindow"))
+                            if cw is not None:
+                                context_window = cw
+                                break
+                u = ev.get("usage")
+                raw_usage = u if isinstance(u, dict) else {}
+                num_steps = safe_int(ev.get("num_turns"))
+
+        context_stats: dict[str, Any] = {}
+        iter_usage: dict[str, Any] = {}
+        iters = raw_usage.get("iterations") if isinstance(raw_usage, dict) else None
+        if isinstance(iters, list) and iters and isinstance(iters[-1], dict):
+            iter_usage = iters[-1]
+        latest_u = iter_usage or last_msg_usage
+        if latest_u:
+            latest_ctx = (
+                (safe_int(latest_u.get("input_tokens")) or 0)
+                + (safe_int(latest_u.get("cache_read_input_tokens")) or 0)
+                + (safe_int(latest_u.get("cache_creation_input_tokens")) or 0)
+            )
+            if latest_ctx > 0:
+                context_stats["latest_context_tokens"] = latest_ctx
+        if context_window:
+            context_stats["context_window"] = context_window
+        if raw_usage:
+            v_in = safe_int(raw_usage.get("input_tokens"))
+            if v_in is not None:
+                context_stats["turn_input_tokens"] = v_in
+            v_cache = safe_int(raw_usage.get("cache_read_input_tokens"))
+            if v_cache is not None:
+                context_stats["turn_cache_read_tokens"] = v_cache
+            v_out = safe_int(raw_usage.get("output_tokens"))
+            if v_out is not None:
+                context_stats["turn_output_tokens"] = v_out
+        if num_steps is not None:
+            context_stats["turn_steps"] = num_steps
 
         # Strict anti-Fable check on BOTH init.model AND every modelUsage key!
         for m in [resolved_model, *model_usage_keys]:
@@ -505,6 +550,7 @@ class ClaudeAdapter:
                 error_code=err_code or ErrorCode.TASK_FAILED,
                 retry_after_ts=retry_after,
                 raw_usage=raw_usage,
+                context_stats=context_stats,
             )
 
         verdict = parse_review_verdict_from_text(result_text) if is_code_review else None
@@ -517,6 +563,7 @@ class ClaudeAdapter:
                 error_code=ErrorCode.PROTOCOL_ERROR,
                 review_verdict=None,
                 raw_usage=raw_usage,
+                context_stats=context_stats,
             )
 
         return ParsedTurnResult(
@@ -526,4 +573,5 @@ class ClaudeAdapter:
             resolved_model=resolved_model,
             review_verdict=verdict,
             raw_usage=raw_usage,
+            context_stats=context_stats,
         )

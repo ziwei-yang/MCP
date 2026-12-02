@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -106,7 +107,8 @@ _QUOTA_ERR_RE = re.compile(
     re.IGNORECASE,
 )
 _AUTH_ERR_RE = re.compile(
-    r"\b401\b|unauthorized|not logged in|authentication required|invalid_api_key",
+    r"\b401\b|unauthorized|not logged in|authentication required|invalid_api_key|"
+    r"verification required|verify your account",
     re.IGNORECASE,
 )
 _PERM_ERR_RE = re.compile(
@@ -115,16 +117,30 @@ _PERM_ERR_RE = re.compile(
 )
 
 
+def safe_int(val: Any) -> int | None:
+    """Safely convert a telemetry counter to int (returns None for bool/malformed values)."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(round(val)) if math.isfinite(val) else None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def classify_error_message(text: str) -> tuple[ErrorCode | None, float | None]:
     """Classify structured error messages (stderr or CLI error envelopes) without scanning code diffs."""
     if not text or not text.strip():
         return None, None
+    if _AUTH_ERR_RE.search(text):
+        return ErrorCode.AUTH_ERROR, None
     if _PERM_ERR_RE.search(text):
         return ErrorCode.PERMISSION_ERROR, None
     if _QUOTA_ERR_RE.search(text):
         return ErrorCode.QUOTA_EXCEEDED, None
-    if _AUTH_ERR_RE.search(text):
-        return ErrorCode.AUTH_ERROR, None
     return None, None
 
 
@@ -166,6 +182,7 @@ class ParsedTurnResult:
     review_verdict: ReviewVerdict | None = None
     needs_input_question: str | None = None
     raw_usage: dict[str, Any] = field(default_factory=dict)
+    context_stats: dict[str, Any] = field(default_factory=dict)
 
 
 class CliAdapter(Protocol):

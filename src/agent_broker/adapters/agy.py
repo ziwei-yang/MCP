@@ -21,6 +21,7 @@ from agent_broker.adapters.base import (
     classify_error_message,
     parse_review_verdict_from_text,
     run_probe_subprocess,
+    safe_int,
 )
 from agent_broker.models import (
     AccountConfig,
@@ -349,8 +350,12 @@ class AgyAdapter:
         conv_id: str | None = None
         resolved_model: str | None = None
         response_text = ""
+        error_text = ""
         status_str = ""
         raw_usage: dict[str, Any] = {}
+        last_step_usage: dict[str, Any] = {}
+        session_num_turns: int | None = None
+        session_duration_s: int | None = None
 
         for line in stdout_text.splitlines():
             line = line.strip()
@@ -363,18 +368,49 @@ class AgyAdapter:
             if ev.get("event") == "init":
                 conv_id = ev.get("conversation_id") or conv_id
                 resolved_model = ev.get("init", {}).get("model") or resolved_model
+            elif ev.get("event") == "step_update":
+                su = ev.get("step_update") or {}
+                if isinstance(su, dict) and isinstance(su.get("usage"), dict) and su["usage"]:
+                    last_step_usage = su["usage"]
             elif ev.get("event") == "result":
                 res = ev.get("result", {})
                 conv_id = res.get("conversation_id") or conv_id
                 status_str = str(res.get("status", ""))
                 response_text = str(res.get("response", ""))
-                raw_usage = res.get("usage", {}) or {}
+                error_text = str(res.get("error", "") or "")
+                u = res.get("usage")
+                raw_usage = u if isinstance(u, dict) else {}
+                session_num_turns = safe_int(res.get("num_turns"))
+                session_duration_s = safe_int(res.get("duration_seconds"))
             elif "conversation_id" in ev and "response" in ev:
                 # Single json envelope fallback
                 conv_id = ev.get("conversation_id") or conv_id
                 status_str = str(ev.get("status", ""))
                 response_text = str(ev.get("response", ""))
-                raw_usage = ev.get("usage", {}) or {}
+                error_text = str(ev.get("error", "") or "")
+                u = ev.get("usage")
+                raw_usage = u if isinstance(u, dict) else {}
+
+        context_stats: dict[str, Any] = {}
+        if last_step_usage:
+            step_in = safe_int(last_step_usage.get("input_tokens")) or 0
+            step_cache = safe_int(last_step_usage.get("cache_read_tokens")) or 0
+            if step_in + step_cache > 0:
+                context_stats["latest_context_tokens"] = step_in + step_cache
+        if raw_usage:
+            v_in = safe_int(raw_usage.get("input_tokens"))
+            if v_in is not None:
+                context_stats["session_input_tokens"] = v_in
+            v_cache = safe_int(raw_usage.get("cache_read_tokens"))
+            if v_cache is not None:
+                context_stats["session_cache_read_tokens"] = v_cache
+            v_out = safe_int(raw_usage.get("output_tokens"))
+            if v_out is not None:
+                context_stats["session_output_tokens"] = v_out
+        if session_num_turns is not None:
+            context_stats["session_turns"] = session_num_turns
+        if session_duration_s is not None:
+            context_stats["session_duration_seconds"] = session_duration_s
 
         if resolved_model and is_model_forbidden(resolved_model, extra_forbidden):
             return ParsedTurnResult(
@@ -386,17 +422,50 @@ class AgyAdapter:
             )
 
         err_code, retry_after = classify_common_error(exit_code, stderr_text, stdout_text)
-        if err_code is None and status_str and status_str.upper() != "SUCCESS":
-            err_code, retry_after = classify_error_message(f"{stderr_text}\n{response_text}")
-        if err_code is not None or (status_str and status_str.upper() != "SUCCESS"):
+        is_err_status = bool(status_str and status_str.upper() != "SUCCESS")
+        if err_code in (None, ErrorCode.TASK_FAILED, ErrorCode.PERMISSION_ERROR) and (
+            is_err_status or error_text.strip()
+        ):
+            # Restrict PERMISSION_ERROR -> AUTH_ERROR override to structured diagnostics (stderr + result.error)
+            # so a number like "line 401" in partial model response text never masks a real permission error.
+            diag_text = (
+                f"{stderr_text}\n{error_text}"
+                if err_code == ErrorCode.PERMISSION_ERROR
+                else f"{stderr_text}\n{error_text}\n{response_text}"
+            )
+            specific_code, specific_retry = classify_error_message(diag_text)
+            if specific_code == ErrorCode.AUTH_ERROR or (
+                specific_code is not None and err_code in (None, ErrorCode.TASK_FAILED)
+            ):
+                err_code, retry_after = specific_code, specific_retry
+        if err_code is not None or is_err_status:
+            agy_err_lines: list[str] = []
+            other_err_lines: list[str] = []
+            for ln in stderr_text.splitlines():
+                stripped = ln.strip()
+                if stripped.startswith("AGY_ERROR:"):
+                    agy_err_lines.append(stripped)
+                elif stripped.startswith(("error:", "ERROR:")):
+                    other_err_lines.append(stripped)
+            # Prioritize structured AGY_ERROR diagnostics before generic error lines so truncation never hides them.
+            err_header_parts = [*agy_err_lines, *other_err_lines]
+            if not err_header_parts and error_text.strip():
+                err_header_parts.append(error_text.strip())
+            if err_header_parts and response_text.strip():
+                summary = "\n".join(err_header_parts) + "\n\n" + response_text.strip()
+            elif err_header_parts:
+                summary = "\n".join(err_header_parts)
+            else:
+                summary = response_text or stderr_text or stdout_text
             return ParsedTurnResult(
                 ok=False,
-                summary_text=(response_text or stderr_text or stdout_text)[:2000],
+                summary_text=summary[:2000],
                 session_id=conv_id,
                 resolved_model=resolved_model,
                 error_code=err_code or ErrorCode.TASK_FAILED,
                 retry_after_ts=retry_after,
                 raw_usage=raw_usage,
+                context_stats=context_stats,
             )
 
         verdict = parse_review_verdict_from_text(response_text) if is_code_review else None
@@ -409,6 +478,7 @@ class AgyAdapter:
                 error_code=ErrorCode.PROTOCOL_ERROR,
                 review_verdict=None,
                 raw_usage=raw_usage,
+                context_stats=context_stats,
             )
 
         return ParsedTurnResult(
@@ -418,4 +488,5 @@ class AgyAdapter:
             resolved_model=resolved_model,
             review_verdict=verdict,
             raw_usage=raw_usage,
+            context_stats=context_stats,
         )

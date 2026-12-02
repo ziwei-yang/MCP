@@ -622,6 +622,21 @@ class BrokerService:
                 f'`{{"review_verdict": "approved" | "changes_requested" | "blocked"}}`.'
             )
 
+        if task["role"] in ("review", "code_review", "plan_review"):
+            cur_turn = int(turn.get("turn_id", 1))
+            is_reusing_session = cur_turn > 1 and bool(task.get("session_id"))
+            parts.append(
+                f"### Review Session Hygiene (Required Closing Lines)\n"
+                f"This is review turn #{cur_turn} of task `{task['task_id']}`"
+                f"{' (reusing the same reviewer session — verify against current files on disk rather than prior-turn memory)' if is_reusing_session else ''}.\n"
+                f"At the end of your review (immediately before any JSON verdict line if code review), "
+                f"append a concise 2-line `### Review Context & Next-Round Advice` section:\n"
+                f"1. **Context health**: briefly state whether your review context feels clean/complete or shows signs of compression, drift, or long-thread fatigue.\n"
+                f"2. **Next-round recommendation**: explicitly recommend either `reuse_same_reviewer` "
+                f"(continue this session via `reply_task` if only targeted fixes remain) OR `new_reviewer` "
+                f"(open a fresh `review` task if structural changes occurred, multiple rounds dragged on, or a fresh pair of eyes is warranted), with a one-sentence reason."
+            )
+
         parts.append(f"### Task Brief\n{turn['prompt']}")
         return "\n\n---\n\n".join(parts)
 
@@ -930,6 +945,10 @@ class BrokerService:
                             error_code=exc.code,
                         )
 
+                session_context: dict[str, Any] = {"turn_id": turn_id}
+                if parsed.context_stats:
+                    session_context.update(parsed.context_stats)
+
                 summary_obj = {
                     "conclusion": parsed.summary_text[:3000],
                     "worker_id": att["worker_id"],
@@ -937,6 +956,7 @@ class BrokerService:
                     "driver": att["driver"],
                     "model_id": parsed.resolved_model or att["model_id"],
                     "session_id": parsed.session_id,
+                    "session_context": session_context,
                     "announce_fallback": bool(att["announce_fallback"]),
                     "fallback_reason": att["fallback_reason"],
                     "changed_files": changed_files,

@@ -18,6 +18,7 @@ from agent_broker.adapters.base import (
     classify_common_error,
     classify_error_message,
     parse_review_verdict_from_text,
+    safe_int,
 )
 from agent_broker.models import (
     AccountConfig,
@@ -348,9 +349,22 @@ class CodexAdapter:
                 if item.get("type") == "agent_message" and item.get("text"):
                     messages.append(str(item["text"]))
             elif etype == "turn.completed":
-                raw_usage = ev.get("usage", {}) or {}
+                u = ev.get("usage")
+                raw_usage = u if isinstance(u, dict) else {}
             elif etype in ("turn.failed", "error"):
                 turn_failed_msg = str(ev.get("error") or ev.get("message") or ev)
+
+        context_stats: dict[str, Any] = {}
+        if raw_usage:
+            v_in = safe_int(raw_usage.get("input_tokens"))
+            if v_in is not None:
+                context_stats["turn_input_tokens"] = v_in
+            v_cache = safe_int(raw_usage.get("cached_input_tokens"))
+            if v_cache is not None:
+                context_stats["turn_cached_input_tokens"] = v_cache
+            v_out = safe_int(raw_usage.get("output_tokens"))
+            if v_out is not None:
+                context_stats["turn_output_tokens"] = v_out
 
         if is_model_forbidden(expected_model, extra_forbidden):
             return ParsedTurnResult(
@@ -374,6 +388,7 @@ class CodexAdapter:
                 error_code=err_code or ErrorCode.TASK_FAILED,
                 retry_after_ts=retry_after,
                 raw_usage=raw_usage,
+                context_stats=context_stats,
             )
 
         verdict = parse_review_verdict_from_text(final_text) if is_code_review else None
@@ -386,6 +401,7 @@ class CodexAdapter:
                 error_code=ErrorCode.PROTOCOL_ERROR,
                 review_verdict=None,
                 raw_usage=raw_usage,
+                context_stats=context_stats,
             )
 
         return ParsedTurnResult(
@@ -395,4 +411,5 @@ class CodexAdapter:
             resolved_model=expected_model,
             review_verdict=verdict,
             raw_usage=raw_usage,
+            context_stats=context_stats,
         )

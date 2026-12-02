@@ -15,7 +15,8 @@ Use `agent-broker` MCP to delegate subagent work across engines/accounts with re
    - Execute the returned `run_command` (`agent-broker run <task_id> <turn_id>`) using your native background shell / task runner.
    - End your turn or continue other work; wait for the background completion notification. Never sleep/poll in a loop.
 4. **Read result / continue / cancel**:
-   - Call `get_result(task_id)` for structured summary (`conclusion`, `worker_id`, `changed_files`, `patch_sha256`, `review_verdict`, `log_path`).
+   - Call `get_result(task_id)` for structured summary (`conclusion`, `worker_id`, `session_context`, `changed_files`, `patch_sha256`, `review_verdict`, `log_path`).
+   - For `review` tasks, `agent-broker` injects a closing hygiene prompt asking the reviewer to report context health and recommend `reuse_same_reviewer` vs `new_reviewer`; use that advice together with `summary.session_context` to decide whether to continue with `reply_task` or open a fresh `create_task(role="review")`.
    - Call `reply_task(task_id, expected_turn_id, prompt)` to continue the same worker session, then run the returned `agent-broker run <task_id> <next_turn_id>` in the background.
    - Call `cancel_task(task_id)` to abort a stuck or unneeded task.
 5. **Merge write tasks (Plan Review First, Optional Code Review)**:

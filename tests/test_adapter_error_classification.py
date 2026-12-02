@@ -458,3 +458,270 @@ def test_claude_default_mode_uses_macos_keychain_instead_of_stale_credentials_fi
     assert plan.env["HOME"] == str(pin_dir)
     assert plan.cred_paths == []
     assert plan.expected_cred_fingerprint == compute_cred_fingerprint([])
+
+
+def test_agy_verification_required_classified_as_auth_error_with_stderr_summary() -> None:
+    agy = AgyAdapter()
+    stdout = json.dumps(
+        {
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-36",
+                "status": "ERROR",
+                "response": "Partial progress before interruption.",
+                "error": "Verification Required (response may be truncated)",
+            },
+        }
+    )
+    stderr = (
+        "warning: --mode auto is not available for this account; continuing in the default mode.\n"
+        "error: Verification Required (response may be truncated)\n"
+        'AGY_ERROR: {"short_error":"PERMISSION_DENIED (code 403): Verify your account to continue.","status":"PERMISSION_DENIED","error_code":403}\n'
+    )
+    for rc in (1, 0):
+        res = agy.parse_turn_output(stdout, stderr, rc, "gemini-4-neon-high")
+        assert res.ok is False
+        assert res.error_code == ErrorCode.AUTH_ERROR
+        assert res.session_id == "conv-36"
+        assert "AGY_ERROR:" in res.summary_text
+        assert "Verify your account" in res.summary_text
+        assert "Partial progress before interruption." in res.summary_text
+
+    # Even if stderr is empty, result.error triggers AUTH_ERROR and appears in summary_text.
+    res_no_err = agy.parse_turn_output(stdout, "", 0, "gemini-4-neon-high")
+    assert res_no_err.ok is False
+    assert res_no_err.error_code == ErrorCode.AUTH_ERROR
+    assert res_no_err.summary_text.startswith("Verification Required")
+    assert "Partial progress before interruption." in res_no_err.summary_text
+
+    # Exit code 1 with warning-only stderr still inspects result.error -> AUTH_ERROR (not TASK_FAILED).
+    res_warn_rc1 = agy.parse_turn_output(stdout, "warning: --mode auto unavailable\n", 1, "gemini-4-neon-high")
+    assert res_warn_rc1.ok is False
+    assert res_warn_rc1.error_code == ErrorCode.AUTH_ERROR
+    assert res_warn_rc1.summary_text.startswith("Verification Required")
+
+    # Message containing both "Permission denied" and "Verify your account" -> AUTH_ERROR (not PERMISSION_ERROR).
+    code_both, _ = classify_error_message("Permission denied (code 403): Verify your account to continue.")
+    assert code_both == ErrorCode.AUTH_ERROR
+
+    # Long generic error line before AGY_ERROR must not crowd AGY_ERROR out of the 2000-char summary.
+    long_stderr = f"error: {'X' * 2200}\nAGY_ERROR: {{\"status\":\"PERMISSION_DENIED\",\"short_error\":\"Verify your account\"}}\n"
+    res_long = agy.parse_turn_output(stdout, long_stderr, 1, "gemini-4-neon-high")
+    assert res_long.error_code == ErrorCode.AUTH_ERROR
+    assert res_long.summary_text.startswith("AGY_ERROR:")
+
+    # Exit code 1 with "Permission denied" on stderr + "Verification Required" in result.error -> AUTH_ERROR.
+    res_perm_verify = agy.parse_turn_output(stdout, "error: Permission denied\n", 1, "gemini-4-neon-high")
+    assert res_perm_verify.ok is False
+    assert res_perm_verify.error_code == ErrorCode.AUTH_ERROR
+
+    # Real write-permission error with "line 401" in partial response must stay PERMISSION_ERROR.
+    stdout_perm_401 = json.dumps(
+        {
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-perm",
+                "status": "ERROR",
+                "response": "Updated line 401 before the write failed.",
+                "error": "Could not write file",
+            },
+        }
+    )
+    res_perm_401 = agy.parse_turn_output(stdout_perm_401, "error: Permission denied\n", 1, "gemini-4-neon-high")
+    assert res_perm_401.ok is False
+    assert res_perm_401.error_code == ErrorCode.PERMISSION_ERROR
+
+    # Malformed usage metrics (non-dict usage, non-finite floats, bools, strings) must be skipped safely.
+    bad_codex = "\n".join(
+        [
+            json.dumps({"type": "thread.started", "thread_id": "th-bad"}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "OK"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": "unknown", "output_tokens": True}}),
+        ]
+    )
+    bad_res = CodexAdapter().parse_turn_output(bad_codex, "", 0, "gpt-6.2-sol")
+    assert bad_res.ok is True
+    assert bad_res.context_stats == {}
+
+    bad_codex_str_usage = "\n".join(
+        [
+            json.dumps({"type": "thread.started", "thread_id": "th-bad2"}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "OK"}}),
+            json.dumps({"type": "turn.completed", "usage": "unknown"}),
+        ]
+    )
+    assert CodexAdapter().parse_turn_output(bad_codex_str_usage, "", 0, "gpt-6.2-sol").context_stats == {}
+
+    from agent_broker.adapters.base import safe_int
+
+    assert safe_int(float("nan")) is None
+    assert safe_int(float("inf")) is None
+    assert safe_int(float("-inf")) is None
+    assert safe_int(True) is None
+    assert safe_int(12.6) == 13
+
+
+def test_adapters_extract_context_stats_and_keep_verdict_parsing() -> None:
+    review_body = (
+        "Findings: 0 P0, 0 P1.\n\n"
+        "### Review Context & Next-Round Advice\n"
+        "1. **Context health**: Clean and complete.\n"
+        "2. **Next-round recommendation**: `reuse_same_reviewer` — only tiny polish left.\n"
+        '{"review_verdict": "approved"}'
+    )
+
+    # 1. AGY: per-step latest_context_tokens + session cumulative totals.
+    agy_stdout = "\n".join(
+        [
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_type": "agent_response",
+                        "usage": {"input_tokens": 2000, "cache_read_tokens": 120000, "output_tokens": 300},
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_type": "agent_response",
+                        "usage": {"input_tokens": 2644, "cache_read_tokens": 383215, "output_tokens": 614},
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": "conv-agy",
+                        "status": "SUCCESS",
+                        "response": review_body,
+                        "num_turns": 4,
+                        "duration_seconds": 182.4,
+                        "usage": {
+                            "input_tokens": 50000,
+                            "cache_read_tokens": 1200000,
+                            "output_tokens": 8000,
+                        },
+                    },
+                }
+            ),
+        ]
+    )
+    agy_res = AgyAdapter().parse_turn_output(agy_stdout, "", 0, "gemini-4-neon-high", is_code_review=True)
+    assert agy_res.ok is True
+    assert agy_res.review_verdict is not None and agy_res.review_verdict.value == "approved"
+    assert agy_res.context_stats == {
+        "latest_context_tokens": 385859,
+        "session_input_tokens": 50000,
+        "session_cache_read_tokens": 1200000,
+        "session_output_tokens": 8000,
+        "session_turns": 4,
+        "session_duration_seconds": 182,
+    }
+
+    # 2. Claude: iterations[-1] latest_context_tokens + modelUsage.contextWindow.
+    claude_stdout = json.dumps(
+        {
+            "type": "result",
+            "session_id": "sid-cl",
+            "is_error": False,
+            "result": review_body,
+            "num_turns": 7,
+            "usage": {
+                "input_tokens": 34,
+                "cache_read_input_tokens": 900000,
+                "output_tokens": 4100,
+                "iterations": [
+                    {"input_tokens": 10, "cache_read_input_tokens": 200000, "cache_creation_input_tokens": 1000},
+                    {"input_tokens": 2, "cache_read_input_tokens": 476651, "cache_creation_input_tokens": 3103},
+                ],
+            },
+            "modelUsage": {"claude-opus-5-5": {"contextWindow": 1000000}},
+        }
+    )
+    cl_res = ClaudeAdapter().parse_turn_output(claude_stdout, "", 0, "claude-opus-5-5", is_code_review=True)
+    assert cl_res.ok is True
+    assert cl_res.review_verdict is not None and cl_res.review_verdict.value == "approved"
+    assert cl_res.context_stats == {
+        "latest_context_tokens": 479756,
+        "context_window": 1000000,
+        "turn_input_tokens": 34,
+        "turn_cache_read_tokens": 900000,
+        "turn_output_tokens": 4100,
+        "turn_steps": 7,
+    }
+
+    # 3. Codex: turn-cumulative usage from turn.completed.
+    codex_stdout = "\n".join(
+        [
+            json.dumps({"type": "thread.started", "thread_id": "th-rev"}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": review_body}}),
+            json.dumps(
+                {
+                    "type": "turn.completed",
+                    "usage": {"input_tokens": 475819, "cached_input_tokens": 401664, "output_tokens": 4186},
+                }
+            ),
+        ]
+    )
+    cx_res = CodexAdapter().parse_turn_output(codex_stdout, "", 0, "gpt-6.2-sol", is_code_review=True)
+    assert cx_res.ok is True
+    assert cx_res.review_verdict is not None and cx_res.review_verdict.value == "approved"
+    assert cx_res.context_stats == {
+        "turn_input_tokens": 475819,
+        "turn_cached_input_tokens": 401664,
+        "turn_output_tokens": 4186,
+    }
+
+
+def test_review_prompt_injection_only_for_review_roles(tmp_path: Path) -> None:
+    from agent_broker.config import DEFAULT_CONFIG_YAML
+    from agent_broker.runner import BrokerService
+
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(DEFAULT_CONFIG_YAML, encoding="utf-8")
+    svc = BrokerService(config_path=cfg, state_dir=tmp_path / "state")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    for role in ("review", "plan_review", "code_review"):
+        p1 = svc._build_full_prompt(
+            {"task_id": "t-rev1", "role": role, "repo_root": str(repo), "source_task_id": None},
+            {"turn_id": 1, "prompt": "Review the plan."},
+            repo,
+            "codex",
+        )
+        assert "### Review Session Hygiene (Required Closing Lines)" in p1
+        assert "review turn #1 of task `t-rev1`" in p1
+        assert "reuse_same_reviewer" in p1 and "new_reviewer" in p1
+        assert "verify against current files on disk" not in p1
+
+        p2_fresh = svc._build_full_prompt(
+            {"task_id": "t-rev1", "role": role, "repo_root": str(repo), "source_task_id": None, "session_id": None},
+            {"turn_id": 2, "prompt": "Re-review after failed turn 1 without session_id."},
+            repo,
+            "codex",
+        )
+        assert "review turn #2 of task `t-rev1`" in p2_fresh
+        assert "verify against current files on disk" not in p2_fresh
+
+        p2_reused = svc._build_full_prompt(
+            {"task_id": "t-rev1", "role": role, "repo_root": str(repo), "source_task_id": None, "session_id": "sess-1"},
+            {"turn_id": 2, "prompt": "Re-review after edits."},
+            repo,
+            "codex",
+        )
+        assert "review turn #2 of task `t-rev1`" in p2_reused
+        assert "verify against current files on disk" in p2_reused
+
+    for non_review_role in ("implement", "test", "explore"):
+        p_other = svc._build_full_prompt(
+            {"task_id": "t-imp1", "role": non_review_role, "repo_root": str(repo), "source_task_id": None},
+            {"turn_id": 1, "prompt": "Do work."},
+            repo,
+            "agy",
+        )
+        assert "### Review Session Hygiene" not in p_other
