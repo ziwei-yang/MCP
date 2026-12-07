@@ -132,6 +132,9 @@ def _parse_quota_override(raw: Any, ctx: str) -> QuotaOverride:
             "reserve_per_hour_pct",
             "reserve_per_day_pct",
             "max_reserve_pct",
+            "max_reserve_5h_pct",
+            "inflight_hold_5h_pct",
+            "inflight_hold_7d_pct",
         },
         ctx,
     )
@@ -157,6 +160,21 @@ def _parse_quota_override(raw: Any, ctx: str) -> QuotaOverride:
         if "max_reserve_pct" in d
         else None
     )
+    r_5h = (
+        _require_nonneg_pct(d["max_reserve_5h_pct"], f"{ctx}.max_reserve_5h_pct")
+        if "max_reserve_5h_pct" in d
+        else None
+    )
+    h_5h = (
+        _require_nonneg_pct(d["inflight_hold_5h_pct"], f"{ctx}.inflight_hold_5h_pct")
+        if "inflight_hold_5h_pct" in d
+        else None
+    )
+    h_7d = (
+        _require_nonneg_pct(d["inflight_hold_7d_pct"], f"{ctx}.inflight_hold_7d_pct")
+        if "inflight_hold_7d_pct" in d
+        else None
+    )
     return QuotaOverride(
         block_above_5h_pct=b5,
         block_above_7d_pct=b7,
@@ -164,6 +182,9 @@ def _parse_quota_override(raw: Any, ctx: str) -> QuotaOverride:
         reserve_per_hour_pct=r_hr,
         reserve_per_day_pct=r_day,
         max_reserve_pct=r_max,
+        max_reserve_5h_pct=r_5h,
+        inflight_hold_5h_pct=h_5h,
+        inflight_hold_7d_pct=h_7d,
     )
 
 
@@ -454,6 +475,25 @@ def parse_and_validate_config(
                 )
             qov[bname] = _parse_quota_override(bval, f"accounts.{acct_id}.quota_overrides.{bname}")
 
+        # Built-in dynamic 5h reserve (10%, linear decay over 5h) for AGY gemini when not explicitly set:
+        # kept in code defaults so existing config.yaml stays backward-compatible with already-running MCP servers.
+        if drv_id == "agy":
+            gem_ov = qov.get("gemini")
+            if gem_ov is None:
+                qov["gemini"] = QuotaOverride(max_reserve_5h_pct=10.0)
+            elif gem_ov.max_reserve_5h_pct is None:
+                qov["gemini"] = QuotaOverride(
+                    block_above_5h_pct=gem_ov.block_above_5h_pct,
+                    block_above_7d_pct=gem_ov.block_above_7d_pct,
+                    local_window_budget=gem_ov.local_window_budget,
+                    reserve_per_hour_pct=gem_ov.reserve_per_hour_pct,
+                    reserve_per_day_pct=gem_ov.reserve_per_day_pct,
+                    max_reserve_pct=gem_ov.max_reserve_pct,
+                    max_reserve_5h_pct=10.0,
+                    inflight_hold_5h_pct=gem_ov.inflight_hold_5h_pct,
+                    inflight_hold_7d_pct=gem_ov.inflight_hold_7d_pct,
+                )
+
         # Built-in dynamic reserve for planner-shared Claude account when reserve keys are omitted:
         # 1%/hour within each day, capped at 15%/day, overall capped at 50%.
         if drv_id == "claude" and is_ps:
@@ -476,6 +516,37 @@ def parse_and_validate_config(
                     reserve_per_hour_pct=1.0,
                     reserve_per_day_pct=15.0,
                     max_reserve_pct=50.0,
+                    max_reserve_5h_pct=cur.max_reserve_5h_pct,
+                    inflight_hold_5h_pct=cur.inflight_hold_5h_pct,
+                    inflight_hold_7d_pct=cur.inflight_hold_7d_pct,
+                )
+
+        # Built-in empirical per-inflight quota holds (5h, 7d) per driver/bucket when omitted:
+        # prevents parallel subagent bursts from blowing past thresholds or triggering batch 429s,
+        # while staying backward-compatible with existing config.yaml on running MCP servers.
+        _builtin_holds: dict[tuple[str, str], tuple[float, float]] = {
+            ("agy", "gemini"): (2.0, 1.0),
+            ("agy", "3p"): (10.0, 15.0),
+            ("claude", "default"): (0.0, 1.0),
+            ("codex", "default"): (3.0, 1.0),
+        }
+        for (h_drv, h_bkt), (def_h5, def_h7) in _builtin_holds.items():
+            if drv_id != h_drv or h_bkt not in valid_buckets:
+                continue
+            cur = qov.get(h_bkt)
+            if cur is None:
+                qov[h_bkt] = QuotaOverride(inflight_hold_5h_pct=def_h5, inflight_hold_7d_pct=def_h7)
+            elif cur.inflight_hold_5h_pct is None or cur.inflight_hold_7d_pct is None:
+                qov[h_bkt] = QuotaOverride(
+                    block_above_5h_pct=cur.block_above_5h_pct,
+                    block_above_7d_pct=cur.block_above_7d_pct,
+                    local_window_budget=cur.local_window_budget,
+                    reserve_per_hour_pct=cur.reserve_per_hour_pct,
+                    reserve_per_day_pct=cur.reserve_per_day_pct,
+                    max_reserve_pct=cur.max_reserve_pct,
+                    max_reserve_5h_pct=cur.max_reserve_5h_pct,
+                    inflight_hold_5h_pct=def_h5 if cur.inflight_hold_5h_pct is None else cur.inflight_hold_5h_pct,
+                    inflight_hold_7d_pct=def_h7 if cur.inflight_hold_7d_pct is None else cur.inflight_hold_7d_pct,
                 )
 
         # Collision checks for enabled accounts
@@ -862,6 +933,9 @@ accounts:
     quota_overrides:
       gemini:
         block_above_7d_pct: 90
+        reserve_per_hour_pct: 1.0
+        reserve_per_day_pct: 15.0
+        max_reserve_pct: 30.0
       3p:
         block_above_7d_pct: 95
 

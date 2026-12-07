@@ -364,12 +364,17 @@ def test_inflight_penalty_only_affects_score_not_hard_block_and_codex_threshold_
     assert dec.selected_worker_id == "codex_acc01"
     assert dec.error_code is None
 
-    # At 99.5% real usage, Codex is still allowed (< 100%)
+    # At 99.5% real usage with 5 still inflight, Codex projected 114.5% >= 100% -> deflected to fallback!
     state.snapshots[scopes["cx"]] = QuotaSnapshot(
         scopes["cx"], "codex", "default",
         {"5h": WindowUsage("5h", 99.5), "7d": WindowUsage("7d", 53.0)},
         True, 2, 999.0, 1000.0,
     )
+    dec_99_busy = route_turn(cfg, state, "code_review")
+    assert dec_99_busy.selected_worker_id != "codex_acc01"
+
+    # Once inflight drops to 0, 99.5% real usage is still allowed (< 100%)
+    state.scope_inflight[scopes["cx"]] = 0
     dec_99 = route_turn(cfg, state, "code_review")
     assert dec_99.selected_worker_id == "codex_acc01"
 
@@ -422,14 +427,14 @@ def test_hourly_remaining_score_prefers_soon_resetting_worker_and_attenuates_tig
 def test_codex_execution_spillover_requires_both_low_primary_and_expiring_codex() -> None:
     cfg, state, scopes = _base_state(now=20_000.0)
     H = 3600.0
-    # Today's exact scenario: primary tight (Opus 47%/99.5h=0.47%/h, Neo 30%/104.6h=0.29%/h, 3P blocked)
+    # Primary tight (Neo 40%/104.6h=0.38%/h < 0.55%/h & eligible under 70% reserve threshold; Opus & 3P blocked)
     # AND Codex has 31% remaining resetting in 30h (1.03%/h)!
     state.snapshots[scopes["3p"]] = QuotaSnapshot(
         scopes["3p"], "agy", "3p", {"7d": WindowUsage("7d", 98.4, 20_000.0 + 71.5 * H)}, True, 1, 19999.0, 20_000.0
     )
     state.snapshots[scopes["gem"]] = QuotaSnapshot(
         scopes["gem"], "agy", "gemini",
-        {"5h": WindowUsage("5h", 6.0, 20_000.0 + 3 * H), "7d": WindowUsage("7d", 70.1, 20_000.0 + 104.6 * H)},
+        {"5h": WindowUsage("5h", 6.0, 20_000.0 + 3 * H), "7d": WindowUsage("7d", 60.0, 20_000.0 + 104.6 * H)},
         True, 1, 19999.0, 20_000.0,
     )
     state.snapshots[scopes["cl"]] = QuotaSnapshot(
@@ -581,7 +586,7 @@ def test_claude_fable_share_reserve_and_disposable_scoring_with_half_weight() ->
         op_ev = next(e for e in dec_b.evaluations if e.worker_id == "opus_acc01")
         assert op_ev.eligible is False and op_ev.reason == ErrorCode.QUOTA_BLOCKED
 
-    # Week start: all 0% used, 168h left, Fable 0% -> AGY-3P (95/168) and AGY-G (90/168) easily beat
+    # Week start: all 0% used, 168h left, Fable 0% -> AGY-3P ((95-5)/168) > AGY-G ((70-5)/168) >
     # Claude ((50-5)/168 * 0.5) so subagents prefer AGY first!
     state.snapshots[fable_scope] = QuotaSnapshot(
         fable_scope, "claude", "fable", {"7d": WindowUsage("7d", 0.0, 40_000.0 + 168 * H)}, True, 20, 39999.0, 40_000.0
@@ -604,10 +609,10 @@ def test_claude_fable_share_reserve_and_disposable_scoring_with_half_weight() ->
     dec_start = route_turn(cfg, state, "implement")
     assert dec_start.selected_worker_id == "agy_opus_acc01"
     scores = {e.worker_id: e.score for e in dec_start.evaluations if e.eligible}
-    assert scores["agy_opus_acc01"] > scores["neo_acc01"] > scores["opus_acc01"] * 3.0
+    assert scores["agy_opus_acc01"] > scores["neo_acc01"] > scores["opus_acc01"] * 2.5
 
     # Near reset (10h left), Fable 100%, Claude only 50% used (threshold 90% -> 40% disposable / 10h * 0.5 = 1.75)
-    # beats freshly reset AGY-G (90/168 = 0.51) so surplus Claude quota is not wasted!
+    # beats freshly reset AGY-G (70/168) so surplus Claude quota is not wasted!
     state.snapshots[fable_scope] = QuotaSnapshot(
         fable_scope, "claude", "fable", {"7d": WindowUsage("7d", 100.0, 40_000.0 + 10 * H)}, True, 21, 39999.0, 40_000.0
     )
@@ -622,3 +627,298 @@ def test_claude_fable_share_reserve_and_disposable_scoring_with_half_weight() ->
         True, 21, 39999.0, 40_000.0,
     )
     assert route_turn(cfg, state, "implement").selected_worker_id == "opus_acc01"
+
+
+def test_agy_gemini_dynamic_reserve_30_pct_piecewise_and_3p_unchanged() -> None:
+    from agent_broker.router import resolve_dynamic_reserve_policy
+
+    cfg, state, scopes = _base_state(now=50_000.0)
+    H = 3600.0
+    agy_acct = cfg.accounts["agy_acc01"]
+
+    # Default config enables piecewise 30% dynamic reserve on AGY-G (gemini) only; AGY-3P (3p) stays static 95%.
+    assert resolve_dynamic_reserve_policy(agy_acct, "gemini", cfg.workers["neo_acc01"]) == (1.0, 15.0, 30.0)
+    assert resolve_dynamic_reserve_policy(agy_acct, "3p", cfg.workers["agy_opus_acc01"]) is None
+
+    # Verify exact AGY-G hard-block threshold curve: min(30%, 15%/day + 1%/hour) -> 100% - reserve.
+    for hours_left, expected_threshold in (
+        (168.0, 70.0),
+        (48.0, 70.0),
+        (36.0, 73.0),
+        (24.0, 85.0),
+        (15.0, 85.0),
+        (10.0, 90.0),
+        (3.0, 97.0),
+    ):
+        state.snapshots[scopes["gem"]] = QuotaSnapshot(
+            scopes["gem"],
+            "agy",
+            "gemini",
+            {"5h": WindowUsage("5h", 0.0, 50_000.0 + 5 * H), "7d": WindowUsage("7d", expected_threshold - 0.5, 50_000.0 + hours_left * H)},
+            True,
+            30,
+            49999.0,
+            50_000.0,
+        )
+        ev_ok = next(e for e in route_turn(cfg, state, "implement").evaluations if e.worker_id == "neo_acc01")
+        assert ev_ok.eligible is True, f"expected neo_acc01 eligible at {hours_left}h, used={expected_threshold - 0.5}"
+
+        state.snapshots[scopes["gem"]] = QuotaSnapshot(
+            scopes["gem"],
+            "agy",
+            "gemini",
+            {"5h": WindowUsage("5h", 0.0, 50_000.0 + 5 * H), "7d": WindowUsage("7d", expected_threshold, 50_000.0 + hours_left * H)},
+            True,
+            31,
+            49999.0,
+            50_000.0,
+        )
+        ev_blk = next(e for e in route_turn(cfg, state, "implement").evaluations if e.worker_id == "neo_acc01")
+        assert ev_blk.eligible is False and ev_blk.reason == ErrorCode.QUOTA_BLOCKED, (
+            f"expected neo_acc01 blocked at {hours_left}h, used={expected_threshold}"
+        )
+
+    # Without resets_at, AGY-G falls back to static block_above_7d_pct = 90%.
+    state.snapshots[scopes["gem"]] = QuotaSnapshot(
+        scopes["gem"], "agy", "gemini", {"5h": WindowUsage("5h", 0.0), "7d": WindowUsage("7d", 89.0, None)}, True, 32, 49999.0, 50_000.0
+    )
+    assert next(e for e in route_turn(cfg, state, "implement").evaluations if e.worker_id == "neo_acc01").eligible is True
+    state.snapshots[scopes["gem"]] = QuotaSnapshot(
+        scopes["gem"], "agy", "gemini", {"5h": WindowUsage("5h", 0.0), "7d": WindowUsage("7d", 90.0, None)}, True, 33, 49999.0, 50_000.0
+    )
+    assert next(e for e in route_turn(cfg, state, "implement").evaluations if e.worker_id == "neo_acc01").reason == ErrorCode.QUOTA_BLOCKED
+
+    # AGY-3P stays static 95% on 7d and 90% on 5h even near reset.
+    state.snapshots[scopes["3p"]] = QuotaSnapshot(
+        scopes["3p"], "agy", "3p", {"5h": WindowUsage("5h", 89.0, 50_000.0 + 1 * H), "7d": WindowUsage("7d", 94.0, 50_000.0 + 168 * H)}, True, 34, 49999.0, 50_000.0
+    )
+    assert next(e for e in route_turn(cfg, state, "implement").evaluations if e.worker_id == "agy_opus_acc01").eligible is True
+    state.snapshots[scopes["3p"]] = QuotaSnapshot(
+        scopes["3p"], "agy", "3p", {"5h": WindowUsage("5h", 90.0, 50_000.0 + 1 * H), "7d": WindowUsage("7d", 10.0, 50_000.0 + 168 * H)}, True, 35, 49999.0, 50_000.0
+    )
+    assert next(e for e in route_turn(cfg, state, "implement").evaluations if e.worker_id == "agy_opus_acc01").reason == ErrorCode.QUOTA_BLOCKED
+    state.snapshots[scopes["3p"]] = QuotaSnapshot(
+        scopes["3p"], "agy", "3p", {"5h": WindowUsage("5h", 0.0, 50_000.0 + 5 * H), "7d": WindowUsage("7d", 95.0, 50_000.0 + 168 * H)}, True, 36, 49999.0, 50_000.0
+    )
+    assert next(e for e in route_turn(cfg, state, "implement").evaluations if e.worker_id == "agy_opus_acc01").reason == ErrorCode.QUOTA_BLOCKED
+
+
+def test_agy_gemini_dynamic_5h_reserve_10_pct_linear_decay() -> None:
+    from agent_broker.router import resolve_dynamic_reserve_5h_pct
+
+    cfg, state, scopes = _base_state(now=60_000.0)
+    H = 3600.0
+    agy_acct = cfg.accounts["agy_acc01"]
+
+    assert resolve_dynamic_reserve_5h_pct(agy_acct, "gemini", cfg.workers["neo_acc01"]) == 10.0
+    assert resolve_dynamic_reserve_5h_pct(agy_acct, "3p", cfg.workers["agy_opus_acc01"]) is None
+
+    # Linear decay over 5h: reserve_5h = min(10%, 2% * hours_left) -> threshold = 100% - reserve_5h.
+    for hours_left, expected_threshold in (
+        (5.0, 90.0),
+        (4.0, 92.0),
+        (2.5, 95.0),
+        (1.0, 98.0),
+        (0.5, 99.0),
+    ):
+        state.snapshots[scopes["gem"]] = QuotaSnapshot(
+            scopes["gem"],
+            "agy",
+            "gemini",
+            {"5h": WindowUsage("5h", expected_threshold - 0.5, 60_000.0 + hours_left * H), "7d": WindowUsage("7d", 10.0, 60_000.0 + 100 * H)},
+            True,
+            40,
+            59999.0,
+            60_000.0,
+        )
+        ev_ok = next(e for e in route_turn(cfg, state, "implement").evaluations if e.worker_id == "neo_acc01")
+        assert ev_ok.eligible is True, f"expected neo_acc01 5h eligible at {hours_left}h, used={expected_threshold - 0.5}"
+
+        state.snapshots[scopes["gem"]] = QuotaSnapshot(
+            scopes["gem"],
+            "agy",
+            "gemini",
+            {"5h": WindowUsage("5h", expected_threshold, 60_000.0 + hours_left * H), "7d": WindowUsage("7d", 10.0, 60_000.0 + 100 * H)},
+            True,
+            41,
+            59999.0,
+            60_000.0,
+        )
+        ev_blk = next(e for e in route_turn(cfg, state, "implement").evaluations if e.worker_id == "neo_acc01")
+        assert ev_blk.eligible is False and ev_blk.reason == ErrorCode.QUOTA_BLOCKED, (
+            f"expected neo_acc01 5h blocked at {hours_left}h, used={expected_threshold}"
+        )
+
+    # Missing resets_at falls back to static block_above_5h_pct = 90%.
+    state.snapshots[scopes["gem"]] = QuotaSnapshot(
+        scopes["gem"], "agy", "gemini", {"5h": WindowUsage("5h", 89.0, None), "7d": WindowUsage("7d", 10.0, 60_000.0 + 100 * H)}, True, 42, 59999.0, 60_000.0
+    )
+    assert next(e for e in route_turn(cfg, state, "implement").evaluations if e.worker_id == "neo_acc01").eligible is True
+    state.snapshots[scopes["gem"]] = QuotaSnapshot(
+        scopes["gem"], "agy", "gemini", {"5h": WindowUsage("5h", 90.0, None), "7d": WindowUsage("7d", 10.0, 60_000.0 + 100 * H)}, True, 43, 59999.0, 60_000.0
+    )
+    assert next(e for e in route_turn(cfg, state, "implement").evaluations if e.worker_id == "neo_acc01").reason == ErrorCode.QUOTA_BLOCKED
+
+
+def test_inflight_quota_hold_blocks_excess_parallel_near_threshold() -> None:
+    from agent_broker.router import resolve_inflight_hold_pcts
+
+    cfg, state, scopes = _base_state(now=70_000.0)
+    H = 3600.0
+
+    # Verify built-in empirical per-bucket inflight holds.
+    assert resolve_inflight_hold_pcts(cfg.accounts["agy_acc01"], "gemini", cfg.workers["neo_acc01"]) == (2.0, 1.0)
+    assert resolve_inflight_hold_pcts(cfg.accounts["agy_acc01"], "3p", cfg.workers["agy_opus_acc01"]) == (10.0, 15.0)
+    assert resolve_inflight_hold_pcts(cfg.accounts["claude_acc01"], "default", cfg.workers["opus_acc01"]) == (0.0, 1.0)
+    assert resolve_inflight_hold_pcts(cfg.accounts["codex_acc01"], "default", cfg.workers["codex_acc01"]) == (3.0, 1.0)
+
+    # 1. Codex near 5h=100% (used=94%, hold=3%): inflight=0 (94%) ok, inflight=1 (97%) ok, inflight=2 (100%) blocked -> review falls back!
+    state.snapshots[scopes["cx"]] = QuotaSnapshot(
+        scopes["cx"], "codex", "default",
+        {"5h": WindowUsage("5h", 94.0, 70_000.0 + 2 * H), "7d": WindowUsage("7d", 50.0, 70_000.0 + 100 * H)},
+        True, 50, 69999.0, 70_000.0,
+    )
+    for inflight_n, expect_codex in ((0, True), (1, True), (2, False)):
+        state.scope_inflight[scopes["cx"]] = inflight_n
+        dec = route_turn(cfg, state, "review")
+        cx_ev = next(e for e in dec.evaluations if e.worker_id == "codex_acc01")
+        assert cx_ev.eligible is expect_codex
+        if expect_codex:
+            assert dec.selected_worker_id == "codex_acc01"
+        else:
+            assert cx_ev.reason == ErrorCode.QUOTA_BLOCKED
+            assert "projected 100.0%" in cx_ev.detail
+            assert dec.selected_worker_id != "codex_acc01"  # deflected to fallback tier
+    state.scope_inflight[scopes["cx"]] = 0
+
+    # 2. AGY-3P near 7d=95% (used=75%, hold=15%): inflight=0 (75%) ok, inflight=1 (90%) ok, inflight=2 (105%) blocked!
+    state.snapshots[scopes["3p"]] = QuotaSnapshot(
+        scopes["3p"], "agy", "3p",
+        {"5h": WindowUsage("5h", 10.0, 70_000.0 + 3 * H), "7d": WindowUsage("7d", 75.0, 70_000.0 + 100 * H)},
+        True, 51, 69999.0, 70_000.0,
+    )
+    for inflight_n, expect_ok in ((0, True), (1, True), (2, False)):
+        state.scope_inflight[scopes["3p"]] = inflight_n
+        ev = next(e for e in route_turn(cfg, state, "implement").evaluations if e.worker_id == "agy_opus_acc01")
+        assert ev.eligible is expect_ok
+    state.scope_inflight[scopes["3p"]] = 0
+
+    # 3. AGY-G near 5h=90% (5h left -> threshold 90%, used=86%, hold=2%): inflight=0/1 ok, inflight=2 (90%) blocked!
+    state.snapshots[scopes["gem"]] = QuotaSnapshot(
+        scopes["gem"], "agy", "gemini",
+        {"5h": WindowUsage("5h", 86.0, 70_000.0 + 5 * H), "7d": WindowUsage("7d", 20.0, 70_000.0 + 100 * H)},
+        True, 52, 69999.0, 70_000.0,
+    )
+    for inflight_n, expect_ok in ((0, True), (1, True), (2, False)):
+        state.scope_inflight[scopes["gem"]] = inflight_n
+        ev = next(e for e in route_turn(cfg, state, "implement").evaluations if e.worker_id == "neo_acc01")
+        assert ev.eligible is expect_ok
+    state.scope_inflight[scopes["gem"]] = 0
+
+    # 4. Explicit inflight_hold_*_pct: 0 disables hold cleanly.
+    d = yaml.safe_load(DEFAULT_CONFIG_YAML)
+    d["accounts"]["codex_acc01"]["quota_overrides"]["default"]["inflight_hold_5h_pct"] = 0
+    cfg_off = parse_and_validate_config(yaml.safe_dump(d))
+    state.scope_inflight[scopes["cx"]] = 10
+    ev_off = next(e for e in route_turn(cfg_off, state, "review").evaluations if e.worker_id == "codex_acc01")
+    assert ev_off.eligible is True
+
+
+def test_db_claim_attempt_enforces_inflight_quota_hold_across_concurrent_claims(tmp_path: Path) -> None:
+    from agent_broker.models import AttemptStatus
+
+    db = BrokerDB(tmp_path / "state.db")
+    cfg = db.publish_config_text(DEFAULT_CONFIG_YAML)
+    now = 80_000.0
+    H = 3600.0
+
+    # Seed real cloud snapshots in SQLite:
+    # - Codex: 5h=94% (threshold 100%, hold 3% -> allows 2 concurrent, 3rd deflected)
+    # - AGY-G: 5h=86% with 5h left (threshold 90%, hold 2% -> allows 2 concurrent, 3rd blocked)
+    # - AGY-3P & Claude: already exhausted on 7d
+    for aid, subj, snaps in (
+        (
+            "codex_acc01",
+            "codex-sub",
+            [
+                QuotaSnapshot(
+                    "", "codex", "default",
+                    {"5h": WindowUsage("5h", 94.0, now + 2 * H), "7d": WindowUsage("7d", 40.0, now + 100 * H)},
+                    True, 1, now - 1, now,
+                )
+            ],
+        ),
+        (
+            "agy_acc01",
+            "agy-sub",
+            [
+                QuotaSnapshot(
+                    "", "agy", "gemini",
+                    {"5h": WindowUsage("5h", 86.0, now + 5 * H + 60), "7d": WindowUsage("7d", 20.0, now + 100 * H)},
+                    True, 1, now - 1, now,
+                ),
+                QuotaSnapshot(
+                    "", "agy", "3p",
+                    {"5h": WindowUsage("5h", 0.0, now + 5 * H), "7d": WindowUsage("7d", 99.0, now + 100 * H)},
+                    True, 1, now - 1, now,
+                ),
+            ],
+        ),
+        (
+            "claude_acc01",
+            "claude-sub",
+            [
+                QuotaSnapshot(
+                    "", "claude", "default",
+                    {"7d": WindowUsage("7d", 99.0, now + 100 * H)},
+                    True, 1, now - 1, now,
+                )
+            ],
+        ),
+    ):
+        seq = db.acquire_probe_lease(aid, 10.0, now=now)
+        assert seq is not None
+        db.commit_probe_snapshot(cfg, aid, subj, f"fp-{aid}", seq, now - 1, snaps, now=now)
+
+    def _new_review_and_claim(idx: int):
+        tid, _ = db.create_task(
+            role="review",
+            mode="read_only",
+            prompt=f"review #{idx}",
+            repo_root="/tmp",
+            workdir="/tmp",
+            target_branch="main",
+            base_oid="0" * 40,
+            now=now + idx,
+        )
+        return tid, db.claim_attempt(cfg, tid, 1, 1000 + idx, f"t{idx}", now=now + idx)
+
+    # Claims 1 & 2 -> codex_acc01 (94% + 0*3% = 94%, 94% + 1*3% = 97%)
+    _, c1 = _new_review_and_claim(1)
+    assert c1.claimed and c1.decision.selected_worker_id == "codex_acc01" and c1.attempt_id
+    db.cas_start_running(c1.attempt_id, 2001, "s1", 900, now=now + 1)
+
+    _, c2 = _new_review_and_claim(2)
+    assert c2.claimed and c2.decision.selected_worker_id == "codex_acc01" and c2.attempt_id
+    db.cas_start_running(c2.attempt_id, 2002, "s2", 900, now=now + 2)
+
+    # Claims 3 & 4 -> Codex now 94% + 2*3% = 100% (blocked!) -> deflected to fallback neo_acc01 (86% -> 88%)
+    _, c3 = _new_review_and_claim(3)
+    assert c3.claimed and c3.decision.selected_worker_id == "neo_acc01" and c3.attempt_id
+    db.cas_start_running(c3.attempt_id, 2003, "s3", 900, now=now + 3)
+
+    _, c4 = _new_review_and_claim(4)
+    assert c4.claimed and c4.decision.selected_worker_id == "neo_acc01" and c4.attempt_id
+    db.cas_start_running(c4.attempt_id, 2004, "s4", 900, now=now + 4)
+
+    # Claim 5 -> BOTH Codex (2 inflight -> 100%) and AGY-G (2 inflight -> 90%) are at hold limit -> QUOTA_BLOCKED!
+    _, c5 = _new_review_and_claim(5)
+    assert not c5.claimed
+    assert c5.error_code == ErrorCode.QUOTA_BLOCKED
+
+    # Completing 1 Codex attempt drops Codex inflight from 2 -> 1 -> Claim 6 succeeds on codex_acc01 again!
+    db.cas_complete_attempt(
+        c1.attempt_id, status=AttemptStatus.COMPLETED, summary={"ok": True}, session_id="s1", now=now + 6
+    )
+    _, c6 = _new_review_and_claim(6)
+    assert c6.claimed and c6.decision.selected_worker_id == "codex_acc01"

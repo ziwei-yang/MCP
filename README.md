@@ -70,8 +70,8 @@ hours_left   = max((resets_at - now) / 3600, 1.0)                 # 浮点小时
 penalty      = (inflight + unreconciled_ended + 1) * 5%           # 每次并发在途扣 5% 均衡分（inflight_penalty_pct）
 base_rate    = max(0, threshold_7d - (used_7d + penalty)) / hours_left
 
-# 若该账号存在活跃 5h 短窗且 5h 折算余量 < 30%，乘以平滑保护衰减：
-rem_5h       = max(0, 100% - (used_5h + penalty))
+# 若该账号存在活跃 5h 短窗且 5h 可支配余量 < 30%，乘以平滑保护衰减：
+rem_5h       = max(0, threshold_5h - (used_5h + penalty))
 atten_5h     = min(1.0, rem_5h / 30%)                             # 无 5h 窗（如 Claude）时恒为 1.0
 
 score        = base_rate * atten_5h * worker.weight
@@ -86,7 +86,8 @@ score        = base_rate * atten_5h * worker.weight
 
 ### 3. 硬熔断阈值与 Claude 主对话 / Fable 精准预留
 
-- **在途扣分与硬熔断解耦**：`penalty` **只影响负载均衡打分，绝不触发硬熔断**；是否被 `QUOTA_BLOCKED` 拦截只看云端真实已用比例 `used_pct`。
+- **在途预扣防并发冲穿红线**：除了负载均衡打分扣 `5%` 外，硬熔断还会按同桶**当前已在跑的并行子代理数（`inflight`，不含本次 `+1`）**做实测分桶预扣 `used_pct + inflight * inflight_hold_pct >= threshold`——余量充裕时不限并发，越临近熔断线自动收窄并发（`inflight = 0` 时不缩水），防止多任务并发一起冲穿主对话预留或触发批量 429：
+  - `AGY-G`：`5h 2%` / `7d 1%`；`AGY-3P`：`5h 10%` / `7d 15%`；`Claude`：`7d 1%`；`Codex`：`5h 3%` / `7d 1%`（均可在 `quota_overrides` 下通过 `inflight_hold_5h_pct` / `inflight_hold_7d_pct` 覆写，设 `0` 关闭）。
 - **默认不设人为并发上限**：`global_max_concurrency`、`accounts.*.max_concurrency`、`pools.review.guaranteed_slots` 均默认关闭（不限并发 / `0` 预留槽位），只在 `config.yaml` 显式配置时才生效。
 - **Fail-closed 保护**：标记 `is_planner_shared: true`（与主脑共享）的账号若拿不到有效云端用量快照，宁可拦截也不盲派。
 
@@ -94,10 +95,27 @@ score        = base_rate * atten_5h * worker.weight
 
 | 账号 / 配额桶 | 默认 `weight` | `5h` 硬熔断线 | `7d` 硬熔断线 | 说明 |
 | :--- | :---: | :--- | :--- | :--- |
-| **AGY Gemini**（`agy_acc01:gemini` / `neo_acc01`） | `1.0` | `>= 90%` | `>= 90%` | 预留 10% 缓冲 |
+| **AGY Gemini**（`agy_acc01:gemini` / `neo_acc01`） | `1.0` | **动态熔断线 `100% - reserve_5h`** | **动态熔断线 `100% - reserve_7d`** | 5h 留 `min(10%, 2%/时)`；7d 留 `min(30%, 15%/天 + 1%/时)`（缺 `resets_at` 退回静态 `90%`） |
 | **AGY 3P**（`agy_acc01:3p` / `agy_opus_acc01`） | `1.0` | `>= 90%` | `>= 95%` | 预留 5% 周缓冲、10% 短窗缓冲 |
 | **Codex**（`codex_acc01:default`） | `1.0` | `>= 100%` | `>= 100%` | 不提前熔断，用满或遇到真实 429 才冷却切换 |
 | **Claude**（`claude_acc01:default` / `opus_acc01`，与主脑共享） | **`0.5`** | 无 `5h` 窗 | **动态熔断线 `100% - reserve`** | 见下方 Fable 50% 份额精准预留公式；缺失快照时退化到纯时间预留 / 静态 `85%` |
+
+#### AGY Gemini（`AGY-G`）主对话动态预留公式（7d 30% + 5h 10%，随剩余时间释放）
+
+`agy_acc01:gemini`（`neo_acc01`）与 AGY 主对话共享 5h / 7d 配额，默认配置 `reserve_per_hour_pct = 1.0`、`reserve_per_day_pct = 15.0`、`max_reserve_pct = 30.0`、`max_reserve_5h_pct = 10.0`（`AGY-3P` 不受影响，仍为静态 `5h 90%` / `7d 95%`）：
+
+```text
+# 7d 分段预留（前 5 天锁 30%，最后 48h 逐步释放至 0%）
+reserve_7d(h) = min(30%, 15% * floor(h / 24) + min(1% * (h mod 24), 15%))
+threshold_7d  = 100% - reserve_7d(h)   # 缺 resets_at 时退回静态 90%
+
+# 5h 线性预留（满 5h 留 10%，每小时线性释放 2%，临近重置释放至 0%）
+reserve_5h(h) = min(10%, 10% * (h / 5))
+threshold_5h  = 100% - reserve_5h(h)   # 缺 resets_at 时退回静态 90%
+```
+
+- **7d 典型点**：剩 `>= 48h` 留 **30%**（`70%` 熔断）→ 剩 `36h` 留 `27%`（`73%`）→ 剩 `24h` 留 `15%`（`85%`）→ 剩 `10h` 留 `10%`（`90%`）→ 剩 `0h` 留 `0%`。
+- **5h 典型点**：剩 `5h` 留 **10%**（`90%` 熔断）→ 剩 `3h` 留 `6%`（`94%`）→ 剩 `2.5h` 留 `5%`（`95%`）→ 剩 `1h` 留 `2%`（`98%`）→ 剩 `0h` 留 `0%`。
 
 #### Claude 主脑共享账号的精准预留公式（Fable 50% 份额锁定 + 主对话兜底）
 

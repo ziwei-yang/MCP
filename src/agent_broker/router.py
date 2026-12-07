@@ -105,6 +105,55 @@ def resolve_dynamic_reserve_policy(
     )
 
 
+def compute_dynamic_reserve_5h_pct(
+    hours_left: float,
+    max_reserve_5h_pct: float,
+) -> float:
+    """Linear time-decaying reserve across a 5-hour window: ``min(max, max * hours_left / 5)``."""
+    if hours_left <= 0.0 or max_reserve_5h_pct <= 0.0:
+        return 0.0
+    return min(max_reserve_5h_pct, max(0.0, max_reserve_5h_pct * (hours_left / FIVE_HOUR_WINDOW_HOURS)))
+
+
+def resolve_dynamic_reserve_5h_pct(
+    acct: AccountConfig,
+    bucket: str,
+    worker: WorkerConfig | None = None,
+) -> float | None:
+    """Return ``max_reserve_5h_pct`` if dynamic 5h reserve is enabled, else None."""
+    r5: float | None = None
+    acct_ov = acct.quota_overrides.get(bucket)
+    if acct_ov and acct_ov.max_reserve_5h_pct is not None:
+        r5 = acct_ov.max_reserve_5h_pct
+    if worker and worker.quota_overrides and worker.quota_overrides.max_reserve_5h_pct is not None:
+        r5 = worker.quota_overrides.max_reserve_5h_pct
+    if r5 is None or r5 <= 0.0:
+        return None
+    return r5
+
+
+def resolve_inflight_hold_pcts(
+    acct: AccountConfig,
+    bucket: str,
+    worker: WorkerConfig | None = None,
+) -> tuple[float, float]:
+    """Return `(hold_5h_pct, hold_7d_pct)` reserved per currently inflight attempt in hard-block checks."""
+    h5 = 0.0
+    h7 = 0.0
+    acct_ov = acct.quota_overrides.get(bucket)
+    if acct_ov:
+        if acct_ov.inflight_hold_5h_pct is not None:
+            h5 = acct_ov.inflight_hold_5h_pct
+        if acct_ov.inflight_hold_7d_pct is not None:
+            h7 = acct_ov.inflight_hold_7d_pct
+    if worker and worker.quota_overrides:
+        if worker.quota_overrides.inflight_hold_5h_pct is not None:
+            h5 = worker.quota_overrides.inflight_hold_5h_pct
+        if worker.quota_overrides.inflight_hold_7d_pct is not None:
+            h7 = worker.quota_overrides.inflight_hold_7d_pct
+    return (max(0.0, h5), max(0.0, h7))
+
+
 FABLE_CLAUDE_SHARE_PCT = 50.0
 
 
@@ -139,8 +188,14 @@ def effective_window_threshold(
     now: float,
     *,
     fable_used_pct: float | None = None,
+    max_reserve_5h_pct: float | None = None,
 ) -> float:
     """Return the effective hard-block usage % threshold for a single quota window.
+
+    When ``max_reserve_5h_pct`` is enabled on the ``5h`` window and ``resets_at`` is active:
+        ``reserve_5h = min(max_reserve_5h_pct, max_reserve_5h_pct * (hours_left / 5))``
+        ``threshold  = 100% - reserve_5h``
+    (falls back to static ``b5`` when ``resets_at`` is absent or expired).
 
     When ``reserve_policy`` is enabled on the ``7d`` window:
     - If companion ``fable_used_pct`` is provided (Claude accounts where Fable occupies
@@ -151,6 +206,11 @@ def effective_window_threshold(
     - Otherwise fall back to the pure time-based dynamic reserve formula.
     """
     if wname == "5h":
+        if max_reserve_5h_pct is not None and max_reserve_5h_pct > 0.0:
+            hours_left = _weekly_hours_left(wusage, now)
+            if hours_left is not None:
+                reserve_5h = compute_dynamic_reserve_5h_pct(hours_left, max_reserve_5h_pct)
+                return max(0.0, 100.0 - reserve_5h)
         return b5
     if wname == "7d" and reserve_policy is not None:
         per_hour_pct, per_day_pct, max_reserve_pct = reserve_policy
@@ -210,6 +270,7 @@ def _snapshot_freshness(config: BrokerConfig, observed_at: float, now: float) ->
 
 
 WEEKLY_WINDOW_HOURS = 168.0
+FIVE_HOUR_WINDOW_HOURS = 5.0
 MIN_HOURS_TO_RESET_FLOOR = 1.0
 FIVE_HOUR_HEADROOM_PCT = 30.0
 
@@ -239,6 +300,7 @@ def _hourly_effective_remaining(
     penalty: float,
     *,
     threshold_7d: float = 100.0,
+    threshold_5h: float = 100.0,
 ) -> float:
     """Compute time-normalized disposable quota score (`%/h`) with inflight penalty and 5h headroom guard."""
     w7 = snap.windows.get("7d")
@@ -252,7 +314,7 @@ def _hourly_effective_remaining(
 
     w5 = snap.windows.get("5h")
     if w5 is not None and (w5.used_pct > 0.0 or (w5.resets_at is not None and w5.resets_at > now)):
-        rem_5h = max(0.0, 100.0 - (w5.used_pct + penalty))
+        rem_5h = max(0.0, threshold_5h - (w5.used_pct + penalty))
         headroom = min(1.0, rem_5h / FIVE_HOUR_HEADROOM_PCT)
         return base_rate * headroom
     return base_rate
@@ -483,14 +545,17 @@ def _evaluate_worker_base(
                 freshness=freshness,
                 detail="sticky hard-block requires newer fresh cloud snapshot",
             )
-        # Per-window hard block uses actual reported cloud usage; inflight_penalty_pct
-        # only lowers the load-balancing score (`%/h`, normalized by exact hours until reset)
-        # so parallel claims spread across workers without falsely tripping hard quota blocks.
+        # Per-window hard block checks reported cloud usage plus empirical per-inflight quota hold
+        # (counting only currently inflight tasks, never +1, so inflight=0 keeps exact thresholds
+        # while parallel bursts automatically narrow as remaining headroom shrinks).
         reserve_policy = resolve_dynamic_reserve_policy(acct, worker.quota_bucket, worker)
+        max_reserve_5h = resolve_dynamic_reserve_5h_pct(acct, worker.quota_bucket, worker)
+        hold_5h_pct, hold_7d_pct = resolve_inflight_hold_pcts(acct, worker.quota_bucket, worker)
         fable_used = _companion_fable_used_pct(
             acct.driver, worker.quota_bucket, acct_info.subject_hash, state.snapshots, state.now
         )
         eff_threshold_7d = b7
+        eff_threshold_5h = b5
         for wname, wusage in snap.windows.items():
             threshold = effective_window_threshold(
                 b5,
@@ -500,9 +565,16 @@ def _evaluate_worker_base(
                 wusage,
                 state.now,
                 fable_used_pct=fable_used,
+                max_reserve_5h_pct=max_reserve_5h,
             )
+            hold_pct = 0.0
             if wname == "7d":
                 eff_threshold_7d = threshold
+                hold_pct = hold_7d_pct
+            elif wname == "5h":
+                eff_threshold_5h = threshold
+                hold_pct = hold_5h_pct
+            projected_used = wusage.used_pct + (inflight * hold_pct)
             if wusage.used_pct >= threshold:
                 return CandidateEvaluation(
                     worker_id=worker_id,
@@ -513,7 +585,26 @@ def _evaluate_worker_base(
                     freshness=freshness,
                     detail=f"window {wname} used {wusage.used_pct:.1f}% >= {threshold:.1f}%",
                 )
-        eff_rem = _hourly_effective_remaining(snap, state.now, penalty, threshold_7d=eff_threshold_7d)
+            if inflight > 0 and hold_pct > 0.0 and projected_used >= threshold:
+                return CandidateEvaluation(
+                    worker_id=worker_id,
+                    account_id=acct.account_id,
+                    quota_scope_id=scope_id,
+                    eligible=False,
+                    reason=ErrorCode.QUOTA_BLOCKED,
+                    freshness=freshness,
+                    detail=(
+                        f"window {wname} projected {projected_used:.1f}% "
+                        f"({wusage.used_pct:.1f}% + {inflight} inflight * {hold_pct:.1f}%) >= {threshold:.1f}%"
+                    ),
+                )
+        eff_rem = _hourly_effective_remaining(
+            snap,
+            state.now,
+            penalty,
+            threshold_7d=eff_threshold_7d,
+            threshold_5h=eff_threshold_5h,
+        )
 
     # Step 1d: Concurrency limits (global, account, worker) — None means unlimited
     if check_concurrency:

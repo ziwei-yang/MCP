@@ -219,6 +219,9 @@ class QuotaOverride:
     reserve_per_hour_pct: float | None = None
     reserve_per_day_pct: float | None = None
     max_reserve_pct: float | None = None
+    max_reserve_5h_pct: float | None = None
+    inflight_hold_5h_pct: float | None = None
+    inflight_hold_7d_pct: float | None = None
 
 
 @dataclass(frozen=True)
