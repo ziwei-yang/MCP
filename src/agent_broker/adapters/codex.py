@@ -240,7 +240,9 @@ class CodexAdapter:
         pin_dir: Path,
         *,
         session_id: str | None = None,
+        repo_root: Path | None = None,
     ) -> LaunchPlan:
+        _ = repo_root
         src_home = _codex_home_dir(account)
         src_auth = src_home / "auth.json"
         pin_dir.mkdir(parents=True, exist_ok=True)

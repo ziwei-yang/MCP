@@ -6,8 +6,16 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 
+from agent_broker.principles import (
+    _allocate_fair_budgets,
+    discover_entry_files,
+    discover_referenced_principle_cards,
+    truncate_utf8,
+)
+
 
 INLINE_MAX_BYTES = 12288
+PREAMBLE_TLDR_MAX_BYTES = 1600
 
 COMPACT_SAFETY_REDLINES = """\
 Fixed Repository Redlines (enforced for every subagent):
@@ -22,9 +30,9 @@ Fixed Repository Redlines (enforced for every subagent):
 @dataclass(frozen=True)
 class DiscoveredRuleFile:
     path: Path
-    kind: str  # "AGENTS.md" | "CLAUDE.md" | "rules_doc"
+    kind: str  # "AGENTS.md" | "CLAUDE.md" | "rules_doc" | "principle_tldr"
     size_bytes: int
-    inline_content: str | None  # populated if <= INLINE_MAX_BYTES
+    inline_content: str | None  # populated if <= INLINE_MAX_BYTES (or TL;DR body)
     headings: tuple[str, ...]  # H1/H2 headings when > INLINE_MAX_BYTES
     skipped_native: bool  # False for AGENTS.md so ALL drivers (incl. Claude --safe-mode) receive it
 
@@ -39,38 +47,31 @@ def _extract_headings(text: str) -> tuple[str, ...]:
 
 
 def discover_repo_rules(workdir: Path, repo_root: Path) -> list[DiscoveredRuleFile]:
-    """Scan upward from workdir to repo_root inclusive.
+    """Scan from the workspace Git root down to ``workdir`` inclusive.
 
+    Uses ``principles.discover_entry_files`` so detached/linked worktrees stop
+    at the worktree's own ``.git`` root instead of walking to ``/``.
     When both AGENTS.md and CLAUDE.md exist in the same directory, AGENTS.md
     takes precedence and is ALWAYS read (inline <= INLINE_MAX_BYTES, else
     headings) so every driver — including Claude under ``--safe-mode`` —
     strictly receives the repository AGENTS rules. Any ``rules/*.md`` files
-    under ``repo_root/rules`` are also discovered and listed for mandatory
-    reading. Returned ordered from repo_root down to workdir.
+    under ``workspace_root/rules`` (falling back to ``origin_root/rules``) are
+    also discovered and listed for mandatory reading. Referenced principle
+    ``## TL;DR`` / ``principle-card`` snippets (excluding entry files already
+    inlined in full) are appended as ``kind="principle_tldr"``.
     """
-    wd = workdir.resolve()
-    root = repo_root.resolve()
-    dirs: list[Path] = []
-    cur = wd
-    while True:
-        dirs.append(cur)
-        if cur == root or cur.parent == cur:
-            break
-        cur = cur.parent
-    dirs.reverse()
+    workspace_root, origin_root, entries = discover_entry_files(workdir, repo_root=repo_root)
 
     found: list[DiscoveredRuleFile] = []
-    for d in dirs:
-        agents_md = d / "AGENTS.md"
-        claude_md = d / "CLAUDE.md"
-        target = agents_md if agents_md.is_file() else (claude_md if claude_md.is_file() else None)
-        if target is None:
-            continue
-        kind = "AGENTS.md" if target == agents_md else "CLAUDE.md"
+    inlined_entry_paths: set[Path] = set()
+
+    for _, target in entries:
+        kind = "AGENTS.md" if target.name == "AGENTS.md" else "CLAUDE.md"
         raw = target.read_bytes()
         size = len(raw)
         text = raw.decode("utf-8", errors="replace")
         if size <= INLINE_MAX_BYTES:
+            inlined_entry_paths.add(target.resolve())
             found.append(
                 DiscoveredRuleFile(
                     path=target,
@@ -93,7 +94,11 @@ def discover_repo_rules(workdir: Path, repo_root: Path) -> list[DiscoveredRuleFi
                 )
             )
 
-    rules_dir = root / "rules"
+    rules_dir = workspace_root / "rules"
+    if not rules_dir.is_dir() and origin_root is not None and origin_root != workspace_root:
+        cand = origin_root / "rules"
+        if cand.is_dir():
+            rules_dir = cand
     if rules_dir.is_dir():
         for rf in sorted(rules_dir.glob("*.md")):
             if not rf.is_file():
@@ -110,6 +115,25 @@ def discover_repo_rules(workdir: Path, repo_root: Path) -> list[DiscoveredRuleFi
                     skipped_native=False,
                 )
             )
+
+    if entries:
+        snippets = discover_referenced_principle_cards(entries, workspace_root, origin_root)
+        for sn in snippets:
+            # Deduplicate ONLY against entry files whose full content was actually inlined.
+            if sn.is_entry_self and sn.doc_path.resolve() in inlined_entry_paths:
+                continue
+            snippet_bytes = len(sn.text.encode("utf-8"))
+            found.append(
+                DiscoveredRuleFile(
+                    path=sn.doc_path,
+                    kind="principle_tldr",
+                    size_bytes=snippet_bytes,
+                    inline_content=sn.text,
+                    headings=(),
+                    skipped_native=False,
+                )
+            )
+
     return found
 
 
@@ -117,17 +141,23 @@ def build_rules_preamble(rules: list[DiscoveredRuleFile], driver: str) -> str:
     """Build mandatory briefing preamble for workers across ALL drivers.
 
     Always injects discovered AGENTS.md (and CLAUDE.md when no AGENTS.md exists
-    in that directory) plus a mandatory reading list of ``rules/*.md`` files,
-    followed by fixed repository redlines.
+    in that directory), any extracted external/oversized principle ``TL;DR``
+    snippets, plus a mandatory reading list of ``rules/*.md`` files, followed
+    by fixed repository redlines.
     """
     _ = driver
     sections: list[str] = []
     rules_docs: list[DiscoveredRuleFile] = []
+    principle_tldrs: list[DiscoveredRuleFile] = []
     for r in rules:
         if r.skipped_native:
             continue
         if r.kind == "rules_doc":
             rules_docs.append(r)
+            continue
+        if r.kind == "principle_tldr":
+            if r.inline_content:
+                principle_tldrs.append(r)
             continue
         if r.inline_content is not None:
             sections.append(
@@ -140,6 +170,20 @@ def build_rules_preamble(rules: list[DiscoveredRuleFile], driver: str) -> str:
                 f"You MUST read the relevant sections of `{r.path}` before planning, editing, or running commands.\n"
                 f"Table of Contents:\n{toc}"
             )
+    if principle_tldrs:
+        blocks = [f"Source: `{pt.path}`\n{pt.inline_content.strip()}" for pt in principle_tldrs if pt.inline_content]
+        if blocks:
+            sep_bytes = 2 * max(0, len(blocks) - 1)
+            body_budget = max(0, PREAMBLE_TLDR_MAX_BYTES - sep_bytes)
+            lengths = [len(b.encode("utf-8")) for b in blocks]
+            budgets = _allocate_fair_budgets(lengths, body_budget)
+            rendered_blocks = [
+                truncate_utf8(blk, bud) for blk, bud in zip(blocks, budgets) if bud > 0
+            ]
+            if rendered_blocks:
+                sections.append(
+                    "### Project Principles (TL;DR)\n\n" + "\n\n".join(rendered_blocks)
+                )
     if rules_docs:
         lines = [
             "### Mandatory Companion Rule Files (`rules/`)",

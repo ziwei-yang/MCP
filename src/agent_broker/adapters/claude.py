@@ -346,7 +346,9 @@ class ClaudeAdapter:
         pin_dir: Path,
         *,
         session_id: str | None = None,
+        repo_root: Path | None = None,
     ) -> LaunchPlan:
+        _ = repo_root
         src_cfg = _claude_config_dir(account)
         src_cred = src_cfg / ".credentials.json"
         src_cjson = _claude_json_source(account, src_cfg)

@@ -733,6 +733,7 @@ class BrokerService:
                     attempt_id,
                     pin_dir,
                     session_id=session_id,
+                    repo_root=Path(task["repo_root"]),
                 )
                 cred_paths_to_clean = list(plan.cred_paths)
                 gate_spec = json.dumps(

@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import sys
 import tempfile
 import time
 from typing import Any
@@ -209,6 +210,7 @@ class AgyAdapter:
         pin_dir: Path,
         *,
         session_id: str | None = None,
+        repo_root: Path | None = None,
     ) -> LaunchPlan:
         src_home = _account_home_dir(account)
         src_cli = src_home / ".gemini" / "antigravity-cli"
@@ -249,23 +251,43 @@ class AgyAdapter:
             encoding="utf-8",
         )
         os.chmod(deny_script, 0o755)
-        (pin_cfg / "hooks.json").write_text(
-            json.dumps(
-                {
-                    "broker-no-nest": {
-                        "PreToolUse": [
-                            {
-                                "matcher": "invoke_subagent|define_subagent|run_workflow|swarm",
-                                # `/bin/sh <script>`, not `<script>`: a direct script exec leaks kernel memory on macOS
-                                # (see issues/2026-11-28-macos-asp-script-exec-kernel-leak.md).
-                                "hooks": [
-                                    {"type": "command", "command": f"/bin/sh {shlex.quote(str(deny_script))}", "timeout": 5}
-                                ],
-                            }
-                        ]
+        hooks_cfg: dict[str, Any] = {
+            "broker-no-nest": {
+                "PreToolUse": [
+                    {
+                        "matcher": "invoke_subagent|define_subagent|run_workflow|swarm",
+                        # `/bin/sh <script>`, not `<script>`: a direct script exec leaks kernel memory on macOS
+                        # (see issues/2026-11-28-macos-asp-script-exec-kernel-leak.md).
+                        "hooks": [
+                            {"type": "command", "command": f"/bin/sh {shlex.quote(str(deny_script))}", "timeout": 5}
+                        ],
                     }
-                }
-            ),
+                ]
+            }
+        }
+        hook_script = Path(__file__).resolve().parent.parent / "principle_hook.py"
+        if hook_script.is_file():
+            worker_cache = pin_dir / ".cache" / "principle-reminder"
+            cmd_parts = [
+                shlex.quote(sys.executable),
+                shlex.quote(str(hook_script)),
+                "agy-worker",
+                "--cache-dir",
+                shlex.quote(str(worker_cache)),
+            ]
+            if repo_root is not None:
+                cmd_parts.extend(["--repo-root", shlex.quote(str(repo_root))])
+            hooks_cfg["broker-principle-reminder"] = {
+                "PreInvocation": [
+                    {
+                        "type": "command",
+                        "command": " ".join(cmd_parts),
+                        "timeout": 5,
+                    }
+                ]
+            }
+        (pin_cfg / "hooks.json").write_text(
+            json.dumps(hooks_cfg),
             encoding="utf-8",
         )
 
@@ -322,9 +344,13 @@ class AgyAdapter:
         # Stage 0: attach prompt directly to -p=...
         cmd.append(f"-p={prompt}")
 
+        pinned_overrides: dict[str, str] = {"HOME": str(pin_dir)}
+        env_interval = os.environ.get("PRINCIPLE_REMINDER_INTERVAL")
+        if env_interval is not None and "PRINCIPLE_REMINDER_INTERVAL" not in account.auth_isolation.env:
+            pinned_overrides["PRINCIPLE_REMINDER_INTERVAL"] = env_interval
         env = build_isolated_env(
             account,
-            pinned_overrides={"HOME": str(pin_dir)},
+            pinned_overrides=pinned_overrides,
             attempt_id=attempt_id,
             worker_mode=True,
         )

@@ -208,6 +208,7 @@ class CliAdapter(Protocol):
         pin_dir: Path,
         *,
         session_id: str | None = None,
+        repo_root: Path | None = None,
     ) -> LaunchPlan: ...
 
     def parse_turn_output(
