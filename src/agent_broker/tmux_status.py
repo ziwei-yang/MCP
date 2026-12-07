@@ -51,12 +51,16 @@ _PALETTE: dict[tuple[str, str], tuple[str, str, str, str, str]] = {
     ("claude", "default"): ("Claude", "CL", "colour218", EMPTY_BG, "colour89"),
     ("claude", "fable"): ("Fable", "Fable", "colour183", EMPTY_BG, "colour54"),
     ("codex", "default"): ("Codex", "CX", "colour111", EMPTY_BG, "colour18"),
+    ("kimi", "default"): ("Kimi", "KM", "colour151", EMPTY_BG, "colour22"),
+    ("minimax", "default"): ("MiniMax", "MM", "colour216", EMPTY_BG, "colour130"),
 }
 # Driver-level defaults for known drivers with an unlisted bucket.
 _DRIVER_DEFAULT: dict[str, tuple[str, str, str, str, str]] = {
     "agy": ("AGY", "AGY", "colour116", EMPTY_BG, "colour23"),
     "claude": ("Claude", "CL", "colour218", EMPTY_BG, "colour89"),
     "codex": ("Codex", "CX", "colour111", EMPTY_BG, "colour18"),
+    "kimi": ("Kimi", "KM", "colour151", EMPTY_BG, "colour22"),
+    "minimax": ("MiniMax", "MM", "colour216", EMPTY_BG, "colour130"),
 }
 FALLBACK_BG = "colour250"
 FALLBACK_LABEL_FG = "colour235"
@@ -92,12 +96,17 @@ PROVIDER_SHORT: dict[str, str] = {
     "agy": "AGY",
     "claude": "CLD",
     "codex": "CDX",
+    "kimi": "KMI",
+    "minimax": "MMX",
 }
 
 TIER_SHORT: dict[str, str] = {
-    "high": "高",
-    "medium": "中",
     "low": "低",
+    "medium": "中",
+    "high": "高",
+    "xhigh": "极高",
+    "max": "最高",
+    "ultra": "超高",
 }
 
 ROLE_SHORT: dict[str, str] = {
@@ -217,12 +226,17 @@ def _parse_timestamp(v: Any) -> float | None:
     return ts if math.isfinite(ts) else None
 
 
-def pct_style(pct: float) -> str:
-    """Colour a percentage for a light pastel pill without touching the background."""
-    p = int(round(pct))
-    if p > 80:
+def _remaining_pct(used_pct: float) -> float:
+    """Convert ``used_pct`` into remaining quota percentage clamped to ``[0.0, 100.0]``."""
+    return min(100.0, max(0.0, 100.0 - used_pct))
+
+
+def pct_style(remaining_pct: float) -> str:
+    """Colour a remaining-quota percentage for a light pastel pill without touching the background."""
+    p = int(round(min(100.0, max(0.0, remaining_pct))))
+    if p < 20:
         return f"#[fg=colour160]#[bright]{p}%#[nobright]#[fg={BASE_FG}]"
-    if p > 50:
+    if p < 50:
         return f"#[fg=colour130]{p}%#[fg={BASE_FG}]"
     return f"#[fg=colour22]{p}%#[fg={BASE_FG}]"
 
@@ -326,6 +340,8 @@ def _build_entries(
     driver_accounts: dict[str, list[str]] = {}
     for w in workers:
         if not isinstance(w, dict):
+            continue
+        if w.get("enabled") is False:
             continue
         qkey = str(w.get("quota_key") or w.get("worker_id") or "")
         if not qkey or qkey in seen:
@@ -442,15 +458,16 @@ def _remaining_ratio(windows: Any, now: float) -> float | None:
     if not used_values:
         return None
     effective_used = min(100.0, max(0.0, max(used_values)))
-    # Align 0% / 100% endpoints with pct_style() (int(round(pct))):
-    # e.g. 99.99% renders as "100%" and must show a fully drained bar (0 filled cols),
-    # while 0.01% renders as "0%" and must show a fully filled bar.
-    rounded_used = int(round(effective_used))
-    if rounded_used >= 100:
+    rem_pct = _remaining_pct(effective_used)
+    # Align 0% / 100% endpoints with pct_style() (int(round(rem_pct))):
+    # e.g. 99.99% used (0.01% remaining) renders as "0%" and shows a fully drained bar,
+    # while 0.01% used (99.99% remaining) renders as "100%" and shows a fully filled bar.
+    rounded_rem = int(round(rem_pct))
+    if rounded_rem <= 0:
         return 0.0
-    if rounded_used <= 0:
+    if rounded_rem >= 100:
         return 1.0
-    return (100.0 - effective_used) / 100.0
+    return rem_pct / 100.0
 
 
 def _fmt_windows(windows: dict, now: float) -> str:
@@ -461,13 +478,13 @@ def _fmt_windows(windows: dict, now: float) -> str:
     if has_active_5h(w5, now):
         left5 = fmt_5h_left(w5.get("resets_at"), now)
         prefix5 = left5 if left5 else "5H"
-        parts.append(f"{prefix5}{pct_style(_window_pct(w5))}")  # type: ignore[arg-type]
+        parts.append(f"{prefix5}{pct_style(_remaining_pct(_window_pct(w5)))}")  # type: ignore[arg-type]
     w7 = windows.get("7d")
     p7 = _window_pct(w7)
     if p7 is not None:
         left = fmt_left(w7.get("resets_at"), now)
         prefix = left if left else "7D"
-        parts.append(f"{prefix}{pct_style(p7)}")
+        parts.append(f"{prefix}{pct_style(_remaining_pct(p7))}")
     return " ".join(parts) if parts else UNKNOWN_MARK
 
 
@@ -482,8 +499,11 @@ def _fmt_3p_inline(windows: dict, now: float) -> str:
     w5 = windows.get("5h")
     if has_active_5h(w5, now):
         p5 = _window_pct(w5)
-        return f" {open_}{pct_style(p5)}#[fg={SUBTLE_FG}]/#[fg={BASE_FG}]{pct_style(p7)}{close}"  # type: ignore[arg-type]
-    return f" {open_}{pct_style(p7)}{close}"
+        return (
+            f" {open_}{pct_style(_remaining_pct(p5))}"  # type: ignore[arg-type]
+            f"#[fg={SUBTLE_FG}]/#[fg={BASE_FG}]{pct_style(_remaining_pct(p7))}{close}"
+        )
+    return f" {open_}{pct_style(_remaining_pct(p7))}{close}"
 
 
 def _fmt_fable_inline(windows: dict, now: float) -> str:
@@ -494,7 +514,7 @@ def _fmt_fable_inline(windows: dict, now: float) -> str:
         return ""
     open_ = f"#[fg={SUBTLE_FG}](#[fg=colour54]F#[fg={BASE_FG}] "
     close = f"#[fg={SUBTLE_FG}])#[fg={BASE_FG}]"
-    return f" {open_}{pct_style(p7)}{close}"
+    return f" {open_}{pct_style(_remaining_pct(p7))}{close}"
 
 
 def _tokenize_tmux(s: str) -> list[tuple[str, int]]:
@@ -629,6 +649,7 @@ def _render_active_pill(active_subagents: list[dict[str, Any]], narrow: bool) ->
         _short_model(
             primary.get("model_id") or primary.get("model") or primary.get("worker_id"),
             driver=primary.get("driver"),
+            effort=primary.get("effort"),
         ),
         ACTIVE_MODEL_MAX,
     )
@@ -653,35 +674,62 @@ def _render_active_pill(active_subagents: list[dict[str, Any]], narrow: bool) ->
 
 
 _CLAUDE_MODEL_RE = re.compile(
-    r"^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?(?:-(high|medium|low))?$",
+    r"^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?(?:-(low|medium|high|xhigh|max|ultra))?$",
     re.IGNORECASE,
 )
 _GEMINI_MODEL_RE = re.compile(
-    r"^gemini-\d+-(neon|argon)(?:-(high|medium|low))?$",
+    r"^gemini-\d+-(neon|argon)(?:-(low|medium|high|xhigh|max|ultra))?$",
+    re.IGNORECASE,
+)
+_GPT_MODEL_RE = re.compile(
+    r"^gpt-\d+(?:\.\d+)?-([a-z0-9]+)(?:-(low|medium|high|xhigh|max|ultra))?$",
+    re.IGNORECASE,
+)
+_MINIMAX_MODEL_RE = re.compile(
+    r"^minimax-([a-z0-9.]+)(?:-(low|medium|high|xhigh|max|ultra))?$",
+    re.IGNORECASE,
+)
+_KIMI_MODEL_RE = re.compile(
+    r"^kimi-(?:(for-coding)|([a-z0-9.]+))(?:-(low|medium|high|xhigh|max|ultra))?$",
+    re.IGNORECASE,
+)
+_GENERIC_TIER_RE = re.compile(
+    r"^(.+?)-(low|medium|high|xhigh|max|ultra)$",
     re.IGNORECASE,
 )
 
 
-def _short_model(model: Any, *, driver: Any = None) -> str:
-    """Shorten verbose model IDs; prepend provider tag only for multi-provider Claude models.
+def _short_effort(effort: Any) -> str:
+    raw = _clean_unescaped(effort)
+    if not raw or raw == "-":
+        return ""
+    return TIER_SHORT.get(raw.lower(), "")
+
+
+def _short_model(model: Any, *, driver: Any = None, effort: Any = None) -> str:
+    """Shorten verbose model IDs and append ``:低/:中/:高/:极高/:最高`` effort tier.
 
     Examples:
-      - ``claude-opus-5-5-high`` + ``driver="agy"``    -> ``AGY:Opus 5.5高``
-      - ``claude-opus-5-5``      + ``driver="claude"`` -> ``CLD:Opus 5.5``
-      - ``gemini-4-neon-high``   + ``driver="agy"``    -> ``Neon高``
-      - ``gpt-6.2-sol``          + ``driver="codex"``  -> ``gpt-6.2-sol``
+      - ``claude-opus-5-5-high`` + ``driver="agy"``                 -> ``AGY:Opus:高``
+      - ``claude-opus-5-5``      + ``driver="claude", effort="high"`` -> ``CLD:Opus:高``
+      - ``gemini-4-neon-high``   + ``driver="agy"``                 -> ``Neon:高``
+      - ``gpt-6.2-sol``          + ``driver="codex", effort="xhigh"`` -> ``GPT:SOL:极高``
+      - ``MiniMax-M4``           + ``driver="minimax", effort="high"`` -> ``MNMX:M4:高``
+      - ``kimi-for-coding``      + ``driver="kimi", effort="high"`` -> ``KIMI:CODE:高``
     """
     raw = _clean_unescaped(model)
     if not raw:
         return "?"
+    explicit_tier = _short_effort(effort)
+
+    def _with_tier(base: str, embedded_tier: str | None) -> str:
+        tier_zh = explicit_tier or (TIER_SHORT.get(embedded_tier.lower(), "") if embedded_tier else "")
+        return f"{base}:{tier_zh}" if tier_zh else base
+
     m = _CLAUDE_MODEL_RE.match(raw)
     if m:
         family = m.group(1).title()
-        major = m.group(2)
-        minor = m.group(3)
-        tier = m.group(4)
-        tier_zh = TIER_SHORT.get(tier.lower(), "") if tier else ""
-        short = f"{family} {major}.{minor}{tier_zh}" if minor is not None else f"{family} {major}{tier_zh}"
+        short = _with_tier(family, m.group(4))
         drv = _clean_unescaped(driver)
         if drv and drv != "-":
             prov = PROVIDER_SHORT.get(drv.lower(), drv.upper())
@@ -689,11 +737,21 @@ def _short_model(model: Any, *, driver: Any = None) -> str:
         return short
     gm = _GEMINI_MODEL_RE.match(raw)
     if gm:
-        name = gm.group(1).title()
-        tier = gm.group(2)
-        tier_zh = TIER_SHORT.get(tier.lower(), "") if tier else ""
-        return f"{name}{tier_zh}"
-    return raw
+        return _with_tier(gm.group(1).title(), gm.group(2))
+    gptm = _GPT_MODEL_RE.match(raw)
+    if gptm:
+        return _with_tier(f"GPT:{gptm.group(1).upper()}", gptm.group(2))
+    mmm = _MINIMAX_MODEL_RE.match(raw)
+    if mmm:
+        return _with_tier(f"MNMX:{mmm.group(1).upper()}", mmm.group(2))
+    km = _KIMI_MODEL_RE.match(raw)
+    if km:
+        variant = "CODE" if km.group(1) else km.group(2).upper()
+        return _with_tier(f"KIMI:{variant}", km.group(3))
+    tm = _GENERIC_TIER_RE.match(raw)
+    if tm:
+        return _with_tier(tm.group(1), tm.group(2))
+    return _with_tier(raw, None)
 
 
 def _short_role(role: Any) -> str:
@@ -741,7 +799,7 @@ def render_subagent_row(
     """Render one active subagent as a dedicated full-row tmux status badge.
 
     Format:
-      ``{index}/{total} {mins:3d}m {model}-{role_short} {caller}-{title} {progress} ``
+      ``{index}/{total} {mins:3d}m {model}:{role_short} {caller}-{title} {progress} ``
       (``{index}/{total}`` and ``{mins}m`` are omitted when absent; ``{mins}`` is capped at 999).
     Narrow mode budgets all fields by terminal display width (CJK = 2 cols) within ``<= 88`` cols.
     """
@@ -752,6 +810,7 @@ def render_subagent_row(
     raw_model = _short_model(
         subagent.get("model_id") or subagent.get("model") or subagent.get("worker_id"),
         driver=subagent.get("driver"),
+        effort=subagent.get("effort"),
     )
     role_short = _short_role(subagent.get("role"))
     raw_title = _clean_unescaped(subagent.get("title")) or "(untitled)"
@@ -774,7 +833,7 @@ def render_subagent_row(
     if narrow:
         clipped_caller = _clip_display_width(raw_caller, SUBAGENT_ROW_NARROW_CALLER_MAX) if raw_caller else ""
         clipped_model = _clip_display_width(raw_model, SUBAGENT_ROW_NARROW_MODEL_MAX) or "?"
-        model_role_raw = f"{clipped_model}-{role_short}" if role_short else clipped_model
+        model_role_raw = f"{clipped_model}:{role_short}" if role_short else clipped_model
 
         def _fixed_width(c_str: str) -> int:
             # When caller is present: " {caller}-" adds (display_width(caller) + 1) cols before title.
@@ -822,7 +881,7 @@ def render_subagent_row(
     else:
         clipped_caller = _clip_display_width(raw_caller, SUBAGENT_ROW_WIDE_CALLER_MAX) if raw_caller else ""
         clipped_model = _clip_display_width(raw_model, ACTIVE_MODEL_MAX) or "?"
-        model_role_raw = f"{clipped_model}-{role_short}" if role_short else clipped_model
+        model_role_raw = f"{clipped_model}:{role_short}" if role_short else clipped_model
         clipped_title = _clip_display_width(raw_title, SUBAGENT_ROW_WIDE_TITLE_MAX)
         clipped_progress = (
             _clip_display_width(raw_progress, SUBAGENT_ROW_WIDE_PROGRESS_MAX) if raw_progress else ""
@@ -992,6 +1051,7 @@ def collect_active_subagents(state_dir: Path, *, limit: int = ACTIVE_QUERY_LIMIT
             workdir_sel = "t.workdir AS workdir" if "workdir" in task_cols else "NULL AS workdir"
             rpid_sel = "a.runner_pid AS runner_pid" if "runner_pid" in att_cols else "NULL AS runner_pid"
             driver_sel = "a.driver AS driver" if "driver" in att_cols else "NULL AS driver"
+            effort_sel = "a.effort AS effort" if "effort" in att_cols else "NULL AS effort"
             dead_sel = (
                 "a.turn_deadline_at AS turn_deadline_at"
                 if "turn_deadline_at" in att_cols
@@ -1000,7 +1060,7 @@ def collect_active_subagents(state_dir: Path, *, limit: int = ACTIVE_QUERY_LIMIT
             sql = (
                 "SELECT a.attempt_id AS attempt_id, a.task_id AS task_id, a.turn_id AS turn_id, "
                 f"a.status AS status, a.worker_id AS worker_id, {driver_sel}, a.model_id AS model_id, "
-                f"a.started_at AS started_at, {rpid_sel}, {dead_sel}, t.role AS role, tu.prompt AS prompt, "
+                f"{effort_sel}, a.started_at AS started_at, {rpid_sel}, {dead_sel}, t.role AS role, tu.prompt AS prompt, "
                 f"{title_sel}, {caller_sel}, {workdir_sel} "
                 "FROM attempts a "
                 "LEFT JOIN tasks t ON t.task_id = a.task_id "
@@ -1041,6 +1101,12 @@ def collect_active_subagents(state_dir: Path, *, limit: int = ACTIVE_QUERY_LIMIT
                 caller = _clean_text(Path(str(row["workdir"])).name)
             else:
                 caller = ""
+            raw_driver = _clean_text(row["driver"])
+            raw_model_id = _clean_text(row["model_id"])
+            raw_effort = _clean_text(row["effort"])
+            if not raw_effort and raw_driver.lower() == "minimax" and raw_model_id.lower().startswith("minimax-m4"):
+                # MiniMax-M4 runs at server-side `max` reasoning effort when --effort is omitted.
+                raw_effort = "max"
             out.append(
                 {
                     "task_id": escape_tmux(_clean_text(task_id)),
@@ -1048,8 +1114,9 @@ def collect_active_subagents(state_dir: Path, *, limit: int = ACTIVE_QUERY_LIMIT
                     "attempt_id": escape_tmux(_clean_text(attempt_id)),
                     "role": escape_tmux(_clean_text(row["role"])) or "-",
                     "worker_id": escape_tmux(_clean_text(row["worker_id"])) or "-",
-                    "driver": escape_tmux(_clean_text(row["driver"])),
-                    "model_id": escape_tmux(_clean_text(row["model_id"])) or "-",
+                    "driver": escape_tmux(raw_driver),
+                    "model_id": escape_tmux(raw_model_id) or "-",
+                    "effort": escape_tmux(raw_effort),
                     "status": escape_tmux(_clean_text(row["status"])),
                     "started_at": _to_float(row["started_at"]),
                     "caller": escape_tmux(caller),

@@ -276,6 +276,7 @@ class CodexAdapter:
             perm_args_resume = ["--dangerously-bypass-approvals-and-sandbox"]
             perm_args_fresh = ["--dangerously-bypass-approvals-and-sandbox"]
 
+        effort_args = ["-c", f'model_reasoning_effort="{worker.effort}"'] if worker.effort else []
         if session_id:
             cmd = [
                 driver.binary,
@@ -286,6 +287,7 @@ class CodexAdapter:
                 "--ignore-user-config",
                 "-m",
                 worker.model,
+                *effort_args,
                 "--json",
                 *driver.default_args,
                 prompt,
@@ -300,6 +302,7 @@ class CodexAdapter:
                 "--ignore-user-config",
                 "-m",
                 worker.model,
+                *effort_args,
                 "--json",
                 *driver.default_args,
                 prompt,

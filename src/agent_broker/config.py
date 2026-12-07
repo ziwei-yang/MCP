@@ -58,6 +58,8 @@ DEFAULT_DRIVER_BUCKETS: dict[str, frozenset[str]] = {
     "agy": frozenset({"gemini", "3p", "argon"}),
     "claude": frozenset({"default"}),
     "codex": frozenset({"default"}),
+    "kimi": frozenset({"default"}),
+    "minimax": frozenset({"default"}),
 }
 
 # Default home/config directory resolution per built-in driver for realpath collision checks.
@@ -66,6 +68,8 @@ DEFAULT_DRIVER_DIRS: dict[str, tuple[str, str]] = {
     "agy": ("HOME", "~/.gemini/antigravity-cli"),
     "claude": ("CLAUDE_CONFIG_DIR", "~/.claude"),
     "codex": ("CODEX_HOME", "~/.codex"),
+    "kimi": ("KIMI_CONFIG_DIR", "~/.config/agent-broker/kimi_acc01"),
+    "minimax": ("MINIMAX_CONFIG_DIR", "~/.config/agent-broker/minimax_acc01"),
 }
 
 SECRET_KEY_SUBSTRINGS = ("token", "secret", "api_key", "apikey", "password", "credential")
@@ -529,6 +533,8 @@ def parse_and_validate_config(
             ("agy", "3p"): (10.0, 15.0),
             ("claude", "default"): (0.0, 1.0),
             ("codex", "default"): (3.0, 1.0),
+            ("kimi", "default"): (5.0, 2.0),
+            ("minimax", "default"): (5.0, 2.0),
         }
         for (h_drv, h_bkt), (def_h5, def_h7) in _builtin_holds.items():
             if drv_id != h_drv or h_bkt not in valid_buckets:
@@ -642,6 +648,13 @@ def parse_and_validate_config(
             else None
         )
 
+        effort_raw = d.get("effort")
+        effort_val: str | None = None
+        if effort_raw is not None:
+            if not isinstance(effort_raw, str) or not effort_raw.strip():
+                raise ConfigValidationError(f"workers.{wid}.effort must be a non-empty string")
+            effort_val = effort_raw.strip().lower()
+
         workers[wid] = WorkerConfig(
             worker_id=wid,
             account=acct_id,
@@ -649,7 +662,7 @@ def parse_and_validate_config(
             model=model,
             enabled=enabled,
             weight=float(weight),
-            effort=d.get("effort"),
+            effort=effort_val,
             max_concurrency=max_c,
             roles_allowed=roles_allowed,
             quota_overrides=wqov,

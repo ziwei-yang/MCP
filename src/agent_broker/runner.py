@@ -1031,9 +1031,20 @@ class BrokerService:
             )
             snap = state.snapshots.get(scope_id) if scope_id else None
             cd = state.cooldowns.get(scope_id) if scope_id else None
+            eval_role = sample_role
+            for rname, rcfg in config.roles.items():
+                if rcfg.mode not in dcfg.capabilities:
+                    continue
+                if wcfg.roles_allowed is not None and rname not in wcfg.roles_allowed:
+                    continue
+                eval_role = rname
+                break
             ev = _evaluate_worker_base(
-                config, state, wid, sample_role, shared_scopes, unresolved_drivers, check_concurrency=True
+                config, state, wid, eval_role, shared_scopes, unresolved_drivers, check_concurrency=True
             )
+            freshness = ev.freshness
+            if snap is not None and freshness == Freshness.UNKNOWN:
+                freshness = _snapshot_freshness(config, snap.observed_at, now)
             windows_out = {}
             if snap:
                 for wn, wu in snap.windows.items():
@@ -1044,15 +1055,17 @@ class BrokerService:
             workers_out.append(
                 {
                     "worker_id": wid,
+                    "enabled": bool(wcfg.enabled and acfg.enabled and dcfg.enabled),
                     "account": acfg.account_id,
                     "account_subject": ainfo.account_subject if ainfo else None,
                     "driver": acfg.driver,
                     "capabilities": [c.value for c in dcfg.capabilities],
                     "model": wcfg.model,
+                    "effort": wcfg.effort,
                     "quota_key": wcfg.quota_key,
                     "quota_scope_id": scope_id,
                     "planner_shared": bool(acfg.is_planner_shared or (scope_id in shared_scopes)),
-                    "freshness": ev.freshness.value,
+                    "freshness": freshness.value,
                     "observed_at": snap.observed_at if snap else None,
                     "probe_seq": snap.probe_seq if snap else None,
                     "windows": windows_out,

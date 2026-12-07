@@ -167,13 +167,13 @@ def test_wide_renders_distinct_background_pills_without_pipe_separator() -> None
         else:
             assert f"#[bg={EMPTY_BG}]" not in pill
     assert strip_tmux_tags(line) == (
-        " AGY-G 3H12% 2D45% "
+        " AGY-G 3H88% 2D55% "
         " "
-        " AGY-3P 6D0% "
+        " AGY-3P 6D100% "
         " "
-        " Claude 2H34% 2D97% "
+        " Claude 2H66% 2D3% "
         " "
-        " Codex 60M5% 5D60% "
+        " Codex 60M95% 5D40% "
     )
 
 
@@ -191,9 +191,9 @@ def test_unknown_driver_uses_fallback_palette() -> None:
     line = render_tmux_status(payload, now=NOW)
     assert line.startswith(f"#[bg={FALLBACK_BG}]#[fg=colour235] #[fg=colour235]#[bright]GROK#[nobright]")
     assert f"#[bg={EMPTY_BG}]" in line
-    assert strip_tmux_tags(line) == " GROK 3H10% "
+    assert strip_tmux_tags(line) == " GROK 3H90% "
     narrow = render_tmux_status(payload, now=NOW, narrow=True)
-    assert strip_tmux_tags(narrow) == " GR 3H10% "
+    assert strip_tmux_tags(narrow) == " GR 3H90% "
 
 
 def test_empty_payload_is_safe() -> None:
@@ -211,11 +211,11 @@ def test_5h_shown_only_when_active() -> None:
         p = {"workers": [_worker("c", "codex", "codex_acc01", "default", w5=w5, w7=(10, None))]}
         return strip_tmux_tags(render_tmux_status(p, now=NOW))
 
-    assert text((0, None)) == " Codex 7D10% "
-    assert text((0, NOW - 10)) == " Codex 7D10% "  # expired window
-    assert text(None) == " Codex 7D10% "
-    assert text((0, NOW + 600)) == " Codex 10M0% 7D10% "  # running window, nothing used yet
-    assert text((22, None)) == " Codex 5H22% 7D10% "
+    assert text((0, None)) == " Codex 7D90% "
+    assert text((0, NOW - 10)) == " Codex 7D90% "  # expired window
+    assert text(None) == " Codex 7D90% "
+    assert text((0, NOW + 600)) == " Codex 10M100% 7D90% "  # running window, nothing used yet
+    assert text((22, None)) == " Codex 5H78% 7D90% "
 
 
 def test_fmt_5h_left_boundaries() -> None:
@@ -249,36 +249,36 @@ def test_7d_countdown_formatting() -> None:
     assert fmt_left(None, NOW) == ""
     assert fmt_left("garbage", NOW) == ""
 
-    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 12, "resets_at": NOW + 6 * D + 12 * H}}, NOW)) == "6D12%"
-    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 49 * H}}, NOW)) == "2D98%"
-    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 48 * H + 1}}, NOW)) == "2D98%"
-    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 48 * H}}, NOW)) == "48H98%"
-    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 36 * H}}, NOW)) == "36H98%"
-    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 1800}}, NOW)) == "<1H98%"
-    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 0.5}}, NOW)) == "<1H98%"
-    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW - 100}}, NOW)) == "7D98%"
-    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": None}}, NOW)) == "7D98%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 12, "resets_at": NOW + 6 * D + 12 * H}}, NOW)) == "6D88%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 49 * H}}, NOW)) == "2D2%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 48 * H + 1}}, NOW)) == "2D2%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 48 * H}}, NOW)) == "48H2%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 36 * H}}, NOW)) == "36H2%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 1800}}, NOW)) == "<1H2%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 0.5}}, NOW)) == "<1H2%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW - 100}}, NOW)) == "7D2%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": None}}, NOW)) == "7D2%"
     assert strip_tmux_tags(
         _fmt_windows(
             {"5h": {"used_pct": 11, "resets_at": NOW + 2 * H}, "7d": {"used_pct": 12, "resets_at": NOW + 6 * D + 12 * H}},
             NOW,
         )
-    ) == "2H11% 6D12%"
+    ) == "2H89% 6D88%"
 
     def text(resets: float | None) -> str:
         p = {"workers": [_worker("c", "codex", "codex_acc01", "default", w7=(98, resets))]}
         return strip_tmux_tags(render_tmux_status(p, now=NOW))
 
-    assert text(NOW + 6 * D + 12 * H) == " Codex 6D98% "
-    assert text(NOW + 49 * H) == " Codex 2D98% "
-    assert text(NOW + 48 * H + 1) == " Codex 2D98% "
-    assert text(NOW + 48 * H) == " Codex 48H98% "
-    assert text(NOW + 36 * H) == " Codex 36H98% "
-    assert text(NOW + 5 * H + 5) == " Codex 5H98% "
-    assert text(NOW + 1800) == " Codex <1H98% "
-    assert text(NOW + 0.5) == " Codex <1H98% "
-    assert text(NOW - 100) == " Codex 7D98% "
-    assert text(None) == " Codex 7D98% "
+    assert text(NOW + 6 * D + 12 * H) == " Codex 6D2% "
+    assert text(NOW + 49 * H) == " Codex 2D2% "
+    assert text(NOW + 48 * H + 1) == " Codex 2D2% "
+    assert text(NOW + 48 * H) == " Codex 48H2% "
+    assert text(NOW + 36 * H) == " Codex 36H2% "
+    assert text(NOW + 5 * H + 5) == " Codex 5H2% "
+    assert text(NOW + 1800) == " Codex <1H2% "
+    assert text(NOW + 0.5) == " Codex <1H2% "
+    assert text(NOW - 100) == " Codex 7D2% "
+    assert text(None) == " Codex 7D2% "
 
 
 def test_missing_windows_render_question_mark() -> None:
@@ -287,21 +287,23 @@ def test_missing_windows_render_question_mark() -> None:
 
 
 def test_percentage_color_thresholds() -> None:
-    assert pct_style(0) == "#[fg=colour22]0%#[fg=colour235]"
+    # Remaining-quota thresholds: <20% red bright, 20..49% amber, >=50% green
+    assert pct_style(0) == "#[fg=colour160]#[bright]0%#[nobright]#[fg=colour235]"
+    assert pct_style(2.6) == "#[fg=colour160]#[bright]3%#[nobright]#[fg=colour235]"
+    assert pct_style(19) == "#[fg=colour160]#[bright]19%#[nobright]#[fg=colour235]"
+    assert pct_style(20) == "#[fg=colour130]20%#[fg=colour235]"
+    assert pct_style(49) == "#[fg=colour130]49%#[fg=colour235]"
     assert pct_style(50) == "#[fg=colour22]50%#[fg=colour235]"
-    assert pct_style(51) == "#[fg=colour130]51%#[fg=colour235]"
-    assert pct_style(80) == "#[fg=colour130]80%#[fg=colour235]"
-    assert pct_style(81) == "#[fg=colour160]#[bright]81%#[nobright]#[fg=colour235]"
-    assert pct_style(97.4) == "#[fg=colour160]#[bright]97%#[nobright]#[fg=colour235]"
-    for p in (0, 50, 51, 80, 81, 100):
+    assert pct_style(100) == "#[fg=colour22]100%#[fg=colour235]"
+    for p in (0, 19, 20, 49, 50, 100):
         assert "bg=" not in pct_style(p)
         assert pct_style(p).endswith("#[fg=colour235]")
 
     line = render_tmux_status(_payload(), now=NOW)
     no_bg = re.sub(r"#\[bg=[^\]]*\]", "", line)
-    assert "#[fg=colour160]#[bright]97%#[nobright]#[fg=colour235]" in no_bg
-    assert "#[fg=colour130]60%#[fg=colour235]" in no_bg
-    assert "#[fg=colour22]12%#[fg=colour235]" in no_bg
+    assert "#[fg=colour160]#[bright]3%#[nobright]#[fg=colour235]" in no_bg
+    assert "#[fg=colour130]40%#[fg=colour235]" in no_bg
+    assert "#[fg=colour22]88%#[fg=colour235]" in no_bg
 
 
 def test_stale_indicator_for_non_fresh_or_probe_error() -> None:
@@ -346,7 +348,7 @@ def test_multi_account_suffix_only_when_driver_has_multiple_accounts() -> None:
     assert texts[0].startswith(" AGY-G ")
     assert texts[2].startswith(" Claude ")
     assert texts[3].startswith(" Codex#1 ")
-    assert texts[4] == " Codex#2 4H20% "
+    assert texts[4] == " Codex#2 4H80% "
     assert len(texts) == 5
 
     narrow = [strip_tmux_tags(p) for p in _pills(render_tmux_status(payload, now=NOW, narrow=True))]
@@ -363,9 +365,9 @@ def test_multi_account_agy_suffix_placement_and_fold_per_account() -> None:
         ]
     }
     wide = [strip_tmux_tags(p) for p in _pills(render_tmux_status(payload, now=NOW))]
-    assert wide == [" AGY#1-G 7D10% ", " AGY#1-3P 7D20% ", " AGY#2-G 7D30% ", " AGY#2-3P 7D40% "]
+    assert wide == [" AGY#1-G 7D90% ", " AGY#1-3P 7D80% ", " AGY#2-G 7D70% ", " AGY#2-3P 7D60% "]
     narrow = [strip_tmux_tags(p) for p in _pills(render_tmux_status(payload, now=NOW, narrow=True))]
-    assert narrow == [" AGY#1 7D10% (3P 20%) ", " AGY#2 7D30% (3P 40%) "]
+    assert narrow == [" AGY#1 7D90% (3P 80%) ", " AGY#2 7D70% (3P 60%) "]
 
 
 # ---------------------------------------------------------------------------
@@ -376,11 +378,11 @@ def test_multi_account_agy_suffix_placement_and_fold_per_account() -> None:
 def test_narrow_folds_agy_3p_inline() -> None:
     line = render_tmux_status(_payload(), now=NOW, narrow=True)
     assert strip_tmux_tags(line) == (
-        " AGY 3H12% 2D45% (3P 0%) "
+        " AGY 3H88% 2D55% (3P 100%) "
         " "
-        " CL 2H34% 2D97% "
+        " CL 2H66% 2D3% "
         " "
-        " CX 60M5% 5D60% "
+        " CX 60M95% 5D40% "
     )
     pills = _pills(line)
     assert pills[0].startswith("#[bg=colour116]")
@@ -391,14 +393,14 @@ def test_narrow_folds_agy_3p_inline() -> None:
     payload = _payload()
     payload["workers"][1]["windows"]["5h"] = {"used_pct": 3, "resets_at": NOW + H}
     folded = strip_tmux_tags(_pills(render_tmux_status(payload, now=NOW, narrow=True))[0])
-    assert folded == " AGY 3H12% 2D45% (3P 3%/0%) "
+    assert folded == " AGY 3H88% 2D55% (3P 97%/100%) "
 
 
 def test_narrow_keeps_orphan_3p_bucket_as_own_pill() -> None:
     payload = {"workers": [_worker("p", "agy", "agy_acc01", "3p", w7=(5, None))]}
     line = render_tmux_status(payload, now=NOW, narrow=True)
     assert line.startswith("#[bg=colour117]")
-    assert strip_tmux_tags(line) == " AGY-3P 7D5% "
+    assert strip_tmux_tags(line) == " AGY-3P 7D95% "
 
 
 def test_visible_width_limits_for_four_worker_dataset() -> None:
@@ -409,13 +411,13 @@ def test_visible_width_limits_for_four_worker_dataset() -> None:
     assert len(strip_tmux_tags(wide)) == visible_width(wide)
     assert re.search(r"#\[", strip_tmux_tags(wide)) is None
 
-    # Absolute worst-case 4 registered models: all 100%, <1H reset, all stale (~)
+    # Absolute worst-case 4 registered models: all 100% remaining (0% used), <1H reset, all stale (~)
     worst = {
         "workers": [
-            _worker("g", "agy", "agy_acc01", "gemini", w5=(100, NOW + H), w7=(100, NOW + 1800), freshness="stale"),
-            _worker("p", "agy", "agy_acc01", "3p", w5=(100, NOW + H), w7=(100, NOW + 1800), freshness="stale"),
-            _worker("c", "claude", "claude_acc01", "default", w5=(100, NOW + H), w7=(100, NOW + 1800), freshness="stale"),
-            _worker("x", "codex", "codex_acc01", "default", w5=(100, NOW + H), w7=(100, NOW + 1800), freshness="stale"),
+            _worker("g", "agy", "agy_acc01", "gemini", w5=(0, NOW + H), w7=(0, NOW + 1800), freshness="stale"),
+            _worker("p", "agy", "agy_acc01", "3p", w5=(0, NOW + H), w7=(0, NOW + 1800), freshness="stale"),
+            _worker("c", "claude", "claude_acc01", "default", w5=(0, NOW + H), w7=(0, NOW + 1800), freshness="stale"),
+            _worker("x", "codex", "codex_acc01", "default", w5=(0, NOW + H), w7=(0, NOW + 1800), freshness="stale"),
         ]
     }
     w_max, n_max = render_tmux_pair(worst, now=NOW)
@@ -456,28 +458,28 @@ def test_claude_passive_merge_when_fresher() -> None:
         },
     )
     pills = _pills(render_tmux_status(_payload(), now=NOW, claude_passive=passive))
-    assert strip_tmux_tags(pills[2]) == " Claude 60M71% 5H99% "
+    assert strip_tmux_tags(pills[2]) == " Claude 60M29% 5H1% "
     # Other drivers untouched.
-    assert strip_tmux_tags(pills[3]) == " Codex 60M5% 5D60% "
+    assert strip_tmux_tags(pills[3]) == " Codex 60M95% 5D40% "
 
 
 def test_claude_passive_ignored_when_older_or_not_planner_shared() -> None:
     passive = (NOW - 3600, {"seven_day": {"used_percentage": 1, "resets_at": None}})
     pills = _pills(render_tmux_status(_payload(), now=NOW, claude_passive=passive))
-    assert strip_tmux_tags(pills[2]) == " Claude 2H34% 2D97% "
+    assert strip_tmux_tags(pills[2]) == " Claude 2H66% 2D3% "
 
     payload = _payload()
     for w in payload["workers"]:
         w["planner_shared"] = False
     fresh = (NOW, {"seven_day": {"used_percentage": 1, "resets_at": None}})
     pills = _pills(render_tmux_status(payload, now=NOW, claude_passive=fresh))
-    assert strip_tmux_tags(pills[2]) == " Claude 2H34% 2D97% "
+    assert strip_tmux_tags(pills[2]) == " Claude 2H66% 2D3% "
 
 
 def test_claude_passive_partial_merge_keeps_other_window() -> None:
     passive = (NOW, {"seven_day": {"used_percentage": 10, "resets_at": None}, "five_hour": {}})
     pills = _pills(render_tmux_status(_payload(), now=NOW, claude_passive=passive))
-    assert strip_tmux_tags(pills[2]) == " Claude 2H34% 7D10% "
+    assert strip_tmux_tags(pills[2]) == " Claude 2H66% 7D90% "
 
 
 def test_load_claude_passive_cache(tmp_path: Path) -> None:
@@ -590,7 +592,7 @@ def test_cli_tmux_status_narrow_quiet_and_claude_cache(
     assert rc == 0
     out = capsys.readouterr().out
     assert out == render_tmux_status(_payload(), narrow=True, now=NOW, claude_passive=(NOW, rl)) + "\n"
-    assert " CL 2H34% 5H12% " in strip_tmux_tags(out)
+    assert " CL 2H66% 5H88% " in strip_tmux_tags(out)
 
     cache_dir = tmp_path / "c2"
     rc = cli.main(
@@ -684,7 +686,7 @@ def test_iso8601_resets_at_in_fmt_left_has_active_5h_and_passive_merge() -> None
         },
     )
     pills = _pills(render_tmux_status(_payload(), now=NOW, claude_passive=passive))
-    assert strip_tmux_tags(pills[2]) == " Claude 2H0% 3D64% "
+    assert strip_tmux_tags(pills[2]) == " Claude 2H100% 3D36% "
 
 
 def test_defensive_parsing_against_non_finite_and_malformed_inputs(tmp_path: Path) -> None:
@@ -745,7 +747,7 @@ def test_defensive_parsing_against_non_finite_and_malformed_inputs(tmp_path: Pat
     }
     bad_passive = (NOW, {"seven_day": "not-a-dict", "five_hour": {"used_percentage": float("inf")}})
     pills = [strip_tmux_tags(p) for p in _pills(render_tmux_status(malformed_workers, now=NOW, claude_passive=bad_passive))]
-    assert pills == [" Codex ? ", " Claude ? ", " AGY-G 7D25% "]
+    assert pills == [" Codex ? ", " Claude ? ", " AGY-G 7D75% "]
 
     # Passive cache loader rejects non-finite ts and non-dict rate_limits.
     p = tmp_path / "rate_limits.json"
@@ -766,12 +768,12 @@ def test_agy_argon_has_distinct_background_palette() -> None:
     assert pills[0].startswith("#[bg=colour116]")
     assert pills[1].startswith("#[bg=colour117]")
     assert pills[2].startswith("#[bg=colour114]#[fg=colour235] #[fg=colour22]#[bright]AGY-A#[nobright]")
-    assert strip_tmux_tags(pills[2]) == " AGY-A 2H30% "
+    assert strip_tmux_tags(pills[2]) == " AGY-A 2H70% "
 
     narrow_pills = _pills(render_tmux_status(payload, now=NOW, narrow=True))
     assert len(narrow_pills) == 2
     assert narrow_pills[1].startswith("#[bg=colour114]#[fg=colour235] #[fg=colour22]#[bright]AGY-A#[nobright]")
-    assert strip_tmux_tags(narrow_pills[1]) == " AGY-A 2H30% "
+    assert strip_tmux_tags(narrow_pills[1]) == " AGY-A 2H70% "
 
 
 # ---------------------------------------------------------------------------
@@ -783,38 +785,38 @@ def test_dual_bg_full_remaining_and_full_used() -> None:
     # 0% used -> 100% remaining: uniform filled_bg, no empty_bg transition.
     p_full = {"workers": [_worker("c", "codex", "codex_acc01", "default", w7=(0, NOW + 2 * H))]}
     pill_full = render_tmux_status(p_full, now=NOW)
-    assert strip_tmux_tags(pill_full) == " Codex 2H0% "
+    assert strip_tmux_tags(pill_full) == " Codex 2H100% "
     assert pill_full.startswith("#[bg=colour111]#[fg=colour235] ")
     assert f"#[bg={EMPTY_BG}]" not in pill_full
     assert pill_full.count("#[bg=") == 2  # start + PILL_END
     cols_full = _pill_bg_per_col(pill_full)
-    assert "".join(c for c, _ in cols_full) == " Codex 2H0% "
+    assert "".join(c for c, _ in cols_full) == " Codex 2H100% "
     assert all(bg == "colour111" for _, bg in cols_full)
 
     # 100% used -> 0% remaining: uniform empty_bg, no filled_bg.
     p_empty = {"workers": [_worker("c", "codex", "codex_acc01", "default", w7=(100, NOW + 2 * H))]}
     pill_empty = render_tmux_status(p_empty, now=NOW)
-    assert strip_tmux_tags(pill_empty) == " Codex 2H100% "
+    assert strip_tmux_tags(pill_empty) == " Codex 2H0% "
     assert pill_empty.startswith(f"#[bg={EMPTY_BG}]#[fg=colour235] ")
     assert "#[bg=colour111]" not in pill_empty
     assert pill_empty.count("#[bg=") == 2  # start + PILL_END
     cols_empty = _pill_bg_per_col(pill_empty)
-    assert "".join(c for c, _ in cols_empty) == " Codex 2H100% "
+    assert "".join(c for c, _ in cols_empty) == " Codex 2H0% "
     assert all(bg == EMPTY_BG for _, bg in cols_empty)
 
-    # 99.99% rounds to "100%" -> must also render fully drained (0 filled cols), not 1 clamped col.
+    # 99.99% used (0.01% remaining -> rounds to "0%") -> must render fully drained (0 filled cols), not 1 clamped col.
     p_near_empty = {
         "workers": [_worker("a", "agy", "agy_acc01", "3p", w5=(0.0, NOW + 2 * H), w7=(99.99, NOW + 5 * D))]
     }
     pill_near_empty = render_tmux_status(p_near_empty, now=NOW)
-    assert strip_tmux_tags(pill_near_empty) == " AGY-3P 2H0% 5D100% "
+    assert strip_tmux_tags(pill_near_empty) == " AGY-3P 2H100% 5D0% "
     assert "#[bg=colour117]" not in pill_near_empty
     assert all(bg == EMPTY_BG for _, bg in _pill_bg_per_col(pill_near_empty))
 
-    # Symmetrically, 0.01% rounds to "0%" -> must render fully filled (0 empty cols).
+    # Symmetrically, 0.01% used (99.99% remaining -> rounds to "100%") -> must render fully filled (0 empty cols).
     p_near_full = {"workers": [_worker("c", "codex", "codex_acc01", "default", w7=(0.01, NOW + 2 * H))]}
     pill_near_full = render_tmux_status(p_near_full, now=NOW)
-    assert strip_tmux_tags(pill_near_full) == " Codex 2H0% "
+    assert strip_tmux_tags(pill_near_full) == " Codex 2H100% "
     assert f"#[bg={EMPTY_BG}]" not in pill_near_full
     assert all(bg == "colour111" for _, bg in _pill_bg_per_col(pill_near_full))
 
@@ -822,12 +824,12 @@ def test_dual_bg_full_remaining_and_full_used() -> None:
 def test_dual_bg_partial_usage_exact_split_and_clamping() -> None:
     cases = [
         # (used_pct, expected_visible, expected_fill_cols)
-        # " Codex 7D2% " -> total 12; round(0.98 * 12) = 12 -> clamped to total - 1 = 11
-        (2, " Codex 7D2% ", 11),
+        # " Codex 7D98% " -> total 13; round(0.98 * 13) = 13 -> clamped to total - 1 = 12
+        (2, " Codex 7D98% ", 12),
         # " Codex 7D50% " -> total 13; round(0.50 * 13) = 6
         (50, " Codex 7D50% ", 6),
-        # " Codex 7D98% " -> total 13; round(0.02 * 13) = 0 -> clamped to 1
-        (98, " Codex 7D98% ", 1),
+        # " Codex 7D2% " -> total 12; round(0.02 * 12) = 0 -> clamped to 1
+        (98, " Codex 7D2% ", 1),
     ]
     for used_pct, expected_text, expected_fill in cases:
         payload = {"workers": [_worker("c", "codex", "codex_acc01", "default", w7=(used_pct, None))]}
@@ -856,7 +858,7 @@ def test_dual_bg_binding_window_selection() -> None:
         "workers": [_worker("c", "codex", "codex_acc01", "default", w5=(60, NOW + H), w7=(10, None))]
     }
     pill_5h = render_tmux_status(p_5h_binds, now=NOW)
-    expected_5h_text = " Codex 60M60% 7D10% "
+    expected_5h_text = " Codex 60M40% 7D90% "
     assert strip_tmux_tags(pill_5h) == expected_5h_text
     cols_5h = _pill_bg_per_col(pill_5h)
     expected_fill_5h = int(round(0.40 * len(expected_5h_text)))  # round(7.6) = 8
@@ -873,7 +875,7 @@ def test_dual_bg_binding_window_selection() -> None:
         "workers": [_worker("c", "codex", "codex_acc01", "default", w5=(0, NOW - 10), w7=(10, None))]
     }
     pill_7d = render_tmux_status(p_7d_binds, now=NOW)
-    expected_7d_text = " Codex 7D10% "
+    expected_7d_text = " Codex 7D90% "
     assert strip_tmux_tags(pill_7d) == expected_7d_text
     cols_7d = _pill_bg_per_col(pill_7d)
     expected_fill_7d = int(round(0.90 * len(expected_7d_text)))  # round(11.7) = 12
@@ -901,17 +903,17 @@ def test_five_ai_wide_mode_stays_compact() -> None:
     }
     wide = render_tmux_status(payload, now=NOW)
     assert strip_tmux_tags(wide) == (
-        " AGY-G 3H11% 6D12% "
+        " AGY-G 3H89% 6D88% "
         " "
-        " AGY-3P 6D0% "
+        " AGY-3P 6D100% "
         " "
-        " AGY-A 2H5% 36H30% "
+        " AGY-A 2H95% 36H70% "
         " "
-        " Claude 2H34% 48H98% "
+        " Claude 2H66% 48H2% "
         " "
-        " Codex 60M5% 5D60% "
+        " Codex 60M95% 5D40% "
     )
-    assert visible_width(wide) <= 100
+    assert visible_width(wide) <= 103
 
 
 def test_dual_bg_unknown_windows_uniform_empty_bg() -> None:
@@ -1206,12 +1208,12 @@ def test_active_pill_wide_single_subagent() -> None:
     base = render_tmux_status(_payload(), now=NOW)
     line = render_tmux_status(_payload(), now=NOW, active_subagents=[_active()])
     pill = _split_active(line, base)
-    assert pill.startswith("#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]> gpt-6.2-sol#[nobright]")
+    assert pill.startswith("#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]> GPT:SOL#[nobright]")
     assert pill.endswith(" " + PILL_END)
     assert pill.endswith("#[bg=default]#[fg=default]#[nobright]")
     directives, visible = _tmux_tokens(pill)
     assert set(directives) <= _ACTIVE_DIRECTIVES
-    assert visible == " > gpt-6.2-sol | Fix tmux bar: tool: read_file a/b.py "
+    assert visible == " > GPT:SOL | Fix tmux bar: tool: read_file a/b.py "
     assert strip_tmux_tags(pill) == visible
     # The quota pills before it are untouched.
     assert _pills(line)[:-1] == _pills(base)
@@ -1221,8 +1223,8 @@ def test_active_pill_wide_truncates_and_omits_missing_progress() -> None:
     a = _active(title="Implement the brand new router quota fallback", progress="tool: run_command pytest -q tests/test_tmux_status.py")
     pill = _split_active(render_tmux_status(_payload(), now=NOW, active_subagents=[a]), render_tmux_status(_payload(), now=NOW))
     _, visible = _tmux_tokens(pill)
-    assert visible.startswith(" > gpt-6.2-sol | ")
-    title_part, prog_part = visible[len(" > gpt-6.2-sol | "):-1].split(": ", 1)
+    assert visible.startswith(" > GPT:SOL | ")
+    title_part, prog_part = visible[len(" > GPT:SOL | "):-1].split(": ", 1)
     assert len(title_part) <= 20 and title_part.endswith("..")
     assert len(prog_part) <= 24 and prog_part.endswith("..")
     assert visible.isascii()
@@ -1232,7 +1234,7 @@ def test_active_pill_wide_truncates_and_omits_missing_progress() -> None:
             render_tmux_status(_payload(), now=NOW, active_subagents=[_active(progress=prog)]),
             render_tmux_status(_payload(), now=NOW),
         )
-        assert _tmux_tokens(pill)[1] == " > gpt-6.2-sol | Fix tmux bar "
+        assert _tmux_tokens(pill)[1] == " > GPT:SOL | Fix tmux bar "
 
 
 def test_active_pill_multiple_subagents_wide_and_narrow() -> None:
@@ -1244,16 +1246,16 @@ def test_active_pill_multiple_subagents_wide_and_narrow() -> None:
     base_w, base_n = render_tmux_pair(_payload(), now=NOW)
     pill_w = _split_active(wide, base_w)
     pill_n = _split_active(narrow, base_n)
-    assert pill_w.startswith("#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]>2 Opus 5.5高#[nobright]")
-    assert _tmux_tokens(pill_w)[1] == " >2 Opus 5.5高 | Review patch: tool: Bash pytest "
+    assert pill_w.startswith("#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]>2 Opus:高#[nobright]")
+    assert _tmux_tokens(pill_w)[1] == " >2 Opus:高 | Review patch: tool: Bash pytest "
     # Narrow keeps title (<=14) and compact progress (<=14) even when n > 1.
-    assert _tmux_tokens(pill_n)[1] == " >2 Opus 5.5高 Review patch: tool: Bash p.. "
+    assert _tmux_tokens(pill_n)[1] == " >2 Opus:高 Review patch: tool: Bash p.. "
     assert pill_n.endswith(PILL_END)
     assert "gemini-4-neon-high" not in wide
     actives.append(_active(model="m3"))
-    assert _tmux_tokens(_split_active(render_tmux_status(_payload(), narrow=True, now=NOW, active_subagents=actives), base_n))[1] == " >3 Opus 5.5高 Review patch: tool: Bash p.. "
+    assert _tmux_tokens(_split_active(render_tmux_status(_payload(), narrow=True, now=NOW, active_subagents=actives), base_n))[1] == " >3 Opus:高 Review patch: tool: Bash p.. "
     actives[0] = _active(model="claude-opus-5-5-high", title="Review patch", progress=None)
-    assert _tmux_tokens(_split_active(render_tmux_status(_payload(), narrow=True, now=NOW, active_subagents=actives), base_n))[1] == " >3 Opus 5.5高 Review patch "
+    assert _tmux_tokens(_split_active(render_tmux_status(_payload(), narrow=True, now=NOW, active_subagents=actives), base_n))[1] == " >3 Opus:高 Review patch "
 
 
 def test_active_pill_narrow_single_subagent() -> None:
@@ -1263,10 +1265,10 @@ def test_active_pill_narrow_single_subagent() -> None:
         active_subagents=[_active(model="gemini-4-neon-high", title="Refactor the router module")],
     )
     pill = _split_active(line, base_n)
-    assert pill.startswith("#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]> Neon高#[nobright]")
+    assert pill.startswith("#[bg=colour223]#[fg=colour235] #[fg=colour130]#[bright]> Neon:高#[nobright]")
     visible = _tmux_tokens(pill)[1]
-    assert visible == " > Neon高 Refactor the..: tool: read_f.. "
-    title_part, prog_part = visible[len(" > Neon高 "):-1].split(": ", 1)
+    assert visible == " > Neon:高 Refactor the..: tool: read_f.. "
+    title_part, prog_part = visible[len(" > Neon:高 "):-1].split(": ", 1)
     assert len(title_part) <= 14 and len(prog_part) <= 14
     # Progress omitted cleanly when absent.
     for prog in (None, ""):
@@ -1274,7 +1276,7 @@ def test_active_pill_narrow_single_subagent() -> None:
             _payload(), narrow=True, now=NOW,
             active_subagents=[_active(model="gemini-4-neon-high", title="Short", progress=prog)],
         )
-        assert _tmux_tokens(_split_active(no_prog, base_n))[1] == " > Neon高 Short "
+        assert _tmux_tokens(_split_active(no_prog, base_n))[1] == " > Neon:高 Short "
 
 
 def test_active_pill_escapes_tmux_directives_in_untrusted_text() -> None:
@@ -1433,7 +1435,7 @@ def test_collect_active_subagents_reads_db_and_logs(tmp_path: Path) -> None:
     directives, visible = _tmux_tokens(pill)
     assert set(directives) <= _ACTIVE_DIRECTIVES
     # latest_progress is clipped to 24 visible chars with an ASCII ".." in the pill.
-    assert visible == " >2 Neon高 | Fix #42 tmux status: tool: read_file src/ap.. "
+    assert visible == " >2 Neon:高 | Fix #42 tmux status: tool: read_file src/ap.. "
 
 
 def test_collect_active_subagents_reads_only_exact_attempt_log(tmp_path: Path) -> None:
@@ -1554,7 +1556,7 @@ def test_cli_tmux_status_with_state_dir_writes_separate_subagent_rows(
     inline_wide, _ = render_tmux_pair(_payload(), now=NOW, active_subagents=active)
     assert inline_out == inline_wide + "\n"
     assert "#[bg=colour223]" in inline_out
-    assert "Neon高" in inline_out
+    assert "Neon:高" in inline_out
 
     assert cli.main([*common, "--state-dir", str(state_dir), "--narrow", "--quiet"]) == 0
     assert capsys.readouterr().out == ""
@@ -1597,16 +1599,16 @@ def test_cli_tmux_status_default_state_dir_from_env(
         == 0
     )
     out = capsys.readouterr().out
-    assert "1/2 999m Neon高-code r-" in strip_tmux_tags(out)
-    assert "Neon高-code" in out
-    assert "2/2 999m AGY:Opus 5.5高-revi" in strip_tmux_tags(out)
-    assert "AGY:Opus 5.5高-revi" in out
+    assert "1/2 999m Neon:高:code r-" in strip_tmux_tags(out)
+    assert "Neon:高:code" in out
+    assert "2/2 999m AGY:Opus:高:revi" in strip_tmux_tags(out)
+    assert "AGY:Opus:高:revi" in out
     assert "subagt" not in strip_tmux_tags(out)
     assert (
         cli.main(["tmux-status", "--from-json", str(cli_env), "--claude-cache", str(tmp_path / "x.json"), "--inline-active"])
         == 0
     )
-    assert ">2 Neon高" in capsys.readouterr().out
+    assert ">2 Neon:高" in capsys.readouterr().out
 
 
 def test_script_active_marker_shortens_render_ttl(tmp_path: Path) -> None:
@@ -1718,14 +1720,14 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
     row_exact = render_subagent_row(exact, narrow=False)
     assert row_exact.startswith(
         "#[bg=colour223]#[fg=colour235]"
-        "#[fg=colour89]#[bright]Neon高-作业#[nobright]#[fg=colour235] "
+        "#[fg=colour89]#[bright]Neon:高:作业#[nobright]#[fg=colour235] "
         "#[fg=colour24]W5:mcp(Neon)#[fg=colour243]-#[fg=colour235]優化子代理狀態欄"
     )
     assert "#[fg=colour23]edit_file tmux_status.py#[fg=colour235]" in row_exact
     assert row_exact.endswith(" " + PILL_END)
     directives_ex, vis_ex = _tmux_tokens(row_exact)
     assert set(directives_ex) <= _SUBAGENT_ROW_DIRECTIVES
-    assert vis_ex == "Neon高-作业 W5:mcp(Neon)-優化子代理狀態欄 edit_file tmux_status.py "
+    assert vis_ex == "Neon:高:作业 W5:mcp(Neon)-優化子代理狀態欄 edit_file tmux_status.py "
 
     # Without caller -> plain "{title}"; without role -> plain "{model}".
     no_caller = _active(
@@ -1735,11 +1737,11 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
         progress="tool: run_command pytest -v",
     )
     assert _tmux_tokens(render_subagent_row(no_caller, narrow=False))[1] == (
-        "Neon高-作业 Fix bug run_command pytest -v "
+        "Neon:高:作业 Fix bug run_command pytest -v "
     )
     no_role = _active(model="gemini-4-neon-high", role="", title="Fix bug", progress="cmd: git status")
     assert _tmux_tokens(render_subagent_row(no_role, narrow=False))[1] == (
-        "Neon高 Fix bug cmd: git status "
+        "Neon:高 Fix bug cmd: git status "
     )
 
     # Wide and narrow clipping with long fields.
@@ -1755,7 +1757,7 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
     assert wide.endswith(" " + PILL_END)
     directives_w, vis_w = _tmux_tokens(wide)
     assert set(directives_w) <= _SUBAGENT_ROW_DIRECTIVES
-    assert vis_w.startswith("Neon高-审核 W5:mcp/feature-branch(Neon)-")
+    assert vis_w.startswith("Neon:高:审核 W5:mcp/feature-branch(Neon)-")
     assert "tool: " not in vis_w
     assert "run_command pytest" in vis_w
 
@@ -1764,8 +1766,8 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
     assert narrow.endswith(" " + PILL_END)
     directives_n, vis_n = _tmux_tokens(narrow)
     assert set(directives_n) <= _SUBAGENT_ROW_DIRECTIVES
-    assert vis_n.startswith("Neon高-审核 ")
-    rest_n = vis_n[len("Neon高-审核 "):]
+    assert vis_n.startswith("Neon:高:审核 ")
+    rest_n = vis_n[len("Neon:高:审核 "):]
     caller_n = rest_n.split("-", 1)[0]
     assert _display_width(caller_n) <= 14 and caller_n.endswith("..")
     assert "tool: " not in vis_n
@@ -1783,45 +1785,47 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
     assert visible_width(narrow_huge) <= 88
     assert "#[fg=colour130]#[bright](+12)#[nobright]#[fg=colour235]" in narrow_huge
     assert strip_tmux_tags(narrow_huge).startswith("mmm")
-    assert "-作业" in strip_tmux_tags(narrow_huge)
+    assert ":作业" in strip_tmux_tags(narrow_huge)
     assert narrow_huge.endswith(" " + PILL_END)
 
     # Progress omitted cleanly when None, empty, or bare "tool: ".
     for prog in (None, "", "tool: "):
         w_no = render_subagent_row(_active(role="explore", progress=prog), narrow=False)
-        assert _tmux_tokens(w_no)[1] == "gpt-6.2-sol-调研 Fix tmux bar "
+        assert _tmux_tokens(w_no)[1] == "GPT:SOL:调研 Fix tmux bar "
         n_no = render_subagent_row(_active(role="explore", progress=prog), narrow=True)
-        assert _tmux_tokens(n_no)[1] == "gpt-6.2-sol-调研 Fix tmux bar "
+        assert _tmux_tokens(n_no)[1] == "GPT:SOL:调研 Fix tmux bar "
 
-    # Provider prefix applies ONLY to multi-provider Claude models (AGY / CLD);
-    # Gemini Neon/Argon & Claude tier suffixes use compact Simplified Chinese 高/中/低; Codex stays bare.
+    # Provider prefix applies to multi-provider Claude (AGY / CLD) and compact GPT / MNMX / KIMI labels;
+    # Gemini Neon/Argon & tier suffixes use compact Simplified Chinese :低/:中/:高/:极高/:最高.
     for raw_m, drv, short_m in (
-        ("claude-opus-5-5", None, "Opus 5.5"),
-        ("claude-opus-5-5", "claude", "CLD:Opus 5.5"),
-        ("claude-opus-5-5-high", "agy", "AGY:Opus 5.5高"),
-        ("claude-opus-5-5-medium", "agy", "AGY:Opus 5.5中"),
-        ("claude-opus-5-5-low", "agy", "AGY:Opus 5.5低"),
-        ("claude-sonnet-5-5-high", "claude", "CLD:Sonnet 5.5高"),
-        ("claude-haiku-5-5", "agy", "AGY:Haiku 5.5"),
-        ("gemini-4-neon-high", "agy", "Neon高"),
-        ("gemini-4-neon-medium", "agy", "Neon中"),
-        ("gemini-4-neon-low", "agy", "Neon低"),
+        ("claude-opus-5-5", None, "Opus"),
+        ("claude-opus-5-5", "claude", "CLD:Opus"),
+        ("claude-opus-5-5-high", "agy", "AGY:Opus:高"),
+        ("claude-opus-5-5-medium", "agy", "AGY:Opus:中"),
+        ("claude-opus-5-5-low", "agy", "AGY:Opus:低"),
+        ("claude-sonnet-5-5-high", "claude", "CLD:Sonnet:高"),
+        ("claude-haiku-5-5", "agy", "AGY:Haiku"),
+        ("gemini-4-neon-high", "agy", "Neon:高"),
+        ("gemini-4-neon-medium", "agy", "Neon:中"),
+        ("gemini-4-neon-low", "agy", "Neon:低"),
         ("gemini-4-neon", "agy", "Neon"),
-        ("gemini-4-argon-high", "agy", "Argon高"),
+        ("gemini-4-argon-high", "agy", "Argon:高"),
         ("gemini-4-argon", "agy", "Argon"),
-        ("gpt-6.2-sol", "codex", "gpt-6.2-sol"),
+        ("gpt-6.2-sol", "codex", "GPT:SOL"),
+        ("MiniMax-M4", "minimax", "MNMX:M4"),
+        ("kimi-for-coding", "kimi", "KIMI:CODE"),
     ):
         row_cl = render_subagent_row(
             _active(model=raw_m, driver=drv, role="implement", title="Build", progress=None),
             index=1,
             total=5,
         )
-        assert _tmux_tokens(row_cl)[1] == f"1/5 {short_m}-作业 Build "
+        assert _tmux_tokens(row_cl)[1] == f"1/5 {short_m}:作业 Build "
 
     # Overflow badge (+N) rendered in bold colour130 when extra_count > 0.
     w_extra = render_subagent_row(_active(role="test", progress=None), narrow=False, extra_count=2)
     assert "#[fg=colour130]#[bright](+2)#[nobright]#[fg=colour235]" in w_extra
-    assert _tmux_tokens(w_extra)[1] == "gpt-6.2-sol-测试 Fix tmux bar (+2) "
+    assert _tmux_tokens(w_extra)[1] == "GPT:SOL:测试 Fix tmux bar (+2) "
 
     # Elapsed runtime rendered as 3-digit right-aligned minutes (  0m..999m).
     for delta_s, expected_m in (
@@ -1840,7 +1844,7 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
         )
         directives_t, vis_t = _tmux_tokens(row_t)
         assert set(directives_t) <= _SUBAGENT_ROW_DIRECTIVES
-        assert vis_t == f"1/3 {expected_m} AGY:Opus 5.5高-作业 Build "
+        assert vis_t == f"1/3 {expected_m} AGY:Opus:高:作业 Build "
 
     huge_timed = render_subagent_row(
         _active(caller="W99:" + "C" * 30, model="m" * 40, role="implement", title="T" * 60, progress="tool: " + "P" * 80, started_at=NOW - 999999),
@@ -1869,7 +1873,7 @@ def test_render_subagent_row_escapes_tmux_and_strips_ansi() -> None:
         assert "fg=red" not in directives and "bg=red" not in directives
         assert "evil##[fg=red]" in row
         assert "##(rm -rf ~)" in row
-        assert vis.startswith("evil#[fg=red]-")
+        assert vis.startswith("evil#[fg=red]:")
         assert "W1:#[bg=red]" in vis
         assert row.endswith(" " + PILL_END)
 
@@ -1896,7 +1900,7 @@ def test_render_subagent_rows_counts_and_overflow() -> None:
         assert len(rows_w) == count
         assert len(rows_n) == count
         for idx in range(count):
-            expected_vis = f"{idx + 1}/{count} model-{idx}-作业 W{idx}:mcp-Task {idx} step {idx} "
+            expected_vis = f"{idx + 1}/{count} model-{idx}:作业 W{idx}:mcp-Task {idx} step {idx} "
             assert _tmux_tokens(rows_w[idx])[1] == expected_vis
             assert _tmux_tokens(rows_n[idx])[1] == expected_vis
             assert "(+" not in rows_w[idx]
@@ -1908,7 +1912,7 @@ def test_render_subagent_rows_counts_and_overflow() -> None:
     assert len(rows5_w) == 3
     assert len(rows5_n) == 3
     for idx in range(3):
-        expected_vis = f"{idx + 1}/5 model-{idx}-作业 W{idx}:mcp-Task {idx} step {idx} "
+        expected_vis = f"{idx + 1}/5 model-{idx}:作业 W{idx}:mcp-Task {idx} step {idx} "
         assert f"#[fg=colour130]#[bright]{idx + 1}/5#[nobright]" in rows5_w[idx]
         assert _tmux_tokens(rows5_w[idx])[1] == expected_vis
         assert _tmux_tokens(rows5_n[idx])[1] == expected_vis
@@ -2547,9 +2551,9 @@ def test_seventeen_active_attempts_exact_overflow_badge(
 
     rows_direct = render_subagent_rows(active_top3, narrow=False, total_active=count_active_subagents(state_dir))
     assert len(rows_direct) == 3
-    assert strip_tmux_tags(rows_direct[0]).startswith("1/17 999m model-00-")
-    assert strip_tmux_tags(rows_direct[1]).startswith("2/17 999m model-01-")
-    assert strip_tmux_tags(rows_direct[2]).startswith("3/17 999m model-02-")
+    assert strip_tmux_tags(rows_direct[0]).startswith("1/17 999m model-00:")
+    assert strip_tmux_tags(rows_direct[1]).startswith("2/17 999m model-01:")
+    assert strip_tmux_tags(rows_direct[2]).startswith("3/17 999m model-02:")
 
     cache_dir = tmp_path / "cache17"
     rc = cli.main(
@@ -2565,13 +2569,13 @@ def test_seventeen_active_attempts_exact_overflow_badge(
     assert rc == 0
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 3
-    assert strip_tmux_tags(lines[0]).startswith("1/17 999m model-00-")
-    assert strip_tmux_tags(lines[2]).startswith("3/17 999m model-02-")
+    assert strip_tmux_tags(lines[0]).startswith("1/17 999m model-00:")
+    assert strip_tmux_tags(lines[2]).startswith("3/17 999m model-02:")
     assert (cache_dir / "active_count.txt").read_text(encoding="utf-8") == "3\n"
     assert (cache_dir / "subagent_total.txt").read_text(encoding="utf-8") == "16\n"
-    assert strip_tmux_tags((cache_dir / "subagent_2_wide.txt").read_text(encoding="utf-8")).startswith("3/17 999m model-02-")
-    assert strip_tmux_tags((cache_dir / "subagent_15_wide.txt").read_text(encoding="utf-8")).startswith("16/17 999m model-15-")
-    assert strip_tmux_tags((cache_dir / "subagent_2_narrow.txt").read_text(encoding="utf-8")).startswith("3/17 999m model-02-")
+    assert strip_tmux_tags((cache_dir / "subagent_2_wide.txt").read_text(encoding="utf-8")).startswith("3/17 999m model-02:")
+    assert strip_tmux_tags((cache_dir / "subagent_15_wide.txt").read_text(encoding="utf-8")).startswith("16/17 999m model-15:")
+    assert strip_tmux_tags((cache_dir / "subagent_2_narrow.txt").read_text(encoding="utf-8")).startswith("3/17 999m model-02:")
 
 
 def test_script_subagent_click_to_page_no_auto_rotation(tmp_path: Path) -> None:
@@ -2652,17 +2656,17 @@ def test_claude_fable_display_quota_wide_and_narrow_and_passive_isolation() -> N
     pills = _pills(wide)
     assert len(pills) == 5
     # Fable sits immediately after Claude (index 3) with lavender fill & deep violet label
-    assert strip_tmux_tags(pills[2]) == " Claude 2H34% 6D20% "
-    assert strip_tmux_tags(pills[3]) == " Fable 6D30% "
+    assert strip_tmux_tags(pills[2]) == " Claude 2H66% 6D80% "
+    assert strip_tmux_tags(pills[3]) == " Fable 6D70% "
     assert pills[3].startswith("#[bg=colour183]#[fg=colour235] ")
     assert "#[fg=colour54]#[bright]Fable#[nobright]" in re.sub(r"#\[bg=[^\]]*\]", "", pills[3])
     assert f"#[bg={EMPTY_BG}]" in pills[3]  # 70% remaining -> dual-layer split bar
 
-    # Narrow mode folds Fable inline into CL as (F 30%)
+    # Narrow mode folds Fable inline into CL as (F 70%)
     narrow = render_tmux_status(payload, now=NOW, narrow=True, claude_passive=passive)
     npills = _pills(narrow)
     assert len(npills) == 3  # AGY (with 3P inline), CL (with F inline), CX
-    assert strip_tmux_tags(npills[1]) == " CL 2H34% 6D20% (F 30%) "
+    assert strip_tmux_tags(npills[1]) == " CL 2H66% 6D80% (F 70%) "
     assert "#[fg=colour54]F" in npills[1]
 
 
@@ -2777,3 +2781,95 @@ def test_collect_and_count_active_subagents_filter_out_dead_runner_and_expired_z
     assert count_active_subagents(state_dir) == 1
     active = collect_active_subagents(state_dir)
     assert [a["task_id"] for a in active] == ["t-live"]
+
+
+def test_subagent_row_and_pill_render_all_effort_levels_across_models() -> None:
+    cases = [
+        ("gpt-6.2-sol", "codex", "low", "GPT:SOL:低"),
+        ("gpt-6.2-sol", "codex", "medium", "GPT:SOL:中"),
+        ("gpt-6.2-sol", "codex", "high", "GPT:SOL:高"),
+        ("gpt-6.2-sol", "codex", "xhigh", "GPT:SOL:极高"),
+        ("gpt-6.2-sol", "codex", "max", "GPT:SOL:最高"),
+        ("claude-opus-5-5", "claude", "low", "CLD:Opus:低"),
+        ("claude-opus-5-5", "claude", "medium", "CLD:Opus:中"),
+        ("claude-opus-5-5", "claude", "high", "CLD:Opus:高"),
+        ("claude-opus-5-5", "claude", "xhigh", "CLD:Opus:极高"),
+        ("claude-opus-5-5", "claude", "max", "CLD:Opus:最高"),
+        ("claude-opus-5-5-high", "agy", None, "AGY:Opus:高"),
+        ("claude-opus-5-5-high", "agy", "max", "AGY:Opus:最高"),
+        ("gemini-4-neon-high", "agy", None, "Neon:高"),
+        ("MiniMax-M4", "minimax", "low", "MNMX:M4:低"),
+        ("MiniMax-M4", "minimax", "medium", "MNMX:M4:中"),
+        ("MiniMax-M4", "minimax", "high", "MNMX:M4:高"),
+        ("MiniMax-M4", "minimax", "xhigh", "MNMX:M4:极高"),
+        ("MiniMax-M4", "minimax", "max", "MNMX:M4:最高"),
+        ("kimi-for-coding", "kimi", "high", "KIMI:CODE:高"),
+        ("kimi-k2.5", "kimi", "medium", "KIMI:K2.5:中"),
+    ]
+    for model, drv, effort, expected in cases:
+        item = _active(model=model, driver=drv, effort=effort, role="implement", title="Build", progress=None)
+        row = render_subagent_row(item, index=1, total=1)
+        assert _tmux_tokens(row)[1] == f"1/1 {expected}:作业 Build "
+        base = render_tmux_status(_payload(), now=NOW)
+        line = render_tmux_status(_payload(), now=NOW, active_subagents=[item])
+        pill = _split_active(line, base)
+        assert _tmux_tokens(pill)[1] == f" > {expected} | Build "
+
+
+def test_attempts_effort_column_migration_collect_and_codex_flag(tmp_path: Path) -> None:
+    import sqlite3
+    from agent_broker.adapters.codex import CodexAdapter
+    from agent_broker.db import BrokerDB
+    from agent_broker.models import AccountConfig, AuthIsolationConfig, DriverConfig, RoleMode, WorkerConfig
+
+    # 1. BrokerDB schema includes attempts.effort and collect_active_subagents surfaces it
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True)
+    db = BrokerDB(state_dir / "state.db")
+    now = time.time()
+    with sqlite3.connect(state_dir / "state.db") as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(attempts)").fetchall()}
+        assert "effort" in cols
+        conn.execute(
+            "INSERT INTO tasks(task_id, role, mode, repo_root, workdir, target_branch, base_oid, title, caller, created_at, updated_at) "
+            "VALUES ('t-eff', 'implement', 'write', '/r', '/r/proj', 'main', 'abc', 'Impl feature', 'W1:proj', ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES ('t-eff', 1, 'Do it', 'running', ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO attempts(attempt_id, task_id, turn_id, status, worker_id, account_id, driver, quota_scope_id, "
+            "model_id, effort, pool_name, tier_name, config_generation, runner_pid, runner_start_time, lease_expires_at, started_at) "
+            "VALUES ('a-eff', 't-eff', 1, 'running', 'minimax_acc01', 'minimax_acc01', 'minimax', 's', "
+            "'MiniMax-M4', 'high', 'execution', 'primary', 1, ?, '0', ?, ?)",
+            (os.getpid(), now + 60, now),
+        )
+        conn.commit()
+
+    active = collect_active_subagents(state_dir)
+    assert len(active) == 1
+    assert active[0]["effort"] == "high"
+    row_txt = _tmux_tokens(render_subagent_row(active[0], index=1, total=1, now=now))[1]
+    assert "MNMX:M4:高:作业" in row_txt
+
+    # 2. CodexAdapter forwards worker.effort via -c model_reasoning_effort="..."
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    (codex_home / "auth.json").write_text('{"tokens": {"access_token": "tok"}}', encoding="utf-8")
+    drv = DriverConfig(driver_id="codex", binary="codex", capabilities=frozenset({RoleMode.READ_ONLY, RoleMode.WRITE}))
+    acct = AccountConfig(
+        account_id="codex_acc01",
+        driver="codex",
+        auth_isolation=AuthIsolationConfig(mode="isolated", env={"CODEX_HOME": str(codex_home)}),
+    )
+    wk = WorkerConfig(worker_id="codex_acc01", account="codex_acc01", quota_bucket="default", model="gpt-6.2-sol", effort="xhigh")
+    adapter = CodexAdapter()
+    lp_fresh = adapter.prepare_pinned_execution(drv, acct, wk, RoleMode.READ_ONLY, tmp_path, "review", "a1", tmp_path / "p1")
+    lp_resume = adapter.prepare_pinned_execution(
+        drv, acct, wk, RoleMode.READ_ONLY, tmp_path, "followup", "a2", tmp_path / "p2", session_id="sess-1"
+    )
+    for lp in (lp_fresh, lp_resume):
+        idx = lp.cmd.index('model_reasoning_effort="xhigh"')
+        assert lp.cmd[idx - 1] == "-c"

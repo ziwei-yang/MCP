@@ -157,6 +157,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     driver TEXT NOT NULL,
     quota_scope_id TEXT NOT NULL,
     model_id TEXT NOT NULL,
+    effort TEXT,
     pool_name TEXT NOT NULL,
     tier_name TEXT NOT NULL,
     announce_fallback INTEGER NOT NULL DEFAULT 0,
@@ -264,6 +265,9 @@ class BrokerDB:
                     conn.execute("ALTER TABLE tasks ADD COLUMN title TEXT")
                 if "caller" not in task_cols:
                     conn.execute("ALTER TABLE tasks ADD COLUMN caller TEXT")
+                att_cols = {row["name"] for row in conn.execute("PRAGMA table_info(attempts)").fetchall()}
+                if "effort" not in att_cols:
+                    conn.execute("ALTER TABLE attempts ADD COLUMN effort TEXT")
                 conn.execute("INSERT OR IGNORE INTO sequences(name, val) VALUES ('quota_seq', 0)")
                 conn.execute("INSERT OR IGNORE INTO sequences(name, val) VALUES ('review_seq', 0)")
         finally:
@@ -1085,10 +1089,10 @@ class BrokerDB:
             conn.execute(
                 "INSERT INTO attempts("
                 "attempt_id, task_id, turn_id, retry_of_attempt_id, status, worker_id, account_id, "
-                "account_subject, driver, quota_scope_id, model_id, pool_name, tier_name, "
+                "account_subject, driver, quota_scope_id, model_id, effort, pool_name, tier_name, "
                 "announce_fallback, fallback_reason, config_generation, runner_pid, runner_start_time, "
                 "lease_expires_at, started_at, entered_running"
-                ") VALUES (?, ?, ?, NULL, 'starting', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                ") VALUES (?, ?, ?, NULL, 'starting', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
                 (
                     attempt_id,
                     task_id,
@@ -1099,6 +1103,7 @@ class BrokerDB:
                     acfg.driver,
                     scope_id,
                     wcfg.model,
+                    wcfg.effort,
                     role_cfg.pool,
                     decision.selected_tier_name or "primary",
                     1 if decision.announce_fallback else 0,
@@ -1383,10 +1388,10 @@ class BrokerDB:
                     conn.execute(
                         "INSERT INTO attempts("
                         "attempt_id, task_id, turn_id, retry_of_attempt_id, status, worker_id, account_id, "
-                        "account_subject, driver, quota_scope_id, model_id, pool_name, tier_name, "
+                        "account_subject, driver, quota_scope_id, model_id, effort, pool_name, tier_name, "
                         "announce_fallback, fallback_reason, config_generation, runner_pid, runner_start_time, "
                         "lease_expires_at, turn_deadline_at, started_at, entered_running"
-                        ") VALUES (?, ?, ?, ?, 'starting', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 0)",
+                        ") VALUES (?, ?, ?, ?, 'starting', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 0)",
                         (
                             new_att_id,
                             att["task_id"],
@@ -1398,6 +1403,7 @@ class BrokerDB:
                             acfg.driver,
                             new_scope,
                             wcfg.model,
+                            wcfg.effort,
                             role_cfg.pool,
                             decision.selected_tier_name or "fallback",
                             f"429 retry from {att['worker_id']}",
