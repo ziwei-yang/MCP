@@ -124,6 +124,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     source_patch_sha256 TEXT,
     title TEXT,
     caller TEXT,
+    requested_worker TEXT,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
@@ -265,6 +266,8 @@ class BrokerDB:
                     conn.execute("ALTER TABLE tasks ADD COLUMN title TEXT")
                 if "caller" not in task_cols:
                     conn.execute("ALTER TABLE tasks ADD COLUMN caller TEXT")
+                if "requested_worker" not in task_cols:
+                    conn.execute("ALTER TABLE tasks ADD COLUMN requested_worker TEXT")
                 att_cols = {row["name"] for row in conn.execute("PRAGMA table_info(attempts)").fetchall()}
                 if "effort" not in att_cols:
                     conn.execute("ALTER TABLE attempts ADD COLUMN effort TEXT")
@@ -684,19 +687,21 @@ class BrokerDB:
         source_patch_sha256: str | None = None,
         title: str | None = None,
         caller: str | None = None,
+        requested_worker: str | None = None,
         now: float | None = None,
     ) -> tuple[str, int]:
         ts = time.time() if now is None else now
         tid = task_id or f"t-{uuid.uuid4().hex[:10]}"
         title_val = title.strip() or None if isinstance(title, str) else None
         caller_val = caller.strip() or None if isinstance(caller, str) else None
+        req_worker_val = requested_worker.strip() or None if isinstance(requested_worker, str) else None
         with self.immediate() as conn:
             conn.execute(
                 "INSERT INTO tasks("
                 "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
                 "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
-                "title, caller, created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'none', ?, ?, ?, ?, ?, ?, ?)",
+                "title, caller, requested_worker, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'none', ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     tid,
                     role,
@@ -710,6 +715,7 @@ class BrokerDB:
                     source_patch_sha256,
                     title_val,
                     caller_val,
+                    req_worker_val,
                     ts,
                     ts,
                 ),
@@ -1057,9 +1063,11 @@ class BrokerDB:
                     config_hash=config.config_hash,
                     config_generation=config.config_generation,
                 )
-                decision = route_turn(sticky_cfg, state, role_name)
+                req_worker = task["requested_worker"] if "requested_worker" in task.keys() else None
+                decision = route_turn(sticky_cfg, state, role_name, explicit_override=bool(req_worker))
             else:
-                decision = route_turn(config, state, role_name)
+                req_worker = task["requested_worker"] if "requested_worker" in task.keys() else None
+                decision = route_turn(config, state, role_name, requested_worker=req_worker)
 
             if decision.selected_worker_id is None:
                 err = decision.error_code or ErrorCode.QUOTA_BLOCKED
@@ -1373,7 +1381,8 @@ class BrokerDB:
             )
             if can_retry:
                 state = self.build_routing_state(conn, config, ts)
-                decision = route_turn(config, state, task["role"])
+                req_worker = task["requested_worker"] if "requested_worker" in task.keys() else None
+                decision = route_turn(config, state, task["role"], requested_worker=req_worker)
                 if decision.selected_worker_id is not None:
                     wid = decision.selected_worker_id
                     wcfg = config.workers[wid]

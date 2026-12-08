@@ -54,6 +54,7 @@ from agent_broker.router import (
     aggregate_planner_shared_scopes,
     compute_review_effective_reserved,
     make_quota_scope_id,
+    resolve_requested_workers,
 )
 from agent_broker.rules import build_rules_preamble, discover_repo_rules
 
@@ -324,11 +325,19 @@ class BrokerService:
         config: BrokerConfig,
         *,
         role_name: str | None = None,
+        requested_worker: str | None = None,
         force: bool = False,
         now: float | None = None,
     ) -> list[str]:
         ts = time.time() if now is None else now
-        if role_name and role_name in config.roles:
+        if requested_worker and requested_worker.strip():
+            wids = resolve_requested_workers(config, requested_worker)
+            candidate_accts = {config.workers[wid].account for wid in wids if wid in config.workers}
+            candidate_drivers = {config.accounts[aid].driver for aid in candidate_accts if aid in config.accounts}
+            for aid, acfg in config.accounts.items():
+                if acfg.enabled and acfg.is_planner_shared and acfg.driver in candidate_drivers:
+                    candidate_accts.add(aid)
+        elif role_name and role_name in config.roles:
             pool = config.pools[config.roles[role_name].pool]
             wids = [wid for t in pool.tiers for wid in t.workers]
             candidate_accts = {config.workers[wid].account for wid in wids if wid in config.workers}
@@ -373,9 +382,12 @@ class BrokerService:
         config: BrokerConfig,
         *,
         role_name: str | None = None,
+        requested_worker: str | None = None,
         force: bool = False,
     ) -> dict[str, Any]:
-        due = self._accounts_to_refresh(config, role_name=role_name, force=force)
+        due = self._accounts_to_refresh(
+            config, role_name=role_name, requested_worker=requested_worker, force=force
+        )
         if not due:
             return {"refreshed": [], "skipped": True}
 
@@ -455,11 +467,35 @@ class BrokerService:
         source_turn_id: int | None = None,
         title: str | None = None,
         caller: str | None = None,
+        worker: str | None = None,
     ) -> dict[str, Any]:
         config, warnings = self.load_config()
         if role not in config.roles:
             raise BrokerDBError(ErrorCode.CONFIG_ERROR, f"Unknown role {role!r}")
         rcfg = config.roles[role]
+
+        clean_worker = worker.strip() or None if isinstance(worker, str) else None
+        if clean_worker is not None:
+            matched_wids = resolve_requested_workers(config, clean_worker)
+            if not matched_wids:
+                raise BrokerDBError(
+                    ErrorCode.CONFIG_ERROR,
+                    f"Unknown worker or driver {clean_worker!r}",
+                )
+            capable = False
+            for wid in matched_wids:
+                wcfg = config.workers[wid]
+                acfg = config.accounts[wcfg.account]
+                dcfg = config.drivers[acfg.driver]
+                if rcfg.mode in dcfg.capabilities:
+                    capable = True
+                    break
+            if not capable:
+                raise BrokerDBError(
+                    ErrorCode.CAPABILITY_UNSUPPORTED,
+                    f"Requested worker/driver {clean_worker!r} does not support mode {rcfg.mode.value!r}",
+                )
+
         wd = Path(os.path.expanduser(workdir)).resolve()
         baseline = inspect_repo_baseline(wd, require_clean=(rcfg.mode == RoleMode.WRITE))
 
@@ -491,6 +527,7 @@ class BrokerService:
             source_patch_sha256=src_sha,
             title=clean_title,
             caller=resolved_caller,
+            requested_worker=clean_worker,
         )
         return {
             "task_id": task_id,
@@ -499,6 +536,7 @@ class BrokerService:
             "mode": rcfg.mode.value,
             "title": clean_title,
             "caller": resolved_caller,
+            "requested_worker": clean_worker,
             "run_command": f"agent-broker run {task_id} {turn_id}",
             "base_oid": baseline.base_oid,
             "source_binding": (
@@ -654,7 +692,12 @@ class BrokerService:
         reap_stale_attempts(self.db, config)
 
         task, turn = self.db.get_task_and_turn(task_id, turn_id)
-        self.refresh_quotas(config, role_name=task["role"], force=False)
+        self.refresh_quotas(
+            config,
+            role_name=task["role"],
+            requested_worker=task.get("requested_worker"),
+            force=False,
+        )
 
         runner_pid = os.getpid()
         runner_start = get_process_start_time(runner_pid) or str(time.time())

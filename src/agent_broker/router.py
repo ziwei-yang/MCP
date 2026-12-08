@@ -320,6 +320,22 @@ def _hourly_effective_remaining(
     return base_rate
 
 
+def resolve_requested_workers(config: BrokerConfig, requested_worker: str) -> list[str]:
+    """Resolve an explicit worker_id (e.g. ``minimax_acc01``) or driver name (e.g. ``minimax``)."""
+    key = requested_worker.strip()
+    if not key:
+        return []
+    if key in config.workers:
+        return [key]
+    key_l = key.lower()
+    matched: list[str] = []
+    for wid, wcfg in config.workers.items():
+        acct = config.accounts.get(wcfg.account)
+        if acct is not None and acct.driver.lower() == key_l:
+            matched.append(wid)
+    return matched
+
+
 def _evaluate_worker_base(
     config: BrokerConfig,
     state: RuntimeRoutingState,
@@ -329,6 +345,7 @@ def _evaluate_worker_base(
     unresolved_shared_drivers: set[str],
     *,
     check_concurrency: bool = True,
+    explicit_override: bool = False,
 ) -> CandidateEvaluation:
     """Evaluate a single worker candidate (without cross-pool guaranteed_slots check)."""
     worker = config.workers.get(worker_id)
@@ -382,7 +399,7 @@ def _evaluate_worker_base(
             reason=ErrorCode.CAPABILITY_UNSUPPORTED,
             detail=f"driver lacks capability {role.mode}",
         )
-    if worker.roles_allowed is not None and role_name not in worker.roles_allowed:
+    if not explicit_override and worker.roles_allowed is not None and role_name not in worker.roles_allowed:
         return CandidateEvaluation(
             worker_id=worker_id,
             account_id=acct.account_id,
@@ -721,8 +738,21 @@ def compute_review_effective_reserved(
     return 1 if review_all_roles_runnable(config, state, shared_scopes, unresolved_shared_drivers) else 0
 
 
-def route_turn(config: BrokerConfig, state: RuntimeRoutingState, role_name: str) -> RouteDecision:
-    """Deterministic 4-step tier arbitration & routing (§4.1.2 & §4.1.3)."""
+def route_turn(
+    config: BrokerConfig,
+    state: RuntimeRoutingState,
+    role_name: str,
+    *,
+    requested_worker: str | None = None,
+    explicit_override: bool = False,
+) -> RouteDecision:
+    """Deterministic 4-step tier arbitration & routing (§4.1.2 & §4.1.3).
+
+    When ``requested_worker`` is provided (a ``worker_id`` or ``driver`` name),
+    routing pins strictly to the matching worker(s) with ``explicit_override=True``
+    so default ``roles_allowed`` / pool restrictions do not block explicit evaluation
+    while all safety, capability, auth, quota, and concurrency checks remain enforced.
+    """
     role = config.roles.get(role_name)
     if role is None:
         return RouteDecision(
@@ -753,9 +783,16 @@ def route_turn(config: BrokerConfig, state: RuntimeRoutingState, role_name: str)
     all_evals: list[CandidateEvaluation] = []
     degraded_reasons: list[str] = []
 
-    def _eval_candidate(wid: str) -> CandidateEvaluation:
+    def _eval_candidate(wid: str, *, override: bool = False) -> CandidateEvaluation:
         ev = _evaluate_worker_base(
-            config, state, wid, role_name, shared_scopes, unresolved_shared_drivers, check_concurrency=True
+            config,
+            state,
+            wid,
+            role_name,
+            shared_scopes,
+            unresolved_shared_drivers,
+            check_concurrency=True,
+            explicit_override=override,
         )
         # Enforce review guaranteed_slots on non-review claims!
         if ev.eligible and not is_review_pool and r_eff > 0:
@@ -776,8 +813,54 @@ def route_turn(config: BrokerConfig, state: RuntimeRoutingState, role_name: str)
                 )
         return ev
 
+    if requested_worker is not None and requested_worker.strip():
+        explicit_candidates = resolve_requested_workers(config, requested_worker)
+        if not explicit_candidates:
+            return RouteDecision(
+                selected_worker_id=None,
+                selected_tier_index=None,
+                selected_tier_name=None,
+                announce_fallback=False,
+                error_code=ErrorCode.CONFIG_ERROR,
+                evaluations=(),
+                fallback_reason=f"unknown requested worker or driver {requested_worker!r}",
+                review_effective_reserved=r_eff,
+            )
+        explicit_evals = [_eval_candidate(wid, override=True) for wid in explicit_candidates]
+        eligible = [e for e in explicit_evals if e.eligible]
+        if eligible:
+            eligible.sort(
+                key=lambda e: (
+                    -(e.score if e.score is not None else -1.0),
+                    state.worker_last_dispatched.get(e.worker_id, 0.0),
+                    e.worker_id,
+                )
+            )
+            winner = eligible[0]
+            return RouteDecision(
+                selected_worker_id=winner.worker_id,
+                selected_tier_index=0,
+                selected_tier_name="explicit",
+                announce_fallback=False,
+                error_code=None,
+                evaluations=tuple(explicit_evals),
+                fallback_reason=None,
+                review_effective_reserved=r_eff,
+            )
+        reasons = [e.reason for e in explicit_evals if e.reason is not None]
+        return RouteDecision(
+            selected_worker_id=None,
+            selected_tier_index=None,
+            selected_tier_name=None,
+            announce_fallback=False,
+            error_code=pick_highest_priority_error(reasons),
+            evaluations=tuple(explicit_evals),
+            fallback_reason=f"requested worker {requested_worker!r} unavailable",
+            review_effective_reserved=r_eff,
+        )
+
     for tier_idx, tier in enumerate(pool.tiers):
-        tier_evals: list[CandidateEvaluation] = [_eval_candidate(wid) for wid in tier.workers]
+        tier_evals: list[CandidateEvaluation] = [_eval_candidate(wid, override=explicit_override) for wid in tier.workers]
         promoted_reasons: dict[str, str] = {}
 
         # Optional spillover promotion at primary tier (e.g. Codex helping `execution`

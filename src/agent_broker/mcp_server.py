@@ -41,11 +41,16 @@ def create_mcp_server(service: BrokerService | None = None) -> _MCPServer:
         source_turn_id: int | None = None,
         title: str | None = None,
         caller: str | None = None,
+        worker: str | None = None,
     ) -> str:
         """Create a queued subagent task (returns task_id, turn_id=1, and exact `agent-broker run` command).
 
         Optional ``title`` sets a concise human-readable goal for status bars/logs,
         and optional ``caller`` overrides the auto-detected planner/tmux caller label.
+        Optional ``worker`` explicitly pins routing to a worker_id (e.g. ``minimax_acc01``,
+        ``codex_acc01``) or driver name (e.g. ``minimax``, ``codex``, ``claude``, ``kimi``,
+        ``agy``), overriding default ``roles_allowed``/pool filters so any capable worker
+        can be evaluated on any role when explicitly requested.
         """
         return _safe(
             lambda: svc.create_task(
@@ -56,6 +61,7 @@ def create_mcp_server(service: BrokerService | None = None) -> _MCPServer:
                 source_turn_id=source_turn_id,
                 title=title,
                 caller=caller,
+                worker=worker,
             )
         )
 

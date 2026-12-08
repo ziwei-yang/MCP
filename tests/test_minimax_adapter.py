@@ -445,3 +445,129 @@ def test_engine_status_reports_fresh_for_implement_only_minimax(tmp_path: Path) 
     rendered = strip_tmux_tags(render_tmux_status({"workers": [mm]}, now=now))
     assert "MiniMax~" not in rendered
     assert "MiniMax 6D99%" in rendered
+
+
+def test_minimax_default_implement_only_but_explicit_worker_override_allows_any_role(tmp_path: Path) -> None:
+    import subprocess
+    from agent_broker.db import BrokerDBError
+    from agent_broker.models import AttemptStatus
+    from agent_broker.runner import BrokerService
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    d = yaml.safe_load(DEFAULT_CONFIG_YAML)
+    d["drivers"]["minimax"] = {
+        "binary": "claude",
+        "enabled": True,
+        "capabilities": ["read_only", "write"],
+        "probe": {"enabled": True, "timeout_seconds": 6},
+        "allowed_models": ["MiniMax-M4"],
+    }
+    d["accounts"]["minimax_acc01"] = {
+        "driver": "minimax",
+        "enabled": True,
+        "label": "MiniMax Explore",
+        "auth_isolation": {
+            "mode": "isolated",
+            "env": {"MINIMAX_CONFIG_DIR": str(tmp_path / "mm_cfg")},
+        },
+    }
+    d["workers"]["minimax_acc01"] = {
+        "account": "minimax_acc01",
+        "quota_bucket": "default",
+        "model": "MiniMax-M4",
+        "effort": "high",
+        "enabled": True,
+        "weight": 1.0,
+        "roles_allowed": ["implement"],
+    }
+    d["pools"]["execution"]["tiers"][0]["workers"].append("minimax_acc01")
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump(d), encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+
+    svc = BrokerService(config_path=cfg_path, state_dir=tmp_path / "state")
+    cfg_loaded, _ = svc.load_config()
+
+    now = time.time()
+    mm_sub = "minimax:test@api.minimaxi.com"
+    mm_hash = compute_subject_hash(mm_sub)
+    mm_scope = make_quota_scope_id("minimax", mm_hash, "default")
+    svc.db.commit_probe_snapshot(
+        cfg_loaded,
+        "minimax_acc01",
+        mm_sub,
+        None,
+        probe_seq=1,
+        probe_started_at=now - 2,
+        snapshots=[
+            QuotaSnapshot(
+                quota_scope_id=mm_scope,
+                driver="minimax",
+                bucket="default",
+                windows={"7d": WindowUsage("7d", 1.0, now + 6 * 86400, required=True)},
+                ordinary_usage_allowed=True,
+                probe_started_at=now - 2,
+                observed_at=now - 1,
+                source="minimax_remains_api",
+            )
+        ],
+        now=now,
+    )
+
+    # 1. Default automatic routing (worker=None): explore/review/test NEVER pick minimax_acc01.
+    with svc.db.readonly() as conn:
+        state = svc.db.build_routing_state(conn, cfg_loaded, now)
+    assert route_turn(cfg_loaded, state, "implement").selected_worker_id == "minimax_acc01"
+    for other_role in ("explore", "review", "test"):
+        dec = route_turn(cfg_loaded, state, other_role)
+        assert dec.selected_worker_id != "minimax_acc01"
+
+    # 2. Explicit driver ("minimax") or worker_id ("minimax_acc01") allows explore / review / test!
+    for role_name, req_w in (("explore", "minimax"), ("review", "minimax_acc01"), ("test", "minimax")):
+        created = svc.create_task(role=role_name, prompt="Evaluate MiniMax", workdir=str(repo), worker=req_w)
+        assert created["requested_worker"] == req_w
+        claim = svc.db.claim_attempt(cfg_loaded, created["task_id"], 1, os.getpid(), "0", now=now)
+        assert claim.claimed is True
+        assert claim.decision.selected_worker_id == "minimax_acc01"
+        assert claim.decision.selected_tier_name == "explicit"
+        assert claim.decision.announce_fallback is False
+        # Clean up attempt so subsequent claims don't hit concurrency
+        assert svc.db.cas_start_running(claim.attempt_id, os.getpid(), "0", 60, now=now + 0.5)[0]
+        assert svc.db.cas_complete_attempt(
+            claim.attempt_id,
+            status=AttemptStatus.COMPLETED,
+            summary={"conclusion": "ok"},
+            session_id=f"sess-{role_name}",
+            now=now + 1,
+        )
+        # Turn 2 sticky resume on explicitly requested non-implement role ALSO succeeds!
+        t2 = svc.reply_task(created["task_id"], 1, "Follow up")
+        claim2 = svc.db.claim_attempt(cfg_loaded, created["task_id"], t2["turn_id"], os.getpid(), "0", now=now + 2)
+        assert claim2.claimed is True
+        assert claim2.decision.selected_worker_id == "minimax_acc01"
+        assert svc.db.cas_start_running(claim2.attempt_id, os.getpid(), "0", 60, now=now + 2.5)[0]
+        assert svc.db.cas_complete_attempt(
+            claim2.attempt_id,
+            status=AttemptStatus.COMPLETED,
+            summary={"conclusion": "ok2"},
+            session_id=f"sess-{role_name}",
+            now=now + 3,
+        )
+
+    # 3. Unknown requested worker fails fast at create_task with CONFIG_ERROR.
+    with pytest.raises(BrokerDBError) as ei:
+        svc.create_task(role="explore", prompt="x", workdir=str(repo), worker="nonexistent_engine")
+    assert ei.value.code == ErrorCode.CONFIG_ERROR
+
+    # 4. _accounts_to_refresh includes minimax_acc01 when requested_worker="minimax" even on role="explore".
+    due = svc._accounts_to_refresh(cfg_loaded, role_name="explore", requested_worker="minimax", force=True, now=now)
+    assert "minimax_acc01" in due
