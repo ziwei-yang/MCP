@@ -17,8 +17,11 @@ Use `agent-broker` MCP to delegate subagent work across engines/accounts with re
    - End your turn or continue other work; wait for the background completion notification. Never sleep/poll in a loop.
 4. **Read result / continue / cancel**:
    - Call `get_result(task_id)` for structured summary (`conclusion`, `worker_id`, `session_context`, `changed_files`, `patch_sha256`, `review_verdict`, `log_path`).
-   - For `review` tasks, `agent-broker` injects a closing hygiene prompt asking the reviewer to report context health and recommend `reuse_same_reviewer` vs `new_reviewer`; use that advice together with `summary.session_context` to decide whether to continue with `reply_task` or open a fresh `create_task(role="review")`.
-   - Call `reply_task(task_id, expected_turn_id, prompt)` to continue the same worker session, then run the returned `agent-broker run <task_id> <next_turn_id>` in the background.
+   - **Step-by-step handoff & context advice (all roles)**:
+     - Every turn with token telemetry populates `summary.session_context.next_step_recommendation` (`continue_same_task` vs `start_new_task`, threshold `min(180k, 50% context_window)`); for dual-review parent tasks, per-route telemetry lives under `summary.reports[i].session_context`.
+     - For `implement` / `test` tasks, `agent-broker` injects a `Step Hygiene & Handoff` prompt asking the subagent to self-assess at step boundaries, stop cleanly if context gets heavy, and place its 2-line `### Context & Next-Step Advice` at the **opening** of its response. For `review` tasks, it injects `Review Session Hygiene` (`reuse_same_reviewer` vs `new_reviewer`).
+     - If either the subagent or `next_step_recommendation` suggests starting fresh, finish/apply the completed step and open a fresh `create_task` with a brief handoff summary (for consecutive write steps in the same git repo, ensure the prior step is committed on an isolated feature branch or approved commit so the working tree is clean; if uncommitted work cannot be committed yet, continue via `reply_task` with a tight step-only slice).
+   - Call `reply_task(task_id, expected_turn_id, prompt)` to continue the same worker session when context is still light, then run the returned `agent-broker run <task_id> <next_turn_id>` in the background.
    - Call `cancel_task(task_id)` to abort a stuck or unneeded task.
 5. **Merge write tasks (Plan Review First, Optional Code Review)**:
    - Write tasks never modify the user's main working tree directly.

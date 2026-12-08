@@ -62,6 +62,45 @@ from agent_broker.rules import build_rules_preamble, discover_repo_rules
 
 
 _MANAGED_TASK_DIR_RE = re.compile(r"^t-[0-9a-f]{8,}$")
+_DEFAULT_CONTEXT_FRESH_THRESHOLD = 180_000
+
+
+def _positive_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def _attach_context_advice(session_context: dict[str, Any]) -> None:
+    """Populate objective next-step reuse vs fresh-task advice on session_context."""
+    latest = _positive_int(session_context.get("latest_context_tokens"))
+    if latest is None:
+        return
+    cw = _positive_int(session_context.get("context_window"))
+    threshold = (
+        min(_DEFAULT_CONTEXT_FRESH_THRESHOLD, max(1, int(cw * 0.5)))
+        if cw is not None
+        else _DEFAULT_CONTEXT_FRESH_THRESHOLD
+    )
+    latest_k = round(latest / 1000)
+    thresh_k = round(threshold / 1000)
+    if latest >= threshold:
+        session_context["next_step_recommendation"] = "start_new_task"
+        session_context["recommendation_reason"] = (
+            f"latest_context_tokens={latest_k}k >= {thresh_k}k threshold; "
+            "finish/apply this step and start a fresh create_task for the next step "
+            "(for same-repo write tasks requiring a clean tree, commit on a feature branch or approved commit first; otherwise continue via reply_task with a tight slice)."
+        )
+    else:
+        session_context["next_step_recommendation"] = "continue_same_task"
+        session_context["recommendation_reason"] = (
+            f"latest_context_tokens={latest_k}k < {thresh_k}k threshold; "
+            "context is still light enough to continue via reply_task if appropriate."
+        )
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -682,6 +721,28 @@ class BrokerService:
                 f"2. **Next-round recommendation**: explicitly recommend either `reuse_same_reviewer` "
                 f"(continue this session via `reply_task` if only targeted fixes remain) OR `new_reviewer` "
                 f"(open a fresh `review` task if structural changes occurred, multiple rounds dragged on, or a fresh pair of eyes is warranted), with a one-sentence reason."
+            )
+        elif task["role"] in ("implement", "test"):
+            cur_turn = int(turn.get("turn_id", 1))
+            prior_ctx_note = ""
+            if cur_turn > 1:
+                try:
+                    _, prev_turn = self.db.get_task_and_turn(task["task_id"], cur_turn - 1)
+                    raw_summary = prev_turn.get("summary_json")
+                    prev_summary = json.loads(raw_summary) if isinstance(raw_summary, str) and raw_summary else None
+                    prev_ctx = prev_summary.get("session_context") if isinstance(prev_summary, dict) else None
+                    prev_tok = _positive_int(prev_ctx.get("latest_context_tokens")) if isinstance(prev_ctx, dict) else None
+                    if prev_tok is not None:
+                        prior_ctx_note = f" (prior turn context: ~{round(prev_tok / 1000)}k tokens)"
+                except Exception:
+                    prior_ctx_note = ""
+            parts.append(
+                f"### Step Hygiene & Handoff (Required Opening Lines)\n"
+                f"This is turn #{cur_turn} of `{task['task_id']}`{prior_ctx_note}. Work step-by-step: after finishing a discrete plan step and passing its verification, self-assess whether your context is still light and clean.\n"
+                f"If your context feels heavy (large reads, many edits/tool calls, repeated debugging) or the next step crosses into another module/repo, STOP cleanly at the step boundary with verified progress instead of plowing ahead.\n"
+                f"Put a concise 2-line `### Context & Next-Step Advice` section at the **very top** of your final response (before details/tables so it is never truncated):\n"
+                f"1. **Progress & handoff**: what is verified done vs remaining (key file paths/facts for the next step if stopping here).\n"
+                f"2. **Next-step recommendation**: explicitly state `continue_same_task` (still light, safe to continue via `reply_task`) OR `start_new_task` (context is heavy — stop here and open a fresh `create_task` for the next step), with a one-sentence reason."
             )
 
         parts.append(f"### Task Brief\n{turn['prompt']}")
@@ -1316,6 +1377,7 @@ class BrokerService:
                 session_context: dict[str, Any] = {"turn_id": turn_id}
                 if parsed.context_stats:
                     session_context.update(parsed.context_stats)
+                _attach_context_advice(session_context)
 
                 resolved_model = parsed.resolved_model or att["model_id"]
                 conclusion_body = parsed.summary_text[:3000]

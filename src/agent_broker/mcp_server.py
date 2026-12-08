@@ -45,6 +45,10 @@ def create_mcp_server(service: BrokerService | None = None) -> _MCPServer:
     ) -> str:
         """Create a queued subagent task (returns task_id, turn_id=1, and exact `agent-broker run` command).
 
+        Dispatch one plan step (e.g. T0/T1/T2) at a time with a brief scoped strictly to that step's
+        slice; keep read-only verification/debug separate from coding, and split steps touching >5
+        core files or multiple repos before dispatching.
+
         Optional ``title`` sets a concise human-readable goal for status bars/logs,
         and optional ``caller`` overrides the auto-detected planner/tmux caller label.
         Optional ``worker`` explicitly pins routing to a worker_id (e.g. ``minimax_acc01``,
@@ -67,7 +71,13 @@ def create_mcp_server(service: BrokerService | None = None) -> _MCPServer:
 
     @mcp.tool()
     def reply_task(task_id: str, expected_turn_id: int, prompt: str) -> str:
-        """Append a follow-up turn to a completed/failed/cancelled task (expected_turn_id is mandatory)."""
+        """Append a follow-up turn to a completed/failed/cancelled task (expected_turn_id is mandatory).
+
+        Check `get_result(task_id)`'s `summary.session_context.next_step_recommendation` and the
+        subagent's opening handoff advice first: reuse via `reply_task` only when context is still
+        light (`continue_same_task`) or when same-repo uncommitted work prevents opening a fresh
+        write task; otherwise finish/commit the step and start a fresh `create_task`.
+        """
         return _safe(lambda: svc.reply_task(task_id, expected_turn_id, prompt))
 
     @mcp.tool()
