@@ -571,3 +571,31 @@ def test_minimax_default_implement_only_but_explicit_worker_override_allows_any_
     # 4. _accounts_to_refresh includes minimax_acc01 when requested_worker="minimax" even on role="explore".
     due = svc._accounts_to_refresh(cfg_loaded, role_name="explore", requested_worker="minimax", force=True, now=now)
     assert "minimax_acc01" in due
+
+    # 5. Legacy MCP sessions (create_task WITHOUT worker) can pin via CLI `agent-broker run <tid> 1 --worker minimax`!
+    legacy_created = svc.create_task(role="review", prompt="Legacy MCP session review", workdir=str(repo))
+    assert legacy_created["requested_worker"] is None
+    svc.db.set_requested_worker(legacy_created["task_id"], "minimax", now=now + 5)
+    claim_cli = svc.db.claim_attempt(cfg_loaded, legacy_created["task_id"], 1, os.getpid(), "0", now=now + 6)
+    assert claim_cli.claimed is True
+    assert claim_cli.decision.selected_worker_id == "minimax_acc01"
+    assert claim_cli.decision.selected_tier_name == "explicit"
+
+    # CLI parser accepts `agent-broker run <tid> 1 --worker minimax` and forwards worker to run_turn.
+    import agent_broker.cli as cli_mod
+
+    captured: list[tuple[str, int, str | None]] = []
+
+    class _FakeSvc:
+        def run_turn(self, tid: str, turn_id: int, *, worker: str | None = None) -> dict:
+            captured.append((tid, turn_id, worker))
+            return {"task_id": tid, "turn_id": turn_id, "status": "completed"}
+
+    orig_cls = cli_mod.BrokerService
+    cli_mod.BrokerService = lambda: _FakeSvc()  # type: ignore[assignment,misc]
+    try:
+        rc = cli_mod.main(["run", "t-1234567890", "1", "--worker", "minimax"])
+    finally:
+        cli_mod.BrokerService = orig_cls  # type: ignore[assignment]
+    assert rc == 0
+    assert captured == [("t-1234567890", 1, "minimax")]

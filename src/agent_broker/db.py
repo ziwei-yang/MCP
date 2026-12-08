@@ -739,6 +739,20 @@ class BrokerDB:
                 )
         return tid, 1
 
+    def set_requested_worker(self, task_id: str, requested_worker: str, *, now: float | None = None) -> None:
+        ts = time.time() if now is None else now
+        val = requested_worker.strip() or None
+        with self.immediate() as conn:
+            row = conn.execute("SELECT worker_id FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if row is None:
+                raise BrokerDBError(ErrorCode.PERMISSION_ERROR, f"Unknown task_id {task_id}")
+            if row["worker_id"] is not None:
+                return
+            conn.execute(
+                "UPDATE tasks SET requested_worker=?, updated_at=? WHERE task_id=?",
+                (val, ts, task_id),
+            )
+
     def reply_task(
         self,
         task_id: str,

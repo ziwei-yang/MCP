@@ -678,24 +678,51 @@ class BrokerService:
         parts.append(f"### Task Brief\n{turn['prompt']}")
         return "\n\n---\n\n".join(parts)
 
-    def run_turn(self, task_id: str, turn_id: int) -> dict[str, Any]:
+    def run_turn(self, task_id: str, turn_id: int, *, worker: str | None = None) -> dict[str, Any]:
         try:
-            return self._run_turn_impl(task_id, turn_id)
+            return self._run_turn_impl(task_id, turn_id, worker=worker)
         finally:
             try:
                 self.maybe_auto_gc()
             except Exception:
                 pass
 
-    def _run_turn_impl(self, task_id: str, turn_id: int) -> dict[str, Any]:
+    def _run_turn_impl(self, task_id: str, turn_id: int, *, worker: str | None = None) -> dict[str, Any]:
         config, warnings = self.load_config()
         reap_stale_attempts(self.db, config)
 
         task, turn = self.db.get_task_and_turn(task_id, turn_id)
+        clean_worker = worker.strip() or None if isinstance(worker, str) else None
+        if clean_worker is not None:
+            matched_wids = resolve_requested_workers(config, clean_worker)
+            if not matched_wids:
+                raise BrokerDBError(
+                    ErrorCode.CONFIG_ERROR,
+                    f"Unknown worker or driver {clean_worker!r}",
+                )
+            req_mode = RoleMode(task["mode"])
+            capable = any(
+                req_mode in config.drivers[config.accounts[config.workers[wid].account].driver].capabilities
+                for wid in matched_wids
+            )
+            if not capable:
+                raise BrokerDBError(
+                    ErrorCode.CAPABILITY_UNSUPPORTED,
+                    f"Requested worker/driver {clean_worker!r} does not support mode {req_mode.value!r}",
+                )
+            if turn_id > 1 and task.get("worker_id") and task["worker_id"] not in matched_wids:
+                raise BrokerDBError(
+                    ErrorCode.PERMISSION_ERROR,
+                    f"Task {task_id} is sticky to {task['worker_id']!r}; cannot override to {clean_worker!r} on turn {turn_id}",
+                )
+            if task.get("worker_id") is None:
+                self.db.set_requested_worker(task_id, clean_worker)
+                task["requested_worker"] = clean_worker
+
         self.refresh_quotas(
             config,
             role_name=task["role"],
-            requested_worker=task.get("requested_worker"),
+            requested_worker=clean_worker or task.get("requested_worker"),
             force=False,
         )
 

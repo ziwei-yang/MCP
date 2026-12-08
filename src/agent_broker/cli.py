@@ -175,6 +175,11 @@ def main(argv: list[str] | None = None) -> int:
     p_run = sub.add_parser("run", help="Execute a queued task turn")
     p_run.add_argument("task_id", type=str)
     p_run.add_argument("turn_id", type=int)
+    p_run.add_argument(
+        "--worker",
+        default=None,
+        help="Explicitly pin routing to a worker_id (e.g. minimax_acc01) or driver (e.g. minimax)",
+    )
 
     p_st = sub.add_parser("status", help="Show engine and quota status")
     p_st.add_argument("--refresh", action="store_true")
@@ -272,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
             tid = _validate_task_id(ns.task_id)
             if ns.turn_id < 1:
                 raise SystemExit("turn_id must be >= 1")
-            res = svc.run_turn(tid, ns.turn_id)
+            res = svc.run_turn(tid, ns.turn_id, worker=ns.worker)
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0 if res.get("status") == "completed" else 1
         if ns.cmd == "status":
