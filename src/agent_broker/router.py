@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from dataclasses import replace
 import hashlib
+import re
 
 from agent_broker.models import (
     BrokerConfig,
     CandidateEvaluation,
     ErrorCode,
+    FanoutRouteDecision,
     Freshness,
     RoleMode,
     RouteDecision,
@@ -681,6 +683,8 @@ def _simulate_claim(
     worker_id: str,
     account_id: str,
     quota_scope_id: str,
+    *,
+    is_review: bool = False,
 ) -> RuntimeRoutingState:
     new_acct = dict(state.account_in_use)
     new_acct[account_id] = new_acct.get(account_id, 0) + 1
@@ -694,6 +698,7 @@ def _simulate_claim(
         account_in_use=new_acct,
         worker_in_use=new_worker,
         scope_inflight=new_scope,
+        review_inflight=state.review_inflight + (1 if is_review else 0),
     )
 
 
@@ -980,4 +985,136 @@ def route_turn(
         evaluations=tuple(all_evals),
         fallback_reason="; ".join(degraded_reasons) if degraded_reasons else None,
         review_effective_reserved=r_eff,
+    )
+
+
+_EFFORT_SUFFIX_RE = re.compile(r"-(?:low|medium|high|xhigh|max|ultra)$", re.IGNORECASE)
+
+
+def canonical_model_family(model: str) -> str:
+    """Normalize a model ID to its distinct model family so two Opus/GPT accounts never pair together."""
+    low = _EFFORT_SUFFIX_RE.sub("", model.strip().lower())
+    if low.startswith("claude-opus"):
+        return "claude-opus"
+    if low.startswith("claude-sonnet"):
+        return "claude-sonnet"
+    if low.startswith("claude-haiku"):
+        return "claude-haiku"
+    if low.startswith("gemini-") and "neon" in low:
+        return "gemini-neon"
+    if low.startswith("gemini-") and "argon" in low:
+        return "gemini-argon"
+    if low.startswith("gpt-"):
+        return "gpt"
+    if low.startswith("minimax-"):
+        return "minimax"
+    if low.startswith("kimi-") or low.startswith("k3"):
+        return "kimi"
+    return low
+
+
+def route_turn_fanout(
+    config: BrokerConfig,
+    state: RuntimeRoutingState,
+    role_name: str,
+    *,
+    fanout: int = 2,
+) -> FanoutRouteDecision:
+    """Select up to ``fanout`` (1 or 2) eligible workers from distinct model families, highest tiers first.
+
+    Uses non-greedy pair search for ``fanout == 2`` so shared-account concurrency limits
+    never miss a valid 2-model pair (e.g. ``Neon + Claude Opus`` when AGY has 1 slot left).
+    Automatically degrades to 1 worker when only 1 distinct model is eligible.
+    """
+    if fanout <= 1:
+        dec = route_turn(config, state, role_name)
+        if dec.selected_worker_id is None:
+            return FanoutRouteDecision((), False, dec.fallback_reason, dec.error_code, dec.evaluations)
+        return FanoutRouteDecision((dec.selected_worker_id,), False, None, None, dec.evaluations)
+
+    role = config.roles.get(role_name)
+    if role is None:
+        return FanoutRouteDecision((), False, f"unknown role {role_name}", ErrorCode.CONFIG_ERROR)
+    pool = config.pools.get(role.pool)
+    if pool is None or not pool.tiers:
+        return FanoutRouteDecision((), False, f"unknown or empty pool {role.pool}", ErrorCode.CONFIG_ERROR)
+
+    shared_scopes, unresolved_shared_drivers = aggregate_planner_shared_scopes(config, state)
+    is_review_pool = pool.pool_name == "review"
+
+    # Evaluate every unique worker across tiers once in priority order.
+    ordered: list[tuple[int, str, CandidateEvaluation]] = []
+    seen_wids: set[str] = set()
+    for tier_idx, tier in enumerate(pool.tiers):
+        for wid in tier.workers:
+            if wid in seen_wids:
+                continue
+            seen_wids.add(wid)
+            ev = _evaluate_worker_base(
+                config, state, wid, role_name, shared_scopes, unresolved_shared_drivers, check_concurrency=True
+            )
+            ordered.append((tier_idx, wid, ev))
+
+    all_evals = tuple(ev for _, _, ev in ordered)
+    for _, _, ev in ordered:
+        if ev.reason in (ErrorCode.CONFIG_ERROR, ErrorCode.SAFETY_VIOLATION):
+            return FanoutRouteDecision((), False, ev.detail, ev.reason, all_evals)
+
+    eligible_first = [(t_idx, wid, ev) for t_idx, wid, ev in ordered if ev.eligible and ev.quota_scope_id is not None]
+    if not eligible_first:
+        reasons = [ev.reason for _, _, ev in ordered if ev.reason is not None]
+        return FanoutRouteDecision((), False, "no eligible review workers", pick_highest_priority_error(reasons), all_evals)
+
+    # Non-greedy pair enumeration across eligible workers with distinct model families.
+    best_pair_key: tuple | None = None
+    best_pair: tuple[str, str] | None = None
+    for idx1, (t1, wid1, ev1) in enumerate(eligible_first):
+        fam1 = canonical_model_family(config.workers[wid1].model)
+        assert ev1.quota_scope_id is not None
+        state_after_1 = _simulate_claim(state, wid1, ev1.account_id, ev1.quota_scope_id, is_review=is_review_pool)
+        s1 = ev1.score if ev1.score is not None else -1.0
+        lru1 = state.worker_last_dispatched.get(wid1, 0.0)
+        for idx2, (t2, wid2, _) in enumerate(eligible_first):
+            if idx2 <= idx1:
+                continue
+            fam2 = canonical_model_family(config.workers[wid2].model)
+            if fam1 == fam2:
+                continue
+            ev2 = _evaluate_worker_base(
+                config,
+                state_after_1,
+                wid2,
+                role_name,
+                shared_scopes,
+                unresolved_shared_drivers,
+                check_concurrency=True,
+            )
+            if not ev2.eligible:
+                continue
+            s2 = ev2.score if ev2.score is not None else -1.0
+            lru2 = state.worker_last_dispatched.get(wid2, 0.0)
+            key = (min(t1, t2), max(t1, t2), -(s1 + s2), lru1, lru2, wid1, wid2)
+            if best_pair_key is None or key < best_pair_key:
+                best_pair_key = key
+                best_pair = (wid1, wid2)
+
+    if best_pair is not None:
+        return FanoutRouteDecision(best_pair, False, None, None, all_evals)
+
+    # Only 1 distinct model is currently eligible -> degrade cleanly to single-route.
+    eligible_first.sort(
+        key=lambda item: (
+            item[0],
+            -(item[2].score if item[2].score is not None else -1.0),
+            state.worker_last_dispatched.get(item[1], 0.0),
+            item[1],
+        )
+    )
+    winner_wid = eligible_first[0][1]
+    return FanoutRouteDecision(
+        (winner_wid,),
+        degraded_to_single=True,
+        degraded_reason="only 1 distinct eligible model available in review pool",
+        error_code=None,
+        evaluations=all_evals,
     )

@@ -180,6 +180,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Explicitly pin routing to a worker_id (e.g. minimax_acc01) or driver (e.g. minimax)",
     )
+    p_run.add_argument("--expect-review-verdict", action="store_true", help=argparse.SUPPRESS)
 
     p_st = sub.add_parser("status", help="Show engine and quota status")
     p_st.add_argument("--refresh", action="store_true")
@@ -277,7 +278,10 @@ def main(argv: list[str] | None = None) -> int:
             tid = _validate_task_id(ns.task_id)
             if ns.turn_id < 1:
                 raise SystemExit("turn_id must be >= 1")
-            res = svc.run_turn(tid, ns.turn_id, worker=ns.worker)
+            run_kwargs: dict[str, object] = {"worker": ns.worker}
+            if getattr(ns, "expect_review_verdict", False):
+                run_kwargs["expect_review_verdict"] = True
+            res = svc.run_turn(tid, ns.turn_id, **run_kwargs)
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0 if res.get("status") == "completed" else 1
         if ns.cmd == "status":

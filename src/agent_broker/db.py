@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     title TEXT,
     caller TEXT,
     requested_worker TEXT,
+    parent_task_id TEXT,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
@@ -268,6 +269,8 @@ class BrokerDB:
                     conn.execute("ALTER TABLE tasks ADD COLUMN caller TEXT")
                 if "requested_worker" not in task_cols:
                     conn.execute("ALTER TABLE tasks ADD COLUMN requested_worker TEXT")
+                if "parent_task_id" not in task_cols:
+                    conn.execute("ALTER TABLE tasks ADD COLUMN parent_task_id TEXT")
                 att_cols = {row["name"] for row in conn.execute("PRAGMA table_info(attempts)").fetchall()}
                 if "effort" not in att_cols:
                     conn.execute("ALTER TABLE attempts ADD COLUMN effort TEXT")
@@ -688,6 +691,7 @@ class BrokerDB:
         title: str | None = None,
         caller: str | None = None,
         requested_worker: str | None = None,
+        parent_task_id: str | None = None,
         now: float | None = None,
     ) -> tuple[str, int]:
         ts = time.time() if now is None else now
@@ -695,13 +699,14 @@ class BrokerDB:
         title_val = title.strip() or None if isinstance(title, str) else None
         caller_val = caller.strip() or None if isinstance(caller, str) else None
         req_worker_val = requested_worker.strip() or None if isinstance(requested_worker, str) else None
+        parent_val = parent_task_id.strip() or None if isinstance(parent_task_id, str) else None
         with self.immediate() as conn:
             conn.execute(
                 "INSERT INTO tasks("
                 "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
                 "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
-                "title, caller, requested_worker, created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'none', ?, ?, ?, ?, ?, ?, ?, ?)",
+                "title, caller, requested_worker, parent_task_id, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     tid,
                     role,
@@ -716,6 +721,7 @@ class BrokerDB:
                     title_val,
                     caller_val,
                     req_worker_val,
+                    parent_val,
                     ts,
                     ts,
                 ),
@@ -724,9 +730,11 @@ class BrokerDB:
                 "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES (?, 1, ?, 'queued', ?)",
                 (tid, prompt, ts),
             )
-            # Persist pending review immediately on patch-bound review task creation (§4.2)
+            # Persist pending review immediately on patch-bound review task creation (§4.2).
+            # Child fanout sub-tasks (parent_task_id IS NOT NULL) NEVER create rows in reviews.
             if (
-                role in ("review", "code_review", "plan_review")
+                parent_val is None
+                and role in ("review", "code_review", "plan_review")
                 and source_task_id
                 and source_turn_id is not None
                 and source_patch_sha256
@@ -1586,12 +1594,133 @@ class BrokerDB:
                 raise BrokerDBError(ErrorCode.TASK_FAILED, f"Turn ({task_id}, {tid}) not found")
             return dict(task), dict(turn)
 
+    def claim_dual_review_turn(
+        self,
+        task_id: str,
+        turn_id: int,
+        selected_workers: tuple[str, ...],
+        *,
+        child_prompt_override: str | None = None,
+        now: float | None = None,
+    ) -> list[tuple[str, str]]:
+        """Atomically transition a queued review turn to running and create isolated child review tasks."""
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if task is None:
+                raise BrokerDBError(ErrorCode.PERMISSION_ERROR, f"Unknown task_id {task_id}")
+            if int(task["latest_turn_id"]) != turn_id:
+                raise BrokerDBError(
+                    ErrorCode.PERMISSION_ERROR,
+                    f"Turn {turn_id} is not latest_turn_id ({task['latest_turn_id']})",
+                )
+            turn = conn.execute(
+                "SELECT * FROM turns WHERE task_id=? AND turn_id=?", (task_id, turn_id)
+            ).fetchone()
+            if turn is None or turn["status"] != AttemptStatus.QUEUED.value:
+                raise BrokerDBError(
+                    ErrorCode.PERMISSION_ERROR,
+                    f"Turn ({task_id}, {turn_id}) is not queued (status={turn['status'] if turn else None})",
+                )
+            aj = conn.execute(
+                "SELECT status FROM apply_journals WHERE task_id=? AND status IN ('applying','conflict_manual')",
+                (task_id,),
+            ).fetchone()
+            if aj is not None:
+                raise BrokerDBError(ErrorCode.APPLY_IN_PROGRESS, f"Task {task_id} has unresolved apply_journal")
+
+            conn.execute(
+                "UPDATE turns SET status='running' WHERE task_id=? AND turn_id=? AND status='queued'",
+                (task_id, turn_id),
+            )
+            child_prompt = child_prompt_override if child_prompt_override is not None else turn["prompt"]
+            children: list[tuple[str, str]] = []
+            for wid in selected_workers:
+                ctid = f"t-{uuid.uuid4().hex[:10]}"
+                conn.execute(
+                    "INSERT INTO tasks("
+                    "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
+                    "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
+                    "title, caller, requested_worker, parent_task_id, created_at, updated_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'none', NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)",
+                    (
+                        ctid,
+                        task["role"],
+                        task["mode"],
+                        task["repo_root"],
+                        task["workdir"],
+                        task["target_branch"],
+                        task["base_oid"],
+                        task["title"],
+                        task["caller"],
+                        wid,
+                        task_id,
+                        ts,
+                        ts,
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES (?, 1, ?, 'queued', ?)",
+                    (ctid, child_prompt, ts),
+                )
+                children.append((ctid, wid))
+            return children
+
+    def finalize_dual_review_turn(
+        self,
+        task_id: str,
+        turn_id: int,
+        *,
+        status: AttemptStatus,
+        summary: dict[str, Any],
+        primary_worker_info: dict[str, Any] | None = None,
+        error_code: ErrorCode | None = None,
+        review_verdict: ReviewVerdict | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Atomically persist the aggregated dual-review summary, turn status, and review gate verdict."""
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            cur = conn.execute(
+                "UPDATE turns SET status=?, summary_json=?, error_code=?, ended_at=? "
+                "WHERE task_id=? AND turn_id=? AND status IN ('starting','running','cancelling')",
+                (
+                    status.value,
+                    json.dumps(summary, ensure_ascii=False),
+                    error_code.value if error_code else None,
+                    ts,
+                    task_id,
+                    turn_id,
+                ),
+            )
+            if cur.rowcount != 1:
+                return False
+            if primary_worker_info:
+                conn.execute(
+                    "UPDATE tasks SET worker_id=?, account_id=?, driver=?, model_id=?, updated_at=? WHERE task_id=?",
+                    (
+                        primary_worker_info.get("worker_id"),
+                        primary_worker_info.get("account_id"),
+                        primary_worker_info.get("driver"),
+                        primary_worker_info.get("model_id"),
+                        ts,
+                        task_id,
+                    ),
+                )
+            if review_verdict is not None:
+                self._settle_pending_review(conn, task_id, turn_id, review_verdict, ts)
+            elif status != AttemptStatus.COMPLETED:
+                v = ReviewVerdict.CANCELLED if status == AttemptStatus.CANCELLED else ReviewVerdict.FAILED
+                self._settle_pending_review(conn, task_id, turn_id, v, ts)
+            return True
+
     def list_tasks(self, limit: int = 50) -> list[dict[str, Any]]:
         with self.readonly() as conn:
             rows = conn.execute(
                 "SELECT t.*, tr.status AS latest_turn_status, tr.patch_sha256 AS latest_patch_sha256, "
                 "tr.error_code AS latest_error_code "
                 "FROM tasks t LEFT JOIN turns tr ON tr.task_id=t.task_id AND tr.turn_id=t.latest_turn_id "
+                "WHERE t.parent_task_id IS NULL "
                 "ORDER BY t.updated_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()

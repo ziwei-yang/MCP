@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import time
 from typing import Any
 
 from agent_broker.adapters import AdapterRegistry, build_default_registry
-from agent_broker.config import DEFAULT_CONFIG_YAML, check_config_file_permissions
+from agent_broker.config import DEFAULT_CONFIG_YAML, check_config_file_permissions, load_review_policy
 from agent_broker.db import BrokerDB, BrokerDBError
 from agent_broker.git_ops import (
     apply_task,
@@ -55,6 +56,7 @@ from agent_broker.router import (
     compute_review_effective_reserved,
     make_quota_scope_id,
     resolve_requested_workers,
+    route_turn_fanout,
 )
 from agent_broker.rules import build_rules_preamble, discover_repo_rules
 
@@ -576,16 +578,17 @@ class BrokerService:
     def get_result(self, task_id: str, turn_id: int | None = None) -> dict[str, Any]:
         task, turn = self.db.get_task_and_turn(task_id, turn_id)
         summary = json.loads(turn["summary_json"]) if turn["summary_json"] else None
+        sdict = summary if isinstance(summary, dict) else {}
         return {
             "task_id": task["task_id"],
             "turn_id": turn["turn_id"],
             "role": task["role"],
             "status": turn["status"],
             "apply_status": task["apply_status"],
-            "worker_id": task["worker_id"],
-            "account_id": task["account_id"],
-            "model_id": task["model_id"],
-            "session_id": task["session_id"],
+            "worker_id": sdict.get("worker_id") or task["worker_id"],
+            "account_id": sdict.get("account_id") or task["account_id"],
+            "model_id": sdict.get("model_id") or task["model_id"],
+            "session_id": sdict.get("session_id") or task["session_id"],
             "patch_sha256": turn["patch_sha256"],
             "error_code": turn["error_code"],
             "summary": summary,
@@ -632,33 +635,39 @@ class BrokerService:
 
     # --- Turn execution (`agent-broker run <task_id> <turn_id>`) ---
 
+    def _build_patch_review_section(self, task: dict[str, Any]) -> str | None:
+        if not (task["role"] in ("review", "code_review", "plan_review") and task.get("source_task_id")):
+            return None
+        _, sturn = self.db.get_task_and_turn(task["source_task_id"], int(task["source_turn_id"]))
+        adir = Path(sturn["artifact_dir"])
+        patch_path = adir / "patch.diff"
+        manifest_path = adir / "manifest.json"
+        raw_diff_sha = (
+            hashlib.sha256(patch_path.read_bytes()).hexdigest()
+            if patch_path.exists()
+            else "missing"
+        )
+        return (
+            f"### Code Review Target (Immutable Artifact)\n"
+            f"- source_task_id: `{task['source_task_id']}`\n"
+            f"- source_turn_id: `{task['source_turn_id']}`\n"
+            f"- artifact_bundle_sha256 (broker canonical hash over manifest + patch): `{task['source_patch_sha256']}`\n"
+            f"- patch_diff_sha256 (`shasum -a 256` of patch.diff): `{raw_diff_sha}`\n"
+            f"- immutable patch file: `{patch_path}`\n"
+            f"- artifact manifest: `{manifest_path}`\n"
+            f"Review this immutable patch strictly in read-only mode. At the end of your response, "
+            f"you MUST output a JSON verdict line: "
+            f'`{{"review_verdict": "approved" | "changes_requested" | "blocked"}}`.'
+        )
+
     def _build_full_prompt(self, task: dict[str, Any], turn: dict[str, Any], workdir: Path, driver_id: str) -> str:
         rules = discover_repo_rules(workdir, Path(task["repo_root"]))
         preamble = build_rules_preamble(rules, driver_id)
         parts = [preamble]
 
-        if task["role"] in ("review", "code_review", "plan_review") and task["source_task_id"]:
-            _, sturn = self.db.get_task_and_turn(task["source_task_id"], int(task["source_turn_id"]))
-            adir = Path(sturn["artifact_dir"])
-            patch_path = adir / "patch.diff"
-            manifest_path = adir / "manifest.json"
-            raw_diff_sha = (
-                hashlib.sha256(patch_path.read_bytes()).hexdigest()
-                if patch_path.exists()
-                else "missing"
-            )
-            parts.append(
-                f"### Code Review Target (Immutable Artifact)\n"
-                f"- source_task_id: `{task['source_task_id']}`\n"
-                f"- source_turn_id: `{task['source_turn_id']}`\n"
-                f"- artifact_bundle_sha256 (broker canonical hash over manifest + patch): `{task['source_patch_sha256']}`\n"
-                f"- patch_diff_sha256 (`shasum -a 256` of patch.diff): `{raw_diff_sha}`\n"
-                f"- immutable patch file: `{patch_path}`\n"
-                f"- artifact manifest: `{manifest_path}`\n"
-                f"Review this immutable patch strictly in read-only mode. At the end of your response, "
-                f"you MUST output a JSON verdict line: "
-                f'`{{"review_verdict": "approved" | "changes_requested" | "blocked"}}`.'
-            )
+        patch_section = self._build_patch_review_section(task)
+        if patch_section:
+            parts.append(patch_section)
 
         if task["role"] in ("review", "code_review", "plan_review"):
             cur_turn = int(turn.get("turn_id", 1))
@@ -678,16 +687,274 @@ class BrokerService:
         parts.append(f"### Task Brief\n{turn['prompt']}")
         return "\n\n---\n\n".join(parts)
 
-    def run_turn(self, task_id: str, turn_id: int, *, worker: str | None = None) -> dict[str, Any]:
+    def run_turn(
+        self,
+        task_id: str,
+        turn_id: int,
+        *,
+        worker: str | None = None,
+        expect_review_verdict: bool = False,
+    ) -> dict[str, Any]:
         try:
-            return self._run_turn_impl(task_id, turn_id, worker=worker)
+            return self._run_turn_impl(
+                task_id,
+                turn_id,
+                worker=worker,
+                expect_review_verdict=expect_review_verdict,
+            )
         finally:
             try:
                 self.maybe_auto_gc()
             except Exception:
                 pass
 
-    def _run_turn_impl(self, task_id: str, turn_id: int, *, worker: str | None = None) -> dict[str, Any]:
+    def _run_dual_review_turn(
+        self,
+        config: BrokerConfig,
+        task: dict[str, Any],
+        turn: dict[str, Any],
+        selected_workers: tuple[str, ...],
+        warnings: list[str],
+    ) -> dict[str, Any]:
+        task_id = str(task["task_id"])
+        turn_id = int(turn["turn_id"])
+        has_patch = bool(task.get("source_task_id") and task.get("source_patch_sha256"))
+        expect_verdict = has_patch or task["role"] == "code_review"
+        patch_section = self._build_patch_review_section(task)
+        child_prompt = f"{patch_section}\n\n---\n\n{turn['prompt']}" if patch_section else str(turn["prompt"])
+
+        children = self.db.claim_dual_review_turn(
+            task_id,
+            turn_id,
+            selected_workers,
+            child_prompt_override=child_prompt,
+        )
+
+        title = (task.get("title") or "").strip() or derive_task_title(turn.get("prompt"))
+        model_labels = [f"{config.workers[wid].model} ({wid})" for _, wid in children]
+        _emit_progress(task_id, title, f"dual review started: {' + '.join(model_labels)}")
+
+        child_env = dict(os.environ)
+        child_env["AGENT_BROKER_CONFIG"] = str(self.config_path)
+        child_env["AGENT_BROKER_STATE_DIR"] = str(self.state_dir)
+
+        procs: list[tuple[str, str, subprocess.Popen[bytes]]] = []
+        for child_tid, wid in children:
+            cmd = [
+                sys.executable,
+                "-m",
+                "agent_broker.cli",
+                "run",
+                child_tid,
+                "1",
+                "--worker",
+                wid,
+            ]
+            if expect_verdict:
+                cmd.append("--expect-review-verdict")
+            p = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=None,
+                env=child_env,
+                start_new_session=True,
+            )
+            procs.append((child_tid, wid, p))
+
+        cancelled = False
+
+        def _on_cancel_signal(_signum: int, _frame: Any) -> None:
+            nonlocal cancelled
+            cancelled = True
+            for _, _, proc in procs:
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+
+        prev_term = signal.getsignal(signal.SIGTERM)
+        prev_int = signal.getsignal(signal.SIGINT)
+        try:
+            signal.signal(signal.SIGTERM, _on_cancel_signal)
+            signal.signal(signal.SIGINT, _on_cancel_signal)
+        except ValueError:
+            prev_term = prev_int = None
+
+        try:
+            while any(proc.poll() is None for _, _, proc in procs):
+                time.sleep(0.25)
+            for _, _, proc in procs:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+        finally:
+            if prev_term is not None:
+                signal.signal(signal.SIGTERM, prev_term)
+            if prev_int is not None:
+                signal.signal(signal.SIGINT, prev_int)
+
+        reports: list[dict[str, Any]] = []
+        succeeded: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        for idx, (child_tid, wid, _) in enumerate(procs, start=1):
+            wcfg = config.workers[wid]
+            acfg = config.accounts[wcfg.account]
+            res = self.get_result(child_tid, 1)
+            csum = res.get("summary") if isinstance(res.get("summary"), dict) else {}
+            st = str(res.get("status") or "failed")
+            model_id = str(csum.get("model_id") or res.get("model_id") or wcfg.model)
+            err_code = res.get("error_code") or csum.get("error_code")
+            conclusion_txt = str(csum.get("conclusion") or csum.get("error") or "")
+            verdict_val = csum.get("review_verdict")
+            entry = {
+                "route_index": idx,
+                "child_task_id": child_tid,
+                "worker_id": wid,
+                "account_id": acfg.account_id,
+                "driver": acfg.driver,
+                "model_id": model_id,
+                "effort": wcfg.effort,
+                "status": st,
+                "error_code": err_code,
+                "review_verdict": verdict_val,
+                "conclusion": conclusion_txt,
+                "session_id": res.get("session_id") or csum.get("session_id"),
+                "session_context": csum.get("session_context"),
+                "log_path": csum.get("log_path"),
+            }
+            reports.append(entry)
+            if st == AttemptStatus.COMPLETED.value:
+                succeeded.append(entry)
+            else:
+                failed.append(entry)
+
+        total = len(reports)
+        models_list = [r["model_id"] for r in reports]
+        workers_list = [r["worker_id"] for r in reports]
+        partial_failure = len(succeeded) >= 1 and len(failed) >= 1
+
+        notice: str | None = None
+        if cancelled:
+            notice = "双路审核已取消。"
+        elif partial_failure:
+            fail_desc = "; ".join(
+                f"{r['model_id']} ({r['worker_id']}): {r['error_code'] or r['status']}" for r in failed
+            )
+            notice = f"双路审核中 {len(failed)}/{total} 路失败（{fail_desc}），以下保留成功一路的完整审核报告，请注意风险或补跑。"
+        elif not succeeded:
+            fail_desc = "; ".join(
+                f"{r['model_id']} ({r['worker_id']}): {r['error_code'] or r['status']}" for r in failed
+            )
+            notice = f"双路审核全部失败（{fail_desc}）。"
+
+        dual_review_meta = {
+            "mode": "dual",
+            "requested_routes": 2,
+            "launched_routes": total,
+            "succeeded_routes": len(succeeded),
+            "failed_routes": len(failed),
+            "degraded_to_single": False,
+            "partial_failure": partial_failure,
+            "models": models_list,
+            "workers": workers_list,
+            "notice": notice,
+        }
+
+        header_models = " + ".join(f"{r['model_id']} ({r['worker_id']})" for r in reports)
+        header_lines = [f"[双路审核 | 成功 {len(succeeded)}/{total} | 模型：{header_models}]"]
+        if notice:
+            header_lines.append(f"⚠️ 注意：{notice}")
+
+        sections: list[str] = ["\n".join(header_lines)]
+        for r in reports:
+            verdict_tag = f" | verdict: {r['review_verdict']}" if r["review_verdict"] else ""
+            sec_head = f"## 审核报告 {r['route_index']}/{total} — {r['model_id']} ({r['worker_id']}) [状态: {r['status']}{verdict_tag}]"
+            if r["status"] == AttemptStatus.COMPLETED.value:
+                body = r["conclusion"] or "(无正文输出)"
+            else:
+                body = f"❌ 本路审核失败：{r['error_code'] or r['status']}"
+                if r["conclusion"]:
+                    body += f"\n{r['conclusion']}"
+            if r.get("log_path"):
+                body += f"\n\n*(log: `{r['log_path']}`)*"
+            sections.append(f"{sec_head}\n\n{body}")
+
+        combined_conclusion = "\n\n---\n\n".join(sections)
+
+        if cancelled:
+            final_status = AttemptStatus.CANCELLED
+            final_err: ErrorCode | None = None
+            merged_verdict: ReviewVerdict | None = ReviewVerdict.CANCELLED if has_patch else None
+        elif succeeded:
+            final_status = AttemptStatus.COMPLETED
+            final_err = None
+            merged_verdict = None
+            if expect_verdict:
+                verdicts = [r["review_verdict"] for r in reports]
+                if len(succeeded) == 2 and all(v == ReviewVerdict.APPROVED.value for v in verdicts):
+                    merged_verdict = ReviewVerdict.APPROVED
+                elif any(v == ReviewVerdict.BLOCKED.value for v in verdicts):
+                    merged_verdict = ReviewVerdict.BLOCKED
+                elif any(v == ReviewVerdict.CHANGES_REQUESTED.value for v in verdicts):
+                    merged_verdict = ReviewVerdict.CHANGES_REQUESTED
+                else:
+                    merged_verdict = ReviewVerdict.FAILED
+        else:
+            final_status = AttemptStatus.FAILED
+            first_err = failed[0]["error_code"] if failed else None
+            try:
+                final_err = ErrorCode(first_err) if first_err else ErrorCode.TASK_FAILED
+            except ValueError:
+                final_err = ErrorCode.TASK_FAILED
+            merged_verdict = ReviewVerdict.FAILED if has_patch else None
+
+        primary_entry = succeeded[0] if succeeded else reports[0]
+        summary_obj = {
+            "conclusion": combined_conclusion,
+            "dual_review": dual_review_meta,
+            "reports": reports,
+            "worker_id": primary_entry["worker_id"],
+            "account_id": primary_entry["account_id"],
+            "driver": primary_entry["driver"],
+            "model_id": primary_entry["model_id"],
+            "session_id": primary_entry.get("session_id"),
+            "review_verdict": merged_verdict.value if merged_verdict else None,
+            "error_code": final_err.value if final_err else None,
+            "log_path": primary_entry.get("log_path"),
+        }
+
+        self.db.finalize_dual_review_turn(
+            task_id,
+            turn_id,
+            status=final_status,
+            summary=summary_obj,
+            primary_worker_info=primary_entry,
+            error_code=final_err,
+            review_verdict=merged_verdict,
+        )
+        _emit_progress(task_id, title, f"dual review finished status={final_status.value} ({len(succeeded)}/{total})")
+        return {
+            "task_id": task_id,
+            "turn_id": turn_id,
+            "status": final_status.value,
+            "summary": summary_obj,
+            "warnings": warnings,
+        }
+
+    def _run_turn_impl(
+        self,
+        task_id: str,
+        turn_id: int,
+        *,
+        worker: str | None = None,
+        expect_review_verdict: bool = False,
+    ) -> dict[str, Any]:
         config, warnings = self.load_config()
         reap_stale_attempts(self.db, config)
 
@@ -725,6 +992,35 @@ class BrokerService:
             requested_worker=clean_worker or task.get("requested_worker"),
             force=False,
         )
+
+        # Dual-model parallel review when review_policy.yaml sets fanout=2 (zero restart for legacy MCP sessions).
+        policy = load_review_policy(self.config_path)
+        rcfg = config.roles.get(task["role"])
+        degraded_dual_notice: str | None = None
+        if (
+            policy.fanout == 2
+            and clean_worker is None
+            and not task.get("requested_worker")
+            and not task.get("parent_task_id")
+            and not (turn_id > 1 and task.get("session_id"))
+            and rcfg is not None
+            and rcfg.pool == "review"
+            and rcfg.mode == RoleMode.READ_ONLY
+        ):
+            with self.db.readonly() as conn:
+                rstate = self.db.build_routing_state(conn, config, time.time())
+            fdec = route_turn_fanout(config, rstate, task["role"], fanout=2)
+            if len(fdec.selected_worker_ids) >= 2:
+                return self._run_dual_review_turn(
+                    config, task, turn, fdec.selected_worker_ids, warnings
+                )
+            if len(fdec.selected_worker_ids) == 1:
+                only_wid = fdec.selected_worker_ids[0]
+                only_model = config.workers[only_wid].model
+                self.db.set_requested_worker(task_id, only_wid)
+                degraded_dual_notice = (
+                    f"当前审核池仅 1 个不同模型可用（{only_model} / {only_wid}），本次已自动降级为单路审核。"
+                )
 
         runner_pid = os.getpid()
         runner_start = get_process_start_time(runner_pid) or str(time.time())
@@ -958,7 +1254,8 @@ class BrokerService:
                     wcfg.model,
                     config.safety_defaults.extra_forbidden_models,
                     is_code_review=(
-                        task["role"] == "code_review"
+                        expect_review_verdict
+                        or task["role"] == "code_review"
                         or (task["role"] in ("review", "plan_review") and bool(task["source_task_id"]))
                     ),
                 )
@@ -1020,12 +1317,56 @@ class BrokerService:
                 if parsed.context_stats:
                     session_context.update(parsed.context_stats)
 
+                resolved_model = parsed.resolved_model or att["model_id"]
+                conclusion_body = parsed.summary_text[:3000]
+                gate_verdict = parsed.review_verdict
+                dual_meta: dict[str, Any] | None = None
+                dual_reports: list[dict[str, Any]] | None = None
+                if degraded_dual_notice is not None:
+                    dual_meta = {
+                        "mode": "single_degraded",
+                        "requested_routes": 2,
+                        "launched_routes": 1,
+                        "succeeded_routes": 1 if final_status == AttemptStatus.COMPLETED else 0,
+                        "failed_routes": 0 if final_status == AttemptStatus.COMPLETED else 1,
+                        "degraded_to_single": True,
+                        "partial_failure": False,
+                        "models": [resolved_model],
+                        "workers": [att["worker_id"]],
+                        "notice": degraded_dual_notice,
+                    }
+                    dual_reports = [
+                        {
+                            "route_index": 1,
+                            "worker_id": att["worker_id"],
+                            "account_id": att["account_id"],
+                            "driver": att["driver"],
+                            "model_id": resolved_model,
+                            "effort": wcfg.effort,
+                            "status": final_status.value,
+                            "error_code": final_err.value if final_err else None,
+                            "review_verdict": parsed.review_verdict.value if parsed.review_verdict else None,
+                            "conclusion": conclusion_body,
+                            "session_id": parsed.session_id,
+                            "session_context": session_context,
+                            "log_path": str(stdout_log),
+                        }
+                    ]
+                    conclusion_body = (
+                        f"[双路审核（自动降级单路）| 成功 {dual_meta['succeeded_routes']}/1 | 模型：{resolved_model} ({att['worker_id']})]\n"
+                        f"⚠️ 注意：{degraded_dual_notice}\n\n"
+                        f"## 审核报告 1/1 — {resolved_model} ({att['worker_id']})\n\n"
+                        f"{conclusion_body}"
+                    )
+                    if task.get("source_patch_sha256"):
+                        gate_verdict = ReviewVerdict.FAILED
+
                 summary_obj = {
-                    "conclusion": parsed.summary_text[:3000],
+                    "conclusion": conclusion_body,
                     "worker_id": att["worker_id"],
                     "account_id": att["account_id"],
                     "driver": att["driver"],
-                    "model_id": parsed.resolved_model or att["model_id"],
+                    "model_id": resolved_model,
                     "session_id": parsed.session_id,
                     "session_context": session_context,
                     "announce_fallback": bool(att["announce_fallback"]),
@@ -1033,10 +1374,13 @@ class BrokerService:
                     "changed_files": changed_files,
                     "diff_stat": diff_stat,
                     "patch_sha256": patch_sha,
-                    "review_verdict": parsed.review_verdict.value if parsed.review_verdict else None,
+                    "review_verdict": gate_verdict.value if gate_verdict else None,
                     "error_code": final_err.value if final_err else None,
                     "log_path": str(stdout_log),
                 }
+                if dual_meta is not None:
+                    summary_obj["dual_review"] = dual_meta
+                    summary_obj["reports"] = dual_reports
 
                 won = self.db.cas_complete_attempt(
                     attempt_id,
@@ -1048,7 +1392,7 @@ class BrokerService:
                     artifact_dir=art_dir_str,
                     worktree_path=str(wt_path) if wt_path else None,
                     error_code=final_err,
-                    review_verdict=parsed.review_verdict,
+                    review_verdict=gate_verdict,
                 )
                 out_status = final_status.value if won else "superseded"
                 _emit_finished(out_status)

@@ -400,6 +400,20 @@ class RuntimeRoutingState:
 
 
 @dataclass(frozen=True)
+class ReviewPolicy:
+    fanout: int = 1
+
+
+@dataclass(frozen=True)
+class FanoutRouteDecision:
+    selected_worker_ids: tuple[str, ...]
+    degraded_to_single: bool = False
+    degraded_reason: str | None = None
+    error_code: ErrorCode | None = None
+    evaluations: tuple[CandidateEvaluation, ...] = ()
+
+
+@dataclass(frozen=True)
 class ProbeResult:
     account_id: str
     driver: str

@@ -20,6 +20,7 @@ from agent_broker.models import (
     PoolConfig,
     QuotaDefaults,
     QuotaOverride,
+    ReviewPolicy,
     RoleConfig,
     RoleMode,
     SafetyDefaults,
@@ -880,6 +881,27 @@ def check_config_file_permissions(path: Path) -> str | None:
     if mode & 0o077:
         return f"Config file {path} has permissions {oct(mode)}; expected 0600"
     return None
+
+
+def load_review_policy(config_path: Path) -> ReviewPolicy:
+    """Hot-load optional companion ``review_policy.yaml`` without breaking legacy MCP config parsers."""
+    env_path = os.environ.get("AGENT_BROKER_REVIEW_POLICY", "").strip()
+    policy_path = Path(os.path.expanduser(env_path)) if env_path else (config_path.parent / "review_policy.yaml")
+    if not policy_path.is_file():
+        return ReviewPolicy(fanout=1)
+    try:
+        raw = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ConfigValidationError(f"Invalid YAML in {policy_path}: {exc}") from exc
+    if raw is None:
+        return ReviewPolicy(fanout=1)
+    if not isinstance(raw, dict):
+        raise ConfigValidationError(f"{policy_path} must be a YAML mapping")
+    _reject_unknown_keys(raw, {"fanout"}, str(policy_path))
+    fanout = raw.get("fanout", 1)
+    if isinstance(fanout, bool) or not isinstance(fanout, int) or fanout not in (1, 2):
+        raise ConfigValidationError(f"{policy_path}.fanout must be 1 or 2")
+    return ReviewPolicy(fanout=fanout)
 
 
 DEFAULT_CONFIG_YAML = """\
