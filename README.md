@@ -6,6 +6,8 @@
 
 ## TL;DR（30 秒看懂）
 
+![agent-broker tmux 多引擎并行调度与实时配额示意图](./docs/tmux-preview.svg)
+
 **这是什么？**  
 一个跑在本机的 MCP + CLI 工具，把 **主对话**（Planner）和 **子代理**（Subagent）拆开：你可以同时挂载 **AGY**（Neon / Opus）、**Claude Code**、**Codex**、**MiniMax**（`mcode`）、**Kimi** 等多个订阅和账号。主对话只管拆任务和验收；具体干活全交给 `agent-broker` 自动挑余量最足的账号执行，跑完自动通知主对话。
 
