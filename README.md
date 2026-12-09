@@ -1,6 +1,6 @@
 # agent-broker — 多引擎 × 多账号 Subagent 调度器 (MCP)
 
-> **三段式阅读**：最前面是 **[TL;DR 速览](#tldr30-秒看懂)**（30 秒看完）｜中间是 **[详细说明](#详细说明)**（调配置、查规则时看）｜最后面是 **[给 AI 看的接入协议](#给-ai-看的planner--agent-接入与调度协议)**（贴进 `CLAUDE.md` / `GEMINI.md`）。
+> **三段式阅读**：最前面是 **[TL;DR 速览](#tldr30-秒看懂)**（30 秒看完）｜中间是 **[规则与公式](#规则与公式)**（只看角色定义、路由规则和计算公式）｜最后面是 **[给 AI 看的接入与运维手册](#给-ai-看的接入协议安装与运维)**（MCP 协议、安装注册、CLI 与 tmux 配置）。
 
 ---
 
@@ -24,11 +24,11 @@
 - **tmux 状态栏 + 长期用量记录**：顶部按当前活跃终端宽度自动 1～4 列左对齐展示正在跑的子代理（带 `[T4 4/6]` 步骤高亮），下方展示各家余量进度条；每次刷新顺手把各服务的 `%` 变化和 token 记进 SQLite，月底随时核查有没有偷偷缩水。
 
 **怎么用？**  
-作为 MCP Server 直接集成在 **Claude Code** 和 **Antigravity**（Neon / AGY）里（也支持 Codex）。接好之后平时直接在主对话里正常提需求就行，不用手动敲命令；需要安装或排查时再看下方的 [安装与日常运维](#二安装接入与日常运维)。
+作为 MCP Server 直接集成在 **Claude Code** 和 **Antigravity**（Neon / AGY）里（也支持 Codex）。接好之后平时直接在主对话里正常提需求就行，不用手动敲命令；安装和运维细节全部放在最后的 [给 AI 看的接入与运维手册](#给-ai-看的接入协议安装与运维)。
 
 ---
 
-## 详细说明
+## 规则与公式
 
 ```mermaid
 flowchart LR
@@ -43,9 +43,7 @@ flowchart LR
     A -- "3. 自动通知主对话 -> get_result / apply" --> P
 ```
 
-### 一、子代理分派与负载均衡规则
-
-#### 1. 角色、路由池与分时段策略
+### 1. 角色、路由池与分时段策略
 
 每个 tier 支持可选的 `active_hours: "HH:MM-HH:MM"` 与 `active_tz`（默认 `Asia/Hong_Kong`，半开区间 `[start, end)`，支持跨午夜如 `23:00-09:00`；建议写在独立的 `~/.config/agent-broker/tier_schedule.yaml` 里按 tier 名叠加，热加载且不影响已打开的旧会话）。
 
@@ -59,7 +57,7 @@ flowchart LR
 - **禁用模型与只看项**：`fable` 在代码层硬禁，绝不进子代理池；Claude 的 `Fable` 周用量只显示在 tmux 状态栏供主对话参考。
 - **临时指定引擎**：`create_task(..., worker="minimax_acc01")` 或 `agent-broker run <id> <turn> --worker codex` 可临时覆盖默认路由（只读、额度与安全限制照常生效）。
 
-#### 2. 池内负载均衡打分（`%/h`）
+### 2. 池内负载均衡打分（`%/h`）
 
 同一 tier 内多个可用 worker 按 **扣除预留后的每小时可用余量** 竞争：
 
@@ -74,7 +72,7 @@ score      = base_rate * atten_5h * worker.weight
 - 距离重置越近、余量越足的账号得分越高；得分相同时优先选最久没派过活的（LRU），再按 `worker_id` 字母序决定。
 - `opus_acc01`（Claude）默认 `weight = 0.5`，其余 `1.0`。
 
-#### 3. 停派上限与主对话动态预留
+### 3. 停派上限与主对话动态预留
 
 除打分扣 `5%` 外，派发前还会按同桶正在跑的并发数做并发预扣 `used_pct + inflight * inflight_hold_pct >= threshold`（`AGY-G`: `5h 2% / 7d 1%`，`AGY-3P`: `5h 10% / 7d 15%`，`Claude`: `7d 1%`，`Codex`: `5h 3% / 7d 1%`），并发越多越临近上限自动收窄；标了 `is_planner_shared: true` 的主对话共享账号若拿不到有效云端快照，宁可暂停派发也不盲派。
 
@@ -86,11 +84,11 @@ score      = base_rate * atten_5h * worker.weight
 | **Codex**（`codex_acc01:default`） | `1.0` | `>= 100%` | `>= 100%` | 不跑主对话，用满或遇 429 才冷却 |
 | **MiniMax**（`minimax_acc01:default`，`mcode`） | `1.0` | `>= 100%`（无硬锁） | `>= 100%` | 不跑主对话，用到 100%；HKT `23:00–09:00` 享 50% 折扣 |
 
-#### 4. Codex 临期帮忙分担（可选 `spillover`）
+### 4. Codex 临期帮忙分担（可选 `spillover`）
 
 可在 `pools.execution.spillover` 开启：当 `primary` 最高小时余量 `< 0.55%/h` **且** Codex 剩 `>= 20%`、距重置 `<= 36h` 时，临时允许 Codex 以 `max_inflight: 1`、`score_weight: 0.25` 帮忙分担，避免临期余量白白过期。
 
-#### 5. 续接原会话、降级与 429 重试
+### 5. 续接原会话、降级与 429 重试
 
 - **续接原会话**（`reply_task`）：同一个任务的后续轮次固定回到原账号和原 CLI 会话，不中途换引擎。
 - **出错处理**：配置或安全违规立即停；登录/认证出错默认直接报错不悄悄换引擎；额度用尽或冷却时顺延下一 tier；首轮执行遇到 429 且 worktree 仍干净时自动冷却原桶并切到备选重试。
@@ -98,69 +96,9 @@ score      = base_rate * atten_5h * worker.weight
 
 ---
 
-### 二、安装、接入与日常运维
+## 给 AI 看的：接入协议、安装与运维
 
-#### 1. 环境要求、安装与配置文件
-- macOS / Linux，**Python 3.12+**、[`uv`](https://docs.astral.sh/uv/)、`git`
-- 安装并登录任意一个或多个 CLI：`claude`、`agy`、`codex`、`mcode`（MiniMax 官方 CLI，也兼容 `claude` 协议端点）、Kimi Code（隔离 `KIMI_CONFIG_DIR`）
-- 配置文件（`0600`，保存即热加载）：`~/.config/agent-broker/config.yaml`（独立扩展文件：`review_policy.yaml`、`tier_schedule.yaml`）
-- 运行数据 / SQLite / worktrees / 日志：`~/.local/state/agent-broker/`
-
-```bash
-git clone https://github.com/ziwei-yang/MCP.git ~/Proj/mcp && cd ~/Proj/mcp && uv sync
-ln -sf "$PWD/.venv/bin/agent-broker" ~/.local/bin/agent-broker
-ln -sf "$PWD/.venv/bin/agent-broker-mcp" ~/.local/bin/agent-broker-mcp
-ln -sf "$PWD/scripts/tmux-ai-usage" ~/.local/bin/tmux-ai-usage
-agent-broker init-config && agent-broker status --refresh
-```
-
-#### 2. 在主对话中注册 MCP Server
-- **Claude Code**：`claude mcp add -s user agent-broker -- ~/.local/bin/agent-broker-mcp`
-- **Antigravity**（`agy`）：在 `~/.gemini/config/mcp_config.json` 中注册 `"agent-broker": { "command": "/你的HOME目录/.local/bin/agent-broker-mcp" }`
-- （可选）**拦截客户端自带的子代理工具**：挂载 `hooks/claude_block_native_agent.sh` 或 `hooks/agy_block_native_subagent.sh`（macOS 请写成 `bash /路径/hooks/xxx.sh`；调试期可用 `AGENT_BROKER_ALLOW_NATIVE_SUBAGENT=1` 临时放行）。
-
-#### 3. 常用 CLI 命令
-```bash
-agent-broker status --refresh                         # 不耗 token 刷新并查看各家实时余量
-agent-broker watch                                    # 查看正在跑和最近的子代理
-agent-broker tail <task_id> -f -p                     # 跟踪可读进度
-agent-broker usage-report [--by month|week] [--json]  # 按月/周统计各服务配额与 token（查缩水）
-agent-broker cancel <task_id>                         # 中止任务并清理进程组
-agent-broker apply <task_id> --no-review-check        # 合入 worktree 补丁（或 discard 丢弃）
-agent-broker resolve-conflict <task_id> --resolution applied
-agent-broker clear-cooldown                           # 清除 429 冷却与临时封禁
-agent-broker gc                                       # 清理过期日志与已结束 worktree
-```
-
-#### 4. tmux 实时多行状态栏
-
-- 无子代理时占 2 行（AI 额度行 + 原底部状态栏）；有子代理时顶部自动扩 1～3 行（纯读缓存 ~2ms）。
-- **子代理显示**：`1/4  23m MNMX:M4:高:作业 [T4 4/6] W1:採樣層 Issue 030`（按当前活跃终端宽度和最长子代理宽度自动 1～4 列左对齐，宽屏 4 个只占 1～2 行；点击子代理行手动翻页）。
-- **余量进度条**：每个服务用色块填充宽度直观表示当前剩余比例（含只看项 `Fable`；MiniMax 只显示 7d，省略无硬锁的 5h），按终端宽度自动切换宽/窄版。
-
-在 `~/.tmux.conf` 中加入：
-```tmux
-set -g status 2
-set -g status-interval 1
-set -g @ai_quota_format '#[align=left]#{?#{e|<:#{client_width},#{?#{@ai_wide_width},#{@ai_wide_width},97}},#(bash ~/.local/bin/tmux-ai-usage narrow),#(bash ~/.local/bin/tmux-ai-usage wide)}'
-set -g @ai_bottom_format '#[align=left]#{T:status-left}#[align=centre]#{W:#{T:window-status-format},#{T:window-status-current-format}}#[align=right]#{T:status-right}'
-set -g status-format[0] '#[align=left]#{?#{e|<:#{client_width},#{?#{@ai_wide_width},#{@ai_wide_width},97}},#(bash ~/.local/bin/tmux-ai-usage narrow),#(bash ~/.local/bin/tmux-ai-usage wide)}'
-set -g status-format[1] '#[align=left]#{T:status-left}#[align=centre]#{W:#{T:window-status-format},#{T:window-status-current-format}}#[align=right]#{T:status-right}'
-bind-key -T root MouseDown1Status if-shell -F '#{==:#{mouse_status_range},ai_sub}' "run-shell -b 'bash ~/.local/bin/tmux-ai-usage subagent-next'" "switch-client -t ="
-```
-
-> **macOS 内核泄漏注意**：macOS（15.7.7 等）直接 shebang 执行脚本会在内核 `data.kalloc.1024` 每次泄漏 1 KB；所有 `#()` 必须经解释器调用（`#(bash ~/.local/bin/tmux-ai-usage ...)`），`tmux-ai-usage` 内部已同样处理。查看当前占用：`zprint | grep data.kalloc.1024`。手动刷新缓存：`bash ~/.local/bin/tmux-ai-usage --refresh wide`。
-
-#### 5. 多账号扩展与开发测试
-- 新增隔离账号：在 `config.yaml` 的 `accounts:` 下配置 `auth_isolation.mode: "isolated"` 和独立 `env` 凭据目录，再加到 `workers:` 与 `pools.*.tiers`，运行 `agent-broker status --refresh` 立即生效。
-- 详细设计与接口文档：[REQUIREMENTS.md](./REQUIREMENTS.md) · [STAGE0_CONTRACT.md](./STAGE0_CONTRACT.md) · [PLANNER_GUIDE.md](./PLANNER_GUIDE.md)
-- 运行全套测试：`uv run pytest -q`
-
----
-
-## 给 AI 看的：Planner / Agent 接入与调度协议
-
-> **致接入本 MCP Server 的主对话 AI**（Claude Code / Antigravity / Codex 等）：可直接将本节放入全局 System Rule（`~/.claude/CLAUDE.md` / `~/.gemini/config/GEMINI.md`）。
+> **致接入本 MCP Server 的主对话 AI**（Claude Code / Antigravity / Codex 等）：第 1～2 节可直接放入全局 System Rule（`~/.claude/CLAUDE.md` / `~/.gemini/config/GEMINI.md`）；第 3～6 节供安装、配置和排查使用。
 
 ### 1. MCP 工具清单（`agent-broker`）
 
@@ -187,3 +125,62 @@ bind-key -T root MouseDown1Status if-shell -F '#{==:#{mouse_status_range},ai_sub
 6. **直接派活、不操心额度**：选对 `role` 直接调用 `create_task`，不要派前预查 `engine_status` 或自行限流；仅在实际返回 `quota_blocked` / `auth_error` 时再查 `engine_status(refresh=True)` 如实汇报。禁在 prompt 粘贴明文密钥，禁在 `AGENT_BROKER_WORKER=1` 下嵌套调用。
 
 更精简的英文提示词卡片见 [PLANNER_GUIDE.md](./PLANNER_GUIDE.md)。
+
+### 3. 安装、配置与 MCP 注册
+
+- macOS / Linux，**Python 3.12+**、[`uv`](https://docs.astral.sh/uv/)、`git`
+- 安装并登录任意一个或多个 CLI：`claude`、`agy`、`codex`、`mcode`（MiniMax 官方 CLI，也兼容 `claude` 协议端点）、Kimi Code（隔离 `KIMI_CONFIG_DIR`）
+- 配置文件（`0600`，保存即热加载）：`~/.config/agent-broker/config.yaml`（独立扩展文件：`review_policy.yaml`、`tier_schedule.yaml`）
+- 运行数据 / SQLite / worktrees / 日志：`~/.local/state/agent-broker/`
+
+```bash
+git clone https://github.com/ziwei-yang/MCP.git ~/Proj/mcp && cd ~/Proj/mcp && uv sync
+ln -sf "$PWD/.venv/bin/agent-broker" ~/.local/bin/agent-broker
+ln -sf "$PWD/.venv/bin/agent-broker-mcp" ~/.local/bin/agent-broker-mcp
+ln -sf "$PWD/scripts/tmux-ai-usage" ~/.local/bin/tmux-ai-usage
+agent-broker init-config && agent-broker status --refresh
+```
+
+**在主对话中注册 MCP Server：**
+- **Claude Code**：`claude mcp add -s user agent-broker -- ~/.local/bin/agent-broker-mcp`
+- **Antigravity**（`agy`）：在 `~/.gemini/config/mcp_config.json` 中注册 `"agent-broker": { "command": "/你的HOME目录/.local/bin/agent-broker-mcp" }`
+- （可选）**拦截客户端自带的子代理工具**：挂载 `hooks/claude_block_native_agent.sh` 或 `hooks/agy_block_native_subagent.sh`（macOS 请写成 `bash /路径/hooks/xxx.sh`；调试期可用 `AGENT_BROKER_ALLOW_NATIVE_SUBAGENT=1` 临时放行）。
+
+### 4. 常用 CLI 命令
+
+```bash
+agent-broker status --refresh                         # 不耗 token 刷新并查看各家实时余量
+agent-broker watch                                    # 查看正在跑和最近的子代理
+agent-broker tail <task_id> -f -p                     # 跟踪可读进度
+agent-broker usage-report [--by month|week] [--json]  # 按月/周统计各服务配额与 token（查缩水）
+agent-broker cancel <task_id>                         # 中止任务并清理进程组
+agent-broker apply <task_id> --no-review-check        # 合入 worktree 补丁（或 discard 丢弃）
+agent-broker resolve-conflict <task_id> --resolution applied
+agent-broker clear-cooldown                           # 清除 429 冷却与临时封禁
+agent-broker gc                                       # 清理过期日志与已结束 worktree
+```
+
+### 5. tmux 实时多行状态栏
+
+- 无子代理时占 2 行（AI 额度行 + 原底部状态栏）；有子代理时顶部自动扩 1～3 行（纯读缓存 ~2ms）。
+- **子代理显示**：`1/4  23m MNMX:M4:高:作业 [T4 4/6] W1:採樣層 Issue 030`（按当前活跃终端宽度和最长子代理宽度自动 1～4 列左对齐，宽屏 4 个只占 1～2 行；点击子代理行手动翻页）。
+- **余量进度条**：每个服务用色块填充宽度直观表示当前剩余比例（含只看项 `Fable`；MiniMax 只显示 7d，省略无硬锁的 5h），按终端宽度自动切换宽/窄版。
+
+在 `~/.tmux.conf` 中加入：
+```tmux
+set -g status 2
+set -g status-interval 1
+set -g @ai_quota_format '#[align=left]#{?#{e|<:#{client_width},#{?#{@ai_wide_width},#{@ai_wide_width},97}},#(bash ~/.local/bin/tmux-ai-usage narrow),#(bash ~/.local/bin/tmux-ai-usage wide)}'
+set -g @ai_bottom_format '#[align=left]#{T:status-left}#[align=centre]#{W:#{T:window-status-format},#{T:window-status-current-format}}#[align=right]#{T:status-right}'
+set -g status-format[0] '#[align=left]#{?#{e|<:#{client_width},#{?#{@ai_wide_width},#{@ai_wide_width},97}},#(bash ~/.local/bin/tmux-ai-usage narrow),#(bash ~/.local/bin/tmux-ai-usage wide)}'
+set -g status-format[1] '#[align=left]#{T:status-left}#[align=centre]#{W:#{T:window-status-format},#{T:window-status-current-format}}#[align=right]#{T:status-right}'
+bind-key -T root MouseDown1Status if-shell -F '#{==:#{mouse_status_range},ai_sub}' "run-shell -b 'bash ~/.local/bin/tmux-ai-usage subagent-next'" "switch-client -t ="
+```
+
+> **macOS 内核泄漏注意**：macOS（15.7.7 等）直接 shebang 执行脚本会在内核 `data.kalloc.1024` 每次泄漏 1 KB；所有 `#()` 必须经解释器调用（`#(bash ~/.local/bin/tmux-ai-usage ...)`），`tmux-ai-usage` 内部已同样处理。查看当前占用：`zprint | grep data.kalloc.1024`。手动刷新缓存：`bash ~/.local/bin/tmux-ai-usage --refresh wide`。
+
+### 6. 多账号扩展与开发测试
+
+- 新增隔离账号：在 `config.yaml` 的 `accounts:` 下配置 `auth_isolation.mode: "isolated"` 和独立 `env` 凭据目录，再加到 `workers:` 与 `pools.*.tiers`，运行 `agent-broker status --refresh` 立即生效。
+- 详细设计与接口文档：[REQUIREMENTS.md](./REQUIREMENTS.md) · [STAGE0_CONTRACT.md](./STAGE0_CONTRACT.md) · [PLANNER_GUIDE.md](./PLANNER_GUIDE.md)
+- 运行全套测试：`uv run pytest -q`
