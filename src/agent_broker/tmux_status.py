@@ -78,14 +78,13 @@ ACTIVE_NARROW_PROGRESS_MAX = 14
 ACTIVE_MODEL_MAX = 32
 #: Maximum number of dedicated subagent rows (tmux max `status` is 5: 3 subagents + 1 quota + 1 bottom).
 MAX_SUBAGENT_LINES = 3
-SUBAGENT_ROW_WIDE_CALLER_MAX = 32
-SUBAGENT_ROW_WIDE_TITLE_MAX = 36
-SUBAGENT_ROW_WIDE_PROGRESS_MAX = 52
-SUBAGENT_ROW_NARROW_CALLER_MAX = 14
-SUBAGENT_ROW_NARROW_TITLE_MAX = 20
-SUBAGENT_ROW_NARROW_PROGRESS_MAX = 24
+SUBAGENT_ROW_WIDE_CALLER_MAX = 96
+SUBAGENT_ROW_STEP_MAX = 24
+SUBAGENT_ROW_NARROW_STEP_MAX = 18
 SUBAGENT_ROW_NARROW_MODEL_MAX = 22
 SUBAGENT_ROW_NARROW_MAX_COLS = 88
+SUBAGENT_GRID_CELL_COLS = 76
+SUBAGENT_GRID_GAP = 2
 SUBAGENT_ROW_ROLE_MAX = 20
 ACTIVE_COLLECT_TITLE_MAX = 48
 ACTIVE_STATUSES = ("starting", "running", "cancelling")
@@ -359,6 +358,9 @@ def _build_entries(
         observed_at = _to_float(w.get("observed_at")) or 0.0
         if driver == "claude" and bucket == "default" and w.get("planner_shared") and claude_passive is not None:
             windows = _merge_claude_passive(windows, observed_at, claude_passive)
+        if driver == "minimax" and "5h" in windows:
+            # MiniMax does not enforce a 5h lock; omit 5h from status bar display.
+            windows = {k: v for k, v in windows.items() if k != "5h"}
 
         freshness = str(w.get("freshness") or "")
         entries.append(
@@ -795,13 +797,17 @@ def render_subagent_row(
     index: int | None = None,
     total: int | None = None,
     now: float | None = None,
+    max_cols: int | None = None,
 ) -> str:
     """Render one active subagent as a dedicated full-row tmux status badge.
 
     Format:
-      ``{index}/{total} {mins:3d}m {model}:{role_short} {caller}-{title} {progress} ``
-      (``{index}/{total}`` and ``{mins}m`` are omitted when absent; ``{mins}`` is capped at 999).
-    Narrow mode budgets all fields by terminal display width (CJK = 2 cols) within ``<= 88`` cols.
+      ``{index}/{total} {mins:3d}m {model}:{role_short} [{step}] {caller_or_title} ``
+      (``{index}/{total}``, ``{mins}m``, and ``[{step}]`` are omitted when absent; ``{mins}`` is capped at 999).
+    Shows optional highlighted ``[{step}]`` (omitted if already verbatim inside ``caller``/``title``)
+    followed by the expanded ``caller`` topic (falling back to ``title`` only when ``caller``
+    is empty); verbose task title suffixes and live tool progress are intentionally omitted.
+    Narrow mode (or explicit ``max_cols``) budgets fields by terminal display width (CJK = 2 cols).
     """
     if not isinstance(subagent, dict):
         return ""
@@ -814,7 +820,11 @@ def render_subagent_row(
     )
     role_short = _short_role(subagent.get("role"))
     raw_title = _clean_unescaped(subagent.get("title")) or "(untitled)"
-    raw_progress = _strip_tool_prefix(_clean_unescaped(subagent.get("latest_progress")))
+    has_caller = bool(raw_caller)
+    raw_topic = raw_caller if has_caller else raw_title
+    raw_step = _clean_unescaped(subagent.get("step")).strip("[]").strip()
+    if raw_step and raw_step.lower() in raw_topic.lower():
+        raw_step = ""
 
     has_pos = (
         isinstance(index, int)
@@ -830,67 +840,32 @@ def render_subagent_row(
     has_extra = isinstance(extra_count, int) and not isinstance(extra_count, bool) and extra_count > 0
     extra_text = f" (+{extra_count})" if has_extra else ""
 
-    if narrow:
-        clipped_caller = _clip_display_width(raw_caller, SUBAGENT_ROW_NARROW_CALLER_MAX) if raw_caller else ""
+    col_budget = max_cols if (isinstance(max_cols, int) and max_cols > 0) else (SUBAGENT_ROW_NARROW_MAX_COLS if narrow else None)
+    if col_budget is not None:
         clipped_model = _clip_display_width(raw_model, SUBAGENT_ROW_NARROW_MODEL_MAX) or "?"
         model_role_raw = f"{clipped_model}:{role_short}" if role_short else clipped_model
-
-        def _fixed_width(c_str: str) -> int:
-            # When caller is present: " {caller}-" adds (display_width(caller) + 1) cols before title.
-            c_cols = (_display_width(c_str) + 1) if c_str else 0
-            # Optional "{index}/{total} " and "{mins}m " before model(role).
-            b_cols = (_display_width(badge_text) + 1) if badge_text else 0
-            e_cols = (_display_width(elapsed_text) + 1) if elapsed_text else 0
-            # [badge + " "] + [elapsed + " "] + model(role) + caller- + optional " (+N)" + trailing " " (1)
-            return b_cols + e_cols + _display_width(model_role_raw) + c_cols + _display_width(extra_text) + 1
-
-        fixed_cols = _fixed_width(clipped_caller)
-        if fixed_cols > SUBAGENT_ROW_NARROW_MAX_COLS and clipped_caller:
-            base_without_caller = _fixed_width("")
-            caller_avail = SUBAGENT_ROW_NARROW_MAX_COLS - base_without_caller - 1
-            clipped_caller = _clip_display_width(raw_caller, caller_avail) if caller_avail >= 3 else ""
-            fixed_cols = _fixed_width(clipped_caller)
-
-        remaining = max(0, SUBAGENT_ROW_NARROW_MAX_COLS - fixed_cols)
-        if remaining < 2:
-            clipped_title = ""
-            clipped_progress = ""
-            if clipped_caller and remaining < 1:
-                clipped_caller = ""
-        else:
-            avail = remaining - 1  # 1 col for the space before caller-title / title
-            if raw_progress:
-                if avail >= SUBAGENT_ROW_NARROW_TITLE_MAX + 1 + 6:
-                    title_budget = SUBAGENT_ROW_NARROW_TITLE_MAX
-                elif avail >= 8:
-                    title_budget = min(SUBAGENT_ROW_NARROW_TITLE_MAX, max(4, (avail - 1) // 2))
-                else:
-                    title_budget = min(SUBAGENT_ROW_NARROW_TITLE_MAX, avail)
-                clipped_title = _clip_display_width(raw_title, title_budget)
-                prog_remaining = avail - _display_width(clipped_title) - 1  # 1 col for space before progress
-                if prog_remaining >= 3:
-                    clipped_progress = _clip_display_width(
-                        raw_progress, min(SUBAGENT_ROW_NARROW_PROGRESS_MAX, prog_remaining)
-                    )
-                else:
-                    clipped_title = _clip_display_width(raw_title, min(SUBAGENT_ROW_NARROW_TITLE_MAX, avail))
-                    clipped_progress = ""
-            else:
-                clipped_title = _clip_display_width(raw_title, min(SUBAGENT_ROW_NARROW_TITLE_MAX, avail))
-                clipped_progress = ""
+        b_cols = (_display_width(badge_text) + 1) if badge_text else 0
+        e_cols = (_display_width(elapsed_text) + 1) if elapsed_text else 0
+        # [badge + " "] + [elapsed + " "] + model(role) + optional " (+N)" + trailing " " (1)
+        base_cols = b_cols + e_cols + _display_width(model_role_raw) + _display_width(extra_text) + 1
+        clipped_step = ""
+        if raw_step:
+            # Need at least " [x]" (3 cols + step width) inside col_budget
+            max_step_cols = min(SUBAGENT_ROW_NARROW_STEP_MAX, col_budget - base_cols - 3)
+            if max_step_cols >= 1:
+                clipped_step = _clip_display_width(raw_step, max_step_cols)
+        step_cols = (_display_width(clipped_step) + 3) if clipped_step else 0  # " [" + step + "]"
+        topic_avail = col_budget - base_cols - step_cols - 1  # 1 col for space before topic
+        clipped_topic = _clip_display_width(raw_topic, topic_avail) if topic_avail >= 1 else ""
     else:
-        clipped_caller = _clip_display_width(raw_caller, SUBAGENT_ROW_WIDE_CALLER_MAX) if raw_caller else ""
         clipped_model = _clip_display_width(raw_model, ACTIVE_MODEL_MAX) or "?"
         model_role_raw = f"{clipped_model}:{role_short}" if role_short else clipped_model
-        clipped_title = _clip_display_width(raw_title, SUBAGENT_ROW_WIDE_TITLE_MAX)
-        clipped_progress = (
-            _clip_display_width(raw_progress, SUBAGENT_ROW_WIDE_PROGRESS_MAX) if raw_progress else ""
-        )
+        clipped_step = _clip_display_width(raw_step, SUBAGENT_ROW_STEP_MAX) if raw_step else ""
+        clipped_topic = _clip_display_width(raw_topic, SUBAGENT_ROW_WIDE_CALLER_MAX)
 
-    caller = escape_tmux(clipped_caller)
     model_role = escape_tmux(model_role_raw)
-    title = escape_tmux(clipped_title)
-    progress = escape_tmux(clipped_progress)
+    step = escape_tmux(clipped_step)
+    topic = escape_tmux(clipped_topic)
 
     badge_part = f"#[fg={ACTIVE_ACCENT_FG}]#[bright]{badge_text}#[nobright] " if badge_text else ""
     elapsed_part = f"#[fg={SUBTLE_FG}]{elapsed_text}#[fg={BASE_FG}] " if elapsed_text else ""
@@ -900,17 +875,14 @@ def render_subagent_row(
         f"{elapsed_part}"
         f"#[fg={SUBAGENT_MODEL_FG}]#[bright]{model_role}#[nobright]#[fg={BASE_FG}]"
     )
-    if caller and title:
-        topic_part = f" #[fg={SUBAGENT_CALLER_FG}]{caller}#[fg={SUBTLE_FG}]-#[fg={BASE_FG}]{title}"
-    elif title:
-        topic_part = f" {title}"
-    elif caller:
-        topic_part = f" #[fg={SUBAGENT_CALLER_FG}]{caller}#[fg={BASE_FG}]"
+    step_part = f" #[fg={ACTIVE_ACCENT_FG}]#[bright][{step}]#[nobright]#[fg={BASE_FG}]" if step else ""
+    if topic and has_caller:
+        topic_part = f" #[fg={SUBAGENT_CALLER_FG}]{topic}#[fg={BASE_FG}]"
+    elif topic:
+        topic_part = f" {topic}"
     else:
         topic_part = ""
-    body = topic_part
-    if progress:
-        body += f" #[fg={SUBAGENT_PROGRESS_FG}]{progress}#[fg={BASE_FG}]"
+    body = f"{step_part}{topic_part}"
     tail = (
         f" #[fg={ACTIVE_ACCENT_FG}]#[bright](+{extra_count})#[nobright]#[fg={BASE_FG}]"
         if has_extra
@@ -955,6 +927,80 @@ def render_subagent_rows(
             )
         )
     return rows
+
+
+def render_subagent_grid_rows(
+    active_subagents: list[dict[str, Any]] | None,
+    *,
+    cols: int = 2,
+    cell_cols: int = SUBAGENT_GRID_CELL_COLS,
+    gap: int = SUBAGENT_GRID_GAP,
+    max_lines: int = MAX_SUBAGENT_LINES,
+    total_active: int | None = None,
+    now: float | None = None,
+) -> list[str]:
+    """Pack active subagents into aligned multi-column tmux status rows (``cols`` per row).
+
+    Each cell is bounded to ``cell_cols`` display columns, and the shared column width is
+    dynamically set to the longest rendered cell (``max(visible_width(c))``) so columns stay
+    tightly packed without excessive whitespace while remaining strictly left-aligned.
+    """
+    if not active_subagents or max_lines <= 0 or cols <= 1:
+        return render_subagent_rows(
+            active_subagents, narrow=False, max_lines=max_lines, total_active=total_active, now=now
+        )
+    items = [a for a in active_subagents if isinstance(a, dict)]
+    if not items:
+        return []
+    now_ts = time.time() if now is None else float(now)
+    actual_total = (
+        max(len(items), total_active)
+        if isinstance(total_active, int) and not isinstance(total_active, bool) and total_active > 0
+        else len(items)
+    )
+    cells = [
+        render_subagent_row(item, index=idx + 1, total=actual_total, now=now_ts, max_cols=cell_cols)
+        for idx, item in enumerate(items)
+    ]
+    col_w = max((visible_width(c) for c in cells), default=0)
+    rows: list[str] = []
+    for start in range(0, len(cells), cols):
+        if len(rows) >= max_lines:
+            break
+        chunk = cells[start : start + cols]
+        parts: list[str] = []
+        for c_idx, cell in enumerate(chunk):
+            parts.append(cell)
+            if c_idx + 1 < len(chunk):
+                pad = max(0, col_w - visible_width(cell)) + gap
+                parts.append(f"#[bg=default]#[fg=default]{' ' * pad}")
+        rows.append("".join(parts))
+    return rows
+
+
+def subagent_grid_col_width(
+    active_subagents: list[dict[str, Any]] | None,
+    *,
+    cell_cols: int = SUBAGENT_GRID_CELL_COLS,
+    total_active: int | None = None,
+    now: float | None = None,
+) -> int:
+    """Return the display width of the longest active subagent cell (capped at ``cell_cols``)."""
+    if not active_subagents:
+        return 0
+    items = [a for a in active_subagents if isinstance(a, dict)]
+    if not items:
+        return 0
+    now_ts = time.time() if now is None else float(now)
+    actual_total = (
+        max(len(items), total_active)
+        if isinstance(total_active, int) and not isinstance(total_active, bool) and total_active > 0
+        else len(items)
+    )
+    return max(
+        visible_width(render_subagent_row(item, index=idx + 1, total=actual_total, now=now_ts, max_cols=cell_cols))
+        for idx, item in enumerate(items)
+    )
 
 
 def _find_attempt_log(state_dir: Path, task_id: str, turn_id: Any, attempt_id: str) -> Path | None:
@@ -1048,6 +1094,7 @@ def collect_active_subagents(state_dir: Path, *, limit: int = ACTIVE_QUERY_LIMIT
             att_cols = {r["name"] for r in conn.execute("PRAGMA table_info(attempts)").fetchall()}
             title_sel = "t.title AS task_title" if "title" in task_cols else "NULL AS task_title"
             caller_sel = "t.caller AS task_caller" if "caller" in task_cols else "NULL AS task_caller"
+            step_sel = "t.step AS task_step" if "step" in task_cols else "NULL AS task_step"
             workdir_sel = "t.workdir AS workdir" if "workdir" in task_cols else "NULL AS workdir"
             rpid_sel = "a.runner_pid AS runner_pid" if "runner_pid" in att_cols else "NULL AS runner_pid"
             driver_sel = "a.driver AS driver" if "driver" in att_cols else "NULL AS driver"
@@ -1061,7 +1108,7 @@ def collect_active_subagents(state_dir: Path, *, limit: int = ACTIVE_QUERY_LIMIT
                 "SELECT a.attempt_id AS attempt_id, a.task_id AS task_id, a.turn_id AS turn_id, "
                 f"a.status AS status, a.worker_id AS worker_id, {driver_sel}, a.model_id AS model_id, "
                 f"{effort_sel}, a.started_at AS started_at, {rpid_sel}, {dead_sel}, t.role AS role, tu.prompt AS prompt, "
-                f"{title_sel}, {caller_sel}, {workdir_sel} "
+                f"{title_sel}, {caller_sel}, {step_sel}, {workdir_sel} "
                 "FROM attempts a "
                 "LEFT JOIN tasks t ON t.task_id = a.task_id "
                 "LEFT JOIN turns tu ON tu.task_id = a.task_id AND tu.turn_id = a.turn_id "
@@ -1120,6 +1167,7 @@ def collect_active_subagents(state_dir: Path, *, limit: int = ACTIVE_QUERY_LIMIT
                     "status": escape_tmux(_clean_text(row["status"])),
                     "started_at": _to_float(row["started_at"]),
                     "caller": escape_tmux(caller),
+                    "step": escape_tmux(_clean_text(row["task_step"])) if row["task_step"] else "",
                     "title": escape_tmux(_clip(_clean_text(title), ACTIVE_COLLECT_TITLE_MAX)),
                     "latest_progress": escape_tmux(_clean_text(progress)) or None,
                 }
@@ -1233,11 +1281,15 @@ def write_tmux_cache_files(
     has_active: bool = False,
     subagent_rows_wide: list[str] | None = None,
     subagent_rows_narrow: list[str] | None = None,
+    subagent_rows_wide2: list[str] | None = None,
+    subagent_rows_wide3: list[str] | None = None,
+    subagent_rows_wide4: list[str] | None = None,
+    subagent_col_width: int | None = None,
 ) -> tuple[Path, Path]:
     """Atomically write quota and per-subagent cache files in ``cache_dir``.
 
     Writes ``rendered_wide.txt`` and ``rendered_narrow.txt`` for the AI quota row,
-    ``subagent_{i}_{wide,narrow}.txt`` for each active subagent row,
+    ``subagent_{i}_{wide,narrow,wide2,wide3,wide4}.txt`` for each active subagent row,
     ``active_count.txt`` with the row count, removes stale ``subagent_*_*.txt``
     files when the active count shrinks, and maintains the empty ``has_active``
     marker so ``scripts/tmux-ai-usage`` can switch to the fast re-render cadence.
@@ -1252,17 +1304,23 @@ def write_tmux_cache_files(
 
     rows_w = list(subagent_rows_wide) if subagent_rows_wide is not None else []
     rows_n = list(subagent_rows_narrow) if subagent_rows_narrow is not None else []
+    rows_w2 = list(subagent_rows_wide2) if subagent_rows_wide2 is not None else []
+    rows_w3 = list(subagent_rows_wide3) if subagent_rows_wide3 is not None else []
+    rows_w4 = list(subagent_rows_wide4) if subagent_rows_wide4 is not None else []
     count = max(len(rows_w), len(rows_n))
 
     written_subagent_names: set[str] = set()
-    for idx, row in enumerate(rows_w):
-        name = f"subagent_{idx}_wide.txt"
-        _atomic_write_text(cache_dir / name, row + "\n")
-        written_subagent_names.add(name)
-    for idx, row in enumerate(rows_n):
-        name = f"subagent_{idx}_narrow.txt"
-        _atomic_write_text(cache_dir / name, row + "\n")
-        written_subagent_names.add(name)
+    for suffix, rlist in (
+        ("wide", rows_w),
+        ("narrow", rows_n),
+        ("wide2", rows_w2),
+        ("wide3", rows_w3),
+        ("wide4", rows_w4),
+    ):
+        for idx, row in enumerate(rlist):
+            name = f"subagent_{idx}_{suffix}.txt"
+            _atomic_write_text(cache_dir / name, row + "\n")
+            written_subagent_names.add(name)
 
     for stale in cache_dir.glob("subagent_*_*.txt"):
         if stale.name not in written_subagent_names:
@@ -1273,6 +1331,13 @@ def write_tmux_cache_files(
 
     _atomic_write_text(cache_dir / "active_count.txt", f"{min(count, MAX_SUBAGENT_LINES)}\n")
     _atomic_write_text(cache_dir / "subagent_total.txt", f"{count}\n")
+    if subagent_col_width is not None and subagent_col_width > 0:
+        _atomic_write_text(cache_dir / "subagent_col_width.txt", f"{int(subagent_col_width)}\n")
+    elif count == 0:
+        try:
+            (cache_dir / "subagent_col_width.txt").unlink()
+        except FileNotFoundError:
+            pass
     if count == 0:
         try:
             (cache_dir / "subagent_page.txt").unlink()

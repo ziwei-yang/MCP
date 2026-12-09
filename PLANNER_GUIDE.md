@@ -5,11 +5,12 @@ Use `agent-broker` MCP to delegate subagent work across engines/accounts with re
 ## Core Protocol (Scheme B+)
 
 1. **Do NOT use native subagent tools** (`Agent`, `Task`, `invoke_subagent`, `define_subagent`) when delegating work — they are blocked by PreToolUse hooks. Use `agent-broker` instead.
-2. **Create a task** via MCP `create_task(role, prompt, workdir, title=..., caller=..., ...)`:
+2. **Create a task** via MCP `create_task(role, prompt, workdir, title=..., caller=..., step=..., ...)`:
    - Read-only roles: `explore` (`large_context` pool: 1M-context Neon-High / Claude Opus / MiniMax-M4 first), `review` (`review` pool: automatic dual-model parallel review picking the top 2 distinct models in order **Codex → MiniMax-M4 → Opus / Neon**, gracefully degrading to 1 when only 1 model is available; legacy aliases `plan_review` / `code_review` route identically to `review`)
    - Write roles (isolated git worktree): `implement`, `test`
-   - Optional `title`: concise human-readable goal/topic displayed in tmux subagent rows and progress logs (recommended whenever the prompt starts with context or instructions; otherwise derived from the first non-boilerplate prompt line).
-   - Optional `caller`: override the auto-detected caller label (by default auto-detected from `$TMUX_PANE` window index/title, `workdir` project name, and parent planner process/model, e.g. `W5:mcp(Neon)`).
+   - Optional `title`: concise human-readable goal/topic displayed in progress logs and as fallback when `caller` is empty.
+   - Optional `caller`: parent conversation topic shown directly in the tmux subagent status bar (up to 96 cols; auto-detected as `W{win}:{project}` if omitted), e.g. `採樣層 Issue 030` or `hft_zwy/026`.
+   - Optional `step`: technical plan step and total progress highlighted as `[step]` in the tmux status bar, e.g. `T4 4/6` or `S2 2/12`. **Always pass `step` for `implement` tasks** (and for `review`/`test` tied to a plan step); if calling from an older MCP session without `step`, include `T4(4/6)` inside `caller` (automatically de-duplicated if both contain the same token).
    - Optional `worker`: explicitly pin routing to a `worker_id` (e.g. `minimax_acc01`, `codex_acc01`) or `driver` name (e.g. `minimax`, `codex`, `claude`, `kimi`, `agy`). Passing `worker="..."` (or CLI `agent-broker run <task_id> <turn_id> --worker <driver|worker_id>`, which also works from pre-existing MCP sessions without restarting) overrides default `roles_allowed`/pool filters so you can explicitly run or evaluate any capable worker on any role (still enforcing read-only tool isolation, quota, and concurrency checks).
    - For `code_review` of a write task, pass `source_task_id` (and optional `source_turn_id`) so the review binds to the immutable patch artifact.
 3. **Run asynchronously in background shell (NO polling)**:

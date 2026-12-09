@@ -49,6 +49,7 @@ from agent_broker.proc import (
     terminate_runner,
 )
 from agent_broker.progress import IncrementalLogTailer, _sanitize_terminal_text, derive_task_title
+from agent_broker.usage_report import extract_attempt_tokens
 from agent_broker.router import (
     _evaluate_worker_base,
     _snapshot_freshness,
@@ -542,6 +543,7 @@ class BrokerService:
         source_turn_id: int | None = None,
         title: str | None = None,
         caller: str | None = None,
+        step: str | None = None,
         worker: str | None = None,
     ) -> dict[str, Any]:
         config, warnings = self.load_config()
@@ -588,6 +590,7 @@ class BrokerService:
 
         clean_title = _sanitize_terminal_text(title) or None if isinstance(title, str) else None
         resolved_caller = _detect_caller(wd, caller) or None
+        clean_step = _sanitize_terminal_text(step) or None if isinstance(step, str) else None
 
         task_id, turn_id = self.db.create_task(
             role=role,
@@ -602,6 +605,7 @@ class BrokerService:
             source_patch_sha256=src_sha,
             title=clean_title,
             caller=resolved_caller,
+            step=clean_step,
             requested_worker=clean_worker,
         )
         return {
@@ -611,6 +615,7 @@ class BrokerService:
             "mode": rcfg.mode.value,
             "title": clean_title,
             "caller": resolved_caller,
+            "step": clean_step,
             "requested_worker": clean_worker,
             "run_command": f"agent-broker run {task_id} {turn_id}",
             "base_oid": baseline.base_oid,
@@ -1478,6 +1483,33 @@ class BrokerService:
                     summary_obj["dual_review"] = dual_meta
                     summary_obj["reports"] = dual_reports
 
+                usage_tokens = extract_attempt_tokens(
+                    str(att["driver"] or ""),
+                    session_context,
+                    parsed.raw_usage,
+                )
+                if (
+                    str(att["driver"] or "").lower() == "agy"
+                    and turn_id > 1
+                    and any(x is not None for x in usage_tokens)
+                ):
+                    with self.db.readonly() as rconn:
+                        prev_row = rconn.execute(
+                            "SELECT COALESCE(SUM(input_tokens), 0) AS s_in, "
+                            "COALESCE(SUM(cache_read_tokens), 0) AS s_cr, "
+                            "COALESCE(SUM(output_tokens), 0) AS s_out "
+                            "FROM attempts WHERE task_id=? AND turn_id < ? AND status='completed'",
+                            (task_id, turn_id),
+                        ).fetchone()
+                    if prev_row is not None:
+                        u_in, u_cr, u_cw, u_out = usage_tokens
+                        usage_tokens = (
+                            max(0, (u_in or 0) - int(prev_row["s_in"] or 0)),
+                            max(0, (u_cr or 0) - int(prev_row["s_cr"] or 0)),
+                            u_cw,
+                            max(0, (u_out or 0) - int(prev_row["s_out"] or 0)),
+                        )
+
                 won = self.db.cas_complete_attempt(
                     attempt_id,
                     status=final_status,
@@ -1489,6 +1521,7 @@ class BrokerService:
                     worktree_path=str(wt_path) if wt_path else None,
                     error_code=final_err,
                     review_verdict=gate_verdict,
+                    usage_tokens=usage_tokens,
                 )
                 out_status = final_status.value if won else "superseded"
                 _emit_finished(out_status)

@@ -25,6 +25,10 @@ from agent_broker.adapters.base import (
     LaunchPlan,
     ParsedTurnResult,
     build_isolated_env,
+    classify_common_error,
+    classify_error_message,
+    parse_review_verdict_from_text,
+    safe_int,
 )
 from agent_broker.adapters.claude import ClaudeAdapter
 from agent_broker.models import (
@@ -36,6 +40,7 @@ from agent_broker.models import (
     RoleMode,
     WindowUsage,
     WorkerConfig,
+    is_model_forbidden,
 )
 from agent_broker.proc import compute_cred_fingerprint
 
@@ -225,6 +230,182 @@ def parse_minimax_remains_payload(
         windows["5h"] = WindowUsage(window="5h", used_pct=0.0, resets_at=None, required=False)
 
     return windows
+
+
+def _is_mcode_binary(binary: str) -> bool:
+    return Path(binary).name.lower() in ("mcode", "mcode.exe")
+
+
+def _looks_like_mcode_stdout(stdout_text: str) -> bool:
+    for line in stdout_text.splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            ev = json.loads(s)
+        except Exception:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        et = ev.get("type")
+        if et in ("exec.started", "exec.completed", "exec.failed", "session.started", "session.resumed"):
+            return True
+        if "schemaVersion" in ev and "runId" in ev:
+            return True
+    return False
+
+
+def _parse_mcode_output(
+    stdout_text: str,
+    stderr_text: str,
+    exit_code: int,
+    expected_model: str,
+    extra_forbidden: tuple[str, ...] = (),
+    *,
+    is_code_review: bool = False,
+) -> ParsedTurnResult:
+    session_id: str | None = None
+    resolved_model: str | None = None
+    output_text = ""
+    last_agent_msg = ""
+    status_str = ""
+    error_text = ""
+    raw_usage: dict[str, Any] = {}
+    tool_calls = 0
+    agent_msgs = 0
+
+    for line in stdout_text.splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            ev = json.loads(s)
+        except Exception:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("sessionId"):
+            session_id = str(ev["sessionId"])
+        et = ev.get("type")
+        if et == "item.completed":
+            item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+            itype = item.get("type")
+            if itype == "tool_call":
+                tc = item.get("toolCall") if isinstance(item.get("toolCall"), dict) else {}
+                # Count top-level tool calls only (exclude nested ptc child events)
+                if not tc.get("parentToolCallId"):
+                    tool_calls += 1
+            elif itype == "agent_message":
+                agent_msgs += 1
+                c = item.get("content") or item.get("text")
+                if isinstance(c, str) and c.strip():
+                    last_agent_msg = c
+        elif et == "turn.completed":
+            m_obj = ev.get("model") if isinstance(ev.get("model"), dict) else {}
+            if m_obj.get("modelId"):
+                resolved_model = str(m_obj["modelId"])
+            if isinstance(ev.get("usage"), dict):
+                raw_usage = ev["usage"]
+        elif et == "exec.completed":
+            res = ev.get("result") if isinstance(ev.get("result"), dict) else {}
+            if res.get("sessionId"):
+                session_id = str(res["sessionId"])
+            status_str = str(res.get("status") or "")
+            if isinstance(res.get("output"), str) and res["output"].strip():
+                output_text = res["output"]
+            if res.get("error"):
+                error_text = str(res["error"])
+            m_obj = res.get("model") if isinstance(res.get("model"), dict) else {}
+            if m_obj.get("modelId"):
+                resolved_model = str(m_obj["modelId"])
+            if isinstance(res.get("usage"), dict):
+                raw_usage = res["usage"]
+        elif et in ("exec.failed", "turn.failed", "error"):
+            status_str = "failed"
+            err_val = ev.get("error") or ev.get("message") or (ev.get("result") or {}).get("error")
+            if err_val:
+                error_text = str(err_val)
+
+    final_text = (output_text or last_agent_msg).strip()
+    model_used = resolved_model or expected_model
+
+    context_stats: dict[str, Any] = {}
+    if raw_usage:
+        v_in = safe_int(raw_usage.get("inputTokens"))
+        v_cr = safe_int(raw_usage.get("cacheReadTokens") if raw_usage.get("cacheReadTokens") is not None else raw_usage.get("cachedInputTokens"))
+        v_cw = safe_int(raw_usage.get("cacheWriteTokens") if raw_usage.get("cacheWriteTokens") is not None else raw_usage.get("cacheCreationInputTokens"))
+        v_out = safe_int(raw_usage.get("outputTokens"))
+        v_tot = safe_int(raw_usage.get("totalTokens"))
+        if v_in is not None:
+            context_stats["turn_input_tokens"] = v_in
+        if v_cr is not None:
+            context_stats["turn_cache_read_tokens"] = v_cr
+        if v_cw is not None:
+            context_stats["turn_cache_write_tokens"] = v_cw
+        if v_out is not None:
+            context_stats["turn_output_tokens"] = v_out
+        if v_tot is not None:
+            context_stats["turn_total_tokens"] = v_tot
+        # Single-step turn (no tool round-trips): inputTokens + cacheReadTokens equals exact latest context.
+        if tool_calls == 0 and ((v_in or 0) + (v_cr or 0)) > 0:
+            context_stats["latest_context_tokens"] = (v_in or 0) + (v_cr or 0)
+    if tool_calls + agent_msgs > 0:
+        context_stats["turn_steps"] = tool_calls + agent_msgs
+    if model_used and "m4" in model_used.lower():
+        context_stats["context_window"] = 400_000
+
+    if model_used and is_model_forbidden(model_used, extra_forbidden):
+        return ParsedTurnResult(
+            ok=False,
+            summary_text=f"SAFETY VIOLATION: forbidden model used ({model_used})",
+            session_id=None,
+            resolved_model=model_used,
+            error_code=ErrorCode.SAFETY_VIOLATION,
+            raw_usage=raw_usage,
+            context_stats=context_stats,
+        )
+
+    err_code, retry_after = classify_common_error(exit_code, stderr_text, stdout_text)
+    is_err_status = bool(status_str and status_str.lower() != "succeeded")
+    if err_code in (None, ErrorCode.TASK_FAILED) and (is_err_status or error_text.strip()):
+        specific_code, specific_retry = classify_error_message(f"{stderr_text}\n{error_text}\n{final_text}")
+        if specific_code is not None:
+            err_code, retry_after = specific_code, specific_retry
+    if err_code is not None or is_err_status:
+        summary = error_text.strip() or final_text or stderr_text.strip() or stdout_text.strip()
+        return ParsedTurnResult(
+            ok=False,
+            summary_text=summary[:2000],
+            session_id=session_id,
+            resolved_model=model_used,
+            error_code=err_code or ErrorCode.TASK_FAILED,
+            retry_after_ts=retry_after,
+            raw_usage=raw_usage,
+            context_stats=context_stats,
+        )
+
+    verdict = parse_review_verdict_from_text(final_text) if is_code_review else None
+    if is_code_review and verdict is None:
+        return ParsedTurnResult(
+            ok=False,
+            summary_text=final_text[:2000],
+            session_id=session_id,
+            resolved_model=model_used,
+            error_code=ErrorCode.PROTOCOL_ERROR,
+            review_verdict=None,
+            raw_usage=raw_usage,
+            context_stats=context_stats,
+        )
+
+    return ParsedTurnResult(
+        ok=True,
+        summary_text=final_text[:4000],
+        session_id=session_id,
+        resolved_model=model_used,
+        review_verdict=verdict,
+        raw_usage=raw_usage,
+        context_stats=context_stats,
+    )
 
 
 class MiniMaxAdapter:
@@ -420,6 +601,53 @@ class MiniMaxAdapter:
         os.chmod(dst_key, 0o400)
         fp = compute_cred_fingerprint([dst_key])
 
+        if _is_mcode_binary(driver.binary):
+            model_arg = worker.model if "/" in worker.model else f"minimax/{worker.model}"
+            cmd = [
+                driver.binary,
+                "exec",
+                "--cwd",
+                str(workdir),
+                "--model",
+                model_arg,
+                "--prompt-mode",
+                "coding",
+                "--output-format",
+                "stream-json",
+                "--permission",
+                "smart" if role_mode == RoleMode.READ_ONLY else "full",
+            ]
+            if worker.effort:
+                cmd.extend(["--effort", worker.effort])
+            if session_id and session_id.startswith("mvs_"):
+                cmd.extend(["--session", session_id])
+            if role_mode == RoleMode.READ_ONLY:
+                cmd.extend([
+                    "--append-system-prompt",
+                    "STRICT READ-ONLY MODE: Do NOT create, edit, or delete any files and do NOT run mutating commands.",
+                ])
+            cmd.extend(driver.default_args)
+            cmd.extend(["--", prompt])
+
+            env = build_isolated_env(
+                account,
+                pinned_overrides={"HOME": str(Path.home())},
+                attempt_id=attempt_id,
+                worker_mode=True,
+            )
+            env.pop("ANTHROPIC_API_KEY", None)
+            env.pop("ANTHROPIC_AUTH_TOKEN", None)
+            env.pop("ANTHROPIC_BASE_URL", None)
+
+            return LaunchPlan(
+                cmd=cmd,
+                cwd=str(workdir),
+                env=env,
+                cred_paths=[str(dst_key)],
+                expected_cred_fingerprint=fp,
+                pinned_dir=str(pin_dir),
+            )
+
         # Minimal isolated .claude.json so Claude CLI never prompts or touches ~/.claude or Keychain.
         dst_cjson = pin_dir / ".claude.json"
         if not dst_cjson.is_file():
@@ -508,6 +736,15 @@ class MiniMaxAdapter:
         *,
         is_code_review: bool = False,
     ) -> ParsedTurnResult:
+        if _looks_like_mcode_stdout(stdout_text):
+            return _parse_mcode_output(
+                stdout_text,
+                stderr_text,
+                exit_code,
+                expected_model,
+                extra_forbidden,
+                is_code_review=is_code_review,
+            )
         return self._claude_parser.parse_turn_output(
             stdout_text,
             stderr_text,

@@ -1599,9 +1599,9 @@ def test_cli_tmux_status_default_state_dir_from_env(
         == 0
     )
     out = capsys.readouterr().out
-    assert "1/2 999m Neon:高:code r-" in strip_tmux_tags(out)
+    assert "1/2 999m Neon:高:code r " in strip_tmux_tags(out)
     assert "Neon:高:code" in out
-    assert "2/2 999m AGY:Opus:高:revi" in strip_tmux_tags(out)
+    assert "2/2 999m AGY:Opus:高:revi r " in strip_tmux_tags(out)
     assert "AGY:Opus:高:revi" in out
     assert "subagt" not in strip_tmux_tags(out)
     assert (
@@ -1709,7 +1709,7 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
         "test": "测试",
     }
 
-    # Exact target format with caller, compact Chinese role, CJK title, and stripped "tool: " prefix.
+    # Exact target format: expanded caller only (no "-{title}" suffix, no live tool progress).
     exact = _active(
         caller="W5:mcp(Neon)",
         model="gemini-4-neon-high",
@@ -1721,15 +1721,16 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
     assert row_exact.startswith(
         "#[bg=colour223]#[fg=colour235]"
         "#[fg=colour89]#[bright]Neon:高:作业#[nobright]#[fg=colour235] "
-        "#[fg=colour24]W5:mcp(Neon)#[fg=colour243]-#[fg=colour235]優化子代理狀態欄"
+        "#[fg=colour24]W5:mcp(Neon)#[fg=colour235]"
     )
-    assert "#[fg=colour23]edit_file tmux_status.py#[fg=colour235]" in row_exact
+    assert "edit_file" not in row_exact
+    assert "優化子代理狀態欄" not in row_exact
     assert row_exact.endswith(" " + PILL_END)
     directives_ex, vis_ex = _tmux_tokens(row_exact)
     assert set(directives_ex) <= _SUBAGENT_ROW_DIRECTIVES
-    assert vis_ex == "Neon:高:作业 W5:mcp(Neon)-優化子代理狀態欄 edit_file tmux_status.py "
+    assert vis_ex == "Neon:高:作业 W5:mcp(Neon) "
 
-    # Without caller -> plain "{title}"; without role -> plain "{model}".
+    # Without caller -> falls back to plain "{title}" (still omitting progress); without role -> plain "{model}".
     no_caller = _active(
         model="gemini-4-neon-high",
         role="implement",
@@ -1737,45 +1738,53 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
         progress="tool: run_command pytest -v",
     )
     assert _tmux_tokens(render_subagent_row(no_caller, narrow=False))[1] == (
-        "Neon:高:作业 Fix bug run_command pytest -v "
+        "Neon:高:作业 Fix bug "
     )
     no_role = _active(model="gemini-4-neon-high", role="", title="Fix bug", progress="cmd: git status")
     assert _tmux_tokens(render_subagent_row(no_role, narrow=False))[1] == (
-        "Neon:高 Fix bug cmd: git status "
+        "Neon:高 Fix bug "
     )
 
-    # Wide and narrow clipping with long fields.
+    # Wide and narrow give full budget to caller (no truncation for realistic long conversation topic + step).
+    long_caller = "W1:採樣層 / Issue 030 T4 s100 cross-machine recut"
     sub = _active(
-        caller="W5:mcp/feature-branch(Neon)",
-        model="gemini-4-neon-high",
-        role="code_review",
-        title="Upgrade tmux status bar to multi-row layout",
-        progress="tool: run_command pytest -q tests/test_tmux_status.py --maxfail=1",
+        caller=long_caller,
+        model="MiniMax-M4",
+        driver="minimax",
+        effort="high",
+        role="implement",
+        title="Issue 030 T4 s100 cross-machine recut & digest",
+        progress="tool: Bash until grep -q 'drill rc=' /tmp/t030_t4_logs/drill.log",
     )
 
-    wide = render_subagent_row(sub, narrow=False)
+    wide = render_subagent_row(sub, narrow=False, index=1, total=4)
     assert wide.endswith(" " + PILL_END)
     directives_w, vis_w = _tmux_tokens(wide)
     assert set(directives_w) <= _SUBAGENT_ROW_DIRECTIVES
-    assert vis_w.startswith("Neon:高:审核 W5:mcp/feature-branch(Neon)-")
-    assert "tool: " not in vis_w
-    assert "run_command pytest" in vis_w
+    assert vis_w == f"1/4 MNMX:M4:高:作业 {long_caller} "
+    assert "digest" not in vis_w
+    assert "Bash" not in vis_w
 
-    # Narrow clips caller <= 14, model <= 22, title & progress dynamically, and fits <= 88 columns.
-    narrow = render_subagent_row(sub, narrow=True)
+    # Narrow gives all remaining columns (within <= 88 cols) to caller.
+    narrow = render_subagent_row(sub, narrow=True, index=1, total=4)
     assert narrow.endswith(" " + PILL_END)
     directives_n, vis_n = _tmux_tokens(narrow)
     assert set(directives_n) <= _SUBAGENT_ROW_DIRECTIVES
-    assert vis_n.startswith("Neon:高:审核 ")
-    rest_n = vis_n[len("Neon:高:审核 "):]
-    caller_n = rest_n.split("-", 1)[0]
-    assert _display_width(caller_n) <= 14 and caller_n.endswith("..")
-    assert "tool: " not in vis_n
+    assert vis_n == f"1/4 MNMX:M4:高:作业 {long_caller} "
     assert visible_width(narrow) <= 88
+
+    # Over-budget wide caller (> 96 cols) clips cleanly with "..".
+    very_long_wide = render_subagent_row(
+        _active(caller="W1:" + "A" * 120, model="gemini-4-neon-high", role="review"),
+        narrow=False,
+    )
+    _, vis_vlw = _tmux_tokens(very_long_wide)
+    assert vis_vlw.endswith(".. ")
+    assert _display_width(vis_vlw.split(" ", 1)[1].rstrip()) <= 96
 
     # Worst-case narrow row (very long caller/model/role/title/progress + overflow count) still fits <= 88 columns.
     huge = _active(
-        caller="W99:" + "C" * 40,
+        caller="W99:" + "C" * 100,
         model="m" * 60,
         role="implement",
         title="T" * 80,
@@ -1786,10 +1795,12 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
     assert "#[fg=colour130]#[bright](+12)#[nobright]#[fg=colour235]" in narrow_huge
     assert strip_tmux_tags(narrow_huge).startswith("mmm")
     assert ":作业" in strip_tmux_tags(narrow_huge)
+    assert "TTT" not in strip_tmux_tags(narrow_huge)
+    assert "PPP" not in strip_tmux_tags(narrow_huge)
     assert narrow_huge.endswith(" " + PILL_END)
 
-    # Progress omitted cleanly when None, empty, or bare "tool: ".
-    for prog in (None, "", "tool: "):
+    # Progress is never shown regardless of value.
+    for prog in (None, "", "tool: ", "tool: Bash ls"):
         w_no = render_subagent_row(_active(role="explore", progress=prog), narrow=False)
         assert _tmux_tokens(w_no)[1] == "GPT:SOL:调研 Fix tmux bar "
         n_no = render_subagent_row(_active(role="explore", progress=prog), narrow=True)
@@ -1865,6 +1876,13 @@ def test_render_subagent_row_escapes_tmux_and_strips_ansi() -> None:
         title="#(rm -rf ~)\nnextline",
         progress="tool: x #{pane_id} ##[bg=red] ###[ \x1b[1mbold\x1b[0m",
     )
+    evil_no_caller = _active(
+        caller=None,
+        model="\x1b[31mevil#[fg=red]\x1b[0m",
+        role="code\x1b]0;pwn\x07r#1",
+        title="#(rm -rf ~)\nnextline",
+        progress="tool: x #{pane_id}",
+    )
     for narrow in (False, True):
         row = render_subagent_row(evil, narrow=narrow)
         directives, vis = _tmux_tokens(row)  # raises on any unescaped '#'
@@ -1872,10 +1890,16 @@ def test_render_subagent_row_escapes_tmux_and_strips_ansi() -> None:
         assert "\x1b" not in row and "\n" not in row and "\x07" not in row
         assert "fg=red" not in directives and "bg=red" not in directives
         assert "evil##[fg=red]" in row
-        assert "##(rm -rf ~)" in row
+        assert "W1:##[bg=red]mcp" in row
         assert vis.startswith("evil#[fg=red]:")
         assert "W1:#[bg=red]" in vis
         assert row.endswith(" " + PILL_END)
+
+        row_fb = render_subagent_row(evil_no_caller, narrow=narrow)
+        directives_fb, _ = _tmux_tokens(row_fb)
+        assert set(directives_fb) <= _SUBAGENT_ROW_DIRECTIVES
+        assert "##(rm -rf ~)" in row_fb
+        assert row_fb.endswith(" " + PILL_END)
 
 
 def test_render_subagent_rows_counts_and_overflow() -> None:
@@ -1900,7 +1924,7 @@ def test_render_subagent_rows_counts_and_overflow() -> None:
         assert len(rows_w) == count
         assert len(rows_n) == count
         for idx in range(count):
-            expected_vis = f"{idx + 1}/{count} model-{idx}:作业 W{idx}:mcp-Task {idx} step {idx} "
+            expected_vis = f"{idx + 1}/{count} model-{idx}:作业 W{idx}:mcp "
             assert _tmux_tokens(rows_w[idx])[1] == expected_vis
             assert _tmux_tokens(rows_n[idx])[1] == expected_vis
             assert "(+" not in rows_w[idx]
@@ -1912,7 +1936,7 @@ def test_render_subagent_rows_counts_and_overflow() -> None:
     assert len(rows5_w) == 3
     assert len(rows5_n) == 3
     for idx in range(3):
-        expected_vis = f"{idx + 1}/5 model-{idx}:作业 W{idx}:mcp-Task {idx} step {idx} "
+        expected_vis = f"{idx + 1}/5 model-{idx}:作业 W{idx}:mcp "
         assert f"#[fg=colour130]#[bright]{idx + 1}/5#[nobright]" in rows5_w[idx]
         assert _tmux_tokens(rows5_w[idx])[1] == expected_vis
         assert _tmux_tokens(rows5_n[idx])[1] == expected_vis
@@ -2044,11 +2068,17 @@ def test_script_sync_tmux_layout(tmp_path: Path) -> None:
     )
     broker.chmod(broker.stat().st_mode | stat.S_IXUSR)
 
-    # Mock tmux binary supporting `show -gv <opt>` and atomic chained `set -g <opt> <val> ; ...`.
+    # Mock tmux binary supporting `list-clients`, `show -gv <opt>` and atomic chained `set -g <opt> <val> ; ...`.
     mock_tmux = mock_bin / "tmux"
     mock_tmux.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
+        'if [ "${1:-}" = "list-clients" ]; then\n'
+        '  if [ -f "$MOCK_TMUX_STATE/clients" ]; then\n'
+        '    cat "$MOCK_TMUX_STATE/clients"\n'
+        "  fi\n"
+        "  exit 0\n"
+        "fi\n"
         'if [ "${1:-}" = "show" ] && [ "${2:-}" = "-gv" ]; then\n'
         '  key="${3:-}"\n'
         '  if [ -f "$MOCK_TMUX_STATE/$key" ]; then\n'
@@ -2108,8 +2138,14 @@ def test_script_sync_tmux_layout(tmp_path: Path) -> None:
         return (
             "#[align=left range=user|ai_sub]#{?#{e|<:#{client_width},97},"
             f"#(bash {cmd} subagent {i} narrow),"
-            f"#(bash {cmd} subagent {i} wide)"
-            "}#[norange]"
+            "#{?#{e|<:#{client_width},154},"
+            f"#(bash {cmd} subagent {i} wide),"
+            "#{?#{e|<:#{client_width},232},"
+            f"#(bash {cmd} subagent {i} wide2),"
+            "#{?#{e|<:#{client_width},310},"
+            f"#(bash {cmd} subagent {i} wide3),"
+            f"#(bash {cmd} subagent {i} wide4)"
+            "}}}}#[norange]"
         )
 
     quota_fmt = "#[align=left]#(~/.local/bin/tmux-ai-usage #{client_width})"
@@ -2873,3 +2909,252 @@ def test_attempts_effort_column_migration_collect_and_codex_flag(tmp_path: Path)
     for lp in (lp_fresh, lp_resume):
         idx = lp.cmd.index('model_reasoning_effort="xhigh"')
         assert lp.cmd[idx - 1] == "-c"
+
+
+def test_subagent_row_step_field_migration_rendering_and_dedup(tmp_path: Path) -> None:
+    import sqlite3
+    from agent_broker.db import BrokerDB
+
+    # 1. Rendering highlighted [step] in wide & narrow, bracket stripping, escaping, and A+B de-dup.
+    item = _active(caller="W1:採樣層 Issue 030", model="MiniMax-M4", driver="minimax", effort="high", role="implement")
+    item["step"] = "T4 4/6"
+    row_w = render_subagent_row(item, narrow=False, index=1, total=4)
+    directives_w, vis_w = _tmux_tokens(row_w)
+    assert set(directives_w) <= _SUBAGENT_ROW_DIRECTIVES
+    assert vis_w == "1/4 MNMX:M4:高:作业 [T4 4/6] W1:採樣層 Issue 030 "
+    assert f"#[fg={ACTIVE_ACCENT_FG}]#[bright][T4 4/6]#[nobright]#[fg={BASE_FG}]" in row_w
+
+    row_n = render_subagent_row(item, narrow=True, index=1, total=4)
+    directives_n, vis_n = _tmux_tokens(row_n)
+    assert set(directives_n) <= _SUBAGENT_ROW_DIRECTIVES
+    assert vis_n == "1/4 MNMX:M4:高:作业 [T4 4/6] W1:採樣層 Issue 030 "
+    assert visible_width(row_n) <= 88
+
+    # Surrounding brackets in input step are stripped (never rendered as [[T4 4/6]]).
+    bracketed = {**item, "step": "[T4 4/6]"}
+    assert _tmux_tokens(render_subagent_row(bracketed, index=1, total=4))[1] == vis_w
+
+    # A+B de-dup: when caller already contains step verbatim (case-insensitive), [step] is not duplicated.
+    dedup_item = {**item, "caller": "W1:採樣層 Issue 030 T4(4/6)", "step": "t4(4/6)"}
+    assert _tmux_tokens(render_subagent_row(dedup_item, index=1, total=4))[1] == (
+        "1/4 MNMX:M4:高:作业 W1:採樣層 Issue 030 T4(4/6) "
+    )
+
+    # Tmux escaping & narrow worst-case <= 88 cols with long step + caller + extra_count.
+    evil_step = {**item, "step": "T4 #[bg=red] 4/6\x1b[31m"}
+    row_evil = render_subagent_row(evil_step, narrow=False)
+    directives_e, vis_e = _tmux_tokens(row_evil)
+    assert set(directives_e) <= _SUBAGENT_ROW_DIRECTIVES
+    assert "bg=red" not in directives_e and "\x1b" not in row_evil
+    assert "[T4 #[bg=red] 4/6]" in vis_e
+
+    huge_step = {
+        **_active(caller="W9:" + "C" * 80, model="m" * 50, role="implement"),
+        "step": "S12 " + "9" * 40,
+    }
+    row_huge = render_subagent_row(huge_step, narrow=True, extra_count=99, index=1, total=12, now=NOW)
+    assert visible_width(row_huge) <= 88
+    assert row_huge.endswith(" " + PILL_END)
+
+    # 2. BrokerDB persists `step`, migrates cleanly, propagates to dual-review children, and collect_active_subagents surfaces it.
+    state_dir = tmp_path / "state_step"
+    state_dir.mkdir(parents=True)
+    db = BrokerDB(state_dir / "state.db")
+    now = time.time()
+    tid, _ = db.create_task(
+        role="implement",
+        mode="write",
+        prompt="Do T4",
+        repo_root="/r",
+        workdir="/r/proj",
+        target_branch="main",
+        base_oid="abc",
+        title="Step 4 impl",
+        caller="W1:採樣層 Issue 030",
+        step="T4 4/6",
+        now=now,
+    )
+    task, _ = db.get_task_and_turn(tid)
+    assert task["step"] == "T4 4/6"
+
+    with sqlite3.connect(state_dir / "state.db") as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        assert "step" in cols
+        conn.execute(
+            "INSERT INTO attempts(attempt_id, task_id, turn_id, status, worker_id, account_id, driver, quota_scope_id, "
+            "model_id, effort, pool_name, tier_name, config_generation, runner_pid, runner_start_time, lease_expires_at, started_at) "
+            "VALUES ('a-step', ?, 1, 'running', 'minimax_acc01', 'minimax_acc01', 'minimax', 's', "
+            "'MiniMax-M4', 'high', 'execution', 'primary', 1, ?, '0', ?, ?)",
+            (tid, os.getpid(), now + 60, now),
+        )
+        conn.commit()
+
+    active = collect_active_subagents(state_dir)
+    assert len(active) == 1
+    assert active[0]["step"] == "T4 4/6"
+    rendered = _tmux_tokens(render_subagent_row(active[0], index=1, total=1, now=now))[1]
+    assert "[T4 4/6] W1:採樣層 Issue 030" in rendered
+
+    # Dual-review child tasks inherit `step` from parent task.
+    rtid, _ = db.create_task(
+        role="review",
+        mode="read_only",
+        prompt="Review S3",
+        repo_root="/r",
+        workdir="/r/proj",
+        target_branch="main",
+        base_oid="abc",
+        title="S3 review",
+        caller="W2:hft_zwy/026",
+        step="S3 3/12",
+        now=now,
+    )
+    children = db.claim_dual_review_turn(rtid, 1, ("codex_acc01", "minimax_acc01"), now=now)
+    assert len(children) == 2
+    for ctid, _ in children:
+        ctask, _ = db.get_task_and_turn(ctid)
+        assert ctask["step"] == "S3 3/12"
+
+
+def test_minimax_omits_5h_window_in_wide_and_narrow() -> None:
+    payload = {
+        "workers": [
+            _worker(
+                "minimax_acc01",
+                "minimax",
+                "minimax_acc01",
+                "default",
+                w5=(12, NOW + 4 * H),
+                w7=(43, NOW + 6 * D + 2 * H),
+            ),
+        ]
+    }
+    wide = render_tmux_status(payload, now=NOW, narrow=False)
+    narrow = render_tmux_status(payload, now=NOW, narrow=True)
+    assert strip_tmux_tags(wide) == " MiniMax 6D57% "
+    assert strip_tmux_tags(narrow) == " MM 6D57% "
+    assert "4H" not in strip_tmux_tags(wide)
+    assert "4H" not in strip_tmux_tags(narrow)
+    # Input payload must not be mutated.
+    assert "5h" in payload["workers"][0]["windows"]
+
+
+def test_render_subagent_grid_rows_alignment_and_active_client_row_count(tmp_path: Path) -> None:
+    from agent_broker.tmux_status import (
+        SUBAGENT_GRID_CELL_COLS,
+        SUBAGENT_GRID_GAP,
+        render_subagent_grid_rows,
+        subagent_grid_col_width,
+    )
+
+    subs = [
+        _active(
+            caller=f"W2:Issue 026 S{i} 中文任务测试",
+            model="MiniMax-M4",
+            driver="minimax",
+            effort="high",
+            role="implement",
+        )
+        for i in range(1, 5)
+    ]
+    subs[0]["step"] = "S1 1/4"
+    subs[2]["step"] = "S3 3/4"
+
+    col_w = subagent_grid_col_width(subs)
+    assert 40 < col_w < SUBAGENT_GRID_CELL_COLS  # dynamic longest cell width, much tighter than 76!
+
+    # 2-column grid for 4 subagents -> 2 aligned rows, column 2 starts at exact col (col_w + gap).
+    rows2 = render_subagent_grid_rows(subs, cols=2)
+    assert len(rows2) == 2
+    for row in rows2:
+        assert visible_width(row) <= 2 * col_w + SUBAGENT_GRID_GAP
+    vis0 = strip_tmux_tags(rows2[0])
+    vis1 = strip_tmux_tags(rows2[1])
+    assert _display_width(vis0.split("2/4")[0]) == col_w + SUBAGENT_GRID_GAP
+    assert _display_width(vis1.split("4/4")[0]) == col_w + SUBAGENT_GRID_GAP
+
+    # 3-column grid for 4 subagents -> 2 rows (row 0 has 3 cells, row 1 has 1 cell).
+    rows3 = render_subagent_grid_rows(subs, cols=3)
+    assert len(rows3) == 2
+    assert visible_width(rows3[0]) <= 3 * col_w + 2 * SUBAGENT_GRID_GAP
+    vis3_0 = strip_tmux_tags(rows3[0])
+    assert _display_width(vis3_0.split("2/4")[0]) == col_w + SUBAGENT_GRID_GAP
+    assert _display_width(vis3_0.split("3/4")[0]) == 2 * (col_w + SUBAGENT_GRID_GAP)
+    assert "4/4" in strip_tmux_tags(rows3[1])
+
+    # Active client width drives tmux status row count: 4 subagents on 161-col active client -> 2 rows (status=4).
+    script = Path(__file__).resolve().parent.parent / "scripts" / "tmux-ai-usage"
+    bin_dir = tmp_path / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    mock_bin = tmp_path / "mock_bin"
+    mock_bin.mkdir()
+    cache = tmp_path / "xdg_cache" / "agent-broker-tmux"
+    cache.mkdir(parents=True)
+    tmux_state = tmp_path / "tmux_state"
+    tmux_state.mkdir()
+    (tmux_state / "@ai_quota_format").write_text("Q\n", encoding="utf-8")
+    (tmux_state / "@ai_bottom_format").write_text("B\n", encoding="utf-8")
+    (tmux_state / "status").write_text("2\n", encoding="utf-8")
+    # Latest active client (act=2000) has width=161; older client (act=1000) has width=80.
+    (tmux_state / "clients").write_text("1000 80\n2000 161\n", encoding="utf-8")
+
+    broker = bin_dir / "agent-broker"
+    broker.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "status" ]; then echo \'{"workers":[]}\'; exit 0; fi\n'
+        'cache_dir=""\n'
+        'while [ $# -gt 0 ]; do\n'
+        '  if [ "$1" = "--write-cache-dir" ]; then cache_dir="$2"; shift 2; continue; fi\n'
+        '  shift\n'
+        "done\n"
+        'printf "W\\n" > "$cache_dir/rendered_wide.txt"\n'
+        'printf "N\\n" > "$cache_dir/rendered_narrow.txt"\n'
+        'printf "3\\n" > "$cache_dir/active_count.txt"\n'
+        'printf "4\\n" > "$cache_dir/subagent_total.txt"\n',
+        encoding="utf-8",
+    )
+    broker.chmod(0o755)
+    mock_tmux = mock_bin / "tmux"
+    mock_tmux.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'if [ "${1:-}" = "list-clients" ]; then cat "$MOCK_TMUX_STATE/clients"; exit 0; fi\n'
+        'if [ "${1:-}" = "show" ] && [ "${2:-}" = "-gv" ]; then\n'
+        '  [ -f "$MOCK_TMUX_STATE/${3:-}" ] && cat "$MOCK_TMUX_STATE/${3:-}" && exit 0\n'
+        "  exit 1\n"
+        "fi\n"
+        '/usr/bin/python3 -B -c \'\n'
+        "import os, sys\n"
+        "args = sys.argv[1:]\n"
+        "sd = os.environ[\"MOCK_TMUX_STATE\"]\n"
+        "i = 0\n"
+        "while i < len(args):\n"
+        '    if args[i] == ";": i += 1; continue\n'
+        "    k, v = args[i + 2], args[i + 3]\n"
+        '    open(os.path.join(sd, k), "w").write(v + "\\n")\n'
+        "    i += 4\n"
+        '\' "$@"\n',
+        encoding="utf-8",
+    )
+    mock_tmux.chmod(0o755)
+    env = {
+        "PATH": f"{mock_bin}:/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "XDG_CACHE_HOME": str(tmp_path / "xdg_cache"),
+        "FLOCK_PYTHON": "/usr/bin/python3",
+        "MOCK_TMUX_STATE": str(tmux_state),
+    }
+    res = subprocess.run(["/usr/bin/env", "bash", str(script), "--do-update", "1"], env=env, capture_output=True, text=True, timeout=10)
+    assert res.returncode == 0, res.stderr
+    assert (tmux_state / "status").read_text(encoding="utf-8").strip() == "4"  # 2 subagent rows + quota + bottom!
+    assert (cache / "applied_tmux_count.txt").read_text(encoding="utf-8").strip() == "2"
+
+    # Switch active client to 80-col phone -> 4 subagents expand to 3 rows (status=5).
+    (tmux_state / "clients").write_text("3000 80\n2000 161\n", encoding="utf-8")
+    res2 = subprocess.run(["/usr/bin/env", "bash", str(script), "--do-update", "1"], env=env, capture_output=True, text=True, timeout=10)
+    assert res2.returncode == 0, res2.stderr
+    assert (tmux_state / "status").read_text(encoding="utf-8").strip() == "5"
+    assert (cache / "applied_tmux_count.txt").read_text(encoding="utf-8").strip() == "3"
+
+
+

@@ -83,8 +83,10 @@ def _cmd_tmux_status(ns: argparse.Namespace, svc: BrokerService | None) -> int:
         collect_active_subagents,
         count_active_subagents,
         load_claude_passive_cache,
+        render_subagent_grid_rows,
         render_subagent_rows,
         render_tmux_pair,
+        subagent_grid_col_width,
         write_tmux_cache_files,
     )
 
@@ -129,6 +131,16 @@ def _cmd_tmux_status(ns: argparse.Namespace, svc: BrokerService | None) -> int:
     sub_narrow = render_subagent_rows(
         active, narrow=True, max_lines=ACTIVE_QUERY_LIMIT, total_active=total_active, now=now_ts
     )
+    sub_wide2 = render_subagent_grid_rows(
+        active, cols=2, max_lines=ACTIVE_QUERY_LIMIT, total_active=total_active, now=now_ts
+    )
+    sub_wide3 = render_subagent_grid_rows(
+        active, cols=3, max_lines=ACTIVE_QUERY_LIMIT, total_active=total_active, now=now_ts
+    )
+    sub_wide4 = render_subagent_grid_rows(
+        active, cols=4, max_lines=ACTIVE_QUERY_LIMIT, total_active=total_active, now=now_ts
+    )
+    col_w = subagent_grid_col_width(active, total_active=total_active, now=now_ts)
     if ns.write_cache_dir:
         write_tmux_cache_files(
             Path(ns.write_cache_dir),
@@ -137,6 +149,10 @@ def _cmd_tmux_status(ns: argparse.Namespace, svc: BrokerService | None) -> int:
             has_active=bool(active),
             subagent_rows_wide=sub_wide,
             subagent_rows_narrow=sub_narrow,
+            subagent_rows_wide2=sub_wide2,
+            subagent_rows_wide3=sub_wide3,
+            subagent_rows_wide4=sub_wide4,
+            subagent_col_width=col_w,
         )
     if not ns.quiet:
         if getattr(ns, "show_subagents", False):
@@ -260,7 +276,26 @@ def main(argv: list[str] | None = None) -> int:
         help="Print active subagent rows one per line instead of the AI quota row",
     )
 
+    p_rep = sub.add_parser(
+        "usage-report",
+        help="Summarize recorded quota_history 7d% burn and attempt tokens per service (month/week)",
+    )
+    p_rep.add_argument("--by", dest="group_by", choices=("month", "week"), default="month")
+    p_rep.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON instead of table")
+    p_rep.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
+
     ns = parser.parse_args(args_list)
+
+    if ns.cmd == "usage-report":
+        from agent_broker.usage_report import build_usage_report, format_usage_report
+
+        sdir = Path(ns.state_dir).expanduser() if ns.state_dir else default_state_dir()
+        rep = build_usage_report(sdir / "state.db", group_by=ns.group_by)
+        if ns.as_json:
+            print(json.dumps(rep, ensure_ascii=False, indent=2))
+        else:
+            print(format_usage_report(rep))
+        return 0
 
     if ns.cmd == "tmux-status" and ns.from_json:
         return _cmd_tmux_status(ns, None)

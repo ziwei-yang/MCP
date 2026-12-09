@@ -124,6 +124,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     source_patch_sha256 TEXT,
     title TEXT,
     caller TEXT,
+    step TEXT,
     requested_worker TEXT,
     parent_task_id TEXT,
     created_at REAL NOT NULL,
@@ -178,12 +179,30 @@ CREATE TABLE IF NOT EXISTS attempts (
     entered_running INTEGER NOT NULL DEFAULT 0,
     error_code TEXT,
     log_path TEXT,
+    input_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    output_tokens INTEGER,
     FOREIGN KEY (task_id, turn_id) REFERENCES turns(task_id, turn_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_attempts_status ON attempts(status);
 CREATE INDEX IF NOT EXISTS idx_attempts_task_turn ON attempts(task_id, turn_id);
 CREATE INDEX IF NOT EXISTS idx_attempts_scope_ended ON attempts(quota_scope_id, ended_at);
+
+CREATE TABLE IF NOT EXISTS quota_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    observed_at REAL NOT NULL,
+    quota_scope_id TEXT NOT NULL,
+    driver TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    used_5h REAL,
+    resets_5h REAL,
+    used_7d REAL,
+    resets_7d REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_quota_history_scope_ts ON quota_history(quota_scope_id, observed_at);
 
 CREATE TABLE IF NOT EXISTS reviews (
     review_task_id TEXT NOT NULL,
@@ -267,6 +286,8 @@ class BrokerDB:
                     conn.execute("ALTER TABLE tasks ADD COLUMN title TEXT")
                 if "caller" not in task_cols:
                     conn.execute("ALTER TABLE tasks ADD COLUMN caller TEXT")
+                if "step" not in task_cols:
+                    conn.execute("ALTER TABLE tasks ADD COLUMN step TEXT")
                 if "requested_worker" not in task_cols:
                     conn.execute("ALTER TABLE tasks ADD COLUMN requested_worker TEXT")
                 if "parent_task_id" not in task_cols:
@@ -274,6 +295,9 @@ class BrokerDB:
                 att_cols = {row["name"] for row in conn.execute("PRAGMA table_info(attempts)").fetchall()}
                 if "effort" not in att_cols:
                     conn.execute("ALTER TABLE attempts ADD COLUMN effort TEXT")
+                for tok_col in ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens"):
+                    if tok_col not in att_cols:
+                        conn.execute(f"ALTER TABLE attempts ADD COLUMN {tok_col} INTEGER")
                 conn.execute("INSERT OR IGNORE INTO sequences(name, val) VALUES ('quota_seq', 0)")
                 conn.execute("INSERT OR IGNORE INTO sequences(name, val) VALUES ('review_seq', 0)")
         finally:
@@ -624,6 +648,14 @@ class BrokerDB:
                     ),
                 )
                 updated.append(scope_id)
+                self._maybe_record_quota_history(
+                    conn,
+                    scope_id=scope_id,
+                    driver=acct.driver,
+                    bucket=snap.bucket,
+                    observed_at=snap.observed_at or ts,
+                    windows=snap.windows,
+                )
 
                 # Update sticky hard-block state based on fresh cloud reading
                 b5 = config.quota_defaults.block_above_5h_pct
@@ -672,6 +704,58 @@ class BrokerDB:
             )
         return updated
 
+    @staticmethod
+    def _maybe_record_quota_history(
+        conn: sqlite3.Connection,
+        *,
+        scope_id: str,
+        driver: str,
+        bucket: str,
+        observed_at: float,
+        windows: dict[str, WindowUsage],
+        heartbeat_seconds: float = 3600.0,
+    ) -> bool:
+        """Append a row to ``quota_history`` when quota % / reset shifts or hourly heartbeat elapses."""
+        w5 = windows.get("5h")
+        w7 = windows.get("7d")
+        u5 = float(w5.used_pct) if w5 is not None else None
+        r5 = float(w5.resets_at) if (w5 is not None and w5.resets_at is not None) else None
+        u7 = float(w7.used_pct) if w7 is not None else None
+        r7 = float(w7.resets_at) if (w7 is not None and w7.resets_at is not None) else None
+
+        last = conn.execute(
+            "SELECT observed_at, used_5h, resets_5h, used_7d, resets_7d "
+            "FROM quota_history WHERE quota_scope_id=? ORDER BY id DESC LIMIT 1",
+            (scope_id,),
+        ).fetchone()
+
+        def _pct_changed(a: float | None, b: float | None) -> bool:
+            if a is None or b is None:
+                return a is not b
+            return abs(a - b) >= 0.05
+
+        def _reset_changed(a: float | None, b: float | None) -> bool:
+            if a is None or b is None:
+                return a is not b
+            return abs(a - b) >= 300.0
+
+        should_insert = (
+            last is None
+            or _pct_changed(u7, last["used_7d"])
+            or _pct_changed(u5, last["used_5h"])
+            or _reset_changed(r7, last["resets_7d"])
+            or (observed_at - float(last["observed_at"])) >= heartbeat_seconds
+        )
+        if not should_insert:
+            return False
+        conn.execute(
+            "INSERT INTO quota_history("
+            "observed_at, quota_scope_id, driver, bucket, used_5h, resets_5h, used_7d, resets_7d"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (observed_at, scope_id, driver, bucket, u5, r5, u7, r7),
+        )
+        return True
+
     # --- Task & Turn State Machine (§3.2) ---
 
     def create_task(
@@ -690,6 +774,7 @@ class BrokerDB:
         source_patch_sha256: str | None = None,
         title: str | None = None,
         caller: str | None = None,
+        step: str | None = None,
         requested_worker: str | None = None,
         parent_task_id: str | None = None,
         now: float | None = None,
@@ -698,6 +783,7 @@ class BrokerDB:
         tid = task_id or f"t-{uuid.uuid4().hex[:10]}"
         title_val = title.strip() or None if isinstance(title, str) else None
         caller_val = caller.strip() or None if isinstance(caller, str) else None
+        step_val = step.strip() or None if isinstance(step, str) else None
         req_worker_val = requested_worker.strip() or None if isinstance(requested_worker, str) else None
         parent_val = parent_task_id.strip() or None if isinstance(parent_task_id, str) else None
         with self.immediate() as conn:
@@ -705,8 +791,8 @@ class BrokerDB:
                 "INSERT INTO tasks("
                 "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
                 "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
-                "title, caller, requested_worker, parent_task_id, created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "title, caller, step, requested_worker, parent_task_id, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     tid,
                     role,
@@ -720,6 +806,7 @@ class BrokerDB:
                     source_patch_sha256,
                     title_val,
                     caller_val,
+                    step_val,
                     req_worker_val,
                     parent_val,
                     ts,
@@ -1246,10 +1333,12 @@ class BrokerDB:
         worktree_path: str | None = None,
         error_code: ErrorCode | None = None,
         review_verdict: ReviewVerdict | None = None,
+        usage_tokens: tuple[int | None, int | None, int | None, int | None] | None = None,
         now: float | None = None,
     ) -> bool:
         """Ownership CAS for normal completion/failure (§3.2 item 3)."""
         ts = time.time() if now is None else now
+        u_in, u_cr, u_cw, u_out = usage_tokens if usage_tokens is not None else (None, None, None, None)
         with self.immediate() as conn:
             att = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
             if att is None:
@@ -1259,9 +1348,19 @@ class BrokerDB:
                 return False
 
             cur = conn.execute(
-                "UPDATE attempts SET status=?, error_code=?, ended_at=? "
+                "UPDATE attempts SET status=?, error_code=?, ended_at=?, "
+                "input_tokens=?, cache_read_tokens=?, cache_write_tokens=?, output_tokens=? "
                 "WHERE attempt_id=? AND status='running'",
-                (status.value, error_code.value if error_code else None, ts, attempt_id),
+                (
+                    status.value,
+                    error_code.value if error_code else None,
+                    ts,
+                    u_in,
+                    u_cr,
+                    u_cw,
+                    u_out,
+                    attempt_id,
+                ),
             )
             if cur.rowcount != 1:
                 # If cancelling, let cancel path finalize without clobbering
@@ -1641,8 +1740,8 @@ class BrokerDB:
                     "INSERT INTO tasks("
                     "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
                     "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
-                    "title, caller, requested_worker, parent_task_id, created_at, updated_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'none', NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)",
+                    "title, caller, step, requested_worker, parent_task_id, created_at, updated_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'none', NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         ctid,
                         task["role"],
@@ -1653,6 +1752,7 @@ class BrokerDB:
                         task["base_oid"],
                         task["title"],
                         task["caller"],
+                        task["step"],
                         wid,
                         task_id,
                         ts,

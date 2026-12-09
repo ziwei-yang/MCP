@@ -530,6 +530,9 @@ class ClaudeAdapter:
             v_cache = safe_int(raw_usage.get("cache_read_input_tokens"))
             if v_cache is not None:
                 context_stats["turn_cache_read_tokens"] = v_cache
+            v_cwrite = safe_int(raw_usage.get("cache_creation_input_tokens"))
+            if v_cwrite is not None:
+                context_stats["turn_cache_write_tokens"] = v_cwrite
             v_out = safe_int(raw_usage.get("output_tokens"))
             if v_out is not None:
                 context_stats["turn_output_tokens"] = v_out

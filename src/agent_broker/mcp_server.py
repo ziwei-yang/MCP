@@ -41,6 +41,7 @@ def create_mcp_server(service: BrokerService | None = None) -> _MCPServer:
         source_turn_id: int | None = None,
         title: str | None = None,
         caller: str | None = None,
+        step: str | None = None,
         worker: str | None = None,
     ) -> str:
         """Create a queued subagent task (returns task_id, turn_id=1, and exact `agent-broker run` command).
@@ -49,8 +50,12 @@ def create_mcp_server(service: BrokerService | None = None) -> _MCPServer:
         slice (`path:lines`); separate read-heavy discovery/debug from edits (compact fact table first)
         and avoid bundling cross-repo writes.
 
-        Optional ``title`` sets a concise human-readable goal for status bars/logs,
-        and optional ``caller`` overrides the auto-detected planner/tmux caller label.
+        Optional ``title`` sets a concise human-readable goal for logs/fallback display.
+        Optional ``caller`` sets the conversation topic label rendered in the tmux status bar
+        (up to 96 cols; overrides auto-detection), e.g. ``採樣層 Issue 030`` or ``hft_zwy/026``.
+        Optional ``step`` sets the technical plan step and total progress highlighted as ``[step]``
+        in the tmux status bar, e.g. ``T4 4/6`` or ``S2 2/12``. ALWAYS pass ``step`` for
+        ``implement`` tasks (and pass it for ``review``/``test`` when tied to a plan step).
         Optional ``worker`` explicitly pins routing to a worker_id (e.g. ``minimax_acc01``,
         ``codex_acc01``) or driver name (e.g. ``minimax``, ``codex``, ``claude``, ``kimi``,
         ``agy``), overriding default ``roles_allowed``/pool filters so any capable worker
@@ -65,6 +70,7 @@ def create_mcp_server(service: BrokerService | None = None) -> _MCPServer:
                 source_turn_id=source_turn_id,
                 title=title,
                 caller=caller,
+                step=step,
                 worker=worker,
             )
         )

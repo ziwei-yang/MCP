@@ -290,13 +290,33 @@ def _format_claude_or_codex_event(ev: dict[str, Any]) -> str | None:
         is_error = bool(ev.get("is_error", False))
         return f"result is_error={is_error}"
 
-    # --- Codex --json events ---
+    # --- Codex --json & MiniMax mcode stream-json events ---
     if etype == "thread.started":
         return "thread started"
+
+    if etype == "exec.started":
+        return "mcode exec started"
 
     if etype in ("item.started", "item.completed"):
         item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
         itype = str(item.get("type") or "").strip()
+
+        if itype == "tool_call":
+            tc = item.get("toolCall") if isinstance(item.get("toolCall"), dict) else {}
+            if etype != "item.completed":
+                return None
+            tname = _sanitize_terminal_text(str(tc.get("name") or "tool")) or "tool"
+            inp = tc.get("input") if isinstance(tc.get("input"), dict) else {}
+            arg = ""
+            for key in ("path", "file_path"):
+                if inp.get(key):
+                    arg = _short_path(str(inp[key]))
+                    break
+            if not arg and inp.get("command"):
+                arg = _truncate(str(inp["command"]), 60)
+            if not arg and inp.get("description"):
+                arg = _truncate(str(inp["description"]), 60)
+            return f"tool: {tname} {arg}" if arg else f"tool: {tname}"
 
         if itype == "command_execution":
             cmd = _sanitize_terminal_text(str(item.get("command") or item.get("cmd") or ""))
@@ -337,7 +357,10 @@ def _format_claude_or_codex_event(ev: dict[str, Any]) -> str | None:
             return f"file_change: {summary_paths}" if summary_paths else "file_change"
 
         if itype == "agent_message":
-            text = _sanitize_terminal_text(str(item.get("text") or ""))
+            raw_msg = item.get("text")
+            if raw_msg is None and etype == "item.completed":
+                raw_msg = item.get("content")
+            text = _sanitize_terminal_text(str(raw_msg or ""))
             if text:
                 return f"agent: {_truncate(text, 80)}"
             return None

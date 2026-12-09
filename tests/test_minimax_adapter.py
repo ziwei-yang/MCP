@@ -365,8 +365,8 @@ def test_tmux_renders_minimax_pill_remaining_pct() -> None:
     wide = render_tmux_status(payload, now=now)
     narrow = render_tmux_status(payload, narrow=True, now=now)
     assert "#[bg=colour216]" in wide
-    assert strip_tmux_tags(wide) == " MiniMax 3H90% 5D80% "
-    assert strip_tmux_tags(narrow) == " MM 3H90% 5D80% "
+    assert strip_tmux_tags(wide) == " MiniMax 5D80% "
+    assert strip_tmux_tags(narrow) == " MM 5D80% "
 
     # Disabled standby workers do not clutter tmux status bar
     payload_disabled = {"workers": [dict(payload["workers"][0], enabled=False)]}
@@ -599,3 +599,92 @@ def test_minimax_default_implement_only_but_explicit_worker_override_allows_any_
         cli_mod.BrokerService = orig_cls  # type: ignore[assignment]
     assert rc == 0
     assert captured == [("t-1234567890", 1, "minimax")]
+
+
+def test_minimax_mcode_launch_and_parse(tmp_path: Path) -> None:
+    from agent_broker.progress import _format_claude_or_codex_event
+
+    cfg_dir = tmp_path / "mm_cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "api_key").write_text("sk-cp-test-key-123456\n", encoding="utf-8")
+
+    driver = DriverConfig(
+        driver_id="minimax",
+        binary="/Users/hft/.minimax-code/bin/mcode",
+        enabled=True,
+        capabilities=("read_only", "write"),
+        allowed_models=("MiniMax-M4",),
+    )
+    account = AccountConfig(
+        account_id="minimax_acc01",
+        driver="minimax",
+        auth_isolation=AuthIsolationConfig(mode="isolated", env={"MINIMAX_CONFIG_DIR": str(cfg_dir)}),
+    )
+    worker = WorkerConfig(
+        worker_id="minimax_acc01",
+        account="minimax_acc01",
+        model="MiniMax-M4",
+        quota_bucket="default",
+        effort="high",
+    )
+    adapter = MiniMaxAdapter()
+
+    # 1. WRITE launch with mvs_ session resume
+    pin1 = tmp_path / "pin1"
+    plan_w = adapter.prepare_pinned_execution(
+        driver, account, worker, RoleMode.WRITE, tmp_path, "Do T1", "a-1", pin1, session_id="mvs_abc123"
+    )
+    assert plan_w.cmd[:4] == ["/Users/hft/.minimax-code/bin/mcode", "exec", "--cwd", str(tmp_path)]
+    assert "--model" in plan_w.cmd and "minimax/MiniMax-M4" in plan_w.cmd
+    assert "--effort" in plan_w.cmd and "high" in plan_w.cmd
+    assert "--permission" in plan_w.cmd and "full" in plan_w.cmd
+    assert "--session" in plan_w.cmd and "mvs_abc123" in plan_w.cmd
+    assert plan_w.cmd[-2:] == ["--", "Do T1"]
+    assert "ANTHROPIC_API_KEY" not in plan_w.env
+    assert "ANTHROPIC_AUTH_TOKEN" not in plan_w.env
+
+    # 2. READ_ONLY launch ignores legacy non-mvs_ Claude UUID session and appends read-only instruction
+    pin2 = tmp_path / "pin2"
+    plan_ro = adapter.prepare_pinned_execution(
+        driver, account, worker, RoleMode.READ_ONLY, tmp_path, "Review X", "a-2", pin2, session_id="1eb682a0-0d7a-4035"
+    )
+    assert "--session" not in plan_ro.cmd
+    assert "--permission" in plan_ro.cmd and "smart" in plan_ro.cmd
+    assert "--append-system-prompt" in plan_ro.cmd
+
+    # 3. Parse mcode stream-json (with tool_call + code review verdict)
+    lines = [
+        json.dumps({"schemaVersion": 1, "runId": "r1", "sessionId": "mvs_xyz", "type": "exec.started"}),
+        json.dumps({
+            "schemaVersion": 1, "runId": "r1", "sessionId": "mvs_xyz", "type": "item.completed",
+            "item": {"type": "tool_call", "toolCall": {"name": "read", "input": {"path": "/a/b/foo.py"}}},
+        }),
+        json.dumps({
+            "schemaVersion": 1, "runId": "r1", "sessionId": "mvs_xyz", "type": "item.completed",
+            "item": {"type": "agent_message", "content": 'Looks good.\n{"review_verdict": "approved"}'},
+        }),
+        json.dumps({
+            "schemaVersion": 1, "runId": "r1", "sessionId": "mvs_xyz", "type": "exec.completed",
+            "result": {
+                "sessionId": "mvs_xyz",
+                "status": "succeeded",
+                "output": 'Looks good.\n{"review_verdict": "approved"}',
+                "model": {"providerId": "minimax", "modelId": "MiniMax-M4"},
+                "usage": {"inputTokens": 12000, "cacheReadTokens": 30000, "outputTokens": 250, "totalTokens": 42250},
+            },
+        }),
+    ]
+    parsed = adapter.parse_turn_output("\n".join(lines), "", 0, "MiniMax-M4", is_code_review=True)
+    assert parsed.ok is True
+    assert parsed.session_id == "mvs_xyz"
+    assert parsed.resolved_model == "MiniMax-M4"
+    assert parsed.review_verdict is not None and parsed.review_verdict.value == "approved"
+    assert parsed.context_stats["turn_input_tokens"] == 12000
+    assert parsed.context_stats["turn_cache_read_tokens"] == 30000
+    assert parsed.context_stats["turn_output_tokens"] == 250
+    assert parsed.context_stats["context_window"] == 400_000
+
+    # 4. Progress formatting for mcode events
+    assert _format_claude_or_codex_event(json.loads(lines[0])) == "mcode exec started"
+    assert _format_claude_or_codex_event(json.loads(lines[1])) == "tool: read b/foo.py"
+    assert _format_claude_or_codex_event(json.loads(lines[2])).startswith("agent: Looks good.")

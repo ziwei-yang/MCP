@@ -30,6 +30,51 @@ set -euo pipefail
 
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/agent-broker-tmux"
 NARROW_BREAKPOINT=97
+DEFAULT_COL_WIDTH=76
+GRID_GAP=2
+
+grid_breakpoints() {
+    # Output "bp2 bp3 bp4" computed from the longest active subagent cell width.
+    local col_w="$DEFAULT_COL_WIDTH" raw_cw=""
+    if [ -r "$CACHE_DIR/subagent_col_width.txt" ]; then
+        IFS= read -r raw_cw < "$CACHE_DIR/subagent_col_width.txt" || true
+        raw_cw="${raw_cw//[[:space:]]/}"
+        case "$raw_cw" in
+            ''|*[!0-9]*) ;;
+            *) [ "$((10#$raw_cw))" -gt 0 ] && col_w=$((10#$raw_cw)) ;;
+        esac
+    fi
+    local bp2=$(( 2 * col_w + GRID_GAP ))
+    local bp3=$(( 3 * col_w + 2 * GRID_GAP ))
+    local bp4=$(( 4 * col_w + 3 * GRID_GAP ))
+    [ "$bp2" -lt "$NARROW_BREAKPOINT" ] && bp2="$NARROW_BREAKPOINT"
+    echo "$bp2 $bp3 $bp4"
+}
+
+active_client_cols() {
+    [ "${TMUX_AI_SYNC_LAYOUT:-1}" = "0" ] && { echo 1; return 0; }
+    local best_act=-1 best_w=0 act w bp2 bp3 bp4
+    read -r bp2 bp3 bp4 <<< "$(grid_breakpoints)"
+    if command -v tmux >/dev/null 2>&1; then
+        while read -r act w; do
+            case "$act" in ''|*[!0-9]*) continue ;; esac
+            case "$w" in ''|*[!0-9]*) continue ;; esac
+            if [ "$act" -gt "$best_act" ]; then
+                best_act="$act"
+                best_w="$w"
+            fi
+        done < <(tmux list-clients -F '#{client_activity} #{client_width}' 2>/dev/null || true)
+    fi
+    if [ "$best_w" -ge "$bp4" ]; then
+        echo 4
+    elif [ "$best_w" -ge "$bp3" ]; then
+        echo 3
+    elif [ "$best_w" -ge "$bp2" ]; then
+        echo 2
+    else
+        echo 1
+    fi
+}
 
 # Click handler: advance subagent page by 1 full page (3 rows, clamped to fill all 3 rows)
 # and trigger an immediate tmux status redraw.
@@ -44,6 +89,8 @@ if [ "${1:-}" = "subagent-next" ]; then
             *) total=$((10#$raw_total)) ;;
         esac
     fi
+    cols="$(active_client_cols)"
+    rows_total=$(( (total + cols - 1) / cols ))
     page=0
     if [ -r "$CACHE_DIR/subagent_page.txt" ]; then
         raw_page=""
@@ -55,8 +102,8 @@ if [ "${1:-}" = "subagent-next" ]; then
         esac
     fi
     next_page=0
-    if [ "$total" -gt 3 ]; then
-        pages=$(( (total + 2) / 3 ))
+    if [ "$rows_total" -gt 3 ]; then
+        pages=$(( (rows_total + 2) / 3 ))
         next_page=$(( (page + 1) % pages ))
     fi
     mkdir -p "$CACHE_DIR" 2>/dev/null || true
@@ -72,7 +119,7 @@ if [ "${1:-}" = "subagent-next" ]; then
 fi
 
 # Pure-bash zero-Python fast path for per-subagent status rows:
-#   tmux-ai-usage subagent <0|1|2> [wide|narrow|<width>]
+#   tmux-ai-usage subagent <0|1|2> [wide|narrow|wide2|wide3|wide4|<width>]
 if [ "${1:-}" = "subagent" ]; then
     idx="${2:-}"
     mode="${3:-wide}"
@@ -81,14 +128,27 @@ if [ "${1:-}" = "subagent" ]; then
         *) exit 0 ;;
     esac
     case "$mode" in
-        narrow|wide) ;;
+        narrow|wide|wide2|wide3|wide4) ;;
         *)
+            read -r _bp2 _bp3 _bp4 <<< "$(grid_breakpoints)"
             if [ "$mode" -lt "$NARROW_BREAKPOINT" ] 2>/dev/null; then
                 mode="narrow"
-            else
+            elif [ "$mode" -lt "$_bp2" ] 2>/dev/null; then
                 mode="wide"
+            elif [ "$mode" -lt "$_bp3" ] 2>/dev/null; then
+                mode="wide2"
+            elif [ "$mode" -lt "$_bp4" ] 2>/dev/null; then
+                mode="wide3"
+            else
+                mode="wide4"
             fi
             ;;
+    esac
+    cols=1
+    case "$mode" in
+        wide2) cols=2 ;;
+        wide3) cols=3 ;;
+        wide4) cols=4 ;;
     esac
     row_idx="$idx"
     if [ -r "$CACHE_DIR/subagent_total.txt" ]; then
@@ -99,7 +159,8 @@ if [ "${1:-}" = "subagent" ]; then
             ''|*[!0-9]*) ;;
             *)
                 total=$((10#$raw_total))
-                if [ "$total" -gt 3 ]; then
+                rows_total=$(( (total + cols - 1) / cols ))
+                if [ "$rows_total" -gt 3 ]; then
                     page=0
                     if [ -r "$CACHE_DIR/subagent_page.txt" ]; then
                         raw_page=""
@@ -110,11 +171,11 @@ if [ "${1:-}" = "subagent" ]; then
                             *) page=$((10#$raw_page)) ;;
                         esac
                     fi
-                    pages=$(( (total + 2) / 3 ))
+                    pages=$(( (rows_total + 2) / 3 ))
                     page=$(( page % pages ))
                     offset=$(( page * 3 ))
-                    if [ $((offset + 3)) -gt "$total" ]; then
-                        offset=$((total - 3))
+                    if [ $((offset + 3)) -gt "$rows_total" ]; then
+                        offset=$((rows_total - 3))
                     fi
                     row_idx=$((idx + offset))
                 fi
@@ -122,7 +183,7 @@ if [ "${1:-}" = "subagent" ]; then
         esac
     fi
     sub_file="$CACHE_DIR/subagent_${row_idx}_${mode}.txt"
-    if [ ! -s "$sub_file" ]; then
+    if [ ! -s "$sub_file" ] && [ "$row_idx" != "$idx" ]; then
         sub_file="$CACHE_DIR/subagent_${idx}_${mode}.txt"
     fi
     [ -s "$sub_file" ] && cat "$sub_file"
@@ -235,20 +296,27 @@ sync_tmux_layout() {
     [ "${TMUX_AI_SYNC_LAYOUT:-1}" = "0" ] && return 0
     command -v tmux >/dev/null 2>&1 || return 0
 
-    local raw_count count target_status applied_count current_status
+    local raw_count total cols count target_status applied_count current_status bp2 bp3 bp4 applied_bp
+    read -r bp2 bp3 bp4 <<< "$(grid_breakpoints)"
     raw_count=""
-    if [ -r "$ACTIVE_COUNT_FILE" ]; then
+    if [ -r "$CACHE_DIR/subagent_total.txt" ]; then
+        IFS= read -r raw_count < "$CACHE_DIR/subagent_total.txt" || true
+    elif [ -r "$ACTIVE_COUNT_FILE" ]; then
         IFS= read -r raw_count < "$ACTIVE_COUNT_FILE" || true
     fi
     raw_count="${raw_count//[[:space:]]/}"
     case "$raw_count" in
-        ''|*[!0-9]*) count=0 ;;
-        *) count=$((10#$raw_count)) ;;
+        ''|*[!0-9]*) total=0 ;;
+        *) total=$((10#$raw_count)) ;;
     esac
-    if [ "$count" -lt 0 ]; then
+    if [ "$total" -le 0 ]; then
         count=0
-    elif [ "$count" -gt 3 ]; then
-        count=3
+    else
+        cols="$(active_client_cols)"
+        count=$(( (total + cols - 1) / cols ))
+        if [ "$count" -gt 3 ]; then
+            count=3
+        fi
     fi
     target_status=$((count + 2))
 
@@ -257,17 +325,23 @@ sync_tmux_layout() {
         IFS= read -r applied_count < "$APPLIED_COUNT_FILE" || true
         applied_count="${applied_count//[[:space:]]/}"
     fi
+    applied_bp=""
+    if [ -r "$CACHE_DIR/applied_grid_bp.txt" ]; then
+        IFS= read -r applied_bp < "$CACHE_DIR/applied_grid_bp.txt" || true
+        applied_bp="${applied_bp//[[:space:]]/}"
+    fi
+    local desired_bp="${bp2}:${bp3}:${bp4}"
     current_status="$(tmux show -gv status 2>/dev/null || true)"
     current_status="${current_status//[[:space:]]/}"
     fmt0_ok=1
     if [ "$count" -gt 0 ]; then
         cur_fmt0="$(tmux show -gv 'status-format[0]' 2>/dev/null || true)"
         case "$cur_fmt0" in
-            *'range=user|ai_sub'*) ;;
+            *'range=user|ai_sub'*'wide4'*) ;;
             *) fmt0_ok=0 ;;
         esac
     fi
-    if [ "$applied_count" = "$count" ] && [ "$current_status" = "$target_status" ] && [ "$fmt0_ok" = "1" ]; then
+    if [ "$applied_count" = "$count" ] && [ "$current_status" = "$target_status" ] && [ "$fmt0_ok" = "1" ] && { [ "$count" -eq 0 ] || [ "$applied_bp" = "$desired_bp" ]; }; then
         return 0
     fi
 
@@ -292,7 +366,7 @@ sync_tmux_layout() {
     local i sub_fmt has_args=0
     local -a args=()
     for ((i = 0; i < count; i++)); do
-        sub_fmt="#[align=left range=user|ai_sub]#{?#{e|<:#{client_width},${NARROW_BREAKPOINT}},#(bash ${self_cmd_q} subagent ${i} narrow),#(bash ${self_cmd_q} subagent ${i} wide)}#[norange]"
+        sub_fmt="#[align=left range=user|ai_sub]#{?#{e|<:#{client_width},${NARROW_BREAKPOINT}},#(bash ${self_cmd_q} subagent ${i} narrow),#{?#{e|<:#{client_width},${bp2}},#(bash ${self_cmd_q} subagent ${i} wide),#{?#{e|<:#{client_width},${bp3}},#(bash ${self_cmd_q} subagent ${i} wide2),#{?#{e|<:#{client_width},${bp4}},#(bash ${self_cmd_q} subagent ${i} wide3),#(bash ${self_cmd_q} subagent ${i} wide4)}}}}#[norange]"
         if [ "$has_args" -eq 1 ]; then
             args+=(";")
         fi
@@ -311,6 +385,11 @@ sync_tmux_layout() {
             mv -f "${APPLIED_COUNT_FILE}.tmp.$$" "$APPLIED_COUNT_FILE" 2>/dev/null || rm -f "${APPLIED_COUNT_FILE}.tmp.$$"
         else
             rm -f "${APPLIED_COUNT_FILE}.tmp.$$"
+        fi
+        if printf '%s\n' "$desired_bp" > "$CACHE_DIR/applied_grid_bp.txt.tmp.$$" 2>/dev/null; then
+            mv -f "$CACHE_DIR/applied_grid_bp.txt.tmp.$$" "$CACHE_DIR/applied_grid_bp.txt" 2>/dev/null || rm -f "$CACHE_DIR/applied_grid_bp.txt.tmp.$$"
+        else
+            rm -f "$CACHE_DIR/applied_grid_bp.txt.tmp.$$"
         fi
     fi
 }
