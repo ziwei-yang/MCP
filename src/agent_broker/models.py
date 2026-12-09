@@ -268,6 +268,8 @@ class TierConfig:
     workers: tuple[str, ...]
     strategy: str = "remaining_weighted"
     announce_fallback: bool = False
+    active_hours: str | None = None
+    active_tz: str = "Asia/Hong_Kong"
 
 
 @dataclass(frozen=True)

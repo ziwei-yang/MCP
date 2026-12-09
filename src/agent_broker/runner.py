@@ -18,7 +18,12 @@ import time
 from typing import Any
 
 from agent_broker.adapters import AdapterRegistry, build_default_registry
-from agent_broker.config import DEFAULT_CONFIG_YAML, check_config_file_permissions, load_review_policy
+from agent_broker.config import (
+    DEFAULT_CONFIG_YAML,
+    apply_tier_schedule,
+    check_config_file_permissions,
+    load_review_policy,
+)
 from agent_broker.db import BrokerDB, BrokerDBError
 from agent_broker.git_ops import (
     apply_task,
@@ -392,6 +397,10 @@ class BrokerService:
         )
         if rej_warn:
             warnings.append(rej_warn)
+        try:
+            cfg = apply_tier_schedule(cfg, self.config_path)
+        except Exception as exc:
+            warnings.append(f"Rejected tier_schedule.yaml ({exc}); ignoring schedule overrides")
         return cfg, warnings
 
     # --- On-demand parallel quota refresh (outside SQLite claim tx) ---

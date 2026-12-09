@@ -704,7 +704,9 @@ def parse_and_validate_config(
         for idx, tval in enumerate(tiers_raw):
             td = _require_dict(tval, f"pools.{pname}.tiers[{idx}]")
             _reject_unknown_keys(
-                td, {"name", "strategy", "workers", "announce_fallback"}, f"pools.{pname}.tiers[{idx}]"
+                td,
+                {"name", "strategy", "workers", "announce_fallback", "active_hours", "active_tz"},
+                f"pools.{pname}.tiers[{idx}]",
             )
             tname = td.get("name")
             if not isinstance(tname, str) or not tname.strip():
@@ -720,12 +722,19 @@ def parse_and_validate_config(
                     raise ConfigValidationError(
                         f"pools.{pname}.tiers[{idx}].workers references unknown worker {wid!r}"
                     )
+            active_hours_val, active_tz_val = _validate_active_hours_tz(
+                td.get("active_hours"),
+                td.get("active_tz", "Asia/Hong_Kong"),
+                f"pools.{pname}.tiers[{idx}]",
+            )
             tiers.append(
                 TierConfig(
                     name=tname,
                     workers=tuple(tworkers),
                     strategy=tstrat,
                     announce_fallback=bool(td.get("announce_fallback", False)),
+                    active_hours=active_hours_val,
+                    active_tz=active_tz_val,
                 )
             )
         spillover_cfg: SpilloverConfig | None = None
@@ -883,6 +892,43 @@ def check_config_file_permissions(path: Path) -> str | None:
     return None
 
 
+def _validate_active_hours_tz(
+    active_hours_raw: Any,
+    active_tz_raw: Any,
+    ctx: str,
+) -> tuple[str | None, str]:
+    active_hours_val: str | None = None
+    if active_hours_raw is not None:
+        if not isinstance(active_hours_raw, str):
+            raise ConfigValidationError(f"{ctx}.active_hours must be 'HH:MM-HH:MM'")
+        s_ah = active_hours_raw.strip()
+        parts = s_ah.split("-")
+        if len(parts) != 2:
+            raise ConfigValidationError(f"{ctx}.active_hours {s_ah!r} must be 'HH:MM-HH:MM'")
+        parsed_mins: list[int] = []
+        for p in parts:
+            hm = p.split(":")
+            if len(hm) != 2 or not (hm[0].isdigit() and hm[1].isdigit()) or len(hm[0]) != 2 or len(hm[1]) != 2:
+                raise ConfigValidationError(f"{ctx}.active_hours {s_ah!r} must be 'HH:MM-HH:MM'")
+            hh, mm = int(hm[0]), int(hm[1])
+            if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                raise ConfigValidationError(f"{ctx}.active_hours {s_ah!r} out of 00:00..23:59 range")
+            parsed_mins.append(hh * 60 + mm)
+        if parsed_mins[0] == parsed_mins[1]:
+            raise ConfigValidationError(f"{ctx}.active_hours {s_ah!r} start and end cannot be identical")
+        active_hours_val = s_ah
+    if not isinstance(active_tz_raw, str) or not active_tz_raw.strip():
+        raise ConfigValidationError(f"{ctx}.active_tz must be a non-empty timezone name")
+    active_tz_val = active_tz_raw.strip()
+    try:
+        from zoneinfo import ZoneInfo
+
+        ZoneInfo(active_tz_val)
+    except Exception as exc:
+        raise ConfigValidationError(f"{ctx}.active_tz {active_tz_val!r} is not a valid IANA timezone") from exc
+    return active_hours_val, active_tz_val
+
+
 def load_review_policy(config_path: Path) -> ReviewPolicy:
     """Hot-load optional companion ``review_policy.yaml`` without breaking legacy MCP config parsers."""
     env_path = os.environ.get("AGENT_BROKER_REVIEW_POLICY", "").strip()
@@ -902,6 +948,57 @@ def load_review_policy(config_path: Path) -> ReviewPolicy:
     if isinstance(fanout, bool) or not isinstance(fanout, int) or fanout not in (1, 2):
         raise ConfigValidationError(f"{policy_path}.fanout must be 1 or 2")
     return ReviewPolicy(fanout=fanout)
+
+
+def apply_tier_schedule(config: BrokerConfig, config_path: Path) -> BrokerConfig:
+    """Overlay optional companion ``tier_schedule.yaml`` onto ``config.pools`` tiers.
+
+    Keeping ``active_hours`` / ``active_tz`` in a companion file next to ``config.yaml``
+    preserves 100% compatibility with already-running legacy ``agent-broker-mcp`` processes
+    while fresh ``agent-broker run`` processes immediately honor the schedule.
+    """
+    env_path = os.environ.get("AGENT_BROKER_TIER_SCHEDULE", "").strip()
+    sched_path = Path(os.path.expanduser(env_path)) if env_path else (config_path.parent / "tier_schedule.yaml")
+    if not sched_path.is_file():
+        return config
+    try:
+        raw = yaml.safe_load(sched_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ConfigValidationError(f"Invalid YAML in {sched_path}: {exc}") from exc
+    if raw is None:
+        return config
+    root = _require_dict(raw, "tier_schedule")
+    _reject_unknown_keys(root, {"tiers"}, "tier_schedule")
+    tiers_map = _require_dict(root.get("tiers", {}), "tier_schedule.tiers")
+    parsed: dict[str, tuple[str | None, str]] = {}
+    for key, val in tiers_map.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ConfigValidationError("tier_schedule.tiers keys must be non-empty strings")
+        td = _require_dict(val, f"tier_schedule.tiers.{key}")
+        _reject_unknown_keys(td, {"active_hours", "active_tz"}, f"tier_schedule.tiers.{key}")
+        parsed[key.strip()] = _validate_active_hours_tz(
+            td.get("active_hours"),
+            td.get("active_tz", "Asia/Hong_Kong"),
+            f"tier_schedule.tiers.{key}",
+        )
+    if not parsed:
+        return config
+
+    from dataclasses import replace
+
+    new_pools: dict[str, PoolConfig] = {}
+    changed = False
+    for pname, pool in config.pools.items():
+        new_tiers: list[TierConfig] = []
+        for tier in pool.tiers:
+            ov = parsed.get(f"{pname}.{tier.name}") or parsed.get(tier.name)
+            if ov is not None and tier.active_hours is None:
+                new_tiers.append(replace(tier, active_hours=ov[0], active_tz=ov[1]))
+                changed = True
+            else:
+                new_tiers.append(tier)
+        new_pools[pname] = replace(pool, tiers=tuple(new_tiers))
+    return replace(config, pools=new_pools) if changed else config
 
 
 DEFAULT_CONFIG_YAML = """\

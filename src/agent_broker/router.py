@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime
 import hashlib
 import re
+from zoneinfo import ZoneInfo
 
 from agent_broker.models import (
     BrokerConfig,
@@ -15,10 +17,33 @@ from agent_broker.models import (
     RoleMode,
     RouteDecision,
     RuntimeRoutingState,
+    TierConfig,
     WorkerConfig,
     is_model_forbidden,
     pick_highest_priority_error,
 )
+
+
+def tier_is_active(tier: TierConfig, now: float) -> bool:
+    """Return True if ``tier`` is active at Unix timestamp ``now`` (half-open ``[start, end)`` in ``active_tz``)."""
+    if not tier.active_hours:
+        return True
+    parts = tier.active_hours.strip().split("-")
+    if len(parts) != 2:
+        return True
+    try:
+        sh, sm = (int(x) for x in parts[0].split(":"))
+        eh, em = (int(x) for x in parts[1].split(":"))
+        dt = datetime.fromtimestamp(now, tz=ZoneInfo(tier.active_tz))
+    except Exception:
+        return True
+    cur = dt.hour * 60 + dt.minute
+    start = sh * 60 + sm
+    end = eh * 60 + em
+    if start < end:
+        return start <= cur < end
+    # Wrap-around overnight window (e.g. 23:00-09:00)
+    return cur >= start or cur < end
 
 
 def compute_subject_hash(account_subject: str) -> str:
@@ -715,7 +740,10 @@ def review_all_roles_runnable(
     review_roles = [r.role_name for r in config.roles.values() if r.pool == "review"]
     if not review_roles:
         return False
-    tier1_workers = review_pool.tiers[0].workers
+    active_tiers = [t for t in review_pool.tiers if tier_is_active(t, state.now)]
+    if not active_tiers:
+        return False
+    tier1_workers = active_tiers[0].workers
     for rname in review_roles:
         ok = any(
             _evaluate_worker_base(
@@ -864,7 +892,8 @@ def route_turn(
             review_effective_reserved=r_eff,
         )
 
-    for tier_idx, tier in enumerate(pool.tiers):
+    active_tiers = [t for t in pool.tiers if tier_is_active(t, state.now)]
+    for tier_idx, tier in enumerate(active_tiers):
         tier_evals: list[CandidateEvaluation] = [_eval_candidate(wid, override=explicit_override) for wid in tier.workers]
         promoted_reasons: dict[str, str] = {}
 
@@ -1045,7 +1074,8 @@ def route_turn_fanout(
     # Evaluate every unique worker across tiers once in priority order.
     ordered: list[tuple[int, str, CandidateEvaluation]] = []
     seen_wids: set[str] = set()
-    for tier_idx, tier in enumerate(pool.tiers):
+    active_tiers = [t for t in pool.tiers if tier_is_active(t, state.now)]
+    for tier_idx, tier in enumerate(active_tiers):
         for wid in tier.workers:
             if wid in seen_wids:
                 continue

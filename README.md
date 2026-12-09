@@ -2,7 +2,7 @@
 
 `agent-broker` 是一个运行在本地的 **Subagent（子代理）负载均衡与调度中间件（MCP Server + CLI）**。
 
-当你同时拥有多个 AI 编程订阅/账号（例如 **Claude Code**、**Antigravity / Gemini**、**Codex**，或者同一平台的多个隔离账号）时，`agent-broker` 会把**主对话（Planner）**和**干活的子代理（Subagent）**彻底解耦：主脑只负责拆解任务与验收，所有调研、规划评审、编码、测试、代码审查都通过 `agent-broker` **按云端实时剩余额度自动负载均衡**地分发到最合适、余量最充足的引擎和账号上执行。
+当你同时拥有多个 AI 编程订阅/账号（例如 **Claude Code**、**Antigravity / Gemini**、**Codex**、**MiniMax (`mcode`)**、**Kimi**，或者同一平台的多个隔离账号）时，`agent-broker` 会把**主对话（Planner）**和**干活的子代理（Subagent）**彻底解耦：主脑只负责拆解任务与验收，所有调研、双路评审、编码、测试、代码审查都通过 `agent-broker` **按云端实时剩余额度与分时段策略自动负载均衡**地分发到最合适、余量最充足的引擎和账号上执行。
 
 > 本文档前半部分**给人看**（介绍核心能力、**子代理分派与负载均衡规则**、安装、日常用法与 tmux 状态栏）；后半部分**[给 AI 看](#给-ai-看的planner--agent-接入与调度协议)**（可直接粘贴进 `CLAUDE.md` / `GEMINI.md` / `AGENTS.md` 的标准化调用协议）。
 
@@ -10,36 +10,38 @@
 
 ## 一、核心解决什么问题？
 
-1. **多引擎 × 多账号实时负载均衡（0-token 额度探测）**
-   - 直接调用各家 CLI 的 0-token 云端用量接口（带 3 分钟 TTL 缓存与在途扣分），实时掌握每个账号 / 配额桶的 **5h / 7d 剩余额度与重置时间**。
+1. **多引擎 × 多账号实时负载均衡（0-token 额度探测 + 分时段路由）**
+   - 支持 **AGY (Gemini Neon / Opus)**、**Claude Code**、**Codex**、**MiniMax（官方 `mcode` CLI 与旧 `claude` 路径双兼容）**、**Kimi**，直接调用各家 0-token 云端用量接口（带 3 分钟 TTL 缓存与在途扣分），实时掌握每个账号 / 配额桶的 **5h / 7d 剩余额度与重置时间**。
    - 统一按**精确小时剩余率（`%/h`）**自动挑出“剩余额度相对剩余时间最宽裕、最不该过期浪费”的 worker，并用 `5h` 短窗平滑保护与在途均衡扣分把并行任务分散到各可用引擎；遇到 429 限流自动冷却并切换备选引擎（Fallback）。
-   - **Claude 主脑动态预留**与 **Codex `execution` 池温和顶班（`spillover`）**：既保证与主脑共享的 Claude 账号始终留有充足余量，又避免即将重置的 Codex 余量过期浪费。
-   - 默认不设人为并发上限，支持同时拉起多个子代理并行干活。
-2. **按角色分池调度（好钢用在刀刃上）**
-   - `explore` → **`large_context` 池**：优先派给大上下文模型（1M 上下文的 Gemini / Claude Opus），主池全部熔断时自动降级到 Codex。
-   - `implement` / `test` → **`execution` 池**：主备分层，优先走余量最足的执行模型；当主池偏紧且 Codex 即将重置且有富余时，允许 Codex 温和顶班。
-   - `review`（兼容旧别名 `plan_review` / `code_review`）→ **`review` 池**：统一优先由 **Codex** 做跨模型方案评审与代码审查，限额/冷却时自动回退 Opus / Neon，避免“自己审自己”。
-3. **Git Worktree 隔离写入 + 原子合入**
-   - 所有写入型任务（`implement` / `test`）都在独立的 `git worktree` 中执行，**绝不直接污染你的主工作区**。
-   - 完成后自动生成不可变补丁包（`patch.diff` + `manifest.json`），支持一键 `apply` 合入、`discard` 丢弃、冲突恢复，以及按需开启的 `code_review` 强门禁。
+   - **按香港时间分时段路由（`active_hours`）**：支持给任意 tier 绑定生效时间窗（例如 HKT `23:00–09:00` 离峰半价时段全角色优先走 MiniMax `mcode` 享 50% 折扣；白天高峰 `09:00–23:00` MiniMax 专职参与审核，其余角色仅在所有其他池子用尽时兜底）。
+   - **主脑共享账号动态预留**与 **Codex `execution` 池温和顶班（`spillover`）**：既保证与主脑共享的 `AGY-G` / `Claude` 账号始终留有充足余量，又不跑主对话的桶（`Codex` / `AGY-3P` / `MiniMax`）可直接用满 `100%`。
+   - 支持 `create_task(..., worker=...)` 与 `agent-broker run --worker <worker_id|driver>` 按需显式指定执行引擎，并保留只读/额度/安全护栏。
+2. **按角色分池调度 + 自动双路并行审核**
+   - `explore` → **`large_context` 池**：离峰优先 MiniMax；白天优先大上下文模型（Gemini Neon / AGY-Opus / Claude Opus），依次回退 Codex → MiniMax。
+   - `implement` / `test` → **`execution` 池**：离峰优先 MiniMax；白天优先主力执行池，全池用尽后依次回退 Codex → MiniMax。
+   - `review`（兼容旧别名 `plan_review` / `code_review`）→ **`review` 池**：默认**自动双路并行审核**，自动挑选顺位最前的 **2 个不同模型家族**（**Codex + MiniMax-M4**，回退 Opus / Neon，离峰时段 MiniMax 优先并与另一不同模型配对）同时产出两份独立报告；仅剩 1 个可用模型时自动降级单路并显式告知，1 成 1 败时保留成功报告并告警失败路。
+3. **Git Worktree 隔离写入 + 原子合入 + 分步交棒防上下文膨胀**
+   - 所有写入型任务（`implement` / `test`）都在独立的 `git worktree` 中执行，**绝不直接污染你的主工作区**，完成后自动生成不可变补丁包（`patch.diff` + `manifest.json`），支持一键 `apply` / `discard` / 冲突恢复与按需 `code_review` 门禁。
+   - `implement` / `test` 自动注入步末自评交棒提示，每次回合结束自动基于 token 遥测给出 `summary.session_context.next_step_recommendation`（`continue_same_task` vs `start_new_task`，阈值 `min(180k, 50% context_window)`），避免单会话滚雪球浪费 token；超大日志（>8MB）头尾分段读取不丢失尾部结果。
 4. **后台异步执行 + 自动唤醒（零轮询）**
-   - MCP Server 只承担轻量的控制面（建任务、查结果、合入/丢弃）；真正执行通过主脑原生后台 shell 跑 `agent-broker run <task_id> <turn_id>`。
-   - 子代理跑完后由宿主自动唤醒主脑，不浪费轮询 token，也支持多轮 `reply_task` 续接同一子代理会话。
-5. **开箱即用的多账号隔离与安全边界**
-   - 支持单引擎多账号目录隔离（`auth_isolation: isolated`）+ `0400` 凭据快照，绝不串号、绝不落盘明文密钥。
-   - 子代理内部强制注入 `AGENT_BROKER_WORKER=1`，暴露 **0 个 MCP 工具**，彻底杜绝无限套娃；同时自动内联仓库 `AGENTS.md` / `CLAUDE.md` 规范，确保所有子代理遵守项目规则。
-6. **tmux 实时多行状态栏**
-   - 顶部动态展示所有正在运行的 Subagent（模型、角色、来源窗口、任务标题、实时进度），下方以双层余量进度条展示所有账号的 5h / 7d 用量与重置倒计时，纯缓存读取仅 ~2ms。
+   - MCP Server 只承担轻量的控制面（建任务、查结果、合入/丢弃）；真正执行通过主脑原生后台 shell 跑 `agent-broker run <task_id> <turn_id>`，跑完自动唤醒主脑，支持 `reply_task` 粘性续轮。
+5. **多账号隔离、安全边界与仓库原则自动注入**
+   - 支持单引擎多账号目录隔离（`auth_isolation: isolated`）+ `0400` 凭据快照，绝不串号、绝不落盘明文密钥；子代理内部强制 `AGENT_BROKER_WORKER=1`（暴露 0 个 MCP 工具，杜绝嵌套套娃）。
+   - 内置仓库无关的原则提取与提醒机制（`principles.py` / `principle_hook.py`），自动从目标仓 `AGENTS.md` / `CLAUDE.md` / `rules/` 提炼原则 TL;DR 注入子代理，并支持宿主周期/压缩后提醒。
+6. **tmux 实时多行网格状态栏 + 全服务长期用量账本**
+   - 顶部按最近活跃终端宽度与当前最长活跃子代理宽度，自动以 **1～4 列左对齐网格**展示活跃子代理（含运行分钟数、模型与推理档位 `低/中/高/极高/最高`、高亮技术步骤 `[T4 4/6]` 与完整对话主题），下方以双层余量进度条展示各服务 5h/7d 余量（MiniMax 省略无硬锁的 5h），纯缓存读取仅 ~2ms。
+   - 零额外定时任务：每次状态栏刷新自动将全服务配额变化写入 `quota_history`，每次子代理结束将精确 `input / cache_read / cache_write / output` 写入 `attempts`，通过 `agent-broker usage-report` 按月/周核对每 `1%` 折算 token 与周总容量。
 
 ```mermaid
 flowchart LR
     U["用户"] --> P["主脑 Planner<br/>(Claude Code / Antigravity / Codex)"]
-    P -- "1. MCP create_task" --> M["agent-broker-mcp<br/>(控制面 / SQLite)"]
-    P -- "2. 后台执行 agent-broker run" --> R["实时额度路由器<br/>(0-token 探测 + 剩余额度负载均衡)"]
+    P -- "1. MCP create_task (含 step/caller)" --> M["agent-broker-mcp<br/>(控制面 / SQLite + quota_history)"]
+    P -- "2. 后台执行 agent-broker run" --> R["实时额度 & 分时段路由器<br/>(0-token 探测 + HKT 23:00-09:00 离峰优先)"]
     R --> W1["AGY / Gemini<br/>(gemini / 3p 桶)"]
     R --> W2["Claude Code<br/>(acc01 / acc02...)"]
     R --> W3["Codex<br/>(acc01 / acc02...)"]
-    W1 & W2 & W3 -- "只读调研 / 独立 Git Worktree 写入" --> A["结构化结果 + patch.diff"]
+    R --> W4["MiniMax (mcode) / Kimi<br/>(离峰 0.5x 优先 / 双路审核)"]
+    W1 & W2 & W3 & W4 -- "只读调研 / 双路并行审核 / 独立 Git Worktree 写入" --> A["结构化结果 + session_context + patch.diff"]
     A -- "3. 自动唤醒主脑 -> get_result / worktree_action(apply)" --> P
 ```
 
@@ -49,15 +51,18 @@ flowchart LR
 
 每次主脑调用 `create_task` 派发子代理时，`agent-broker` 会按以下 5 套规则自动决定由哪一个引擎 / 账号执行，确保**高上下文任务不掉链子、即将重置的额度不浪费、主脑共享 Claude 永不被打空、并行任务自然分散**。
 
-### 1. 角色与路由池映射（Roles → Pools → Tiers）
+### 1. 角色、路由池与分时段策略（Roles → Pools → Tiers）
 
-| 角色（`role`） | 写入模式 | 路由池（`pool`） | `primary` 主力层 | `fallback` 备选层 | 特殊策略 |
+每个 tier 支持可选的 `active_hours: "HH:MM-HH:MM"` 与 `active_tz`（默认 `Asia/Hong_Kong`，半开区间 `[start, end)`，支持跨午夜如 `23:00-09:00`；推荐写在伴生文件 `~/.config/agent-broker/tier_schedule.yaml` 中按 tier 名叠加，热加载且不影响已启动的旧版 MCP 进程）。当前默认分时段路由如下：
+
+| 角色（`role`） | 写入模式 | 路由池（`pool`） | 离峰 `23:00–09:00 HKT` | 白天 `09:00–23:00 HKT` | 特殊策略 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `explore` | 只读（直读主仓） | `large_context` | `neo_acc01`（AGY `gemini` 桶）<br/>`agy_opus_acc01`（AGY `3p` 桶）<br/>`opus_acc01`（Claude `default` 桶） | `codex_acc01`（Codex `default` 桶） | 仅当 `primary` 全部熔断/冷却时降级，**不启用** Codex 顶班 |
-| `implement` / `test` | 独立 `git worktree` 写入 | `execution` | `neo_acc01`、`agy_opus_acc01`、`opus_acc01` | `codex_acc01` | **启用 Codex 温和顶班（`spillover`）**，见第 4 节 |
-| `review`（兼容 `plan_review` / `code_review`） | 只读 | `review` | `codex_acc01` | `agy_opus_acc01`、`neo_acc01`、`opus_acc01` | 统一优先由 **Codex** 做方案评审与代码交叉审查，限额时回退 Opus / Neon |
+| `explore` | 只读（直读主仓） | `large_context` | `minimax_acc01` 优先 → `primary` → `codex_acc01` | `primary`（`neo` / `agy_opus` / `opus`）→ `codex_acc01` → `minimax_acc01` | 离峰吃满 `mcode` 50% 折扣；白天仅全池用尽时才用 MiniMax |
+| `implement` / `test` | 独立 `git worktree` 写入 | `execution` | `minimax_acc01` 优先 → `primary` → `codex_acc01` | `primary`（`neo` / `agy_opus` / `opus` / `kimi`）→ `codex_acc01` → `minimax_acc01` | 同上；支持按需启用 `spillover` 温和顶班 |
+| `review`（兼容 `plan_review` / `code_review`） | 只读 | `review` | **双路并行**：`minimax_acc01` + 另一不同模型（`codex_acc01` 优先，其次 `agy_opus` / `neo` / `opus`） | **双路并行**：`codex_acc01` + `minimax_acc01`（回退 `agy_opus` / `neo` / `opus`） | 自动并行拉起 2 个不同模型家族；仅剩 1 模型时自动降级单路并明示 |
 
 > **硬禁模型与只读展示桶**：`fable` 模型在代码层硬禁，绝不会进入任何子代理路由池；Claude 账号的 `Fable` 周用量仅作为 `display_quotas` 只读胶囊展示在 tmux 状态栏中供主脑参考。
+> **显式指定引擎**：`create_task(..., worker="minimax_acc01")` 或 `agent-broker run <id> <turn> --worker codex` 可按需临时指定执行引擎，覆盖默认池顺位与 `roles_allowed`。
 
 ---
 
@@ -95,9 +100,10 @@ score        = base_rate * atten_5h * worker.weight
 
 | 账号 / 配额桶 | 默认 `weight` | `5h` 硬熔断线 | `7d` 硬熔断线 | 说明 |
 | :--- | :---: | :--- | :--- | :--- |
-| **AGY Gemini**（`agy_acc01:gemini` / `neo_acc01`） | `1.0` | **动态熔断线 `100% - reserve_5h`** | **动态熔断线 `100% - reserve_7d`** | 5h 留 `min(10%, 2%/时)`；7d 留 `min(30%, 15%/天 + 1%/时)`（缺 `resets_at` 退回静态 `90%`） |
-| **AGY 3P**（`agy_acc01:3p` / `agy_opus_acc01`） | `1.0` | `>= 90%` | `>= 95%` | 预留 5% 周缓冲、10% 短窗缓冲 |
-| **Codex**（`codex_acc01:default`） | `1.0` | `>= 100%` | `>= 100%` | 不提前熔断，用满或遇到真实 429 才冷却切换 |
+| **AGY Gemini**（`agy_acc01:gemini` / `neo_acc01`，与主脑共享） | `1.0` | **动态熔断线 `100% - reserve_5h`** | **动态熔断线 `100% - reserve_7d`** | 5h 留 `min(10%, 2%/时)`；7d 留 `min(30%, 15%/天 + 1%/时)`（缺 `resets_at` 退回静态 `90%`） |
+| **AGY 3P**（`agy_acc01:3p` / `agy_opus_acc01`） | `1.0` | `>= 100%` | `>= 100%` | 不跑主对话，用满 100% 不留浪费 |
+| **Codex**（`codex_acc01:default`） | `1.0` | `>= 100%` | `>= 100%` | 不跑主对话，用满或遇到真实 429 才冷却切换 |
+| **MiniMax**（`minimax_acc01:default`，官方 `mcode` CLI） | `1.0` | `>= 100%`（无 5h 硬锁） | `>= 100%` | 不跑主对话，用满 100%；HKT `23:00–09:00` 经 `mcode` 享 50% 离峰折扣 |
 | **Claude**（`claude_acc01:default` / `opus_acc01`，与主脑共享） | **`0.5`** | 无 `5h` 窗 | **动态熔断线 `100% - reserve`** | 见下方 Fable 50% 份额精准预留公式；缺失快照时退化到纯时间预留 / 静态 `85%` |
 
 #### AGY Gemini（`AGY-G`）主对话动态预留公式（7d 30% + 5h 10%，随剩余时间释放）
@@ -191,6 +197,8 @@ pools:
   - `claude`（Claude Code CLI）
   - `agy`（Antigravity CLI）
   - `codex`（OpenAI Codex CLI）
+  - `mcode`（MiniMax Code 官方 CLI，享受离峰 0.5x 折扣；亦兼容经 `claude` 连接 Anthropic 协议端点）
+  - Kimi Code（经 `claude` + 隔离 `KIMI_CONFIG_DIR` 接入）
 
 ### 2. 克隆与安装
 ```bash
@@ -276,6 +284,10 @@ agent-broker resolve-conflict <task_id> --resolution applied
 # 手动清除 429 冷却期 / 粘性封禁
 agent-broker clear-cooldown
 
+# 按月 / 按周核对所有服务的 7d% 消耗、Token 明细、每 1% Token 量与反推周总容量
+agent-broker usage-report
+agent-broker usage-report --by week --json
+
 # 清理过期日志、已结束的 worktree 与补丁产物
 agent-broker gc
 ```
@@ -284,8 +296,10 @@ agent-broker gc
 
 `agent-broker` 内置了零卡顿（~2ms 缓存读取）的 tmux 状态栏集成：
 - **没有子代理运行时**：显示 2 行（AI 额度胶囊行 + 原有底部状态栏）。
-- **有子代理运行时**：自动在顶部动态扩展 **1～3 行**实时子代理状态行（最多扩至 5 行，格式为 `1/5 12m AGY:Opus 5.5(impl) 来源-任务标题 实时进度`；含已运行分钟数 `0m..999m`，仅多渠道的 Opus/Claude 系列加 `AGY:` / `CLD:` 前缀，`gemini-4-neon-high` 简写为 `Neon High`；超过 3 个子代理时不自动晃动，**鼠标左键点击任意子代理行即手动翻下一页**并铺满 3 行，如 4 个呈 `123 → 234`、8 个呈 `123 → 456 → 678`），运行结束后自动缩回 2 行。
-- **双层余量进度条**：每个账号/桶的彩色胶囊填充宽度即当前真实剩余额度比例（Claude 旁还会显示只读 `Fable` 周用量胶囊，仅供主脑参考、不参与子代理调度），并支持根据终端宽度自动切换宽屏 / 窄屏（`--narrow`）。
+- **有子代理运行时**：自动在顶部动态扩展 **1～3 行**实时子代理状态行（最多扩至 5 行），运行结束后自动缩回 2 行：
+  - **紧凑直白格式**：`1/4  23m MNMX:M4:高:作业 [T4 4/6] W1:採樣層 Issue 030`（运行分钟数 + 模型与中文推理档位/角色 + 高亮技术步骤 `[step]` + 加长版对话主题，去掉冗余标题后缀与实时命令噪音；`step` 与 `caller` 重复时自动去重）。
+  - **按活跃终端宽度动态多列对齐**：自动读取最近活跃 tmux 客户端（`window-size latest`）的宽度与当前最长活跃子代理宽度 `col_w`，动态计算 2/3/4 列门槛（`bp2/bp3/bp4`）并排左对齐展示、自动压缩总行数（例如 4 个子代理在宽屏只占 1～2 行）；超出当前页时不自动晃动，**鼠标左键点击任意子代理行即手动翻页**。
+- **双层余量进度条**：每个账号/桶的彩色胶囊填充宽度即当前真实剩余额度比例（显示 `AGY-G`、`AGY-3P`、`Claude`、只读 `Fable`、`Codex`、`MiniMax`——其中 MiniMax 仅展示 7d 省略无硬锁的 5h），并按终端宽度自动切换宽屏 / 窄屏（`--narrow`）。
 
 在 `~/.tmux.conf` 中加入：
 
@@ -354,9 +368,9 @@ uv run pytest -q
 
 | 工具名 | 作用 | 关键参数 |
 | :--- | :--- | :--- |
-| `create_task` | 创建子代理任务，返回 `task_id`、`turn_id` 与可执行命令 | `role`, `prompt`, `workdir`, `title`(推荐), `caller`(可选), `source_task_id`(用于绑定评审) |
+| `create_task` | 创建子代理任务，返回 `task_id`、`turn_id` 与可执行命令 | `role`, `prompt`, `workdir`, `title`(推荐), `caller`(主题), `step`(技术步骤如 `T4 4/6`), `worker`(可选指定引擎), `source_task_id`(绑定评审) |
 | `reply_task` | 向已完成/失败/取消的任务追加续轮（复用原会话与模型） | `task_id`, `expected_turn_id`, `prompt` |
-| `get_result` | 幂等获取任务结构化结果、改动文件列表、`patch_sha256`、`review_verdict` 与日志路径 | `task_id`, `turn_id`(可选) |
+| `get_result` | 幂等获取任务结构化结果、`session_context` 换新建议、双路审核报告、改动文件、`patch_sha256`、`review_verdict` 与日志路径 | `task_id`, `turn_id`(可选) |
 | `list_tasks` | 列出最近任务及其最新轮次与合入状态 | `limit` |
 | `cancel_task` | 中止排队中或运行中的任务并清理进程组 | `task_id` |
 | `worktree_action` | 对写入型任务的独立 worktree 执行 `diff` / `apply` / `discard` / `resolve_conflict` | `task_id`, `action`, `require_review_match`(默认 `false`), `expected_patch_sha256` |
@@ -367,19 +381,19 @@ uv run pytest -q
 1. **禁止使用宿主原生子代理工具**：委派调研、规划评审、实现、测试、代码审查时，统一使用 `agent-broker` MCP，不要调用宿主原生的 `Agent` / `Task` / `invoke_subagent` / `define_subagent`。
 2. **创建任务（`create_task`）**：
    - **只读角色**（直接在目标仓库只读运行，可任意并行）：
-     - `explore`：代码调研、架构梳理、日志排查（路由至 `large_context` 池，优先 1M 上下文模型）。
-     - `review`：方案评审、代码审查或绑定 `source_task_id` 的补丁验收（统一路由至 `review` 池，优先 Codex 交叉审查，限额回退 Opus / Neon；旧别名 `plan_review` / `code_review` 均指向同一 `review` 池）。
+     - `explore`：代码调研、架构梳理、日志排查（路由至 `large_context` 池）。
+     - `review`：方案评审、代码审查或绑定 `source_task_id` 的补丁验收（统一路由至 `review` 池，默认**自动双路并行审核**：**Codex + MiniMax-M4**，回退 Opus / Neon，仅剩 1 模型时自动降级单路并明示；旧别名 `plan_review` / `code_review` 均指向同一 `review` 池）。
    - **写入角色**（在独立 `git worktree` 中隔离执行，不直接修改主工作区）：
      - `implement`：功能开发、重构、Bug 修复。
      - `test`：编写与运行测试。
-   - 调用 `create_task` 时尽量传入简洁的 `title`（展示在 tmux 状态栏与看板中）和 `caller`（主脑来源标识）。
+   - 调用 `create_task` 时传入简洁的 `title`、`caller`（主脑对话主题）；**对 `implement` 及绑定计划步骤的 `review`/`test`，务必传入 `step`**（如 `step="T4 4/6"`），tmux 状态栏会直接高亮 `[T4 4/6]`。
 3. **后台执行并被动等待唤醒（严禁轮询）**：
-   - 将 `create_task` 或 `reply_task` 返回的 `agent-broker run <task_id> <turn_id>` 通过宿主原生后台 shell 启动。
+   - 将 `create_task` 或 `reply_task` 返回的 `agent-broker run <task_id> <turn_id>`（按需可附加 `--worker <worker_id|driver>`）通过宿主原生后台 shell 启动。
    - **禁止** `sleep` 循环或反复轮询状态；启动后可继续并行处理其他工作，或直接结束本轮，等待系统在后台命令结束时自动唤醒。
    - 多个相互独立的只读任务或互不冲突的写入任务可同时发起。
-4. **读取结果与多轮续接**：
-   - 收到完成通知后调用 `get_result(task_id)` 获取结构化摘要。
-   - 若需在同一子代理上下文中继续追问或返工，调用 `reply_task(task_id, expected_turn_id, prompt)` 并后台执行返回的新一轮 `agent-broker run`。
+4. **分步推进、读取结果与上下文换新**：
+   - 按技术计划分步（`T0`/`T1`/`T2`…）派活，每步 brief 只给精确切片；探索/排障与改代码分离。
+   - 收到完成通知后调用 `get_result(task_id)`，重点看结论、子代理开头交棒建议与 `summary.session_context.next_step_recommendation`（`continue_same_task` vs `start_new_task`）：任一方建议换新就落盘/提交本步后新开 `create_task`；上下文仍轻才用 `reply_task(task_id, expected_turn_id, prompt)` 续接下一步。
 5. **规划先审、按需代码评审与 Worktree 合入**：
    - 非平凡或多步骤改动，建议先运行一次 `plan_review` 锁定架构与步骤。
    - 写入型任务完成且测试通过后，`code_review` 默认按需开启：
