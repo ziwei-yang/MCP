@@ -6,8 +6,10 @@ import json
 from pathlib import Path
 from typing import Any
 
+from agent_broker.adapters.agy import AgyAdapter
+from agent_broker.adapters.claude import ClaudeAdapter
 from agent_broker.db import BrokerDB
-from agent_broker.runner import BrokerService, _attach_context_advice
+from agent_broker.runner import BrokerService, _attach_context_advice, _read_log_bounded
 
 
 def _make_stub_service(tmp_path: Path) -> BrokerService:
@@ -143,3 +145,95 @@ def test_build_full_prompt_explore_and_review_untouched(tmp_path: Path) -> None:
     p_rev = svc._build_full_prompt(t_rev, turn_rev, repo, "codex")
     assert "Review Session Hygiene" in p_rev
     assert "Step Hygiene & Handoff" not in p_rev
+
+
+def test_read_log_bounded_preserves_head_init_and_tail_result(tmp_path: Path) -> None:
+    log_path = tmp_path / "oversized.log"
+    init_line = json.dumps({"type": "system", "subtype": "init", "session_id": "s-big", "model": "MiniMax-M4"})
+    filler_line = json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "x" * 1000}]}})
+    result_line = json.dumps({
+        "type": "result",
+        "session_id": "s-big",
+        "result": "### Context & Next-Step Advice\n1. Done.\n2. start_new_task",
+        "usage": {"input_tokens": 500, "cache_read_input_tokens": 250_000, "output_tokens": 1200},
+        "modelUsage": {"MiniMax-M4": {"contextWindow": 1_000_000}},
+        "num_turns": 80,
+    })
+    content = "\n".join([init_line] + [filler_line] * 120 + [result_line]) + "\n"
+    log_path.write_text(content, encoding="utf-8")
+    assert log_path.stat().st_size > 100_000
+
+    bounded = _read_log_bounded(log_path, max_bytes=16_384, head_bytes=4096)
+    parsed = ClaudeAdapter().parse_turn_output(bounded, "", 0, "MiniMax-M4")
+    assert parsed.ok is True
+    assert parsed.session_id == "s-big"
+    assert parsed.resolved_model == "MiniMax-M4"
+    assert parsed.summary_text.startswith("### Context & Next-Step Advice")
+    assert parsed.context_stats["context_window"] == 1_000_000
+    assert parsed.context_stats["turn_steps"] == 80
+
+
+def test_claude_parser_ignores_trailing_zero_usage_chunk() -> None:
+    lines = [
+        json.dumps({"type": "system", "subtype": "init", "session_id": "s-zero", "model": "MiniMax-M4"}),
+        json.dumps({
+            "type": "assistant",
+            "message": {"usage": {"input_tokens": 400, "cache_read_input_tokens": 210_000, "output_tokens": 100}},
+        }),
+        json.dumps({
+            "type": "assistant",
+            "message": {"usage": {"input_tokens": 0, "output_tokens": 0}},
+        }),
+        json.dumps({
+            "type": "result",
+            "session_id": "s-zero",
+            "result": "Done cleanly.",
+            "usage": {"input_tokens": 400, "cache_read_input_tokens": 210_000, "output_tokens": 500},
+            "modelUsage": {"MiniMax-M4": {"contextWindow": 1_000_000}},
+            "num_turns": 20,
+        }),
+    ]
+    parsed = ClaudeAdapter().parse_turn_output("\n".join(lines), "", 0, "MiniMax-M4")
+    assert parsed.ok is True
+    assert parsed.context_stats["latest_context_tokens"] == 210_400
+
+
+def test_agy_parser_prefers_final_agent_response_step() -> None:
+    lines = [
+        json.dumps({"event": "init", "conversation_id": "c-agy1", "init": {"model": "gemini-4-neon-high"}}),
+        json.dumps({
+            "event": "step_update",
+            "step_update": {"step_index": 10, "step_type": "agent_response", "text_delta": "Waiting for build...\n"},
+        }),
+        json.dumps({
+            "event": "step_update",
+            "step_update": {"step_index": 20, "step_type": "agent_response", "text_delta": "Waiting for tests...\n"},
+        }),
+        json.dumps({
+            "event": "step_update",
+            "step_update": {"step_index": 30, "step_type": "agent_response", "text_delta": "### Context & Next-Step Advice\n"},
+        }),
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_index": 30,
+                "step_type": "agent_response",
+                "text_delta": "1. Done.\n2. start_new_task",
+                "usage": {"input_tokens": 1000, "cache_read_tokens": 190_000},
+            },
+        }),
+        json.dumps({
+            "event": "result",
+            "result": {
+                "conversation_id": "c-agy1",
+                "status": "SUCCESS",
+                "response": "Waiting for build...\nWaiting for tests...\n### Context & Next-Step Advice\n1. Done.\n2. start_new_task",
+                "usage": {"input_tokens": 5000, "cache_read_tokens": 500_000, "output_tokens": 2000},
+            },
+        }),
+    ]
+    parsed = AgyAdapter().parse_turn_output("\n".join(lines), "", 0, "gemini-4-neon-high")
+    assert parsed.ok is True
+    assert parsed.summary_text.startswith("### Context & Next-Step Advice")
+    assert "Waiting for build" not in parsed.summary_text
+    assert parsed.context_stats["latest_context_tokens"] == 191_000

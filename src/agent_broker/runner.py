@@ -103,6 +103,40 @@ def _attach_context_advice(session_context: dict[str, Any]) -> None:
         )
 
 
+def _read_log_bounded(path: Path, max_bytes: int, head_bytes: int = 65536) -> str:
+    """Read a JSONL log up to ``max_bytes`` without chopping off the tail result event.
+
+    When the file exceeds ``max_bytes``, preserves the leading ``head_bytes`` (for ``init`` /
+    ``thread.started`` session/model metadata) plus the trailing ``max_bytes - head_bytes``
+    (for the final ``result`` / ``turn.completed`` / ``usage`` events), aligned on line
+    boundaries so JSONL lines remain parseable.
+    """
+    if max_bytes <= 0:
+        return ""
+    size = path.stat().st_size
+    if size <= max_bytes:
+        return path.read_bytes().decode("utf-8", errors="replace")
+    with path.open("rb") as f:
+        if max_bytes <= head_bytes:
+            f.seek(max(0, size - max_bytes))
+            tail = f.read(max_bytes)
+            nl = tail.find(b"\n")
+            if nl != -1 and nl + 1 < len(tail):
+                tail = tail[nl + 1 :]
+            return tail.decode("utf-8", errors="replace")
+        head = f.read(head_bytes)
+        last_nl = head.rfind(b"\n")
+        if last_nl != -1:
+            head = head[: last_nl + 1]
+        tail_len = max_bytes - len(head)
+        f.seek(max(len(head), size - tail_len))
+        tail = f.read(tail_len)
+        first_nl = tail.find(b"\n")
+        if first_nl != -1 and first_nl + 1 < len(tail):
+            tail = tail[first_nl + 1 :]
+    return (head + b"\n" + tail).decode("utf-8", errors="replace")
+
+
 def _dir_size_bytes(path: Path) -> int:
     total = 0
     for dp, _, fns in os.walk(path):
@@ -1276,10 +1310,10 @@ class BrokerService:
                         "detail": "Process group could not be drained; retained slot and skipped patch capture",
                     }
 
-                # Truncate oversized logs for reading safety
+                # Truncate oversized logs for reading safety (preserve head init + tail result)
                 max_b = config.execution_defaults.max_log_bytes
-                stdout_text = stdout_log.read_bytes()[:max_b].decode("utf-8", errors="replace")
-                stderr_text = stderr_log.read_bytes()[:max_b].decode("utf-8", errors="replace")
+                stdout_text = _read_log_bounded(stdout_log, max_b)
+                stderr_text = _read_log_bounded(stderr_log, max_b)
 
                 # Defense-in-depth post-run credential fingerprint verification
                 post_fp = compute_cred_fingerprint([Path(p) for p in plan.cred_paths])

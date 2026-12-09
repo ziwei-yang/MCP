@@ -46,8 +46,8 @@ def create_mcp_server(service: BrokerService | None = None) -> _MCPServer:
         """Create a queued subagent task (returns task_id, turn_id=1, and exact `agent-broker run` command).
 
         Dispatch one plan step (e.g. T0/T1/T2) at a time with a brief scoped strictly to that step's
-        slice; keep read-only verification/debug separate from coding, and split steps touching >5
-        core files or multiple repos before dispatching.
+        slice (`path:lines`); separate read-heavy discovery/debug from edits (compact fact table first)
+        and avoid bundling cross-repo writes.
 
         Optional ``title`` sets a concise human-readable goal for status bars/logs,
         and optional ``caller`` overrides the auto-detected planner/tmux caller label.

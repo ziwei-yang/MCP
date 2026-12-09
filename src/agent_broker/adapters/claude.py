@@ -481,8 +481,15 @@ class ClaudeAdapter:
                 resolved_model = ev.get("model") or resolved_model
             elif ev.get("type") == "assistant":
                 msg = ev.get("message") or {}
-                if isinstance(msg, dict) and isinstance(msg.get("usage"), dict) and msg["usage"]:
-                    last_msg_usage = msg["usage"]
+                u_msg = msg.get("usage") if isinstance(msg, dict) else None
+                if isinstance(u_msg, dict) and u_msg:
+                    msg_ctx = (
+                        (safe_int(u_msg.get("input_tokens")) or 0)
+                        + (safe_int(u_msg.get("cache_read_input_tokens")) or 0)
+                        + (safe_int(u_msg.get("cache_creation_input_tokens")) or 0)
+                    )
+                    if msg_ctx > 0:
+                        last_msg_usage = u_msg
             elif ev.get("type") == "result":
                 sid = ev.get("session_id") or sid
                 is_error = bool(ev.get("is_error"))

@@ -380,6 +380,7 @@ class AgyAdapter:
         status_str = ""
         raw_usage: dict[str, Any] = {}
         last_step_usage: dict[str, Any] = {}
+        step_response_chunks: dict[int, list[str]] = {}
         session_num_turns: int | None = None
         session_duration_s: int | None = None
 
@@ -396,8 +397,13 @@ class AgyAdapter:
                 resolved_model = ev.get("init", {}).get("model") or resolved_model
             elif ev.get("event") == "step_update":
                 su = ev.get("step_update") or {}
-                if isinstance(su, dict) and isinstance(su.get("usage"), dict) and su["usage"]:
-                    last_step_usage = su["usage"]
+                if isinstance(su, dict):
+                    if isinstance(su.get("usage"), dict) and su["usage"]:
+                        last_step_usage = su["usage"]
+                    td = su.get("text_delta")
+                    si = safe_int(su.get("step_index"))
+                    if su.get("step_type") == "agent_response" and si is not None and isinstance(td, str) and td:
+                        step_response_chunks.setdefault(si, []).append(td)
             elif ev.get("event") == "result":
                 res = ev.get("result", {})
                 conv_id = res.get("conversation_id") or conv_id
@@ -416,6 +422,14 @@ class AgyAdapter:
                 error_text = str(ev.get("error", "") or "")
                 u = ev.get("usage")
                 raw_usage = u if isinstance(u, dict) else {}
+
+        # Prefer the final agent_response step text over result.response, which concatenates
+        # all intermediate progress/waiting lines and can push opening handoff advice past truncation.
+        raw_full_response = response_text
+        if step_response_chunks:
+            last_step_text = "".join(step_response_chunks[max(step_response_chunks)]).strip()
+            if last_step_text:
+                response_text = last_step_text
 
         context_stats: dict[str, Any] = {}
         if last_step_usage:
@@ -494,7 +508,11 @@ class AgyAdapter:
                 context_stats=context_stats,
             )
 
-        verdict = parse_review_verdict_from_text(response_text) if is_code_review else None
+        verdict = (
+            (parse_review_verdict_from_text(response_text) or parse_review_verdict_from_text(raw_full_response))
+            if is_code_review
+            else None
+        )
         if is_code_review and verdict is None:
             return ParsedTurnResult(
                 ok=False,
