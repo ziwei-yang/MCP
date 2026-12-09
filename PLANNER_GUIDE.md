@@ -27,6 +27,7 @@ Use `agent-broker` MCP to delegate subagent work across engines/accounts with re
 5. **Merge write tasks (Plan Review First, Optional Code Review)**:
    - Write tasks never modify the user's main working tree directly.
    - For non-trivial / multi-step tasks, run a `review` task (auto dual-review: **Codex + MiniMax-M4**, fallback Opus / Neon) during planning to lock down goals, architecture, and deterministic steps.
+   - **P0/P1 production-trigger proof**: every review brief must explicitly require (and `agent-broker` also injects) that before raising any `P0`/`P1`, the reviewer must prove a concrete trigger chain under real production conditions; reject any hypothetical `P0`/`P1` lacking a provable trigger chain outright.
    - After `implement` / `test` completes and tests pass, `code_review` is **optional and OFF by default** — call `worktree_action(task_id, action="apply", require_review_match=False)` to merge to the main repo (or `action="discard"` to drop it).
    - For critical / HFT production code or whenever the user explicitly asks for code review, run a `code_review` task bound to `source_task_id`, wait for `review_verdict == "approved"`, and enforce `worktree_action(task_id, action="apply", require_review_match=True)`.
    - If `apply` reports a conflict, inspect and resolve it, then call `worktree_action(task_id, action="resolve_conflict", resolution="applied" | "aborted")`.

@@ -760,6 +760,10 @@ class BrokerService:
             cur_turn = int(turn.get("turn_id", 1))
             is_reusing_session = cur_turn > 1 and bool(task.get("session_id"))
             parts.append(
+                f"### Review Evidence Standard (Mandatory for P0/P1)\n"
+                f"Before raising **any** `P0` or `P1`, you MUST first prove step-by-step how it is concretely triggered under real production conditions "
+                f"(exact inputs/state/timing sequence, concrete code/design path, and actual production impact).\n"
+                f"Any hypothetical or theoretical issue without a concrete, real-production trigger chain will be rejected outright — do NOT file unprovable \"fake\" issues as `P0` or `P1`.\n\n"
                 f"### Review Session Hygiene (Required Closing Lines)\n"
                 f"This is review turn #{cur_turn} of task `{task['task_id']}`"
                 f"{' (reusing the same reviewer session — verify against current files on disk rather than prior-turn memory)' if is_reusing_session else ''}.\n"

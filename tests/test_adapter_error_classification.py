@@ -694,6 +694,8 @@ def test_review_prompt_injection_only_for_review_roles(tmp_path: Path) -> None:
             repo,
             "codex",
         )
+        assert "### Review Evidence Standard (Mandatory for P0/P1)" in p1
+        assert "real production conditions" in p1
         assert "### Review Session Hygiene (Required Closing Lines)" in p1
         assert "review turn #1 of task `t-rev1`" in p1
         assert "reuse_same_reviewer" in p1 and "new_reviewer" in p1
@@ -724,4 +726,5 @@ def test_review_prompt_injection_only_for_review_roles(tmp_path: Path) -> None:
             repo,
             "agy",
         )
+        assert "### Review Evidence Standard" not in p_other
         assert "### Review Session Hygiene" not in p_other

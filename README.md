@@ -123,7 +123,7 @@ score      = base_rate * atten_5h * worker.weight
    - 必传简洁 `title` 与 `caller`；对 `implement`（及绑定步骤的 `review`/`test`）**务必传入** `step`（如 `step="T4 4/6"`），旧 MCP 会话未加载 `step` 时写在 `caller` 里（如 `T4(4/6)`）。
 3. **后台执行、不轮询**：用客户端自带的后台命令跑 `agent-broker run <task_id> <turn_id>`（按需可加 `--worker <worker_id|driver>`），禁止 `sleep` 循环轮询，等待自动通知。
 4. **分步推进与换新会话**：按计划步骤（`T0`/`T1`/`T2`…）单步切片派活、读改分离；每次返回后看结论、子代理开头的换新建议与 `summary.session_context.next_step_recommendation`（`continue_same_task` vs `start_new_task`），任一方建议换新就合入或提交后新开 `create_task`，仍轻才 `reply_task`。
-5. **规划先审、按需代码审、安全合入**：复杂或多步任务先跑规划 `review`；`implement`/`test` 通过后默认直接 `worktree_action(action="apply", require_review_match=False)`（或 `discard`）；核心生产代码或用户明确要求时先跑绑定 `source_task_id` 的 `review`，待 `review_verdict == "approved"` 后以 `require_review_match=True` 合入。
+5. **规划先审、P0/P1 必证生产触发链、按需代码审、安全合入**：复杂或多步任务先跑规划 `review`；送审一律明确要求（且 `agent-broker` 自动注入）——提任何 `P0`/`P1` 前必须先证明在真实生产条件下具体如何触发，拿不出可触发链条的假问题一律拒收；`implement`/`test` 通过后默认直接 `worktree_action(action="apply", require_review_match=False)`（或 `discard`）；核心生产代码或用户明确要求时先跑绑定 `source_task_id` 的 `review`，待 `review_verdict == "approved"` 后以 `require_review_match=True` 合入。
 6. **直接派活、不操心额度**：选对 `role` 直接调用 `create_task`，不要派前预查 `engine_status` 或自行限流；仅在实际返回 `quota_blocked` / `auth_error` 时再查 `engine_status(refresh=True)` 如实汇报。禁在 prompt 粘贴明文密钥，禁在 `AGENT_BROKER_WORKER=1` 下嵌套调用。
 
 更精简的英文提示词卡片见 [PLANNER_GUIDE.md](./PLANNER_GUIDE.md)。
