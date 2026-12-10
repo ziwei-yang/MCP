@@ -372,6 +372,7 @@ class AgyAdapter:
         extra_forbidden: tuple[str, ...] = (),
         *,
         is_code_review: bool = False,
+        allow_fable: bool = False,
     ) -> ParsedTurnResult:
         conv_id: str | None = None
         resolved_model: str | None = None

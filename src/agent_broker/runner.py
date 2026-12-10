@@ -20,6 +20,7 @@ from typing import Any
 from agent_broker.adapters import AdapterRegistry, build_default_registry
 from agent_broker.config import (
     DEFAULT_CONFIG_YAML,
+    apply_planner_policy,
     apply_tier_schedule,
     check_config_file_permissions,
     load_review_policy,
@@ -40,6 +41,7 @@ from agent_broker.models import (
     BrokerConfig,
     ErrorCode,
     Freshness,
+    PLANNER_STAGES,
     ProcessState,
     ReviewVerdict,
     RoleMode,
@@ -65,6 +67,7 @@ from agent_broker.router import (
     make_quota_scope_id,
     resolve_dynamic_reserve_5h_pct,
     resolve_dynamic_reserve_policy,
+    resolve_planner_workers,
     resolve_requested_workers,
     resolve_worker_thresholds,
     route_turn_fanout,
@@ -406,6 +409,10 @@ class BrokerService:
             cfg = apply_tier_schedule(cfg, self.config_path)
         except Exception as exc:
             warnings.append(f"Rejected tier_schedule.yaml ({exc}); ignoring schedule overrides")
+        try:
+            cfg = apply_planner_policy(cfg, self.config_path)
+        except Exception as exc:
+            warnings.append(f"Rejected planner_policy.yaml ({exc}); planner role disabled")
         return cfg, warnings
 
     # --- On-demand parallel quota refresh (outside SQLite claim tx) ---
@@ -420,8 +427,11 @@ class BrokerService:
         now: float | None = None,
     ) -> list[str]:
         ts = time.time() if now is None else now
+        include_fable_bucket = role_name == "planner"
         if requested_worker and requested_worker.strip():
-            wids = resolve_requested_workers(config, requested_worker)
+            wids = resolve_requested_workers(config, requested_worker, role_name=role_name)
+            if any(wid in config.workers and config.workers[wid].quota_bucket == "fable" for wid in wids):
+                include_fable_bucket = True
             candidate_accts = {config.workers[wid].account for wid in wids if wid in config.workers}
             candidate_drivers = {config.accounts[aid].driver for aid in candidate_accts if aid in config.accounts}
             for aid, acfg in config.accounts.items():
@@ -454,8 +464,14 @@ class BrokerService:
             if force or info is None or not info.subject_hash:
                 due.append(aid)
                 continue
-            # Check if any bucket under this account is past TTL
-            buckets = {w.quota_bucket for w in config.workers.values() if w.account == aid} or {"default"}
+            # Check if any bucket under this account is past TTL.
+            # Skip planner-only `fable` bucket during non-planner checks so a missing
+            # Fable snapshot never forces repeated probes on every regular Claude turn.
+            buckets = {
+                w.quota_bucket
+                for w in config.workers.values()
+                if w.account == aid and (include_fable_bucket or w.quota_bucket != "fable")
+            } or {"default"}
             expired = False
             for b in buckets:
                 scope_id = make_quota_scope_id(acfg.driver, info.subject_hash, b)
@@ -559,36 +575,87 @@ class BrokerService:
         caller: str | None = None,
         step: str | None = None,
         worker: str | None = None,
+        plan_stage: str | None = None,
     ) -> dict[str, Any]:
         config, warnings = self.load_config()
         if role not in config.roles:
+            if role == "planner":
+                raise BrokerDBError(
+                    ErrorCode.CONFIG_ERROR,
+                    "Planner role is not enabled (configure ~/.config/agent-broker/planner_policy.yaml)",
+                )
             raise BrokerDBError(ErrorCode.CONFIG_ERROR, f"Unknown role {role!r}")
         rcfg = config.roles[role]
 
         clean_worker = worker.strip() or None if isinstance(worker, str) else None
-        if clean_worker is not None:
-            matched_wids = resolve_requested_workers(config, clean_worker)
+        clean_plan_stage = plan_stage.strip() or None if isinstance(plan_stage, str) else None
+
+        if role == "planner":
+            if clean_plan_stage not in PLANNER_STAGES:
+                raise BrokerDBError(
+                    ErrorCode.CONFIG_ERROR,
+                    f"role='planner' requires plan_stage in {sorted(PLANNER_STAGES)} (got {plan_stage!r}); "
+                    "each planner call may handle only one stage (Part 1 logic OR Part 2 technical details).",
+                )
+            if clean_worker is None:
+                raise BrokerDBError(
+                    ErrorCode.CONFIG_ERROR,
+                    "role='planner' requires an explicit user-chosen worker ('fable' or 'neon', or exact planner worker_id); "
+                    "default model routing is disabled for planner.",
+                )
+            matched_wids = resolve_planner_workers(config, clean_worker)
             if not matched_wids:
                 raise BrokerDBError(
                     ErrorCode.CONFIG_ERROR,
-                    f"Unknown worker or driver {clean_worker!r}",
+                    f"Planner role only allows explicitly configured Fable or Neon planner workers (got {clean_worker!r})",
                 )
-            capable = False
-            for wid in matched_wids:
-                wcfg = config.workers[wid]
-                acfg = config.accounts[wcfg.account]
-                dcfg = config.drivers[acfg.driver]
-                if rcfg.mode in dcfg.capabilities:
-                    capable = True
-                    break
+            if len(matched_wids) > 1:
+                raise BrokerDBError(
+                    ErrorCode.CONFIG_ERROR,
+                    f"Ambiguous planner worker selector {clean_worker!r} matched {matched_wids}; specify exact worker_id",
+                )
+            capable = any(
+                rcfg.mode in config.drivers[config.accounts[config.workers[wid].account].driver].capabilities
+                for wid in matched_wids
+            )
             if not capable:
                 raise BrokerDBError(
                     ErrorCode.CAPABILITY_UNSUPPORTED,
                     f"Requested worker/driver {clean_worker!r} does not support mode {rcfg.mode.value!r}",
                 )
+            clean_worker = matched_wids[0]
+        else:
+            if clean_plan_stage is not None:
+                raise BrokerDBError(
+                    ErrorCode.CONFIG_ERROR,
+                    f"plan_stage is only valid for role='planner' (not role={role!r})",
+                )
+            if clean_worker is not None:
+                matched_wids = resolve_requested_workers(config, clean_worker, role_name=role)
+                if not matched_wids:
+                    raise BrokerDBError(
+                        ErrorCode.CONFIG_ERROR,
+                        f"Unknown worker or driver {clean_worker!r}",
+                    )
+                capable = False
+                for wid in matched_wids:
+                    wcfg = config.workers[wid]
+                    acfg = config.accounts[wcfg.account]
+                    dcfg = config.drivers[acfg.driver]
+                    if rcfg.mode in dcfg.capabilities:
+                        capable = True
+                        break
+                if not capable:
+                    raise BrokerDBError(
+                        ErrorCode.CAPABILITY_UNSUPPORTED,
+                        f"Requested worker/driver {clean_worker!r} does not support mode {rcfg.mode.value!r}",
+                    )
 
         wd = Path(os.path.expanduser(workdir)).resolve()
-        baseline = inspect_repo_baseline(wd, require_clean=(rcfg.mode == RoleMode.WRITE))
+        baseline = inspect_repo_baseline(
+            wd,
+            require_clean=(rcfg.mode == RoleMode.WRITE and role != "planner"),
+        )
 
         src_turn: int | None = None
         src_sha: str | None = None
@@ -621,8 +688,9 @@ class BrokerService:
             caller=resolved_caller,
             step=clean_step,
             requested_worker=clean_worker,
+            plan_stage=clean_plan_stage,
         )
-        return {
+        result: dict[str, Any] = {
             "task_id": task_id,
             "turn_id": turn_id,
             "role": role,
@@ -640,6 +708,9 @@ class BrokerService:
             ),
             "warnings": warnings,
         }
+        if clean_plan_stage is not None:
+            result["plan_stage"] = clean_plan_stage
+        return result
 
     def reply_task(self, task_id: str, expected_turn_id: int, prompt: str) -> dict[str, Any]:
         next_turn = self.db.reply_task(task_id, expected_turn_id, prompt)
@@ -800,6 +871,65 @@ class BrokerService:
                 f"Put a concise 2-line `### Context & Next-Step Advice` section at the **very top** of your final response (before details/tables so it is never truncated):\n"
                 f"1. **Progress & handoff**: what is verified done vs remaining (key file paths/facts for the next step if stopping here).\n"
                 f"2. **Next-step recommendation**: explicitly state `continue_same_task` (still light, safe to continue via `reply_task`) OR `start_new_task` (context is heavy — stop here and open a fresh `create_task` for the next step), with a one-sentence reason."
+            )
+        elif task["role"] == "planner":
+            stage = str(task.get("plan_stage") or "").strip()
+            if stage == "part1_logic":
+                stage_rule = (
+                    "**Assigned stage: `part1_logic` (Part 1 Logical Steps ONLY)**\n"
+                    "- Given a complete, explicit Goal and Direction in the brief, produce/complete ONLY the logical steps (step-by-step logic pseudocode without code details) to finish Part 1.\n"
+                    "- **FORBIDDEN**: Do NOT write Part 2 technical/code details (no file-by-file diffs, function signatures, commands, or code implementation plans)."
+                )
+            else:
+                stage_rule = (
+                    "**Assigned stage: `part2_tech` (Part 2 Technical Details ONLY)**\n"
+                    "- Strictly follow the approved Part 1 Goal, Direction, and Logical Steps to write ONLY Part 2 pure technical details (exact files/lines, interfaces, deterministic steps, tests, and verification).\n"
+                    "- **FORBIDDEN**: Do NOT rewrite or expand Part 1 Goal, Direction, or Logical Steps. If Part 1 is missing required decisions or has an unresolvable conflict, STOP and report the exact gap instead of silently altering Part 1."
+                )
+
+            dirty_lines: list[str] = []
+            try:
+                proc = subprocess.run(
+                    ["git", "-C", str(task["repo_root"]), "status", "--porcelain", "-uall"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    dirty_lines = proc.stdout.splitlines()
+            except Exception:
+                dirty_lines = []
+
+            dirty_note = ""
+            if dirty_lines:
+                shown = dirty_lines[:40]
+                more = f"\n... (+{len(dirty_lines) - 40} more uncommitted paths)" if len(dirty_lines) > 40 else ""
+                dirty_note = (
+                    "\n- **Uncommitted files in live repo (NOT checked out in this worktree)**: "
+                    "The live repo currently has uncommitted changes (e.g., `wip/` drafts) that are absent from this `HEAD` worktree. "
+                    f"If you need to read any of them, read them read-only from `{task['repo_root']}`:\n"
+                    "```\n"
+                    + "\n".join(shown)
+                    + more
+                    + "\n```"
+                )
+
+            parts.append(
+                "### Planner Role Contract & Guardrails (Mandatory)\n"
+                "All plans follow a strict **two-part structure**:\n"
+                "1. **Part 1 (Goal, Direction & Logical Steps)**: States the Goal (目的), thinking/action Direction (方向), and Logical Steps (logic-level pseudocode explaining how to reach the goal step by step, without code details).\n"
+                "2. **Part 2 (Technical Details)**: Pure technical/code details strictly obeying Part 1's logical steps.\n\n"
+                f"{stage_rule}\n\n"
+                "**Mandatory Refusal Gate**:\n"
+                "- Before doing ANY planning work, verify whether the brief provides a complete, unambiguous **Goal** and **Direction**.\n"
+                "- If Goal or Direction is missing, incomplete, or ambiguous, you MUST **REFUSE** execution immediately: do NOT invent goals/direction and do NOT draft a plan. Clearly list every missing item and stop.\n"
+                "- Never perform both Part 1 and Part 2 in the same invocation.\n\n"
+                "**Isolated Worktree Workspace**:\n"
+                f"- You are running inside an isolated `git worktree` (`{workdir}`) checked out from `HEAD` (`{task.get('base_oid', '')[:12]}`). You may freely read code, write temporary research/test scripts, run tests, and save drafts inside this worktree.\n"
+                f"- The live repository root (`{task['repo_root']}`) is **READ-ONLY reference**: NEVER write directly to `{task['repo_root']}`, NEVER run `git commit`, and NEVER create symlinks pointing outside `{workdir}`."
+                f"{dirty_note}\n"
+                "- Include your complete deliverable (or refusal list) in your final response, and clearly list any draft files written inside the worktree."
             )
 
         parts.append(f"### Task Brief\n{turn['prompt']}")
@@ -1079,12 +1209,19 @@ class BrokerService:
         task, turn = self.db.get_task_and_turn(task_id, turn_id)
         clean_worker = worker.strip() or None if isinstance(worker, str) else None
         if clean_worker is not None:
-            matched_wids = resolve_requested_workers(config, clean_worker)
+            matched_wids = resolve_requested_workers(config, clean_worker, role_name=task["role"])
             if not matched_wids:
                 raise BrokerDBError(
                     ErrorCode.CONFIG_ERROR,
                     f"Unknown worker or driver {clean_worker!r}",
                 )
+            if task["role"] == "planner":
+                if len(matched_wids) > 1:
+                    raise BrokerDBError(
+                        ErrorCode.CONFIG_ERROR,
+                        f"Ambiguous planner worker selector {clean_worker!r} matched {matched_wids}; specify exact worker_id",
+                    )
+                clean_worker = matched_wids[0]
             req_mode = RoleMode(task["mode"])
             capable = any(
                 req_mode in config.drivers[config.accounts[config.workers[wid].account].driver].capabilities
@@ -1376,6 +1513,7 @@ class BrokerService:
                         or task["role"] == "code_review"
                         or (task["role"] in ("review", "plan_review") and bool(task["source_task_id"]))
                     ),
+                    allow_fable=(task["role"] == "planner"),
                 )
 
                 # 429 / quota_exceeded handling with atomic retry handoff
@@ -1585,6 +1723,8 @@ class BrokerService:
         review_qkeys: set[str] = set()
         normal_work_qkeys: set[str] = set()
         for pname, pool in config.pools.items():
+            if pname == "planner":
+                continue
             for tier in pool.tiers:
                 for twid in tier.workers:
                     tw = config.workers.get(twid)

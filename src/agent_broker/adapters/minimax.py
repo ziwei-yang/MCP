@@ -735,6 +735,7 @@ class MiniMaxAdapter:
         extra_forbidden: tuple[str, ...] = (),
         *,
         is_code_review: bool = False,
+        allow_fable: bool = False,
     ) -> ParsedTurnResult:
         if _looks_like_mcode_stdout(stdout_text):
             return _parse_mcode_output(

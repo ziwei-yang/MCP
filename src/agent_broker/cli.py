@@ -188,6 +188,33 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("init-config", help="Create default ~/.config/agent-broker/config.yaml (0600)")
 
+    p_create = sub.add_parser(
+        "create-task",
+        help="Create a queued subagent task via CLI (works from legacy MCP sessions too)",
+    )
+    p_create.add_argument("--role", required=True, help="Role: explore, review, implement, test, or planner")
+    p_create.add_argument("--workdir", required=True, help="Target repository working directory")
+    g_prompt = p_create.add_mutually_exclusive_group(required=True)
+    g_prompt.add_argument("--prompt", default=None, help="Task prompt text")
+    g_prompt.add_argument(
+        "--prompt-file",
+        dest="prompt_file",
+        default=None,
+        help="Read task prompt text from file (or '-' for stdin)",
+    )
+    p_create.add_argument("--worker", default=None, help="Optional worker/driver override (required for planner: fable/neon)")
+    p_create.add_argument(
+        "--plan-stage",
+        dest="plan_stage",
+        default=None,
+        help="Required for role=planner: 'part1_logic' or 'part2_tech'",
+    )
+    p_create.add_argument("--title", default=None, help="Concise human-readable task title")
+    p_create.add_argument("--caller", default=None, help="Parent conversation topic for tmux bar")
+    p_create.add_argument("--step", default=None, help="Plan step progress (e.g. 'T4 4/6')")
+    p_create.add_argument("--source-task-id", dest="source_task_id", default=None)
+    p_create.add_argument("--source-turn-id", dest="source_turn_id", type=int, default=None)
+
     p_run = sub.add_parser("run", help="Execute a queued task turn")
     p_run.add_argument("task_id", type=str)
     p_run.add_argument("turn_id", type=int)
@@ -308,6 +335,37 @@ def main(argv: list[str] | None = None) -> int:
         if ns.cmd == "init-config":
             p = svc.ensure_default_config()
             print(json.dumps({"config_path": str(p)}, ensure_ascii=False))
+            return 0
+        if ns.cmd == "create-task":
+            if ns.prompt_file is not None:
+                if ns.prompt_file == "-":
+                    prompt_text = sys.stdin.read()
+                else:
+                    try:
+                        prompt_text = Path(ns.prompt_file).expanduser().read_text(encoding="utf-8")
+                    except OSError as exc:
+                        print(
+                            json.dumps(
+                                {"error_code": ErrorCode.CONFIG_ERROR.value, "detail": f"Cannot read prompt file: {exc}"},
+                                ensure_ascii=False,
+                            )
+                        )
+                        return 1
+            else:
+                prompt_text = ns.prompt or ""
+            res = svc.create_task(
+                role=ns.role,
+                prompt=prompt_text,
+                workdir=ns.workdir,
+                source_task_id=ns.source_task_id,
+                source_turn_id=ns.source_turn_id,
+                title=ns.title,
+                caller=ns.caller,
+                step=ns.step,
+                worker=ns.worker,
+                plan_stage=ns.plan_stage,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
         if ns.cmd == "run":
             tid = _validate_task_id(ns.task_id)

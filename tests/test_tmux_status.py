@@ -1712,6 +1712,7 @@ def test_render_subagent_row_wide_and_narrow_formatting_and_limits() -> None:
         "code_review": "审核",
         "plan_review": "审核",
         "test": "测试",
+        "planner": "计划",
     }
 
     # Exact target format: expanded caller only (no "-{title}" suffix, no live tool progress).

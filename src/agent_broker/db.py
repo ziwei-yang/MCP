@@ -292,6 +292,8 @@ class BrokerDB:
                     conn.execute("ALTER TABLE tasks ADD COLUMN requested_worker TEXT")
                 if "parent_task_id" not in task_cols:
                     conn.execute("ALTER TABLE tasks ADD COLUMN parent_task_id TEXT")
+                if "plan_stage" not in task_cols:
+                    conn.execute("ALTER TABLE tasks ADD COLUMN plan_stage TEXT")
                 att_cols = {row["name"] for row in conn.execute("PRAGMA table_info(attempts)").fetchall()}
                 if "effort" not in att_cols:
                     conn.execute("ALTER TABLE attempts ADD COLUMN effort TEXT")
@@ -777,6 +779,7 @@ class BrokerDB:
         step: str | None = None,
         requested_worker: str | None = None,
         parent_task_id: str | None = None,
+        plan_stage: str | None = None,
         now: float | None = None,
     ) -> tuple[str, int]:
         ts = time.time() if now is None else now
@@ -786,13 +789,14 @@ class BrokerDB:
         step_val = step.strip() or None if isinstance(step, str) else None
         req_worker_val = requested_worker.strip() or None if isinstance(requested_worker, str) else None
         parent_val = parent_task_id.strip() or None if isinstance(parent_task_id, str) else None
+        plan_stage_val = plan_stage.strip() or None if isinstance(plan_stage, str) else None
         with self.immediate() as conn:
             conn.execute(
                 "INSERT INTO tasks("
                 "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
                 "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
-                "title, caller, step, requested_worker, parent_task_id, created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "title, caller, step, requested_worker, parent_task_id, plan_stage, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     tid,
                     role,
@@ -809,6 +813,7 @@ class BrokerDB:
                     step_val,
                     req_worker_val,
                     parent_val,
+                    plan_stage_val,
                     ts,
                     ts,
                 ),
@@ -1097,6 +1102,20 @@ class BrokerDB:
 
             state = self.build_routing_state(conn, config, ts)
             role_name = task["role"]
+            if role_name not in config.roles:
+                conn.execute(
+                    "UPDATE turns SET status='failed', error_code=?, ended_at=? WHERE task_id=? AND turn_id=?",
+                    (ErrorCode.CONFIG_ERROR.value, ts, task_id, turn_id),
+                )
+                self._settle_pending_review(conn, task_id, turn_id, ReviewVerdict.FAILED, ts)
+                return ClaimResult(
+                    False,
+                    None,
+                    RouteDecision(None, None, None, False, ErrorCode.CONFIG_ERROR, ()),
+                    config.config_generation,
+                    ErrorCode.CONFIG_ERROR,
+                    f"role {role_name!r} is not configured",
+                )
             role_cfg = config.roles[role_name]
 
             # Turn > 1: sticky identity! Must keep original account_id & worker_id & subject.
@@ -1173,7 +1192,13 @@ class BrokerDB:
                     config_generation=config.config_generation,
                 )
                 req_worker = task["requested_worker"] if "requested_worker" in task.keys() else None
-                decision = route_turn(sticky_cfg, state, role_name, explicit_override=bool(req_worker))
+                decision = route_turn(
+                    sticky_cfg,
+                    state,
+                    role_name,
+                    requested_worker=(req_worker or orig_worker_id) if role_name == "planner" else None,
+                    explicit_override=bool(req_worker),
+                )
             else:
                 req_worker = task["requested_worker"] if "requested_worker" in task.keys() else None
                 decision = route_turn(config, state, role_name, requested_worker=req_worker)

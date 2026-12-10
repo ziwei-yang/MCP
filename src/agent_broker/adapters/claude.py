@@ -457,6 +457,7 @@ class ClaudeAdapter:
         extra_forbidden: tuple[str, ...] = (),
         *,
         is_code_review: bool = False,
+        allow_fable: bool = False,
     ) -> ParsedTurnResult:
         sid: str | None = None
         resolved_model: str | None = None
@@ -539,9 +540,9 @@ class ClaudeAdapter:
         if num_steps is not None:
             context_stats["turn_steps"] = num_steps
 
-        # Strict anti-Fable check on BOTH init.model AND every modelUsage key!
+        # Strict anti-Fable check on BOTH init.model AND every modelUsage key (bypassed ONLY for role="planner")!
         for m in [resolved_model, *model_usage_keys]:
-            if m and is_model_forbidden(m, extra_forbidden):
+            if m and is_model_forbidden(m, extra_forbidden, allow_fable=allow_fable):
                 return ParsedTurnResult(
                     ok=False,
                     summary_text=f"SAFETY VIOLATION: forbidden model used ({m})",

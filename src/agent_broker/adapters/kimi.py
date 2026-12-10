@@ -451,6 +451,7 @@ class KimiAdapter:
         extra_forbidden: tuple[str, ...] = (),
         *,
         is_code_review: bool = False,
+        allow_fable: bool = False,
     ) -> ParsedTurnResult:
         return self._claude_parser.parse_turn_output(
             stdout_text,
@@ -459,4 +460,5 @@ class KimiAdapter:
             expected_model,
             extra_forbidden,
             is_code_review=is_code_review,
+            allow_fable=allow_fable,
         )

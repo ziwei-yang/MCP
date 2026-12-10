@@ -1001,6 +1001,165 @@ def apply_tier_schedule(config: BrokerConfig, config_path: Path) -> BrokerConfig
     return replace(config, pools=new_pools) if changed else config
 
 
+_PLANNER_ALLOWED_FABLE_MODELS = frozenset({"claude-fable-5-2", "claude-fable-5-1", "claude-fable-5"})
+_PLANNER_ALLOWED_NEON_MODELS = frozenset({"gemini-4-neon-high"})
+
+
+def apply_planner_policy(config: BrokerConfig, config_path: Path) -> BrokerConfig:
+    """Overlay optional companion ``planner_policy.yaml`` onto ``config``.
+
+    Keeping the ``planner`` role, pool, and Fable/Neon planner workers in a companion
+    file next to ``config.yaml`` preserves 100% compatibility with already-running
+    legacy ``agent-broker-mcp`` processes (whose in-memory validators still hard-ban
+    Fable in ``config.yaml``) while fresh processes immediately support ``role="planner"``.
+    """
+    env_path = os.environ.get("AGENT_BROKER_PLANNER_POLICY", "").strip()
+    policy_path = Path(os.path.expanduser(env_path)) if env_path else (config_path.parent / "planner_policy.yaml")
+    if not policy_path.is_file():
+        return config
+    try:
+        raw = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ConfigValidationError(f"Invalid YAML in {policy_path}: {exc}") from exc
+    if raw is None:
+        return config
+    root = _require_dict(raw, "planner_policy")
+    _reject_unknown_keys(root, {"enabled", "workers"}, "planner_policy")
+    enabled = root.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ConfigValidationError("planner_policy.enabled must be boolean")
+    if not enabled:
+        return config
+
+    workers_raw = _require_dict(root.get("workers"), "planner_policy.workers")
+    if not workers_raw:
+        raise ConfigValidationError("planner_policy.workers must define at least one Fable or Neon worker")
+
+    from dataclasses import replace
+
+    new_drivers = dict(config.drivers)
+    new_workers = dict(config.workers)
+    planner_wids: list[str] = []
+    no_reserve_ov = QuotaOverride(
+        block_above_5h_pct=100.0,
+        block_above_7d_pct=100.0,
+        max_reserve_pct=0.0,
+        max_reserve_5h_pct=0.0,
+        inflight_hold_5h_pct=0.0,
+        inflight_hold_7d_pct=0.0,
+    )
+
+    for wid, wval in workers_raw.items():
+        if not isinstance(wid, str) or not wid.strip():
+            raise ConfigValidationError("planner_policy.workers keys must be non-empty strings")
+        wid = wid.strip()
+        if wid in new_workers:
+            raise ConfigValidationError(f"planner_policy.workers.{wid} collides with an existing worker_id")
+        wd = _require_dict(wval, f"planner_policy.workers.{wid}")
+        _reject_unknown_keys(
+            wd,
+            {"account", "quota_bucket", "model", "effort", "enabled", "weight"},
+            f"planner_policy.workers.{wid}",
+        )
+        acct_id = wd.get("account")
+        if acct_id not in config.accounts:
+            raise ConfigValidationError(f"planner_policy.workers.{wid}.account references unknown account {acct_id!r}")
+        acct = config.accounts[acct_id]
+        drv_id = acct.driver
+        drv = new_drivers.get(drv_id)
+        if drv is None:
+            raise ConfigValidationError(f"planner_policy.workers.{wid} references unknown driver {drv_id!r}")
+
+        model = wd.get("model")
+        if not isinstance(model, str) or not model.strip():
+            raise ConfigValidationError(f"planner_policy.workers.{wid}.model must be a non-empty string")
+        model = model.strip()
+        norm_model = model.lower()
+        if is_model_forbidden(model, config.safety_defaults.extra_forbidden_models, allow_fable=True):
+            raise ConfigValidationError(f"planner_policy.workers.{wid}.model {model!r} is forbidden by extra_forbidden_models")
+
+        bucket = str(wd.get("quota_bucket") or ("fable" if drv_id == "claude" else "gemini")).strip()
+        if drv_id == "claude":
+            if norm_model not in _PLANNER_ALLOWED_FABLE_MODELS:
+                raise ConfigValidationError(
+                    f"planner_policy.workers.{wid}.model {model!r} must be an allowed Fable model "
+                    f"({sorted(_PLANNER_ALLOWED_FABLE_MODELS)})"
+                )
+            if bucket != "fable":
+                raise ConfigValidationError(f"planner_policy.workers.{wid}.quota_bucket must be 'fable' for claude planner")
+            # Overlay the Fable model into claude driver's in-memory allowed_models ONLY.
+            if drv.allowed_models and model not in drv.allowed_models:
+                new_drivers[drv_id] = replace(drv, allowed_models=(*drv.allowed_models, model))
+            effort_raw = wd.get("effort", "high")
+            if not isinstance(effort_raw, str) or effort_raw.strip().lower() != "high":
+                raise ConfigValidationError(
+                    f"planner_policy.workers.{wid}.effort must be 'high' for claude planner (got {effort_raw!r})"
+                )
+            effort_raw = "high"
+        elif drv_id == "agy":
+            if norm_model not in _PLANNER_ALLOWED_NEON_MODELS:
+                raise ConfigValidationError(
+                    f"planner_policy.workers.{wid}.model {model!r} must be an allowed Neon model "
+                    f"({sorted(_PLANNER_ALLOWED_NEON_MODELS)})"
+                )
+            if bucket != "gemini":
+                raise ConfigValidationError(f"planner_policy.workers.{wid}.quota_bucket must be 'gemini' for agy planner")
+            if drv.allowed_models and model not in drv.allowed_models:
+                new_drivers[drv_id] = replace(drv, allowed_models=(*drv.allowed_models, model))
+            effort_raw = wd.get("effort")
+        else:
+            raise ConfigValidationError(
+                f"planner_policy.workers.{wid} driver {drv_id!r} is not allowed; planner only allows claude (Fable) or agy (Neon)"
+            )
+
+        w_enabled = wd.get("enabled", True)
+        if not isinstance(w_enabled, bool):
+            raise ConfigValidationError(f"planner_policy.workers.{wid}.enabled must be boolean")
+        weight = wd.get("weight", 1.0)
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or float(weight) <= 0:
+            raise ConfigValidationError(f"planner_policy.workers.{wid}.weight must be > 0")
+        effort_val: str | None = None
+        if effort_raw is not None:
+            if not isinstance(effort_raw, str) or not effort_raw.strip():
+                raise ConfigValidationError(f"planner_policy.workers.{wid}.effort must be null or non-empty string")
+            effort_val = effort_raw.strip()
+
+        new_workers[wid] = WorkerConfig(
+            worker_id=wid,
+            account=acct_id,
+            quota_bucket=bucket,
+            model=model,
+            enabled=w_enabled,
+            weight=float(weight),
+            effort=effort_val,
+            max_concurrency=None,
+            roles_allowed=("planner",),
+            quota_overrides=no_reserve_ov,
+        )
+        planner_wids.append(wid)
+
+    if not any(new_workers[w].enabled for w in planner_wids):
+        raise ConfigValidationError("planner_policy must have at least one enabled worker")
+
+    new_roles = dict(config.roles)
+    new_roles["planner"] = RoleConfig(role_name="planner", pool="planner", mode=RoleMode.WRITE)
+    new_pools = dict(config.pools)
+    new_pools["planner"] = PoolConfig(
+        pool_name="planner",
+        tiers=(TierConfig(name="planner", workers=tuple(planner_wids)),),
+        fallback_on_non_quota_error=False,
+        fallback_on_concurrency_full=False,
+        guaranteed_slots=0,
+    )
+    return replace(
+        config,
+        drivers=new_drivers,
+        workers=new_workers,
+        roles=new_roles,
+        pools=new_pools,
+    )
+
+
 DEFAULT_CONFIG_YAML = """\
 schema_version: 1
 

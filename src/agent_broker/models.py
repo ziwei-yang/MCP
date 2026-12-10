@@ -11,6 +11,9 @@ from typing import Any
 # Built-in immutable safety ban — cannot be removed or weakened by config.yaml.
 BUILTIN_FORBIDDEN_MODEL_PATTERNS: tuple[str, ...] = ("fable", "*fable*")
 
+# Strict allowed stages for the explicit user-invoked `planner` role (mutually exclusive).
+PLANNER_STAGES: frozenset[str] = frozenset({"part1_logic", "part2_tech"})
+
 # Strict task_id validation to prevent shell/command injection.
 TASK_ID_PATTERN = r"^[a-z0-9][a-z0-9-]{0,63}$"
 
@@ -19,11 +22,17 @@ def normalize_model_id(model: str) -> str:
     return model.strip().lower()
 
 
-def is_model_forbidden(model: str, extra_forbidden: tuple[str, ...] = ()) -> bool:
+def is_model_forbidden(
+    model: str,
+    extra_forbidden: tuple[str, ...] = (),
+    *,
+    allow_fable: bool = False,
+) -> bool:
     norm = normalize_model_id(model)
     if not norm:
         return True
-    for pat in (*BUILTIN_FORBIDDEN_MODEL_PATTERNS, *extra_forbidden):
+    patterns = extra_forbidden if allow_fable else (*BUILTIN_FORBIDDEN_MODEL_PATTERNS, *extra_forbidden)
+    for pat in patterns:
         p = pat.strip().lower()
         if not p:
             continue

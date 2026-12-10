@@ -135,6 +135,7 @@ ROLE_SHORT: dict[str, str] = {
     "code_review": "审核",
     "plan_review": "审核",
     "test": "测试",
+    "planner": "计划",
 }
 
 _BUCKET_SHORT = {"gemini": "G", "3p": "3P", "argon": "A", "fable": "Fable"}
@@ -472,6 +473,19 @@ def _build_entries(
 ) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
     raw_workers = status_payload.get("workers") if isinstance(status_payload, dict) else None
     workers = raw_workers if isinstance(raw_workers, list) else []
+    raw_display = status_payload.get("display_quotas") if isinstance(status_payload, dict) else None
+    display_items = raw_display if isinstance(raw_display, list) else []
+    display_fable_qkeys: set[str] = set()
+    for dq in display_items:
+        if not isinstance(dq, dict):
+            continue
+        dq_driver = str(dq.get("driver") or "")
+        dq_account = str(dq.get("account") or "")
+        dq_bucket = str(dq.get("bucket") or "")
+        dq_qkey = str(dq.get("quota_key") or (f"{dq_account}:{dq_bucket}" if dq_account and dq_bucket else ""))
+        if dq_driver == "claude" and (dq_bucket == "fable" or dq_qkey.endswith(":fable")) and dq_qkey:
+            display_fable_qkeys.add(dq_qkey)
+
     entries: list[dict[str, Any]] = []
     seen: set[str] = set()
     entry_by_qkey: dict[str, dict[str, Any]] = {}
@@ -484,6 +498,13 @@ def _build_entries(
             continue
         qkey = str(w.get("quota_key") or w.get("worker_id") or "")
         if not qkey:
+            continue
+        w_driver = str(w.get("driver") or "")
+        w_bucket = qkey.split(":", 1)[1] if ":" in qkey else "default"
+        w_windows = w.get("windows") if isinstance(w.get("windows"), dict) else {}
+        if w_driver == "claude" and w_bucket == "fable" and (qkey in display_fable_qkeys or not w_windows):
+            # Let display_quotas insert the Fable pill right after its Claude pill
+            # (and avoid emitting a stray trailing `Fable ?` pill before first probe).
             continue
         if qkey in seen:
             # Another enabled worker already owns this quota_key: surface the highest
@@ -531,8 +552,6 @@ def _build_entries(
 
     # Insert display-only quotas (e.g. Claude Fable weekly cap) right after the matching
     # account's worker entry so related pills stay visually grouped.
-    raw_display = status_payload.get("display_quotas") if isinstance(status_payload, dict) else None
-    display_items = raw_display if isinstance(raw_display, list) else []
     for dq in display_items:
         if not isinstance(dq, dict):
             continue

@@ -332,6 +332,7 @@ class CodexAdapter:
         extra_forbidden: tuple[str, ...] = (),
         *,
         is_code_review: bool = False,
+        allow_fable: bool = False,
     ) -> ParsedTurnResult:
         thread_id: str | None = None
         messages: list[str] = []

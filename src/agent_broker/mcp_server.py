@@ -43,6 +43,7 @@ def create_mcp_server(service: BrokerService | None = None) -> _MCPServer:
         caller: str | None = None,
         step: str | None = None,
         worker: str | None = None,
+        plan_stage: str | None = None,
     ) -> str:
         """Create a queued subagent task (returns task_id, turn_id=1, and exact `agent-broker run` command).
 
@@ -60,6 +61,14 @@ def create_mcp_server(service: BrokerService | None = None) -> _MCPServer:
         ``codex_acc01``) or driver name (e.g. ``minimax``, ``codex``, ``claude``, ``kimi``,
         ``agy``), overriding default ``roles_allowed``/pool filters so any capable worker
         can be evaluated on any role when explicitly requested.
+
+        For ``role="planner"`` (NEVER call automatically; ONLY invoke when the user explicitly
+        requests the planner subagent):
+        - ``worker`` is REQUIRED and must be user-specified Fable or Neon (``"fable"`` /
+          ``"fable_planner_acc01"`` or ``"neon"`` / ``"neo_planner_acc01"``).
+        - ``plan_stage`` is REQUIRED and must be one of ``"part1_logic"`` (complete Part 1 logical
+          steps only, given clear goal & direction) or ``"part2_tech"`` (write Part 2 pure technical
+          details strictly following Part 1). Never combine both in one call.
         """
         return _safe(
             lambda: svc.create_task(
@@ -72,6 +81,7 @@ def create_mcp_server(service: BrokerService | None = None) -> _MCPServer:
                 caller=caller,
                 step=step,
                 worker=worker,
+                plan_stage=plan_stage,
             )
         )
 

@@ -220,6 +220,7 @@ class CliAdapter(Protocol):
         extra_forbidden: tuple[str, ...] = (),
         *,
         is_code_review: bool = False,
+        allow_fable: bool = False,
     ) -> ParsedTurnResult: ...
 
 

@@ -347,16 +347,63 @@ def _hourly_effective_remaining(
     return base_rate
 
 
-def resolve_requested_workers(config: BrokerConfig, requested_worker: str) -> list[str]:
+def is_planner_only_worker(worker: WorkerConfig) -> bool:
+    """True when *worker* is strictly scoped to the explicit user-invoked ``planner`` role."""
+    return worker.roles_allowed == ("planner",)
+
+
+def _planner_pool_worker_ids(config: BrokerConfig) -> set[str]:
+    pool = config.pools.get("planner")
+    if pool is None:
+        return set()
+    return {wid for t in pool.tiers for wid in t.workers}
+
+
+def resolve_planner_workers(config: BrokerConfig, requested_worker: str) -> list[str]:
+    """Resolve explicit model selection for ``role="planner"`` (Fable or Neon ONLY).
+
+    Accepts exact planner ``worker_id`` or friendly aliases ``"fable"`` / ``"neon"``.
+    Rejects any non-planner worker or arbitrary driver names.
+    """
+    key = requested_worker.strip()
+    if not key:
+        return []
+    pool = config.pools.get("planner")
+    if pool is None:
+        return []
+    ordered_wids = [wid for t in pool.tiers for wid in t.workers if wid in config.workers]
+    if key in ordered_wids:
+        return [key]
+    key_l = key.lower()
+    if key_l == "fable":
+        return [wid for wid in ordered_wids if "fable" in config.workers[wid].model.lower()]
+    if key_l == "neon":
+        return [wid for wid in ordered_wids if "neon" in config.workers[wid].model.lower()]
+    return []
+
+
+def resolve_requested_workers(
+    config: BrokerConfig,
+    requested_worker: str,
+    *,
+    role_name: str | None = None,
+) -> list[str]:
     """Resolve an explicit worker_id (e.g. ``minimax_acc01``) or driver name (e.g. ``minimax``)."""
+    if role_name == "planner":
+        return resolve_planner_workers(config, requested_worker)
     key = requested_worker.strip()
     if not key:
         return []
     if key in config.workers:
+        wcfg = config.workers[key]
+        if role_name is not None and role_name != "planner" and is_planner_only_worker(wcfg):
+            return []
         return [key]
     key_l = key.lower()
     matched: list[str] = []
     for wid, wcfg in config.workers.items():
+        if is_planner_only_worker(wcfg):
+            continue
         acct = config.accounts.get(wcfg.account)
         if acct is not None and acct.driver.lower() == key_l:
             matched.append(wid)
@@ -426,6 +473,24 @@ def _evaluate_worker_base(
             reason=ErrorCode.CAPABILITY_UNSUPPORTED,
             detail=f"driver lacks capability {role.mode}",
         )
+    if role_name != "planner" and is_planner_only_worker(worker):
+        return CandidateEvaluation(
+            worker_id=worker_id,
+            account_id=acct.account_id,
+            quota_scope_id=None,
+            eligible=False,
+            reason=ErrorCode.CAPABILITY_UNSUPPORTED,
+            detail=f"planner-only worker {worker_id} cannot run role {role_name}",
+        )
+    if role_name == "planner" and worker_id not in _planner_pool_worker_ids(config):
+        return CandidateEvaluation(
+            worker_id=worker_id,
+            account_id=acct.account_id,
+            quota_scope_id=None,
+            eligible=False,
+            reason=ErrorCode.CAPABILITY_UNSUPPORTED,
+            detail=f"worker {worker_id} is not allowed for role planner (Fable or Neon only)",
+        )
     if not explicit_override and worker.roles_allowed is not None and role_name not in worker.roles_allowed:
         return CandidateEvaluation(
             worker_id=worker_id,
@@ -437,7 +502,11 @@ def _evaluate_worker_base(
         )
 
     # Step 1b: fatal / safety / non-quota errors
-    if is_model_forbidden(worker.model, config.safety_defaults.extra_forbidden_models):
+    if is_model_forbidden(
+        worker.model,
+        config.safety_defaults.extra_forbidden_models,
+        allow_fable=(role_name == "planner"),
+    ):
         return CandidateEvaluation(
             worker_id=worker_id,
             account_id=acct.account_id,
@@ -542,7 +611,9 @@ def _evaluate_worker_base(
 
     if missing_required:
         # Fail-closed for planner-shared scopes or sticky hard-blocked scopes!
-        if is_planner_shared:
+        # The explicit user-invoked `planner` role bypasses planner-shared reserve guards
+        # (rate-limit 429 cooldowns remain enforced by `cooldowns` above).
+        if is_planner_shared and role_name != "planner":
             return CandidateEvaluation(
                 worker_id=worker_id,
                 account_id=acct.account_id,
@@ -552,7 +623,7 @@ def _evaluate_worker_base(
                 freshness=Freshness.UNKNOWN,
                 detail="planner-shared scope missing fresh/stale snapshot (fail-closed)",
             )
-        if sticky is not None:
+        if sticky is not None and role_name != "planner":
             return CandidateEvaluation(
                 worker_id=worker_id,
                 account_id=acct.account_id,
@@ -579,7 +650,12 @@ def _evaluate_worker_base(
         assert snap is not None
         # Sticky block requires a fresh snapshot no older than blocked_seq (and newer than any 429 invalidated_seq);
         # per-worker thresholds below still enforce exact window blocking!
-        if sticky is not None and not (freshness == Freshness.FRESH and snap.probe_seq >= sticky.blocked_seq):
+        # Explicit user-invoked `planner` ignores account-level reserve sticky blocks (still stops at 100% / 429).
+        if (
+            role_name != "planner"
+            and sticky is not None
+            and not (freshness == Freshness.FRESH and snap.probe_seq >= sticky.blocked_seq)
+        ):
             return CandidateEvaluation(
                 worker_id=worker_id,
                 account_id=acct.account_id,
@@ -846,9 +922,26 @@ def route_turn(
                 )
         return ev
 
+    if role_name == "planner" and not (requested_worker and requested_worker.strip()):
+        return RouteDecision(
+            selected_worker_id=None,
+            selected_tier_index=None,
+            selected_tier_name=None,
+            announce_fallback=False,
+            error_code=ErrorCode.CONFIG_ERROR,
+            evaluations=(),
+            fallback_reason="role 'planner' requires an explicit user-chosen model ('fable' or 'neon'); default routing is disabled",
+            review_effective_reserved=r_eff,
+        )
+
     if requested_worker is not None and requested_worker.strip():
-        explicit_candidates = resolve_requested_workers(config, requested_worker)
+        explicit_candidates = resolve_requested_workers(config, requested_worker, role_name=role_name)
         if not explicit_candidates:
+            msg = (
+                f"role 'planner' only allows explicit Fable or Neon workers (got {requested_worker!r})"
+                if role_name == "planner"
+                else f"unknown requested worker or driver {requested_worker!r}"
+            )
             return RouteDecision(
                 selected_worker_id=None,
                 selected_tier_index=None,
@@ -856,7 +949,7 @@ def route_turn(
                 announce_fallback=False,
                 error_code=ErrorCode.CONFIG_ERROR,
                 evaluations=(),
-                fallback_reason=f"unknown requested worker or driver {requested_worker!r}",
+                fallback_reason=msg,
                 review_effective_reserved=r_eff,
             )
         explicit_evals = [_eval_candidate(wid, override=True) for wid in explicit_candidates]

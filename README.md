@@ -11,11 +11,12 @@
 **这是什么？**  
 一个跑在本机的 MCP + CLI 工具，把 **主对话**（Planner）和 **子代理**（Subagent）拆开：你可以同时挂载 **AGY**（Neon / Opus）、**Claude Code**、**Codex**、**MiniMax**（`mcode`）、**Kimi** 等多个订阅和账号。主对话只管拆任务和验收；具体干活全交给 `agent-broker` 自动挑余量最足的账号执行，跑完自动通知主对话。
 
-**子代理按任务类型分为 4 种角色：**
+**子代理按任务类型分为 4 种常规角色（另有 1 种需人工明确调用的 `planner`）：**
 - `explore`（只读调研）：看代码、查问题、收集信息，不改文件。
 - `review`（只读审核）：自动用两个不同模型并行审方案或审代码，不改文件。
 - `implement`（写代码）：在独立的 `git worktree` 里改代码，不污染当前工作区，改完再决定是否合入。
 - `test`（跑测试）：在独立的 `git worktree` 里补测试或跑验证。
+- `planner`（计划规划，**仅在人明确要求时才调用，主对话绝不自动派发**）：必须由人明确指定模型（只能选 **Fable** 或 **Neon**，思考档位 `high`，不走默认路由），无视预留线（用到 100% 或触发 429 才停），在独立的 `git worktree` 里研究、写测试小脚本和起草计划；每次只能指定一项职责（`plan_stage="part1_logic"` 补第 1 部分逻辑步骤，或 `plan_stage="part2_tech"` 写第 2 部分纯技术细节），目的或方向不完整时必须直接拒绝执行。
 
 **现在怎么派活？**
 - **自动双路审核**：每次 `review`（审方案 / 审代码）自动并行派给两个不同模型独立把关，同时返回两份带模型标注的审核报告，覆盖单模型容易漏掉的问题；一路失败或只剩一个模型可用时自动降级并提示主对话。
@@ -54,9 +55,11 @@ flowchart LR
 | `explore` | 只读 | `large_context` | `minimax` → `primary` → `codex` | `primary`（Neon / AGY-Opus / Claude-Opus）→ `codex` → `minimax` |
 | `implement` / `test` | 独立 `git worktree` | `execution` | `minimax` → `primary` → `codex` | `primary`（Neon / AGY-Opus / Claude-Opus / Kimi）→ `codex` → `minimax` |
 | `review`（兼容 `plan_review` / `code_review`） | 只读 | `review` | **双路**：`minimax` + 另一不同模型（`codex` 优先，其次 Opus / Neon） | **双路**：`codex` + `minimax`（缺位回退 Opus / Neon） |
+| `planner`（**仅人明确调用，主对话禁自动触发**） | 独立 `git worktree`（允许主工作区有未提交改动） | `planner`（配置在 `~/.config/agent-broker/planner_policy.yaml`） | 必须人工指定 `fable` 或 `neon`（思考档位 `high`，无默认路由） | 同左；无视一切预留线，只到 100% 或 429 才停 |
 
 - **双路降级**：`review` 只剩 1 个可用模型时自动降级单路并明确提示；1 成 1 败时保留成功报告并提示失败路。
-- **禁用模型与只看项**：`fable` 在代码层硬禁，绝不进子代理池；Claude 的 `Fable` 周用量只显示在 tmux 状态栏供主对话参考。
+- **禁用模型与只看项**：`fable` 在除 `planner` 外的全部角色继续代码层硬禁，绝不进入普通子代理池；普通角色无法选中 `planner` 专属 worker。Claude 的 `Fable` 周用量继续显示在 tmux 状态栏供主对话参考。
+- **两段式计划与单次单一职责**：调用 `planner` 时必须同时传 `worker`（`fable` / `neon`）与 `plan_stage`（`part1_logic` 仅补全第 1 部分逻辑步骤，或 `part2_tech` 仅写第 2 部分纯技术细节；两者不能在同一次调用里混做）；目的或方向不完整时 Planner 必须拒绝执行。旧对话不重启 MCP 也能直接走命令行 `agent-broker create-task --role planner --worker fable|neon --plan-stage part1_logic|part2_tech --workdir <repo> --prompt-file <brief.md>` 创建任务，后续照常 `agent-broker run` 并用 MCP `get_result` 收结果。
 - **临时指定引擎**：`create_task(..., worker="minimax_acc01")` 或 `agent-broker run <id> <turn> --worker codex` 可临时覆盖默认路由（只读、额度与安全限制照常生效）。
 
 ### 2. 池内负载均衡打分（`%/h`）
@@ -108,7 +111,7 @@ score      = base_rate * atten_5h * worker.weight
 
 | 工具名 | 作用 | 关键参数 |
 | :--- | :--- | :--- |
-| `create_task` | 创建子代理任务，返回 `task_id`、`turn_id` 与运行命令 | `role`, `prompt`, `workdir`, `title`, `caller`（主题）, `step`（步骤如 `T4 4/6`）, `worker`（可选指定引擎）, `source_task_id`（绑定评审） |
+| `create_task` | 创建子代理任务，返回 `task_id`、`turn_id` 与运行命令 | `role`, `prompt`, `workdir`, `title`, `caller`（主题）, `step`（步骤如 `T4 4/6`）, `worker`（可选指定引擎；`planner` 必填 `fable`/`neon`）, `plan_stage`（仅 `planner` 必填：`part1_logic` 或 `part2_tech`）, `source_task_id`（绑定评审） |
 | `reply_task` | 向已完成/失败/取消的任务追加续轮（回到原会话与模型） | `task_id`, `expected_turn_id`, `prompt` |
 | `get_result` | 获取结论（可重复调用），含 `session_context` 换新建议、双路审核报告、改动文件、`patch_sha256`、`review_verdict` 与日志路径 | `task_id`, `turn_id`（可选） |
 | `list_tasks` | 列出最近任务及状态 | `limit` |
