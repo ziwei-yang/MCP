@@ -51,11 +51,11 @@ _RESERVE_BG_BY_FILLED: dict[str, str] = {
     "colour116": "colour73",   # AGY-G teal -> deeper teal
     "colour117": "colour75",   # AGY-3P sky -> deeper sky
     "colour114": "colour71",   # AGY-A green -> deeper green
-    "colour218": "colour211",  # Claude pink -> richer rose pink
-    "colour183": "colour141",  # Fable lavender -> deeper lavender
+    "colour216": "colour209",  # Claude / Fable orange -> deeper orange
+    "colour183": "colour141",  # lavender -> deeper lavender
     "colour111": "colour75",   # Codex blue -> deeper blue
     "colour151": "colour108",  # Kimi sage -> deeper sage
-    "colour216": "colour209",  # MiniMax peach -> deeper coral
+    "colour218": "colour211",  # MiniMax pink -> richer rose pink
 }
 
 
@@ -68,19 +68,19 @@ _PALETTE: dict[tuple[str, str], tuple[str, str, str, str, str]] = {
     ("agy", "gemini"): ("AGY-G", "AGY", "colour116", EMPTY_BG, "colour23"),
     ("agy", "3p"): ("AGY-3P", "AGY-3P", "colour117", EMPTY_BG, "colour24"),
     ("agy", "argon"): ("AGY-A", "AGY-A", "colour114", EMPTY_BG, "colour22"),
-    ("claude", "default"): ("Claude", "CL", "colour218", EMPTY_BG, "colour89"),
-    ("claude", "fable"): ("Fable", "Fable", "colour183", EMPTY_BG, "colour54"),
+    ("claude", "default"): ("Claude", "CL", "colour216", EMPTY_BG, "colour130"),
+    ("claude", "fable"): ("Fable", "Fable", "colour216", EMPTY_BG, "colour130"),
     ("codex", "default"): ("Codex", "CX", "colour111", EMPTY_BG, "colour18"),
     ("kimi", "default"): ("Kimi", "KM", "colour151", EMPTY_BG, "colour22"),
-    ("minimax", "default"): ("MiniMax", "MM", "colour216", EMPTY_BG, "colour130"),
+    ("minimax", "default"): ("MiniMax", "MM", "colour218", EMPTY_BG, "colour89"),
 }
 # Driver-level defaults for known drivers with an unlisted bucket.
 _DRIVER_DEFAULT: dict[str, tuple[str, str, str, str, str]] = {
     "agy": ("AGY", "AGY", "colour116", EMPTY_BG, "colour23"),
-    "claude": ("Claude", "CL", "colour218", EMPTY_BG, "colour89"),
+    "claude": ("Claude", "CL", "colour216", EMPTY_BG, "colour130"),
     "codex": ("Codex", "CX", "colour111", EMPTY_BG, "colour18"),
     "kimi": ("Kimi", "KM", "colour151", EMPTY_BG, "colour22"),
-    "minimax": ("MiniMax", "MM", "colour216", EMPTY_BG, "colour130"),
+    "minimax": ("MiniMax", "MM", "colour218", EMPTY_BG, "colour89"),
 }
 FALLBACK_BG = "colour250"
 FALLBACK_LABEL_FG = "colour235"
@@ -671,7 +671,7 @@ def _fmt_fable_inline(windows: dict, now: float) -> str:
     p7 = _window_pct(windows.get("7d"))
     if p7 is None:
         return ""
-    open_ = f"#[fg={SUBTLE_FG}](#[fg=colour54]F#[fg={BASE_FG}] "
+    open_ = f"#[fg={SUBTLE_FG}](#[fg=colour130]F#[fg={BASE_FG}] "
     close = f"#[fg={SUBTLE_FG}])#[fg={BASE_FG}]"
     return f" {open_}{pct_style(_remaining_pct(p7))}{close}"
 

@@ -364,7 +364,7 @@ def test_tmux_renders_minimax_pill_remaining_pct() -> None:
     }
     wide = render_tmux_status(payload, now=now)
     narrow = render_tmux_status(payload, narrow=True, now=now)
-    assert "#[bg=colour216]" in wide
+    assert "#[bg=colour218]" in wide
     assert strip_tmux_tags(wide) == " MiniMax 5D80% "
     assert strip_tmux_tags(narrow) == " MM 5D80% "
 

@@ -156,7 +156,7 @@ def test_wide_renders_distinct_background_pills_without_pipe_separator() -> None
     expected = [
         ("colour116", "colour23", "AGY-G", True),   # 45% used -> 55% remaining (split)
         ("colour117", "colour24", "AGY-3P", False),  # 0% used -> 100% remaining (full)
-        ("colour218", "colour89", "Claude", True),  # 97% used -> 3% remaining (split)
+        ("colour216", "colour130", "Claude", True),  # 97% used -> 3% remaining (split)
         ("colour111", "colour18", "Codex", True),   # 60% used -> 40% remaining (split)
     ]
     for pill, (bg, label_fg, label, has_split) in zip(pills, expected):
@@ -392,7 +392,7 @@ def test_narrow_folds_agy_3p_inline() -> None:
     pills = _pills(line)
     assert pills[0].startswith("#[bg=colour116]")
     assert "#[fg=colour24]3P#[fg=colour235]" in re.sub(r"#\[bg=[^\]]*\]", "", pills[0])
-    assert pills[1].startswith("#[bg=colour218]")
+    assert pills[1].startswith("#[bg=colour216]")
     assert pills[2].startswith("#[bg=colour111]")
 
     payload = _payload()
@@ -965,7 +965,7 @@ def test_dual_bg_distinct_palette_across_all_ai_pills_and_clean_reset() -> None:
     }
     pills = _pills(render_tmux_status(payload, now=NOW))
     assert len(pills) == 5
-    expected_bgs = ["colour116", "colour117", "colour114", "colour218", "colour111"]
+    expected_bgs = ["colour116", "colour117", "colour114", "colour216", "colour111"]
     assert len(set(expected_bgs)) == 5
     assert BASE_FG == "colour235"
     assert SUBTLE_FG == "colour243"
@@ -2699,8 +2699,8 @@ def test_claude_fable_display_quota_wide_and_narrow_and_passive_isolation() -> N
     # Fable sits immediately after Claude (index 3) with lavender fill & deep violet label
     assert strip_tmux_tags(pills[2]) == " Claude 2H66% 6D80% "
     assert strip_tmux_tags(pills[3]) == " Fable 6D70% "
-    assert pills[3].startswith("#[bg=colour183]#[fg=colour235] ")
-    assert "#[fg=colour54]#[bright]Fable#[nobright]" in re.sub(r"#\[bg=[^\]]*\]", "", pills[3])
+    assert pills[3].startswith("#[bg=colour216]#[fg=colour235] ")
+    assert "#[fg=colour130]#[bright]Fable#[nobright]" in re.sub(r"#\[bg=[^\]]*\]", "", pills[3])
     assert f"#[bg={EMPTY_BG}]" in pills[3]  # 70% remaining -> dual-layer split bar
 
     # Narrow mode folds Fable inline into CL as (F 70%)
@@ -2708,7 +2708,7 @@ def test_claude_fable_display_quota_wide_and_narrow_and_passive_isolation() -> N
     npills = _pills(narrow)
     assert len(npills) == 3  # AGY (with 3P inline), CL (with F inline), CX
     assert strip_tmux_tags(npills[1]) == " CL 2H66% 6D80% (F 70%) "
-    assert "#[fg=colour54]F" in npills[1]
+    assert "#[fg=colour130]F" in npills[1]
 
 
 def test_engine_status_exposes_fable_only_in_display_quotas_not_workers(tmp_path: Path) -> None:
@@ -3340,7 +3340,7 @@ def test_claude_reserve_uses_fable_display_quota_and_live_passive_override() -> 
     # 7d floor min(15, 1.0 * 144h) = 15%; active 5h reserve 25 * 4/5 = 20% -> 20%.
     assert live[0]["reserve_pct"] == pytest.approx(20.0)
     pill = _pills(render_tmux_status(payload, now=NOW, claude_passive=passive))[0]
-    assert f"#[bg={reserve_bg_for('colour218')}]" in pill
+    assert f"#[bg={reserve_bg_for('colour216')}]" in pill
 
     # An expired companion Fable window contributes no lock at all.
     expired = {
@@ -3368,7 +3368,7 @@ def test_shared_quota_key_takes_highest_worker_reserve() -> None:
     entries, _ = _build_entries({"workers": [permissive, strict]}, NOW, None)
     assert len(entries) == 1
     assert entries[0]["reserve_pct"] == pytest.approx(15.0)
-    assert f"#[bg={reserve_bg_for('colour216')}]" in render_tmux_status({"workers": [permissive, strict]}, now=NOW)
+    assert f"#[bg={reserve_bg_for('colour218')}]" in render_tmux_status({"workers": [permissive, strict]}, now=NOW)
 
     # Order-independent: strict worker first still surfaces the 15% reserve.
     entries_rev, _ = _build_entries({"workers": [strict, permissive]}, NOW, None)
@@ -3408,7 +3408,7 @@ def test_shared_quota_key_takes_highest_worker_reserve() -> None:
     entries_dq, _ = _build_entries(payload, NOW, None)
     assert entries_dq[1]["reserve_pct"] == 0.0
     fable_pill = _pills(render_tmux_status(payload, now=NOW))[1]
-    assert f"#[bg={reserve_bg_for('colour183')}]" not in fable_pill
+    assert f"#[bg={reserve_bg_for('colour216')}]" not in fable_pill
 
 
 def test_engine_status_to_render_marks_reserve_only_on_reserving_pills(tmp_path: Path) -> None:
@@ -3498,13 +3498,13 @@ def test_engine_status_to_render_marks_reserve_only_on_reserving_pills(tmp_path:
     wide = {strip_tmux_tags(p).split()[0]: p for p in _pills(render_tmux_status(st, now=now))}
     assert set(wide) == {"AGY-G", "AGY-3P", "Claude", "Codex", "Fable"}
     agy_res = reserve_bg_for("colour116")
-    cld_res = reserve_bg_for("colour218")
+    cld_res = reserve_bg_for("colour216")
     cdx_res = reserve_bg_for("colour111")
-    assert agy_res == "colour73" and cld_res == "colour211" and cdx_res == "colour75"
+    assert agy_res == "colour73" and cld_res == "colour209" and cdx_res == "colour75"
     assert f"#[bg={agy_res}]" in wide["AGY-G"]
     assert f"#[bg={cld_res}]" in wide["Claude"]
     assert f"#[bg={cdx_res}]" in wide["Codex"] and "#[bg=colour111]" not in wide["Codex"]
-    for neutral, res_bg in (("AGY-3P", reserve_bg_for("colour117")), ("Fable", reserve_bg_for("colour183"))):
+    for neutral, res_bg in (("AGY-3P", reserve_bg_for("colour117")), ("Fable", reserve_bg_for("colour216"))):
         assert f"#[bg={res_bg}]" not in wide[neutral]
     # Narrow folds 3P into AGY and Fable into CL: AGY, CL and review-reserved CX carry reserve tones.
     narrow = {strip_tmux_tags(p).split()[0]: p for p in _pills(render_tmux_status(st, now=now, narrow=True))}

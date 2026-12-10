@@ -50,15 +50,15 @@
 <text x="178" y="244" class="mono"><tspan fill="#005f87" font-weight="700">AGY-3P</tspan><tspan fill="#262626"> 5H</tspan><tspan fill="#005f00">90%</tspan><tspan fill="#262626"> 6D</tspan><tspan fill="#af5f00">45%</tspan></text>
 <g clip-path="url(#qclip-2)">
   <rect x="327" y="228" width="105" height="24" fill="#dadada"/>
-  <rect x="327" y="228" width="76" height="24" fill="#ffafd7"/>
-  <rect x="327" y="228" width="40" height="24" fill="#ff87af"/>
+  <rect x="327" y="228" width="76" height="24" fill="#ffaf87"/>
+  <rect x="327" y="228" width="40" height="24" fill="#ff875f"/>
 </g>
-<text x="336" y="244" class="mono"><tspan fill="#87005f" font-weight="700">Claude</tspan><tspan fill="#262626"> 6D</tspan><tspan fill="#005f00">72%</tspan></text>
+<text x="336" y="244" class="mono"><tspan fill="#af5f00" font-weight="700">Claude</tspan><tspan fill="#262626"> 6D</tspan><tspan fill="#005f00">72%</tspan></text>
 <g clip-path="url(#qclip-3)">
   <rect x="442" y="228" width="98" height="24" fill="#dadada"/>
-  <rect x="442" y="228" width="80" height="24" fill="#d7afff"/>
+  <rect x="442" y="228" width="80" height="24" fill="#ffaf87"/>
 </g>
-<text x="451" y="244" class="mono"><tspan fill="#5f0087" font-weight="700">Fable</tspan><tspan fill="#262626"> 6H</tspan><tspan fill="#005f00">82%</tspan></text>
+<text x="451" y="244" class="mono"><tspan fill="#af5f00" font-weight="700">Fable</tspan><tspan fill="#262626"> 6H</tspan><tspan fill="#005f00">82%</tspan></text>
 <g clip-path="url(#qclip-4)">
   <rect x="550" y="228" width="148" height="24" fill="#dadada"/>
   <rect x="550" y="228" width="110" height="24" fill="#5fafff"/>
@@ -66,10 +66,10 @@
 <text x="559" y="244" class="mono"><tspan fill="#000087" font-weight="700">Codex</tspan><tspan fill="#262626"> 5H</tspan><tspan fill="#005f00">100%</tspan><tspan fill="#262626"> 4D</tspan><tspan fill="#005f00">74%</tspan></text>
 <g clip-path="url(#qclip-5)">
   <rect x="708" y="228" width="112" height="24" fill="#dadada"/>
-  <rect x="708" y="228" width="65" height="24" fill="#ffaf87"/>
-  <rect x="708" y="228" width="17" height="24" fill="#ff875f"/>
+  <rect x="708" y="228" width="65" height="24" fill="#ffafd7"/>
+  <rect x="708" y="228" width="17" height="24" fill="#ff87af"/>
 </g>
-<text x="717" y="244" class="mono"><tspan fill="#af5f00" font-weight="700">MiniMax</tspan><tspan fill="#262626"> 6D</tspan><tspan fill="#af5f00">58%</tspan></text>
+<text x="717" y="244" class="mono"><tspan fill="#87005f" font-weight="700">MiniMax</tspan><tspan fill="#262626"> 6D</tspan><tspan fill="#af5f00">58%</tspan></text>
 <circle cx="956" cy="84" r="10.5" fill="#58a6ff"/>
 <text x="956" y="88" text-anchor="middle" fill="#0d1117" class="badge-txt">1</text>
 <circle cx="956" cy="178" r="10.5" fill="#f0883e"/>
