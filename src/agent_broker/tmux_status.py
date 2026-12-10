@@ -23,7 +23,9 @@ import time
 from typing import Any
 import unicodedata
 
+from agent_broker.models import WindowUsage
 from agent_broker.progress import _sanitize_terminal_text, derive_task_title, extract_latest_progress
+from agent_broker.router import effective_window_threshold
 
 # ---------------------------------------------------------------------------
 # Styling
@@ -42,6 +44,24 @@ UNKNOWN_MARK = f"#[fg={SUBTLE_FG}]?#[fg={BASE_FG}]"
 
 #: Uniform soft light cool gray background for the drained/used portion of every AI pill.
 EMPTY_BG = "colour253"
+#: Fallback neutral background marking the planner-reserved portion when a pill has no same-hue pair.
+RESERVE_BG = "colour250"
+#: Same-hue richer background for the planner-reserved segment, paired by each pill's usable filled_bg.
+_RESERVE_BG_BY_FILLED: dict[str, str] = {
+    "colour116": "colour73",   # AGY-G teal -> deeper teal
+    "colour117": "colour75",   # AGY-3P sky -> deeper sky
+    "colour114": "colour71",   # AGY-A green -> deeper green
+    "colour218": "colour211",  # Claude pink -> richer rose pink
+    "colour183": "colour141",  # Fable lavender -> deeper lavender
+    "colour111": "colour75",   # Codex blue -> deeper blue
+    "colour151": "colour108",  # Kimi sage -> deeper sage
+    "colour216": "colour209",  # MiniMax peach -> deeper coral
+}
+
+
+def reserve_bg_for(filled_bg: str) -> str:
+    """Return the paired same-hue reserve background for *filled_bg* (fallback: ``RESERVE_BG``)."""
+    return _RESERVE_BG_BY_FILLED.get(filled_bg, RESERVE_BG)
 
 # (driver, bucket) -> (wide label, narrow label, filled bg, empty bg, label fg)
 _PALETTE: dict[tuple[str, str], tuple[str, str, str, str, str]] = {
@@ -329,6 +349,122 @@ def _merge_claude_passive(windows: dict, observed_at: float, passive: tuple[floa
     return merged
 
 
+def _window_usage(wname: str, win: Any) -> WindowUsage | None:
+    """Build a :class:`WindowUsage` from a raw payload window dict (or None if unusable)."""
+    pct = _window_pct(win)
+    if pct is None:
+        return None
+    resets_at = _parse_timestamp(win.get("resets_at")) if isinstance(win, dict) else None
+    return WindowUsage(window=wname, used_pct=pct, resets_at=resets_at)
+
+
+def _fable_used_by_account(status_payload: Any, now: float) -> dict[str, float]:
+    """Return active companion Fable ``7d`` usage % per Claude account from ``display_quotas``."""
+    out: dict[str, float] = {}
+    if not isinstance(status_payload, dict):
+        return out
+    raw = status_payload.get("display_quotas")
+    items = raw if isinstance(raw, list) else []
+    for dq in items:
+        if not isinstance(dq, dict):
+            continue
+        if str(dq.get("driver") or "") != "claude":
+            continue
+        bucket = str(dq.get("bucket") or "")
+        qkey = str(dq.get("quota_key") or "")
+        if bucket != "fable" and not qkey.endswith(":fable"):
+            continue
+        account = str(dq.get("account") or (qkey.split(":", 1)[0] if ":" in qkey else ""))
+        if not account:
+            continue
+        windows = dq.get("windows")
+        w7 = windows.get("7d") if isinstance(windows, dict) else None
+        pct = _window_pct(w7)
+        if pct is None:
+            continue
+        resets_at = _parse_timestamp(w7.get("resets_at")) if isinstance(w7, dict) else None
+        if resets_at is not None and resets_at <= now:
+            continue  # expired window: no active companion Fable lock
+        out[account] = max(0.0, min(100.0, pct))
+    return out
+
+
+def _worker_reserve_pct(w: Any, windows: Any, now: float, fable_used_pct: float | None) -> float:
+    """Return the maximum effective planner-reserve % across active windows/methods of *w*.
+
+    Prefers the additive ``quota_policy`` payload (re-evaluated at *now* against *windows*,
+    which may already include fresher ``_merge_claude_passive`` values); falls back to the
+    precomputed ``reserve_pct`` field. Display-only quotas never reserve anything.
+    """
+    if not isinstance(w, dict):
+        return 0.0
+    if w.get("display_only") is True:
+        return 0.0
+    policy = w.get("quota_policy")
+    if isinstance(policy, dict):
+        b5 = _to_float(policy.get("block_above_5h_pct"))
+        b7 = _to_float(policy.get("block_above_7d_pct"))
+        b5 = 100.0 if b5 is None else b5
+        b7 = 100.0 if b7 is None else b7
+        max_reserve_5h = _to_float(policy.get("max_reserve_5h_pct"))
+        if max_reserve_5h is not None and max_reserve_5h <= 0.0:
+            max_reserve_5h = None
+        reserve_policy: tuple[float, float, float] | None = None
+        r7 = policy.get("reserve_7d")
+        if isinstance(r7, dict):
+            per_hour = _to_float(r7.get("per_hour_pct"))
+            per_day = _to_float(r7.get("per_day_pct"))
+            max_reserve = _to_float(r7.get("max_reserve_pct"))
+            if max_reserve is not None and max_reserve > 0.0:
+                reserve_policy = (
+                    per_hour if per_hour is not None else 1.0,
+                    per_day if per_day is not None else 15.0,
+                    max_reserve,
+                )
+        wins = windows if isinstance(windows, dict) else {}
+        driver = str(w.get("driver") or "")
+        candidates: list[float] = []
+        u7 = _window_usage("7d", wins.get("7d"))
+        if u7 is not None:
+            candidates.append(
+                100.0
+                - effective_window_threshold(
+                    b5,
+                    b7,
+                    reserve_policy,
+                    "7d",
+                    u7,
+                    now,
+                    fable_used_pct=fable_used_pct,
+                    max_reserve_5h_pct=max_reserve_5h,
+                )
+            )
+        w5 = wins.get("5h")
+        if driver != "minimax" and has_active_5h(w5, now):
+            u5 = _window_usage("5h", w5)
+            if u5 is not None:
+                candidates.append(
+                    100.0
+                    - effective_window_threshold(
+                        b5,
+                        b7,
+                        reserve_policy,
+                        "5h",
+                        u5,
+                        now,
+                        fable_used_pct=fable_used_pct,
+                        max_reserve_5h_pct=max_reserve_5h,
+                    )
+                )
+        if not candidates:
+            return 0.0
+        return max(0.0, min(100.0, max(candidates)))
+    raw = _to_float(w.get("reserve_pct"))
+    if raw is None:
+        return 0.0
+    return max(0.0, min(100.0, raw))
+
+
 def _build_entries(
     status_payload: dict, now: float, claude_passive: tuple[float, dict] | None
 ) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
@@ -336,14 +472,28 @@ def _build_entries(
     workers = raw_workers if isinstance(raw_workers, list) else []
     entries: list[dict[str, Any]] = []
     seen: set[str] = set()
+    entry_by_qkey: dict[str, dict[str, Any]] = {}
     driver_accounts: dict[str, list[str]] = {}
+    fable_used_by_account = _fable_used_by_account(status_payload, now)
     for w in workers:
         if not isinstance(w, dict):
             continue
         if w.get("enabled") is False:
             continue
         qkey = str(w.get("quota_key") or w.get("worker_id") or "")
-        if not qkey or qkey in seen:
+        if not qkey:
+            continue
+        if qkey in seen:
+            # Another enabled worker already owns this quota_key: the bucket-wide reserve
+            # is bounded by the most permissive worker (a worker allowed to use 100% of a
+            # window reserves nothing for the planner on that bucket).
+            existing = entry_by_qkey.get(qkey)
+            if existing is not None and (
+                isinstance(w.get("quota_policy"), dict) or "reserve_pct" in w
+            ):
+                fable_used = fable_used_by_account.get(existing["account"])
+                w_res = _worker_reserve_pct(w, existing["windows"], now, fable_used)
+                existing["reserve_pct"] = min(existing["reserve_pct"], w_res)
             continue
         seen.add(qkey)
 
@@ -362,16 +512,20 @@ def _build_entries(
             # MiniMax does not enforce a 5h lock; omit 5h from status bar display.
             windows = {k: v for k, v in windows.items() if k != "5h"}
 
-        freshness = str(w.get("freshness") or "")
-        entries.append(
-            {
-                "driver": driver,
-                "account": account,
-                "bucket": bucket,
-                "windows": windows,
-                "stale": freshness not in ("fresh", "") or bool(w.get("last_probe_error")),
-            }
+        fable_used = (
+            fable_used_by_account.get(account) if (driver == "claude" and bucket == "default") else None
         )
+        freshness = str(w.get("freshness") or "")
+        entry: dict[str, Any] = {
+            "driver": driver,
+            "account": account,
+            "bucket": bucket,
+            "windows": windows,
+            "stale": freshness not in ("fresh", "") or bool(w.get("last_probe_error")),
+            "reserve_pct": _worker_reserve_pct(w, windows, now, fable_used),
+        }
+        entries.append(entry)
+        entry_by_qkey[qkey] = entry
 
     # Insert display-only quotas (e.g. Claude Fable weekly cap) right after the matching
     # account's worker entry so related pills stay visually grouped.
@@ -402,6 +556,7 @@ def _build_entries(
             "bucket": bucket or "default",
             "windows": windows,
             "stale": freshness not in ("fresh", "") or bool(dq.get("last_probe_error")),
+            "reserve_pct": 0.0,
         }
         insert_at: int | None = None
         for idx, existing in enumerate(entries):
@@ -551,8 +706,16 @@ def _apply_dual_bg(
     filled_bg: str,
     empty_bg: str,
     remaining_ratio: float | None,
+    *,
+    reserve_bg: str = RESERVE_BG,
+    reserve_ratio: float | None = None,
 ) -> str:
-    """Wrap *inner* in a two-tone background progress bar for *remaining_ratio*."""
+    """Wrap *inner* in a background progress bar for *remaining_ratio*.
+
+    Three left-to-right segments: planner reserve (reserve_bg), service-usable quota
+    (filled_bg) and drained quota (empty_bg). A zero-width segment never emits a
+    transition tag.
+    """
     tokens = _tokenize_tmux(inner)
     total = sum(cols for _, cols in tokens)
     if remaining_ratio is None or not math.isfinite(remaining_ratio) or remaining_ratio <= 0.0 or total == 0:
@@ -563,14 +726,38 @@ def _apply_dual_bg(
         raw = int(round(remaining_ratio * total))
         fill_cols = max(1, min(total - 1, raw)) if total >= 2 else raw
 
-    start_bg = filled_bg if fill_cols > 0 else empty_bg
+    res_cols = 0
+    if (
+        fill_cols > 0
+        and reserve_ratio is not None
+        and math.isfinite(reserve_ratio)
+        and reserve_ratio > 0.0
+    ):
+        r_res = min(1.0, max(0.0, reserve_ratio))
+        r_rem = 1.0 if (remaining_ratio is not None and remaining_ratio >= 1.0) else (remaining_ratio or 0.0)
+        if r_rem <= r_res:
+            # Remaining quota already sits inside the planner reserve: no usable columns left.
+            res_cols = fill_cols
+        elif fill_cols >= 2:
+            # Keep >= 1 column of each visible tone whenever both remain.
+            res_cols = max(1, min(fill_cols - 1, int(round(r_res * total))))
+        else:
+            res_cols = 0
+
+    transitions: list[tuple[int, str]] = []
+    if 0 < res_cols < fill_cols:
+        transitions.append((res_cols, filled_bg))
+    if 0 < fill_cols < total:
+        transitions.append((fill_cols, empty_bg))
+    start_bg = reserve_bg if res_cols > 0 else (filled_bg if fill_cols > 0 else empty_bg)
     out: list[str] = [f"#[bg={start_bg}]#[fg={BASE_FG}]"]
-    need_split = 0 < fill_cols < total
+    ti = 0
     col = 0
     for tok, cols in tokens:
-        if need_split and cols > 0 and col == fill_cols:
-            out.append(f"#[bg={empty_bg}]")
-            need_split = False
+        if cols > 0:
+            while ti < len(transitions) and col >= transitions[ti][0]:
+                out.append(f"#[bg={transitions[ti][1]}]")
+                ti += 1
         out.append(tok)
         col += cols
     out.append(PILL_END)
@@ -585,12 +772,20 @@ def _pill(
     stale: bool,
     body: str,
     remaining_ratio: float | None = 1.0,
+    reserve_ratio: float | None = None,
 ) -> str:
     inner = (
         f" #[fg={label_fg}]#[bright]{label}#[nobright]#[fg={BASE_FG}]"
         f"{STALE_MARK if stale else ''} {body} "
     )
-    return _apply_dual_bg(inner, filled_bg, empty_bg, remaining_ratio)
+    return _apply_dual_bg(
+        inner,
+        filled_bg,
+        empty_bg,
+        remaining_ratio,
+        reserve_bg=reserve_bg_for(filled_bg),
+        reserve_ratio=reserve_ratio,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1227,7 +1422,20 @@ def render_tmux_status(
             body += _fmt_fable_inline(ef["windows"], now)
             stale = stale or ef["stale"]
         ratio = _remaining_ratio(e["windows"], now)
-        pills.append(_pill(filled_bg, empty_bg, label_fg, _label(d, b, suffix(e), narrow), stale, body, ratio))
+        reserve_pct = _to_float(e.get("reserve_pct")) or 0.0
+        reserve_ratio = min(1.0, max(0.0, reserve_pct / 100.0))
+        pills.append(
+            _pill(
+                filled_bg,
+                empty_bg,
+                label_fg,
+                _label(d, b, suffix(e), narrow),
+                stale,
+                body,
+                ratio,
+                reserve_ratio=reserve_ratio,
+            )
+        )
 
     if not pills:
         line = f"#[fg={SUBTLE_FG}]AI usage: no workers#[fg=default]"

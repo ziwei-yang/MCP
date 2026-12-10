@@ -26,18 +26,23 @@ from agent_broker.tmux_status import (
     MAX_SUBAGENT_LINES,
     PILL_END,
     PILL_GAP,
+    RESERVE_BG,
+    reserve_bg_for,
     ROLE_SHORT,
     SUBAGENT_CALLER_FG,
     SUBAGENT_MODEL_FG,
     SUBAGENT_PROGRESS_FG,
     SUBTLE_FG,
     _apply_dual_bg,
+    _build_entries,
     _char_width,
     _clip_display_width,
     _display_width,
+    _fable_used_by_account,
     _fmt_windows,
     _remaining_ratio,
     _to_float,
+    _worker_reserve_pct,
     collect_active_subagents,
     count_active_subagents,
     escape_tmux,
@@ -3157,4 +3162,352 @@ def test_render_subagent_grid_rows_alignment_and_active_client_row_count(tmp_pat
     assert (cache / "applied_tmux_count.txt").read_text(encoding="utf-8").strip() == "3"
 
 
+# ---------------------------------------------------------------------------
+# 3-color pills: planner reserve / service-usable / drained
+# ---------------------------------------------------------------------------
 
+
+def _policy(
+    b5: float = 100.0,
+    b7: float = 100.0,
+    max_reserve_5h_pct: float | None = None,
+    reserve_7d: tuple[float, float, float] | None = None,
+) -> dict[str, Any]:
+    """Build a ``quota_policy`` payload exactly as ``engine_status`` emits it."""
+    return {
+        "block_above_5h_pct": b5,
+        "block_above_7d_pct": b7,
+        "max_reserve_5h_pct": max_reserve_5h_pct,
+        "reserve_7d": (
+            {
+                "per_hour_pct": reserve_7d[0],
+                "per_day_pct": reserve_7d[1],
+                "max_reserve_pct": reserve_7d[2],
+            }
+            if reserve_7d is not None
+            else None
+        ),
+    }
+
+
+def _bg_directives(rendered: str) -> list[str]:
+    """Return every ``bg=`` directive of *rendered* in emission order."""
+    directives, _ = _tmux_tokens(rendered)
+    return [d[3:] for d in directives if d.startswith("bg=")]
+
+
+def test_apply_dual_bg_three_color_geometry() -> None:
+    inner = " ABCDEFGHIJ "  # 12 visible columns
+    total = 12
+
+    # 1. r_rem > r_res > 0 -> reserve | usable | drained, all three tones visible.
+    rendered = _apply_dual_bg(inner, "colour116", EMPTY_BG, 0.9, reserve_ratio=0.3)
+    cols = _pill_bg_per_col(rendered)
+    assert "".join(c for c, _ in cols) == inner
+    assert [bg for _, bg in cols] == [RESERVE_BG] * 4 + ["colour116"] * 7 + [EMPTY_BG] * 1
+    assert rendered.startswith(f"#[bg={RESERVE_BG}]#[fg={BASE_FG}]")
+    assert rendered.endswith(PILL_END)
+
+    # 2. r_rem == 1.0 > r_res > 0 -> fully remaining pill still shows the reserve first.
+    rendered = _apply_dual_bg(inner, "colour116", EMPTY_BG, 1.0, reserve_ratio=0.3)
+    assert [bg for _, bg in _pill_bg_per_col(rendered)] == [RESERVE_BG] * 4 + ["colour116"] * 8
+    assert f"#[bg={EMPTY_BG}]" not in rendered
+
+    # 3. 0 < r_rem <= r_res -> remaining quota sits inside the reserve: zero usable columns.
+    rendered = _apply_dual_bg(inner, "colour116", EMPTY_BG, 0.3, reserve_ratio=0.5)
+    assert [bg for _, bg in _pill_bg_per_col(rendered)] == [RESERVE_BG] * 4 + [EMPTY_BG] * 8
+    assert "#[bg=colour116]" not in rendered
+
+    # 4. r_rem == 0 -> fully drained: no reserve and no usable column at all.
+    rendered = _apply_dual_bg(inner, "colour116", EMPTY_BG, 0.0, reserve_ratio=0.5)
+    assert [bg for _, bg in _pill_bg_per_col(rendered)] == [EMPTY_BG] * total
+    assert RESERVE_BG not in rendered
+
+    # 5. r_res == 0 / None / non-finite -> byte-identical to the legacy two-tone bar.
+    for r_res in (0.0, None, float("nan")):
+        rendered = _apply_dual_bg(inner, "colour116", EMPTY_BG, 0.5, reserve_ratio=r_res)
+        assert [bg for _, bg in _pill_bg_per_col(rendered)] == ["colour116"] * 6 + [EMPTY_BG] * 6
+        assert RESERVE_BG not in rendered
+
+    # 6. fill_cols == 1 with r_rem > r_res > 0 -> the single remaining column stays usable.
+    rendered = _apply_dual_bg(inner, "colour116", EMPTY_BG, 0.04, reserve_ratio=0.02)
+    assert [bg for _, bg in _pill_bg_per_col(rendered)] == ["colour116"] + [EMPTY_BG] * (total - 1)
+    assert RESERVE_BG not in rendered
+
+    # 7. Never emit zero-width / duplicate transitions and never split ``##`` or a style tag.
+    tagged = " #[fg=colour23]#[bright]A##B#[nobright]#[fg=colour235] 50% "  # " A#B 50% " -> 9 cols
+    for r_rem in (0.2, 0.5, 0.9, 1.0):
+        rendered = _apply_dual_bg(tagged, "colour116", EMPTY_BG, r_rem, reserve_ratio=0.35)
+        directives, visible = _tmux_tokens(rendered)
+        assert visible == " A#B 50% "
+        assert "##" in rendered
+        assert "".join(c for c, _ in _pill_bg_per_col(rendered)) == " A#B 50% "
+        bgs = _bg_directives(rendered)
+        assert bgs[-1] == "default"
+        for prev, cur in zip(bgs, bgs[1:]):
+            assert prev != cur  # no zero-width / duplicate background transition
+        assert bgs[0] in (RESERVE_BG, "colour116", EMPTY_BG)
+
+    # 8. Non-finite / out-of-range reserve ratios are clamped, never crash.
+    for r_res in (float("inf"), 5.0, -1.0):
+        rendered = _apply_dual_bg(inner, "colour116", EMPTY_BG, 0.9, reserve_ratio=r_res)
+        assert visible_width(rendered) == total
+        assert _bg_directives(rendered)[-1] == "default"
+
+
+def test_max_reserve_ratio_selection_across_windows_and_methods() -> None:
+    # AGY-G: 7d dynamic reserve 30% vs active 5h reserve 4% -> maximum wins.
+    agy = {"driver": "agy", "quota_policy": _policy(b5=90.0, b7=90.0, max_reserve_5h_pct=10.0, reserve_7d=(1.0, 15.0, 30.0))}
+    windows = {
+        "7d": {"used_pct": 45.0, "resets_at": NOW + 6 * D + 2 * H},
+        "5h": {"used_pct": 20.0, "resets_at": NOW + 2 * H},
+    }
+    assert _worker_reserve_pct(agy, windows, NOW, None) == pytest.approx(30.0)
+
+    # Near weekly reset: 7d reserve decays to 2% while the active 5h reserve is 9%.
+    near = {"driver": "agy", "quota_policy": _policy(b5=90.0, b7=90.0, max_reserve_5h_pct=15.0, reserve_7d=(2.0, 15.0, 30.0))}
+    near_windows = {
+        "7d": {"used_pct": 45.0, "resets_at": NOW + 1 * H},
+        "5h": {"used_pct": 20.0, "resets_at": NOW + 3 * H},
+    }
+    assert _worker_reserve_pct(near, near_windows, NOW, None) == pytest.approx(9.0)
+
+    # An inactive 5h window (unused / expired / absent) never overrides the 7d reserve.
+    for w5 in ({"used_pct": 0.0, "resets_at": None}, {"used_pct": 0.0, "resets_at": NOW - 10}):
+        wins = {"7d": near_windows["7d"], "5h": w5}
+        assert _worker_reserve_pct(near, wins, NOW, None) == pytest.approx(2.0)
+    assert _worker_reserve_pct(near, {"7d": near_windows["7d"]}, NOW, None) == pytest.approx(2.0)
+
+    # MiniMax never locks 5h, so only its 7d policy counts.
+    mm = {"driver": "minimax", "quota_policy": _policy(b5=90.0, b7=100.0, max_reserve_5h_pct=50.0)}
+    mm_windows = {
+        "7d": {"used_pct": 10.0, "resets_at": NOW + 5 * D},
+        "5h": {"used_pct": 30.0, "resets_at": NOW + 4 * H},
+    }
+    assert _worker_reserve_pct(mm, mm_windows, NOW, None) == 0.0
+
+    # Fallback path (no quota_policy) and hard guards.
+    assert _worker_reserve_pct({"reserve_pct": 42.5}, {}, NOW, None) == pytest.approx(42.5)
+    assert _worker_reserve_pct({"reserve_pct": 180.0}, {}, NOW, None) == 100.0
+    assert _worker_reserve_pct({"reserve_pct": -5.0}, {}, NOW, None) == 0.0
+    assert _worker_reserve_pct({}, {}, NOW, None) == 0.0
+    assert _worker_reserve_pct({"display_only": True, "reserve_pct": 30.0}, windows, NOW, None) == 0.0
+    assert _worker_reserve_pct(
+        {"display_only": True, "quota_policy": agy["quota_policy"]}, windows, NOW, None
+    ) == 0.0
+
+
+def test_claude_reserve_uses_fable_display_quota_and_live_passive_override() -> None:
+    worker = _worker(
+        "opus",
+        "claude",
+        "claude_acc01",
+        "default",
+        planner_shared=True,
+        w5=(0, None),
+        w7=(40, NOW + 2 * H),
+    )
+    worker["quota_policy"] = _policy(b5=85.0, b7=85.0, max_reserve_5h_pct=25.0, reserve_7d=(1.0, 15.0, 50.0))
+    payload = {
+        "workers": [worker],
+        "display_quotas": [
+            {
+                "driver": "claude",
+                "account": "claude_acc01",
+                "bucket": "fable",
+                "quota_key": "claude_acc01:fable",
+                "display_only": True,
+                "windows": {"7d": {"used_pct": 90.0, "resets_at": NOW + 6 * D}},
+            }
+        ],
+    }
+    assert _fable_used_by_account(payload, NOW) == {"claude_acc01": 90.0}
+
+    # Fable 90% used -> reserve_fable 5%; planner floor min(15, 1.0 * 2h) = 2 -> 5%.
+    entries, _ = _build_entries(payload, NOW, None)
+    assert entries[0]["reserve_pct"] == pytest.approx(5.0)
+    assert entries[1]["reserve_pct"] == 0.0  # display-only Fable never reserves
+
+    # Local re-render with a fresher Claude passive cache overrides both windows.
+    passive = (
+        NOW + 5,
+        {
+            "seven_day": {"used_percentage": 40.0, "resets_at": NOW + 6 * D},
+            "five_hour": {"used_percentage": 80.0, "resets_at": NOW + 4 * H},
+        },
+    )
+    live, _ = _build_entries(payload, NOW, passive)
+    # 7d floor min(15, 1.0 * 144h) = 15%; active 5h reserve 25 * 4/5 = 20% -> 20%.
+    assert live[0]["reserve_pct"] == pytest.approx(20.0)
+    pill = _pills(render_tmux_status(payload, now=NOW, claude_passive=passive))[0]
+    assert f"#[bg={reserve_bg_for('colour218')}]" in pill
+
+    # An expired companion Fable window contributes no lock at all.
+    expired = {
+        "workers": [worker],
+        "display_quotas": [
+            {
+                "driver": "claude",
+                "account": "claude_acc01",
+                "bucket": "fable",
+                "quota_key": "claude_acc01:fable",
+                "display_only": True,
+                "windows": {"7d": {"used_pct": 90.0, "resets_at": NOW - 10}},
+            }
+        ],
+    }
+    assert _fable_used_by_account(expired, NOW) == {}
+
+
+def test_shared_quota_key_takes_most_permissive_worker_reserve() -> None:
+    permissive = _worker("minimax_acc01", "minimax", "minimax_acc01", "default", w7=(20, NOW + 5 * D))
+    permissive["quota_policy"] = _policy(b5=100.0, b7=100.0)
+    strict = _worker("minimax_work_acc01", "minimax", "minimax_acc01", "default", w7=(20, NOW + 5 * D))
+    strict["quota_policy"] = _policy(b5=100.0, b7=85.0)
+
+    entries, _ = _build_entries({"workers": [permissive, strict]}, NOW, None)
+    assert len(entries) == 1
+    assert entries[0]["reserve_pct"] == 0.0
+    assert f"#[bg={reserve_bg_for('colour216')}]" not in render_tmux_status({"workers": [permissive, strict]}, now=NOW)
+
+    # Order-independent: the permissive worker first still wins.
+    entries_rev, _ = _build_entries({"workers": [strict, permissive]}, NOW, None)
+    assert entries_rev[0]["reserve_pct"] == 0.0
+
+    # A single-policy bucket keeps its full max(5h, 7d) planner reserve.
+    solo = _worker("neo_acc01", "agy", "agy_acc01", "gemini", w5=(20, NOW + 2 * H), w7=(45, NOW + 6 * D + 2 * H))
+    solo["quota_policy"] = _policy(b5=90.0, b7=90.0, max_reserve_5h_pct=10.0, reserve_7d=(1.0, 15.0, 30.0))
+    entries_solo, _ = _build_entries({"workers": [solo]}, NOW, None)
+    assert entries_solo[0]["reserve_pct"] == pytest.approx(30.0)
+
+    # A later worker without any policy field never lowers the bucket reserve...
+    follower = _worker("neo_acc01b", "agy", "agy_acc01", "gemini", w7=(45, NOW + 6 * D + 2 * H))
+    entries_keep, _ = _build_entries({"workers": [solo, follower]}, NOW, None)
+    assert entries_keep[0]["reserve_pct"] == pytest.approx(30.0)
+
+    # ...but an explicit lower reserve_pct does.
+    stricter = _worker("neo_acc01c", "agy", "agy_acc01", "gemini", w7=(45, NOW + 6 * D + 2 * H))
+    stricter["reserve_pct"] = 5.0
+    entries_low, _ = _build_entries({"workers": [solo, stricter]}, NOW, None)
+    assert entries_low[0]["reserve_pct"] == pytest.approx(5.0)
+
+    # Display-only Fable entries are rendered with a 0% reserve.
+    payload = {
+        "workers": [solo],
+        "display_quotas": [
+            {
+                "driver": "claude",
+                "account": "claude_acc01",
+                "bucket": "fable",
+                "quota_key": "claude_acc01:fable",
+                "display_only": True,
+                "windows": {"7d": {"used_pct": 30.0, "resets_at": NOW + 6 * D}},
+            }
+        ],
+    }
+    entries_dq, _ = _build_entries(payload, NOW, None)
+    assert entries_dq[1]["reserve_pct"] == 0.0
+    fable_pill = _pills(render_tmux_status(payload, now=NOW))[1]
+    assert f"#[bg={reserve_bg_for('colour183')}]" not in fable_pill
+
+
+def test_engine_status_to_render_marks_reserve_only_on_reserving_pills(tmp_path: Path) -> None:
+    import yaml
+    from agent_broker.config import DEFAULT_CONFIG_YAML
+    from agent_broker.models import QuotaSnapshot, WindowUsage
+    from agent_broker.runner import BrokerService
+
+    d = yaml.safe_load(DEFAULT_CONFIG_YAML)
+    d["accounts"]["agy_acc01"]["quota_overrides"]["3p"] = {
+        "block_above_5h_pct": 100,
+        "block_above_7d_pct": 100,
+    }
+    d["accounts"]["claude_acc01"]["quota_overrides"]["default"].update(
+        {"reserve_per_hour_pct": 1.0, "reserve_per_day_pct": 15.0, "max_reserve_pct": 50.0}
+    )
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump(d), encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+    svc = BrokerService(config_path=cfg_path, state_dir=tmp_path / "state")
+    cfg, _ = svc.load_config()
+    now = time.time()
+
+    def _commit(account: str, subject: str, buckets: list[tuple[str, dict[str, WindowUsage]]]) -> None:
+        pseq = svc.db.acquire_probe_lease(account, 10.0, now=now)
+        assert pseq is not None
+        svc.db.commit_probe_snapshot(
+            cfg,
+            account,
+            subject,
+            "fp1",
+            pseq,
+            now - 2,
+            [
+                QuotaSnapshot(
+                    quota_scope_id="",
+                    driver=cfg.accounts[account].driver,
+                    bucket=bucket,
+                    windows=windows,
+                    ordinary_usage_allowed=True,
+                    probe_seq=pseq,
+                    probe_started_at=now - 2,
+                    observed_at=now - 1,
+                )
+                for bucket, windows in buckets
+            ],
+            now=now,
+        )
+
+    _commit(
+        "agy_acc01",
+        "agy-user@example.com",
+        [
+            (
+                "gemini",
+                {"7d": WindowUsage("7d", 45.0, now + 6 * D), "5h": WindowUsage("5h", 20.0, now + 2 * H)},
+            ),
+            ("3p", {"7d": WindowUsage("7d", 10.0, now + 6 * D)}),
+        ],
+    )
+    _commit(
+        "claude_acc01",
+        "u@example.com:org-1",
+        [
+            (
+                "default",
+                {"7d": WindowUsage("7d", 20.0, now + 6 * D), "5h": WindowUsage("5h", 10.0, now + 2 * H)},
+            ),
+            ("fable", {"7d": WindowUsage("7d", 30.0, now + 6 * D)}),
+        ],
+    )
+    _commit("codex_acc01", "codex-user@example.com", [("default", {"7d": WindowUsage("7d", 60.0, now + 5 * D)})])
+
+    st = svc.engine_status(refresh=False)
+    for w in st["workers"]:
+        assert isinstance(w["quota_policy"], dict)
+        assert isinstance(w["reserve_pct"], float)
+    by_worker = {w["quota_key"]: w for w in st["workers"]}
+    assert by_worker["agy_acc01:gemini"]["reserve_pct"] == pytest.approx(30.0)
+    assert by_worker["agy_acc01:3p"]["reserve_pct"] == 0.0
+    assert by_worker["codex_acc01:default"]["reserve_pct"] == 0.0
+    # Fable 30% used -> reserve_fable 35% > planner floor 15%, capped at 50%.
+    assert by_worker["claude_acc01:default"]["reserve_pct"] == pytest.approx(35.0)
+
+    before = copy.deepcopy(st)
+    wide = {strip_tmux_tags(p).split()[0]: p for p in _pills(render_tmux_status(st, now=now))}
+    assert set(wide) == {"AGY-G", "AGY-3P", "Claude", "Codex", "Fable"}
+    agy_res = reserve_bg_for("colour116")
+    cld_res = reserve_bg_for("colour218")
+    assert agy_res == "colour73" and cld_res == "colour211"
+    assert f"#[bg={agy_res}]" in wide["AGY-G"]
+    assert f"#[bg={cld_res}]" in wide["Claude"]
+    for neutral, res_bg in (("AGY-3P", reserve_bg_for("colour117")), ("Codex", reserve_bg_for("colour111")), ("Fable", reserve_bg_for("colour183"))):
+        assert f"#[bg={res_bg}]" not in wide[neutral]
+    # Narrow folds 3P into AGY and Fable into CL: only the two reserving pills carry the reserve tone.
+    narrow = {strip_tmux_tags(p).split()[0]: p for p in _pills(render_tmux_status(st, now=now, narrow=True))}
+    assert set(narrow) == {"AGY", "CL", "CX"}
+    assert f"#[bg={agy_res}]" in narrow["AGY"]
+    assert f"#[bg={cld_res}]" in narrow["CL"]
+    assert f"#[bg={reserve_bg_for('colour111')}]" not in narrow["CX"]
+    # The payload is never mutated by rendering.
+    assert st == before

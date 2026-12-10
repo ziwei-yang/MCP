@@ -40,6 +40,7 @@
 <g clip-path="url(#qclip-0)">
   <rect x="18" y="228" width="141" height="24" fill="#dadada"/>
   <rect x="18" y="228" width="87" height="24" fill="#87d7d7"/>
+  <rect x="18" y="228" width="42" height="24" fill="#ffff87"/>
 </g>
 <text x="27" y="244" class="mono"><tspan fill="#005f5f" font-weight="700">AGY-G</tspan><tspan fill="#262626"> 2H</tspan><tspan fill="#005f00">87%</tspan><tspan fill="#262626"> 3D</tspan><tspan fill="#005f00">62%</tspan></text>
 <g clip-path="url(#qclip-1)">
@@ -49,7 +50,7 @@
 <text x="178" y="244" class="mono"><tspan fill="#005f87" font-weight="700">AGY-3P</tspan><tspan fill="#262626"> 5H</tspan><tspan fill="#005f00">90%</tspan><tspan fill="#262626"> 6D</tspan><tspan fill="#af5f00">45%</tspan></text>
 <g clip-path="url(#qclip-2)">
   <rect x="327" y="228" width="105" height="24" fill="#dadada"/>
-  <rect x="327" y="228" width="40" height="24" fill="#ffafd7"/>
+  <rect x="327" y="228" width="40" height="24" fill="#ffff87"/>
 </g>
 <text x="336" y="244" class="mono"><tspan fill="#87005f" font-weight="700">Claude</tspan><tspan fill="#262626"> 6H</tspan><tspan fill="#af5f00">38%</tspan></text>
 <g clip-path="url(#qclip-3)">
@@ -84,6 +85,11 @@
 <text x="349" y="322" fill="#9ea7b8" class="ui">多模型同时调研 / 测试 / 写代码 / 双路审核</text>
 <circle cx="676" cy="308" r="10" fill="#3fb950"/>
 <text x="676" y="312" text-anchor="middle" fill="#0d1117" class="badge-txt">3</text>
-<text x="693" y="303" fill="#e6edf3" class="ui-b">实时余量进度条（0 token 刷新）</text>
-<text x="693" y="322" fill="#9ea7b8" class="ui">色块宽度 = 剩余配额，自动挑最空闲账号</text>
+<text x="693" y="303" fill="#e6edf3" class="ui-b">三色余量进度条（0 token 刷新）</text>
+<rect x="693" y="313" width="10" height="10" rx="2" fill="#ffff87"/>
+<text x="707" y="322" fill="#9ea7b8" class="ui">主对话预留</text>
+<rect x="774" y="313" width="10" height="10" rx="2" fill="#87d7d7"/>
+<text x="788" y="322" fill="#9ea7b8" class="ui">子代理可用</text>
+<rect x="855" y="313" width="10" height="10" rx="2" fill="#dadada"/>
+<text x="869" y="322" fill="#9ea7b8" class="ui">已消耗</text>
 </svg>

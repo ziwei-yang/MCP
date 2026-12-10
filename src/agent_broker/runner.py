@@ -56,12 +56,17 @@ from agent_broker.proc import (
 from agent_broker.progress import IncrementalLogTailer, _sanitize_terminal_text, derive_task_title
 from agent_broker.usage_report import extract_attempt_tokens
 from agent_broker.router import (
+    _companion_fable_used_pct,
     _evaluate_worker_base,
     _snapshot_freshness,
     aggregate_planner_shared_scopes,
     compute_review_effective_reserved,
+    effective_window_threshold,
     make_quota_scope_id,
+    resolve_dynamic_reserve_5h_pct,
+    resolve_dynamic_reserve_policy,
     resolve_requested_workers,
+    resolve_worker_thresholds,
     route_turn_fanout,
 )
 from agent_broker.rules import build_rules_preamble, discover_repo_rules
@@ -1608,6 +1613,67 @@ class BrokerService:
                         "used_pct": round(wu.used_pct, 2),
                         "resets_at": wu.resets_at,
                     }
+            # Planner-reserve policy for the status bar: maximum effective reserve %
+            # across every active window/method of this worker.
+            b5, b7, _ = resolve_worker_thresholds(config, wcfg)
+            reserve_policy = resolve_dynamic_reserve_policy(acfg, wcfg.quota_bucket, wcfg)
+            max_reserve_5h = resolve_dynamic_reserve_5h_pct(acfg, wcfg.quota_bucket, wcfg)
+            fable_used = (
+                _companion_fable_used_pct(acfg.driver, wcfg.quota_bucket, ainfo.subject_hash, state.snapshots, now)
+                if (ainfo and ainfo.subject_hash)
+                else None
+            )
+            reserve_pct = 0.0
+            if snap:
+                reserves: list[float] = []
+                wu7 = snap.windows.get("7d")
+                if wu7 is not None:
+                    reserves.append(
+                        max(
+                            0.0,
+                            min(
+                                100.0,
+                                100.0
+                                - effective_window_threshold(
+                                    b5,
+                                    b7,
+                                    reserve_policy,
+                                    "7d",
+                                    wu7,
+                                    now,
+                                    fable_used_pct=fable_used,
+                                    max_reserve_5h_pct=max_reserve_5h,
+                                ),
+                            ),
+                        )
+                    )
+                wu5 = snap.windows.get("5h")
+                if (
+                    wu5 is not None
+                    and acfg.driver != "minimax"
+                    and (wu5.used_pct > 0.0 or (wu5.resets_at is not None and wu5.resets_at > now))
+                ):
+                    reserves.append(
+                        max(
+                            0.0,
+                            min(
+                                100.0,
+                                100.0
+                                - effective_window_threshold(
+                                    b5,
+                                    b7,
+                                    reserve_policy,
+                                    "5h",
+                                    wu5,
+                                    now,
+                                    fable_used_pct=fable_used,
+                                    max_reserve_5h_pct=max_reserve_5h,
+                                ),
+                            ),
+                        )
+                    )
+                if reserves:
+                    reserve_pct = max(reserves)
             workers_out.append(
                 {
                     "worker_id": wid,
@@ -1620,6 +1686,21 @@ class BrokerService:
                     "effort": wcfg.effort,
                     "quota_key": wcfg.quota_key,
                     "quota_scope_id": scope_id,
+                    "quota_policy": {
+                        "block_above_5h_pct": round(b5, 2),
+                        "block_above_7d_pct": round(b7, 2),
+                        "max_reserve_5h_pct": round(max_reserve_5h, 2) if max_reserve_5h is not None else None,
+                        "reserve_7d": (
+                            {
+                                "per_hour_pct": round(reserve_policy[0], 4),
+                                "per_day_pct": round(reserve_policy[1], 4),
+                                "max_reserve_pct": round(reserve_policy[2], 4),
+                            }
+                            if reserve_policy is not None
+                            else None
+                        ),
+                    },
+                    "reserve_pct": round(reserve_pct, 2),
                     "planner_shared": bool(acfg.is_planner_shared or (scope_id in shared_scopes)),
                     "freshness": freshness.value,
                     "observed_at": snap.observed_at if snap else None,
