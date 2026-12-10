@@ -1579,6 +1579,27 @@ class BrokerService:
         shared_scopes, unresolved_drivers = aggregate_planner_shared_scopes(config, state)
         r_eff = compute_review_effective_reserved(config, state, shared_scopes, unresolved_drivers)
 
+        # Identify quota_keys whose enabled workers only participate in review (and optional
+        # fallback-only work tiers), never in a normal primary work tier. On the status bar
+        # their remaining quota renders in the deeper reserve shade while routing stays unchanged.
+        review_qkeys: set[str] = set()
+        normal_work_qkeys: set[str] = set()
+        for pname, pool in config.pools.items():
+            for tier in pool.tiers:
+                for twid in tier.workers:
+                    tw = config.workers.get(twid)
+                    if tw is None:
+                        continue
+                    ta = config.accounts.get(tw.account)
+                    td = config.drivers.get(ta.driver) if ta else None
+                    if not (tw.enabled and ta and ta.enabled and td and td.enabled):
+                        continue
+                    if pname == "review":
+                        review_qkeys.add(tw.quota_key)
+                    elif not tier.announce_fallback:
+                        normal_work_qkeys.add(tw.quota_key)
+        review_reserved_only_qkeys = review_qkeys - normal_work_qkeys
+
         workers_out: list[dict[str, Any]] = []
         sample_role = next(iter(config.roles.keys()))
         for wid, wcfg in config.workers.items():
@@ -1624,7 +1645,10 @@ class BrokerService:
                 else None
             )
             reserve_pct = 0.0
-            if snap:
+            review_reserved_full = wcfg.quota_key in review_reserved_only_qkeys
+            if review_reserved_full:
+                reserve_pct = 100.0
+            elif snap:
                 reserves: list[float] = []
                 wu7 = snap.windows.get("7d")
                 if wu7 is not None:
@@ -1690,6 +1714,7 @@ class BrokerService:
                         "block_above_5h_pct": round(b5, 2),
                         "block_above_7d_pct": round(b7, 2),
                         "max_reserve_5h_pct": round(max_reserve_5h, 2) if max_reserve_5h is not None else None,
+                        "review_reserved_full": review_reserved_full,
                         "reserve_7d": (
                             {
                                 "per_hour_pct": round(reserve_policy[0], 4),

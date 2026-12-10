@@ -3359,7 +3359,7 @@ def test_claude_reserve_uses_fable_display_quota_and_live_passive_override() -> 
     assert _fable_used_by_account(expired, NOW) == {}
 
 
-def test_shared_quota_key_takes_most_permissive_worker_reserve() -> None:
+def test_shared_quota_key_takes_highest_worker_reserve() -> None:
     permissive = _worker("minimax_acc01", "minimax", "minimax_acc01", "default", w7=(20, NOW + 5 * D))
     permissive["quota_policy"] = _policy(b5=100.0, b7=100.0)
     strict = _worker("minimax_work_acc01", "minimax", "minimax_acc01", "default", w7=(20, NOW + 5 * D))
@@ -3367,12 +3367,12 @@ def test_shared_quota_key_takes_most_permissive_worker_reserve() -> None:
 
     entries, _ = _build_entries({"workers": [permissive, strict]}, NOW, None)
     assert len(entries) == 1
-    assert entries[0]["reserve_pct"] == 0.0
-    assert f"#[bg={reserve_bg_for('colour216')}]" not in render_tmux_status({"workers": [permissive, strict]}, now=NOW)
+    assert entries[0]["reserve_pct"] == pytest.approx(15.0)
+    assert f"#[bg={reserve_bg_for('colour216')}]" in render_tmux_status({"workers": [permissive, strict]}, now=NOW)
 
-    # Order-independent: the permissive worker first still wins.
+    # Order-independent: strict worker first still surfaces the 15% reserve.
     entries_rev, _ = _build_entries({"workers": [strict, permissive]}, NOW, None)
-    assert entries_rev[0]["reserve_pct"] == 0.0
+    assert entries_rev[0]["reserve_pct"] == pytest.approx(15.0)
 
     # A single-policy bucket keeps its full max(5h, 7d) planner reserve.
     solo = _worker("neo_acc01", "agy", "agy_acc01", "gemini", w5=(20, NOW + 2 * H), w7=(45, NOW + 6 * D + 2 * H))
@@ -3385,11 +3385,11 @@ def test_shared_quota_key_takes_most_permissive_worker_reserve() -> None:
     entries_keep, _ = _build_entries({"workers": [solo, follower]}, NOW, None)
     assert entries_keep[0]["reserve_pct"] == pytest.approx(30.0)
 
-    # ...but an explicit lower reserve_pct does.
-    stricter = _worker("neo_acc01c", "agy", "agy_acc01", "gemini", w7=(45, NOW + 6 * D + 2 * H))
-    stricter["reserve_pct"] = 5.0
-    entries_low, _ = _build_entries({"workers": [solo, stricter]}, NOW, None)
-    assert entries_low[0]["reserve_pct"] == pytest.approx(5.0)
+    # ...and a later worker with a higher explicit reserve raises it.
+    higher = _worker("neo_acc01c", "agy", "agy_acc01", "gemini", w7=(45, NOW + 6 * D + 2 * H))
+    higher["reserve_pct"] = 45.0
+    entries_high, _ = _build_entries({"workers": [solo, higher]}, NOW, None)
+    assert entries_high[0]["reserve_pct"] == pytest.approx(45.0)
 
     # Display-only Fable entries are rendered with a 0% reserve.
     payload = {
@@ -3489,7 +3489,8 @@ def test_engine_status_to_render_marks_reserve_only_on_reserving_pills(tmp_path:
     by_worker = {w["quota_key"]: w for w in st["workers"]}
     assert by_worker["agy_acc01:gemini"]["reserve_pct"] == pytest.approx(30.0)
     assert by_worker["agy_acc01:3p"]["reserve_pct"] == 0.0
-    assert by_worker["codex_acc01:default"]["reserve_pct"] == 0.0
+    # Codex only sits in review + announce_fallback work tiers -> 100% review-reserved display tone.
+    assert by_worker["codex_acc01:default"]["reserve_pct"] == pytest.approx(100.0)
     # Fable 30% used -> reserve_fable 35% > planner floor 15%, capped at 50%.
     assert by_worker["claude_acc01:default"]["reserve_pct"] == pytest.approx(35.0)
 
@@ -3498,16 +3499,18 @@ def test_engine_status_to_render_marks_reserve_only_on_reserving_pills(tmp_path:
     assert set(wide) == {"AGY-G", "AGY-3P", "Claude", "Codex", "Fable"}
     agy_res = reserve_bg_for("colour116")
     cld_res = reserve_bg_for("colour218")
-    assert agy_res == "colour73" and cld_res == "colour211"
+    cdx_res = reserve_bg_for("colour111")
+    assert agy_res == "colour73" and cld_res == "colour211" and cdx_res == "colour75"
     assert f"#[bg={agy_res}]" in wide["AGY-G"]
     assert f"#[bg={cld_res}]" in wide["Claude"]
-    for neutral, res_bg in (("AGY-3P", reserve_bg_for("colour117")), ("Codex", reserve_bg_for("colour111")), ("Fable", reserve_bg_for("colour183"))):
+    assert f"#[bg={cdx_res}]" in wide["Codex"] and "#[bg=colour111]" not in wide["Codex"]
+    for neutral, res_bg in (("AGY-3P", reserve_bg_for("colour117")), ("Fable", reserve_bg_for("colour183"))):
         assert f"#[bg={res_bg}]" not in wide[neutral]
-    # Narrow folds 3P into AGY and Fable into CL: only the two reserving pills carry the reserve tone.
+    # Narrow folds 3P into AGY and Fable into CL: AGY, CL and review-reserved CX carry reserve tones.
     narrow = {strip_tmux_tags(p).split()[0]: p for p in _pills(render_tmux_status(st, now=now, narrow=True))}
     assert set(narrow) == {"AGY", "CL", "CX"}
     assert f"#[bg={agy_res}]" in narrow["AGY"]
     assert f"#[bg={cld_res}]" in narrow["CL"]
-    assert f"#[bg={reserve_bg_for('colour111')}]" not in narrow["CX"]
+    assert f"#[bg={cdx_res}]" in narrow["CX"] and "#[bg=colour111]" not in narrow["CX"]
     # The payload is never mutated by rendering.
     assert st == before

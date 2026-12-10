@@ -402,6 +402,8 @@ def _worker_reserve_pct(w: Any, windows: Any, now: float, fable_used_pct: float 
         return 0.0
     policy = w.get("quota_policy")
     if isinstance(policy, dict):
+        if policy.get("review_reserved_full") is True:
+            return 100.0
         b5 = _to_float(policy.get("block_above_5h_pct"))
         b7 = _to_float(policy.get("block_above_7d_pct"))
         b5 = 100.0 if b5 is None else b5
@@ -484,16 +486,16 @@ def _build_entries(
         if not qkey:
             continue
         if qkey in seen:
-            # Another enabled worker already owns this quota_key: the bucket-wide reserve
-            # is bounded by the most permissive worker (a worker allowed to use 100% of a
-            # window reserves nothing for the planner on that bucket).
+            # Another enabled worker already owns this quota_key: surface the highest
+            # active reserve across workers sharing the bucket (e.g. a work-pool worker
+            # reserving 15% for review alongside a 100%-allowed review worker).
             existing = entry_by_qkey.get(qkey)
             if existing is not None and (
                 isinstance(w.get("quota_policy"), dict) or "reserve_pct" in w
             ):
                 fable_used = fable_used_by_account.get(existing["account"])
                 w_res = _worker_reserve_pct(w, existing["windows"], now, fable_used)
-                existing["reserve_pct"] = min(existing["reserve_pct"], w_res)
+                existing["reserve_pct"] = max(existing["reserve_pct"], w_res)
             continue
         seen.add(qkey)
 
