@@ -99,7 +99,7 @@ score      = base_rate * atten_5h * worker.weight
 
 - **续接原会话**（`reply_task`）：同一个任务的后续轮次固定回到原账号和原 CLI 会话，不中途换引擎。
 - **出错处理**：配置或安全违规立即停；登录/认证出错默认直接报错不悄悄换引擎；额度用尽或冷却时顺延下一 tier；首轮执行遇到 429 且 worktree 仍干净时自动冷却原桶并切到备选重试。
-- **隔离与换新会话**：子代理内部注入 `AGENT_BROKER_WORKER=1`（0 个 MCP 工具，禁止子代理再派子代理），自动提取目标仓 `AGENTS.md`/`rules/` 原则要点注入；`implement`/`test` 每步结束后自检并在 `summary.session_context.next_step_recommendation` 按 `min(180k, 50% window)` 给换新建议；>8MB 日志头尾分段读取，不丢尾部结果。
+- **隔离与换新会话**：子代理内部注入 `AGENT_BROKER_WORKER=1`（0 个 MCP 工具，禁止子代理再派子代理）；目标仓带有 `rules/rule_dictionary.md` 时按 `role` 自动注入对应规则字典条目（无字典的仓库则按原逻辑提取 `AGENTS.md`/`rules/` 摘要，绝不硬编码特定仓库名）；`implement`/`test` 每步结束后自检并在 `summary.session_context.next_step_recommendation` 按 `min(180k, 50% window)` 给换新建议；>8MB 日志头尾分段读取，不丢尾部结果。
 
 ---
 
@@ -152,6 +152,7 @@ agent-broker init-config && agent-broker status --refresh
 - **Claude Code**：`claude mcp add -s user agent-broker -- ~/.local/bin/agent-broker-mcp`
 - **Antigravity**（`agy`）：在 `~/.gemini/config/mcp_config.json` 中注册 `"agent-broker": { "command": "/你的HOME目录/.local/bin/agent-broker-mcp" }`
 - （可选）**拦截客户端自带的子代理工具**：挂载 `hooks/claude_block_native_agent.sh` 或 `hooks/agy_block_native_subagent.sh`（macOS 请写成 `bash /路径/hooks/xxx.sh`；调试期可用 `AGENT_BROKER_ALLOW_NATIVE_SUBAGENT=1` 临时放行）。
+- （可选）**按动作触发的规则字典 hook**（`src/agent_broker/principle_hook.py`）：对任何自带 `rules/rule_dictionary.md` 的仓库自动生效（无字典的仓库全程静默），支持 `agy-pre-tool` / `agy-stop` / `claude-pre-tool` / `claude-stop` / `claude-compact`；运行模式由 `~/.cache/agent-broker-hooks/rule_dict_mode` 控制（`legacy` 关闭 | `observe` 仅脱敏记录到 `observe.jsonl` | `enforce` 首次动作退回提醒 + 改后结束前自查 + 危险命令硬拦），随时写 `legacy` 或设 `RULE_DICT_DISABLED=1` 立即退回。macOS 上务必通过 venv Mach-O Python 直接调用（`/路径/.venv/bin/python /路径/src/agent_broker/principle_hook.py <mode>`）。
 
 ### 4. 常用 CLI 命令
 

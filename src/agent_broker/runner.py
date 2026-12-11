@@ -824,7 +824,7 @@ class BrokerService:
         )
 
     def _build_full_prompt(self, task: dict[str, Any], turn: dict[str, Any], workdir: Path, driver_id: str) -> str:
-        rules = discover_repo_rules(workdir, Path(task["repo_root"]))
+        rules = discover_repo_rules(workdir, Path(task["repo_root"]), role=str(task["role"]))
         preamble = build_rules_preamble(rules, driver_id)
         parts = [preamble]
 

@@ -38,3 +38,10 @@ Use `agent-broker` MCP to delegate subagent work across engines/accounts with re
 - **Dispatch directly — never worry about quota or capacity**: only focus on choosing the right `role` and calling `create_task`; do NOT pre-check `engine_status` or self-throttle. `agent-broker` handles quota protection, load-balancing, and fallback automatically. Only call `engine_status(refresh=True)` (0-token cloud probe) if routing actually returns `quota_blocked` or `auth_error`, and report the exact status to the user.
 - Never paste raw secrets/tokens into task prompts, and never bypass the review gate unless the user explicitly instructs you to.
 - You may launch multiple independent read-only tasks (`explore` / `review`) in parallel via separate `create_task` + background `agent-broker run` calls.
+
+## Rule Dictionary Hooks & Subagent Preamble
+
+- `src/agent_broker/rule_dict.py` and `src/agent_broker/principle_hook.py` are completely repo-agnostic: they activate only in repositories containing `rules/rule_dictionary.md` (silencing legacy periodic cards there) and stay silent in repositories without one.
+- Hook modes: `agy-pre-tool`, `agy-stop`, `claude-pre-tool`, `claude-stop`, and `claude-compact` (invoked via `/Users/hft/Proj/mcp/.venv/bin/python /Users/hft/Proj/mcp/src/agent_broker/principle_hook.py <mode>`).
+- Runtime mode switch (`~/.cache/agent-broker-hooks/rule_dict_mode`, mode `0600`): `legacy` (disabled) | `observe` (redacted audit to `observe.jsonl`) | `enforce` (first-time deny-with-reason on configured triggers, once-per-turn end-of-turn Stop self-check after edits, and hard-deny on configured danger commands). Set `RULE_DICT_DISABLED=1` or write `legacy` to roll back immediately.
+- Subagents spawned by `agent-broker` (`rules.py` / `runner.py`) automatically receive role-matched entries from the target repository's `rules/rule_dictionary.md` when present.

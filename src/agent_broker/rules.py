@@ -12,10 +12,13 @@ from agent_broker.principles import (
     discover_referenced_principle_cards,
     truncate_utf8,
 )
+from agent_broker.rule_dict import load_dictionary_for
 
 
 INLINE_MAX_BYTES = 12288
 PREAMBLE_TLDR_MAX_BYTES = 1600
+ROLE_ENTRY_MAX_BYTES = 2048
+ROLE_ENTRIES_TOTAL_MAX_BYTES = 8192
 
 COMPACT_SAFETY_REDLINES = """\
 Fixed Repository Redlines (enforced for every subagent):
@@ -30,7 +33,7 @@ Fixed Repository Redlines (enforced for every subagent):
 @dataclass(frozen=True)
 class DiscoveredRuleFile:
     path: Path
-    kind: str  # "AGENTS.md" | "CLAUDE.md" | "rules_doc" | "principle_tldr"
+    kind: str  # "AGENTS.md" | "CLAUDE.md" | "rules_doc" | "principle_tldr" | "rule_dict_entry"
     size_bytes: int
     inline_content: str | None  # populated if <= INLINE_MAX_BYTES (or TL;DR body)
     headings: tuple[str, ...]  # H1/H2 headings when > INLINE_MAX_BYTES
@@ -46,7 +49,7 @@ def _extract_headings(text: str) -> tuple[str, ...]:
     return tuple(headings)
 
 
-def discover_repo_rules(workdir: Path, repo_root: Path) -> list[DiscoveredRuleFile]:
+def discover_repo_rules(workdir: Path, repo_root: Path, role: str | None = None) -> list[DiscoveredRuleFile]:
     """Scan from the workspace Git root down to ``workdir`` inclusive.
 
     Uses ``principles.discover_entry_files`` so detached/linked worktrees stop
@@ -58,7 +61,9 @@ def discover_repo_rules(workdir: Path, repo_root: Path) -> list[DiscoveredRuleFi
     under ``workspace_root/rules`` (falling back to ``origin_root/rules``) are
     also discovered and listed for mandatory reading. Referenced principle
     ``## TL;DR`` / ``principle-card`` snippets (excluding entry files already
-    inlined in full) are appended as ``kind="principle_tldr"``.
+    inlined in full) are appended as ``kind="principle_tldr"``. When ``role``
+    is given and the repository has a rule dictionary (``rule_dict``), every
+    dictionary entry listing that role is appended as ``kind="rule_dict_entry"``.
     """
     workspace_root, origin_root, entries = discover_entry_files(workdir, repo_root=repo_root)
 
@@ -134,6 +139,22 @@ def discover_repo_rules(workdir: Path, repo_root: Path) -> list[DiscoveredRuleFi
                 )
             )
 
+    if role:
+        rdict = load_dictionary_for(workdir, repo_root)
+        if rdict is not None:
+            for entry in rdict.entries_for_role(role):
+                content = f"[{entry.id}]\n{entry.body}"
+                found.append(
+                    DiscoveredRuleFile(
+                        path=rdict.path,
+                        kind="rule_dict_entry",
+                        size_bytes=len(content.encode("utf-8")),
+                        inline_content=content,
+                        headings=(),
+                        skipped_native=False,
+                    )
+                )
+
     return found
 
 
@@ -149,11 +170,16 @@ def build_rules_preamble(rules: list[DiscoveredRuleFile], driver: str) -> str:
     sections: list[str] = []
     rules_docs: list[DiscoveredRuleFile] = []
     principle_tldrs: list[DiscoveredRuleFile] = []
+    dict_entries: list[DiscoveredRuleFile] = []
     for r in rules:
         if r.skipped_native:
             continue
         if r.kind == "rules_doc":
             rules_docs.append(r)
+            continue
+        if r.kind == "rule_dict_entry":
+            if r.inline_content:
+                dict_entries.append(r)
             continue
         if r.kind == "principle_tldr":
             if r.inline_content:
@@ -169,6 +195,20 @@ def build_rules_preamble(rules: list[DiscoveredRuleFile], driver: str) -> str:
                 f"### Large Repository Instructions ({r.path}, {r.size_bytes} bytes)\n"
                 f"You MUST read the relevant sections of `{r.path}` before planning, editing, or running commands.\n"
                 f"Table of Contents:\n{toc}"
+            )
+    if dict_entries:
+        blocks = [
+            truncate_utf8(de.inline_content.strip(), ROLE_ENTRY_MAX_BYTES)
+            for de in dict_entries
+            if de.inline_content
+        ]
+        sep_bytes = 2 * max(0, len(blocks) - 1)
+        body_budget = max(0, ROLE_ENTRIES_TOTAL_MAX_BYTES - sep_bytes)
+        budgets = _allocate_fair_budgets([len(b.encode("utf-8")) for b in blocks], body_budget)
+        rendered_entries = [truncate_utf8(blk, bud) for blk, bud in zip(blocks, budgets) if bud > 0]
+        if rendered_entries:
+            sections.append(
+                "### Rule Dictionary Entries (role-specific)\n\n" + "\n\n".join(rendered_entries)
             )
     if principle_tldrs:
         blocks = [f"Source: `{pt.path}`\n{pt.inline_content.strip()}" for pt in principle_tldrs if pt.inline_content]
