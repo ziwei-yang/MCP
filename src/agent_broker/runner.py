@@ -58,15 +58,19 @@ from agent_broker.proc import (
 from agent_broker.progress import IncrementalLogTailer, _sanitize_terminal_text, derive_task_title
 from agent_broker.usage_report import extract_attempt_tokens
 from agent_broker.router import (
+    FABLE_EXPLICIT_ROLES,
     _companion_fable_used_pct,
     _evaluate_worker_base,
     _snapshot_freshness,
     aggregate_planner_shared_scopes,
     compute_review_effective_reserved,
     effective_window_threshold,
+    is_fable_explicit_allowed,
+    is_fable_worker,
     make_quota_scope_id,
     resolve_dynamic_reserve_5h_pct,
     resolve_dynamic_reserve_policy,
+    resolve_fable_workers,
     resolve_planner_workers,
     resolve_requested_workers,
     resolve_worker_thresholds,
@@ -77,6 +81,15 @@ from agent_broker.rules import build_rules_preamble, discover_repo_rules
 
 _MANAGED_TASK_DIR_RE = re.compile(r"^t-[0-9a-f]{8,}$")
 _DEFAULT_CONTEXT_FRESH_THRESHOLD = 180_000
+
+
+def _should_allow_fable_output(task: dict[str, Any], wcfg: Any) -> bool:
+    """True ONLY for ``planner`` or an explicitly user-requested Fable worker on allowed roles."""
+    role = str(task.get("role") or "")
+    if role == "planner":
+        return True
+    req_worker = str(task.get("requested_worker") or "").strip()
+    return bool(req_worker) and is_fable_explicit_allowed(role, wcfg, explicit_override=True)
 
 
 def _positive_int(val: Any) -> int | None:
@@ -633,10 +646,23 @@ class BrokerService:
             if clean_worker is not None:
                 matched_wids = resolve_requested_workers(config, clean_worker, role_name=role)
                 if not matched_wids:
+                    if resolve_fable_workers(config, clean_worker):
+                        raise BrokerDBError(
+                            ErrorCode.CONFIG_ERROR,
+                            f"Fable worker is only allowed when explicitly requested for roles "
+                            f"{sorted(FABLE_EXPLICIT_ROLES)} (not role={role!r})",
+                        )
                     raise BrokerDBError(
                         ErrorCode.CONFIG_ERROR,
                         f"Unknown worker or driver {clean_worker!r}",
                     )
+                if all(is_fable_worker(config.workers[wid]) for wid in matched_wids):
+                    if len(matched_wids) > 1:
+                        raise BrokerDBError(
+                            ErrorCode.CONFIG_ERROR,
+                            f"Ambiguous Fable worker selector {clean_worker!r} matched {matched_wids}; specify exact worker_id",
+                        )
+                    clean_worker = matched_wids[0]
                 capable = False
                 for wid in matched_wids:
                     wcfg = config.workers[wid]
@@ -1211,15 +1237,21 @@ class BrokerService:
         if clean_worker is not None:
             matched_wids = resolve_requested_workers(config, clean_worker, role_name=task["role"])
             if not matched_wids:
+                if resolve_fable_workers(config, clean_worker):
+                    raise BrokerDBError(
+                        ErrorCode.CONFIG_ERROR,
+                        f"Fable worker is only allowed when explicitly requested for roles "
+                        f"{sorted(FABLE_EXPLICIT_ROLES)} (not role={task['role']!r})",
+                    )
                 raise BrokerDBError(
                     ErrorCode.CONFIG_ERROR,
                     f"Unknown worker or driver {clean_worker!r}",
                 )
-            if task["role"] == "planner":
+            if task["role"] == "planner" or all(is_fable_worker(config.workers[wid]) for wid in matched_wids):
                 if len(matched_wids) > 1:
                     raise BrokerDBError(
                         ErrorCode.CONFIG_ERROR,
-                        f"Ambiguous planner worker selector {clean_worker!r} matched {matched_wids}; specify exact worker_id",
+                        f"Ambiguous worker selector {clean_worker!r} matched {matched_wids}; specify exact worker_id",
                     )
                 clean_worker = matched_wids[0]
             req_mode = RoleMode(task["mode"])
@@ -1513,7 +1545,7 @@ class BrokerService:
                         or task["role"] == "code_review"
                         or (task["role"] in ("review", "plan_review") and bool(task["source_task_id"]))
                     ),
-                    allow_fable=(task["role"] == "planner"),
+                    allow_fable=_should_allow_fable_output(task, wcfg),
                 )
 
                 # 429 / quota_exceeded handling with atomic retry handoff

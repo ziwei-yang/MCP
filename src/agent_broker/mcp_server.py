@@ -61,6 +61,10 @@ def create_mcp_server(service: BrokerService | None = None) -> _MCPServer:
         ``codex_acc01``) or driver name (e.g. ``minimax``, ``codex``, ``claude``, ``kimi``,
         ``agy``), overriding default ``roles_allowed``/pool filters so any capable worker
         can be evaluated on any role when explicitly requested.
+        Explicit ``worker="fable"`` (or ``"fable_planner_acc01"``) is ALSO allowed for
+        ``review`` (including ``plan_review``/``code_review``), ``explore``, and ``test``
+        **ONLY when explicitly requested by the user** (NEVER auto-selected by the main
+        conversation or default routing; still forbidden for ``implement``).
 
         For ``role="planner"`` (NEVER call automatically; ONLY invoke when the user explicitly
         requests the planner subagent):

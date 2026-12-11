@@ -347,9 +347,22 @@ def _hourly_effective_remaining(
     return base_rate
 
 
+FABLE_EXPLICIT_ROLES = frozenset({"planner", "review", "plan_review", "code_review", "explore", "test"})
+
+
 def is_planner_only_worker(worker: WorkerConfig) -> bool:
     """True when *worker* is strictly scoped to the explicit user-invoked ``planner`` role."""
     return worker.roles_allowed == ("planner",)
+
+
+def is_fable_worker(worker: WorkerConfig) -> bool:
+    """True when *worker* runs a Claude Fable model."""
+    return "fable" in worker.model.lower()
+
+
+def is_fable_explicit_allowed(role_name: str, worker: WorkerConfig, *, explicit_override: bool) -> bool:
+    """True when an explicit user-chosen Fable override is allowed for *role_name*."""
+    return explicit_override and role_name in FABLE_EXPLICIT_ROLES and is_fable_worker(worker)
 
 
 def _planner_pool_worker_ids(config: BrokerConfig) -> set[str]:
@@ -357,6 +370,30 @@ def _planner_pool_worker_ids(config: BrokerConfig) -> set[str]:
     if pool is None:
         return set()
     return {wid for t in pool.tiers for wid in t.workers}
+
+
+def resolve_fable_workers(config: BrokerConfig, requested_worker: str) -> list[str]:
+    """Resolve an explicit Fable selector (``"fable"`` or exact Fable planner ``worker_id``).
+
+    NEVER matches generic driver names such as ``"claude"``.
+    """
+    key = requested_worker.strip()
+    if not key:
+        return []
+    pool = config.pools.get("planner")
+    if pool is None:
+        return []
+    fable_wids = [
+        wid
+        for t in pool.tiers
+        for wid in t.workers
+        if wid in config.workers and is_fable_worker(config.workers[wid])
+    ]
+    if key in fable_wids:
+        return [key]
+    if key.lower() == "fable":
+        return fable_wids
+    return []
 
 
 def resolve_planner_workers(config: BrokerConfig, requested_worker: str) -> list[str]:
@@ -376,7 +413,7 @@ def resolve_planner_workers(config: BrokerConfig, requested_worker: str) -> list
         return [key]
     key_l = key.lower()
     if key_l == "fable":
-        return [wid for wid in ordered_wids if "fable" in config.workers[wid].model.lower()]
+        return [wid for wid in ordered_wids if is_fable_worker(config.workers[wid])]
     if key_l == "neon":
         return [wid for wid in ordered_wids if "neon" in config.workers[wid].model.lower()]
     return []
@@ -394,6 +431,10 @@ def resolve_requested_workers(
     key = requested_worker.strip()
     if not key:
         return []
+    if role_name in FABLE_EXPLICIT_ROLES:
+        fable_matched = resolve_fable_workers(config, key)
+        if fable_matched:
+            return fable_matched
     if key in config.workers:
         wcfg = config.workers[key]
         if role_name is not None and role_name != "planner" and is_planner_only_worker(wcfg):
@@ -473,7 +514,8 @@ def _evaluate_worker_base(
             reason=ErrorCode.CAPABILITY_UNSUPPORTED,
             detail=f"driver lacks capability {role.mode}",
         )
-    if role_name != "planner" and is_planner_only_worker(worker):
+    explicit_fable = is_fable_explicit_allowed(role_name, worker, explicit_override=explicit_override)
+    if role_name != "planner" and is_planner_only_worker(worker) and not explicit_fable:
         return CandidateEvaluation(
             worker_id=worker_id,
             account_id=acct.account_id,
@@ -505,7 +547,7 @@ def _evaluate_worker_base(
     if is_model_forbidden(
         worker.model,
         config.safety_defaults.extra_forbidden_models,
-        allow_fable=(role_name == "planner"),
+        allow_fable=(role_name == "planner" or explicit_fable),
     ):
         return CandidateEvaluation(
             worker_id=worker_id,
@@ -609,11 +651,12 @@ def _evaluate_worker_base(
         if not snap.windows:
             missing_required = True
 
+    bypass_reserve = role_name == "planner" or explicit_fable
     if missing_required:
         # Fail-closed for planner-shared scopes or sticky hard-blocked scopes!
-        # The explicit user-invoked `planner` role bypasses planner-shared reserve guards
-        # (rate-limit 429 cooldowns remain enforced by `cooldowns` above).
-        if is_planner_shared and role_name != "planner":
+        # Explicit user-invoked `planner` and explicit Fable overrides bypass planner-shared
+        # reserve guards (rate-limit 429 cooldowns remain enforced by `cooldowns` above).
+        if is_planner_shared and not bypass_reserve:
             return CandidateEvaluation(
                 worker_id=worker_id,
                 account_id=acct.account_id,
@@ -623,7 +666,7 @@ def _evaluate_worker_base(
                 freshness=Freshness.UNKNOWN,
                 detail="planner-shared scope missing fresh/stale snapshot (fail-closed)",
             )
-        if sticky is not None and role_name != "planner":
+        if sticky is not None and not bypass_reserve:
             return CandidateEvaluation(
                 worker_id=worker_id,
                 account_id=acct.account_id,
@@ -650,9 +693,9 @@ def _evaluate_worker_base(
         assert snap is not None
         # Sticky block requires a fresh snapshot no older than blocked_seq (and newer than any 429 invalidated_seq);
         # per-worker thresholds below still enforce exact window blocking!
-        # Explicit user-invoked `planner` ignores account-level reserve sticky blocks (still stops at 100% / 429).
+        # Explicit user-invoked `planner` and explicit Fable ignore account-level reserve sticky blocks (still stops at 100% / 429).
         if (
-            role_name != "planner"
+            not bypass_reserve
             and sticky is not None
             and not (freshness == Freshness.FRESH and snap.probe_seq >= sticky.blocked_seq)
         ):
@@ -1116,6 +1159,8 @@ _EFFORT_SUFFIX_RE = re.compile(r"-(?:low|medium|high|xhigh|max|ultra)$", re.IGNO
 def canonical_model_family(model: str) -> str:
     """Normalize a model ID to its distinct model family so two Opus/GPT accounts never pair together."""
     low = _EFFORT_SUFFIX_RE.sub("", model.strip().lower())
+    if low.startswith("claude-fable"):
+        return "claude-fable"
     if low.startswith("claude-opus"):
         return "claude-opus"
     if low.startswith("claude-sonnet"):

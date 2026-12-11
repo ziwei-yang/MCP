@@ -33,6 +33,7 @@ from agent_broker.models import (
 from agent_broker.router import (
     compute_subject_hash,
     effective_window_threshold,
+    is_fable_explicit_allowed,
     make_quota_scope_id,
     resolve_dynamic_reserve_policy,
     route_turn,
@@ -1192,11 +1193,17 @@ class BrokerDB:
                     config_generation=config.config_generation,
                 )
                 req_worker = task["requested_worker"] if "requested_worker" in task.keys() else None
+                orig_wcfg = config.workers.get(orig_worker_id)
+                sticky_fable = bool(
+                    req_worker
+                    and orig_wcfg is not None
+                    and is_fable_explicit_allowed(role_name, orig_wcfg, explicit_override=True)
+                )
                 decision = route_turn(
                     sticky_cfg,
                     state,
                     role_name,
-                    requested_worker=(req_worker or orig_worker_id) if role_name == "planner" else None,
+                    requested_worker=(req_worker or orig_worker_id) if (role_name == "planner" or sticky_fable) else None,
                     explicit_override=bool(req_worker),
                 )
             else:

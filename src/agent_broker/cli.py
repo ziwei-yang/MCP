@@ -202,7 +202,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Read task prompt text from file (or '-' for stdin)",
     )
-    p_create.add_argument("--worker", default=None, help="Optional worker/driver override (required for planner: fable/neon)")
+    p_create.add_argument(
+        "--worker",
+        default=None,
+        help="Optional worker/driver override (required for planner: fable/neon; explicit user-requested fable also allowed on review/explore/test)",
+    )
     p_create.add_argument(
         "--plan-stage",
         dest="plan_stage",

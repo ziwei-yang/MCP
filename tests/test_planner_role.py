@@ -256,12 +256,16 @@ def test_non_planner_roles_never_see_or_pick_planner_workers(tmp_path: Path) -> 
     now = time.time()
     D = 86400.0
 
-    # Non-planner create_task rejects planner workers directly
-    for role in ("explore", "implement", "test", "review"):
-        for w in ("fable", "fable_planner_acc01", "neo_planner_acc01"):
-            with pytest.raises(BrokerDBError) as exc_iso:
-                svc.create_task(role=role, prompt="x", workdir=str(repo), worker=w)
-            assert exc_iso.value.code == ErrorCode.CONFIG_ERROR
+    # Non-planner create_task rejects neo_planner_acc01 on all roles, and rejects Fable on implement
+    for role in ("explore", "implement", "test", "review", "plan_review", "code_review"):
+        with pytest.raises(BrokerDBError) as exc_iso:
+            svc.create_task(role=role, prompt="x", workdir=str(repo), worker="neo_planner_acc01")
+        assert exc_iso.value.code == ErrorCode.CONFIG_ERROR
+
+    for w in ("fable", "fable_planner_acc01"):
+        with pytest.raises(BrokerDBError) as exc_impl:
+            svc.create_task(role="implement", prompt="x", workdir=str(repo), worker=w)
+        assert exc_impl.value.code == ErrorCode.CONFIG_ERROR
 
     # Even when AGY-G is at 76% (above regular reserve, below 100%) and regular explore asks worker="agy",
     # it MUST NOT pick neo_planner_acc01 (0 reserve)!
@@ -721,4 +725,154 @@ def test_cli_create_task_planner_and_recursion_guard(tmp_path: Path, monkeypatch
     assert rc_rec == 2
     rec_err = json.loads(capsys.readouterr().err)
     assert rec_err["error_code"] == ErrorCode.SAFETY_VIOLATION.value
+
+
+# ---------------------------------------------------------------------------
+# 11. Explicit user-chosen Fable on review / explore / test (NEVER auto-routed, NEVER implement)
+# ---------------------------------------------------------------------------
+
+
+def test_explicit_fable_allowed_on_review_explore_test_and_never_auto_routed(tmp_path: Path) -> None:
+    from agent_broker.router import route_turn_fanout
+
+    repo = _init_git_repo(tmp_path / "repo")
+    svc = _make_service(tmp_path)
+    cfg, _ = svc.load_config()
+    now = time.time()
+    D = 86400.0
+
+    # Allowed roles canonicalize both "fable" and "fable_planner_acc01" -> "fable_planner_acc01"
+    for role in ("review", "plan_review", "code_review", "explore", "test"):
+        for w in ("fable", "FABLE", "fable_planner_acc01"):
+            res = svc.create_task(role=role, prompt=f"run {role}", workdir=str(repo), worker=w)
+            assert res["requested_worker"] == "fable_planner_acc01"
+            assert res.get("plan_stage") is None
+
+    # Seed every regular worker at 100% exhausted while Fable is at 5% (and even 95% with sticky block)
+    _seed_quota(
+        svc, cfg, "agy_acc01", "agy", "user@example.com",
+        {"gemini": {"7d": (100.0, now + 6 * D)}, "3p": {"7d": (100.0, now + 6 * D)}}, now,
+    )
+    _seed_quota(
+        svc, cfg, "codex_acc01", "codex", "cx@example.com",
+        {"default": {"7d": (100.0, now + 6 * D)}}, now,
+    )
+    _seed_quota(
+        svc, cfg, "claude_acc01", "claude", "u@example.com:org1",
+        {"default": {"7d": (100.0, now + 6 * D)}, "fable": {"7d": (5.0, now + 6 * D)}}, now,
+    )
+    with svc.db.readonly() as conn:
+        state_exhausted = svc.db.build_routing_state(conn, cfg, now)
+
+    # Default routing and auto dual-review MUST NEVER select fable_planner_acc01
+    for role in ("explore", "test", "implement", "review", "plan_review", "code_review"):
+        dec_auto = route_turn(cfg, state_exhausted, role)
+        assert dec_auto.selected_worker_id is None
+        dec_cl = route_turn(cfg, state_exhausted, role, requested_worker="claude")
+        assert dec_cl.selected_worker_id is None
+
+    fdec = route_turn_fanout(cfg, state_exhausted, "review", fanout=2)
+    assert fdec.selected_worker_ids == ()
+
+    # Explicit Fable on implement MUST still be rejected
+    dec_impl = route_turn(cfg, state_exhausted, "implement", requested_worker="fable")
+    assert dec_impl.selected_worker_id is None
+    assert dec_impl.error_code == ErrorCode.CONFIG_ERROR
+
+    # Explicit Fable on review / explore / test succeeds even at 95% with sticky block
+    _seed_quota(
+        svc, cfg, "claude_acc01", "claude", "u@example.com:org1",
+        {"default": {"7d": (100.0, now + 6 * D)}, "fable": {"7d": (95.0, now + 6 * D)}}, now,
+    )
+    with svc.db.readonly() as conn:
+        st_tmp = svc.db.build_routing_state(conn, cfg, now)
+        fable_scope = f"claude:{st_tmp.account_info['claude_acc01'].subject_hash}:fable"
+    with svc.db.immediate() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO sticky_blocks(quota_scope_id, blocked_seq, blocked_at, resets_at) VALUES (?, 999999, ?, ?)",
+            (fable_scope, now, now + 6 * D),
+        )
+    with svc.db.readonly() as conn:
+        state_95 = svc.db.build_routing_state(conn, cfg, now)
+
+    for role in ("review", "plan_review", "code_review", "explore", "test"):
+        dec_f = route_turn(cfg, state_95, role, requested_worker="fable")
+        assert dec_f.selected_worker_id == "fable_planner_acc01", (role, dec_f)
+
+    # Still stops at 100% exhausted
+    _seed_quota(
+        svc, cfg, "claude_acc01", "claude", "u@example.com:org1",
+        {"default": {"7d": (100.0, now + 6 * D)}, "fable": {"7d": (100.0, now + 6 * D)}}, now,
+    )
+    with svc.db.readonly() as conn:
+        state_100 = svc.db.build_routing_state(conn, cfg, now)
+    for role in ("review", "explore", "test"):
+        dec_100 = route_turn(cfg, state_100, role, requested_worker="fable")
+        assert dec_100.selected_worker_id is None
+        assert dec_100.error_code == ErrorCode.QUOTA_BLOCKED
+
+
+def test_explicit_fable_multiturn_sticky_and_legacy_run_override(tmp_path: Path) -> None:
+    repo = _init_git_repo(tmp_path / "repo")
+    svc = _make_service(tmp_path)
+    cfg, _ = svc.load_config()
+    now = time.time()
+    D = 86400.0
+    _seed_quota(
+        svc, cfg, "claude_acc01", "claude", "u@example.com:org1",
+        {"default": {"7d": (100.0, now + 6 * D)}, "fable": {"7d": (95.0, now + 6 * D)}}, now,
+    )
+
+    # Multi-turn stickiness on review / explore / test with explicit Fable
+    for role in ("review", "explore", "test"):
+        res = svc.create_task(role=role, prompt="turn 1", workdir=str(repo), worker="fable")
+        tid = res["task_id"]
+        cr1 = svc.db.claim_attempt(cfg, tid, 1, runner_pid=os.getpid(), runner_start_time="1", now=now)
+        assert cr1.claimed and cr1.decision.selected_worker_id == "fable_planner_acc01"
+        assert cr1.attempt_id is not None
+        svc.db.cas_start_running(
+            cr1.attempt_id, worker_pgid=1, worker_start_time="1", turn_timeout_seconds=60, now=now
+        )
+        svc.db.cas_complete_attempt(
+            cr1.attempt_id,
+            status=AttemptStatus.COMPLETED,
+            summary={"conclusion": "ok"},
+            session_id=f"sess-fable-{role}",
+            now=now + 1,
+        )
+        svc.reply_task(tid, expected_turn_id=1, prompt="turn 2")
+        cr2 = svc.db.claim_attempt(cfg, tid, 2, runner_pid=os.getpid(), runner_start_time="1", now=now + 2)
+        assert cr2.claimed and cr2.decision.selected_worker_id == "fable_planner_acc01"
+
+    # Legacy MCP session path: task created without worker, then run_turn(..., worker="fable")
+    res_impl = svc.create_task(role="implement", prompt="code", workdir=str(repo))
+    with pytest.raises(BrokerDBError) as exc_impl:
+        svc.run_turn(res_impl["task_id"], 1, worker="fable")
+    assert exc_impl.value.code == ErrorCode.CONFIG_ERROR
+
+    # _accounts_to_refresh probes claude_acc01 for missing fable bucket ONLY when fable is requested
+    svc2 = _make_service(tmp_path / "refresh_case")
+    cfg2, _ = svc2.load_config()
+    _seed_quota(
+        svc2, cfg2, "claude_acc01", "claude", "u@example.com:org1",
+        {"default": {"7d": (20.0, now + 6 * D)}}, now,
+    )
+    due_auto = svc2._accounts_to_refresh(cfg2, role_name="review", requested_worker=None, now=now + 5)
+    assert "claude_acc01" not in due_auto
+    due_fable = svc2._accounts_to_refresh(cfg2, role_name="review", requested_worker="fable", now=now + 5)
+    assert "claude_acc01" in due_fable
+
+    # Output parser allow_fable gate: True ONLY for planner or explicit user-requested Fable on review/explore/test
+    from agent_broker.runner import _should_allow_fable_output
+
+    fable_w = cfg.workers["fable_planner_acc01"]
+    opus_w = cfg.workers["opus_acc01"]
+    for role in ("review", "plan_review", "code_review", "explore", "test"):
+        assert _should_allow_fable_output({"role": role, "requested_worker": "fable_planner_acc01"}, fable_w) is True
+        assert _should_allow_fable_output({"role": role, "requested_worker": None}, fable_w) is False
+        assert _should_allow_fable_output({"role": role, "requested_worker": "opus_acc01"}, opus_w) is False
+        assert _should_allow_fable_output({"role": role, "requested_worker": None}, opus_w) is False
+    assert _should_allow_fable_output({"role": "implement", "requested_worker": "fable_planner_acc01"}, fable_w) is False
+    assert _should_allow_fable_output({"role": "planner", "requested_worker": "fable_planner_acc01"}, fable_w) is True
+
 

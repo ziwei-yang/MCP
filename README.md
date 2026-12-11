@@ -58,9 +58,9 @@ flowchart LR
 | `planner`（**仅人明确调用，主对话禁自动触发**） | 独立 `git worktree`（允许主工作区有未提交改动） | `planner`（配置在 `~/.config/agent-broker/planner_policy.yaml`） | 必须人工指定 `fable` 或 `neon`（思考档位 `high`，无默认路由） | 同左；无视一切预留线，只到 100% 或 429 才停 |
 
 - **双路降级**：`review` 只剩 1 个可用模型时自动降级单路并明确提示；1 成 1 败时保留成功报告并提示失败路。
-- **禁用模型与只看项**：`fable` 在除 `planner` 外的全部角色继续代码层硬禁，绝不进入普通子代理池；普通角色无法选中 `planner` 专属 worker。Claude 的 `Fable` 周用量继续显示在 tmux 状态栏供主对话参考。
+- **禁用模型与人工指定 Fable**：默认路由和自动双路审核绝不选中 `fable`（`worker="claude"` 也不会选中 `fable`）；除 `planner` 外，`review`（含 `plan_review` / `code_review`）、`explore`（调研）和 `test`（测试）仅在**人明确要求**时允许显式指定 `worker="fable"`（或 `fable_planner_acc01`，主对话绝不自行指定；无视预留线，只到 100% 或 429 停）；`implement`（写代码）继续彻底禁用 `fable`。Claude 的 `Fable` 周用量继续显示在 tmux 状态栏供主对话参考。
 - **两段式计划与单次单一职责**：调用 `planner` 时必须同时传 `worker`（`fable` / `neon`）与 `plan_stage`（`part1_logic` 仅补全第 1 部分逻辑步骤，或 `part2_tech` 仅写第 2 部分纯技术细节；两者不能在同一次调用里混做）；目的或方向不完整时 Planner 必须拒绝执行。旧对话不重启 MCP 也能直接走命令行 `agent-broker create-task --role planner --worker fable|neon --plan-stage part1_logic|part2_tech --workdir <repo> --prompt-file <brief.md>` 创建任务，后续照常 `agent-broker run` 并用 MCP `get_result` 收结果。
-- **临时指定引擎**：`create_task(..., worker="minimax_acc01")` 或 `agent-broker run <id> <turn> --worker codex` 可临时覆盖默认路由（只读、额度与安全限制照常生效）。
+- **临时指定引擎**：`create_task(..., worker="minimax_acc01")` 或 `agent-broker run <id> <turn> --worker codex` 可临时覆盖默认路由（只读、额度与安全限制照常生效；人明确指定时也可在 `review`/`explore`/`test` 上用 `worker="fable"` 或 `--worker fable`）。
 
 ### 2. 池内负载均衡打分（`%/h`）
 
