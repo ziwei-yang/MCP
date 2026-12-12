@@ -769,7 +769,7 @@ def test_inflight_quota_hold_blocks_excess_parallel_near_threshold() -> None:
     # Verify built-in empirical per-bucket inflight holds.
     assert resolve_inflight_hold_pcts(cfg.accounts["agy_acc01"], "gemini", cfg.workers["neo_acc01"]) == (2.0, 1.0)
     assert resolve_inflight_hold_pcts(cfg.accounts["agy_acc01"], "3p", cfg.workers["agy_opus_acc01"]) == (10.0, 15.0)
-    assert resolve_inflight_hold_pcts(cfg.accounts["claude_acc01"], "default", cfg.workers["opus_acc01"]) == (0.0, 1.0)
+    assert resolve_inflight_hold_pcts(cfg.accounts["claude_acc01"], "default", cfg.workers["opus_acc01"]) == (0.0, 0.5)
     assert resolve_inflight_hold_pcts(cfg.accounts["codex_acc01"], "default", cfg.workers["codex_acc01"]) == (3.0, 1.0)
 
     # 1. Codex near 5h=100% (used=94%, hold=3%): inflight=0 (94%) ok, inflight=1 (97%) ok, inflight=2 (100%) blocked -> review falls back!
