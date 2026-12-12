@@ -79,11 +79,12 @@ tmux 配置 `status-interval 1`，状态栏每秒执行：
   - `src/agent_broker/adapters/agy.py`：每个 agy worker 的 `deny_subagent.sh` 以直接执行方式注册为 hook → 已改为 `/bin/sh <脚本>`。
   - `~/.gemini/config/hooks.json` 的 `hft-tg-agy` 组（4 个 `tg_agy_*.sh`，每次 agy 工具调用触发）→ 已加 `bash` 前缀。
   - `~/.gemini/antigravity-cli/settings.json` 的 `statusLine.command`（`statusline.py`）→ 已加 `/usr/bin/python3` 前缀。
-  - **未改**：同文件的 `title.command`（`tg_agy_title.sh`）和 `hft_zwy/tools/agy_env/install.sh`。安装脚本会把裸路径写回 hooks.json，并且在 title 命令与预期不同时把它存为「原 title」去链式调用，所以 title 必须和安装脚本一起改，否则重跑安装会出问题。
+  - 同文件的 `title.command`（`tg_agy_title.sh`）和 `hft_zwy/tools/agy_env/install.sh` → 已一并修改（2026-11-29）：安装脚本现在写入 `bash <脚本>` 形式；卸载时同时识别新旧两种形式；安装时不会把自己的旧命令当成「用户 title」去链式调用；卸载的符号链接引用判断支持 `<shell> <绝对路径脚本> [参数]`。`selftest_agy.py` 140 项全部通过，并已用新安装脚本重写本机配置。
   - `run_broker` 中 `"${first#'#!'}"` 在 bash 3.2 下实测无误，仍按建议改为更稳妥的 `"${first:2}"`。
   - 审核确认其余已应用的修复正确；broker 的所有子进程调用（`claude` / `codex` / `agy` / `git` / `ps` / `tmux`）都是 Mach-O，不泄漏。
   - 审核的局限：该 worker 没有 shell，只能读文件，未检查实时进程表、cron 和 zwyang 账号的 LaunchAgents（后者我另行确认过只有 `tv_mirror.sh`，开机时一次）。
 - 开机时各执行一次脚本的 launchd 任务：`com.hft.tvmirror`（`tv_mirror.sh`）、`com.zerotier.one`（`launch.sh`）；仅在崩溃重启时才会重复。
-- 复测（审核修复后）：无会话活动时计数持平（150 秒 −44、60 秒 +44，均在噪声内）；但有其他会话在工作时出现间歇性增长（一次 5 分钟 +381）。当时有 4 个在改配置之前启动的 Claude Code 会话；推测它们仍在使用启动时载入的旧 hook 命令（未证实），另外会话里临时运行的测试/构建脚本也会各泄漏 1 KB。需要重启这些会话后再复测。
+- 长时间复测（2026-11-29 06:42，开机 27 小时后）：计数 12727；第二轮修复完成时（11-28 约 04:35）为 6697。约 26 小时净增 6030，即约 0.064 个/秒、约 6 MB/天，比修复前（约 10 个/秒、约 880 MB/天）下降 99% 以上，累积到 20 GB 需约 10 年。
+- 测量注意：该计数在几分钟内会上下摆动 ±300（该区还有其他内核用途的短期分配），几分钟的读数只能看出「每秒几个」级别的泄漏；低速泄漏要比较相隔数小时以上的读数。此前「几分钟 +380」的读数属于这种摆动。
 - 监控：`zprint | grep data.kalloc.1024`；若持续上涨，说明又出现了循环的直接脚本执行。
 - 以后在本仓库新增状态栏命令、hook、轮询循环时，不要直接执行脚本文件。
