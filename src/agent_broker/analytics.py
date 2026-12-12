@@ -7,18 +7,19 @@ Hard rules:
 - Never fills ``0`` for unknown token usage: attempts without any token column are counted separately.
 - Never outputs prompt / conclusion / recommendation text — only enums, booleans, ids and numbers.
 
-This step (T5–T7) provides: shared helpers, early-reset detection (§2.5), structured-label extraction
-(§2.6), the non-self-referential unattributed estimate (§2.4) and question 1. ``build_report`` returns a
-``sections`` list so that T8 can append Q2–Q7 sections reusing the helpers below.
+T5–T7 provide: shared helpers, early-reset detection (§2.5), structured-label extraction (§2.6), the
+non-self-referential unattributed estimate (§2.4) and question 1. T8 adds questions 2–7 (§3.3);
+``build_report`` always returns the seven sections in order.
 """
 
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -29,6 +30,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 import yaml
 
+from . import router as _router
 from .subscriptions import (
     DEFAULT_THRESHOLDS,
     Subscriptions,
@@ -1290,6 +1292,1088 @@ def compute_q1(
 
 
 # ---------------------------------------------------------------------------
+# T8 — shared helpers for Q2–Q7
+# ---------------------------------------------------------------------------
+
+Q2_TITLE = "谁的 Token 使用效率最高？（双轨：自然双路 + 标定题）"
+Q3_TITLE = "谁干活最快？（同角色耗时 + 同题配对速度）"
+Q4_TITLE = "哪家厂商最大方？（免费提前 Reset 排行）"
+Q5_TITLE = "调度参数拍得准不准？（inflight_hold 校准建议）"
+Q6_TITLE = "钱和额度浪费在哪里？各订阅值不值？"
+Q7_TITLE = "流程与习惯改进有没有生效？"
+SECTION_TITLES: Mapping[int, str] = {1: Q1_TITLE, 2: Q2_TITLE, 3: Q3_TITLE, 4: Q4_TITLE, 5: Q5_TITLE, 6: Q6_TITLE,
+                                     7: Q7_TITLE}
+
+ANSWERED_BENCH = frozenset({"passed", "quality_fail"})
+FAILED_STATUSES = ("failed", "cancelled")
+HALFWAY_ERRORS = frozenset({"quota_exceeded", "timeout"})
+WEEKS_PER_MONTH = 4.345
+KEEP_DELTA_PCT = 2.0
+MANUAL_CONFIRM_NOTE = "建议需人工确认（只出建议，绝不自动改写任何配置文件）"
+QUANTILE_METHOD = "linear"
+
+
+class CrossRoleAggregationError(ValueError):
+    """Raised when durations of different roles would be aggregated together (Q3 hard rule)."""
+
+
+def quantile_linear(values: Iterable[float | int | None], q: float) -> float | None:
+    """Linear-interpolation quantile (numpy ``method='linear'``); ``None`` for an empty sample."""
+    vals = sorted(float(v) for v in values if v is not None)
+    if not vals:
+        return None
+    pos = (len(vals) - 1) * float(q)
+    lo = int(math.floor(pos))
+    hi = min(lo + 1, len(vals) - 1)
+    return vals[lo] + (vals[hi] - vals[lo]) * (pos - lo)
+
+
+def _median(values: Iterable[float | None]) -> float | None:
+    vals = [float(v) for v in values if v is not None]
+    return float(statistics.median(vals)) if vals else None
+
+
+def _div(a: float | None, b: float | None) -> float | None:
+    return a / b if (a is not None and b is not None and b != 0) else None
+
+
+def _ceil_pct(x: float) -> int:
+    return int(math.ceil(x - 1e-9))
+
+
+def duration_stats(rows: Sequence[Mapping[str, Any]], *, role: str) -> dict[str, Any]:
+    """P50/P90 of ``duration`` for exactly one role; any other/missing role raises (never mix roles)."""
+    roles = {r.get("role") for r in rows}
+    if roles - {role}:
+        raise CrossRoleAggregationError(f"duration stats are per role only: expected {role!r}, got {sorted(map(str, roles))}")
+    durs = [float(r["duration"]) for r in rows if r.get("duration") is not None]
+    return {"role": role, "n": len(durs), "p50": quantile_linear(durs, 0.5), "p90": quantile_linear(durs, 0.9)}
+
+
+def attempt_tokens_known(row: Any) -> bool:
+    """Known usage: ``recorded`` / ``backfilled`` / legacy ``NULL`` status with any token value."""
+    if _get(row, "token_status") == "unknown":
+        return False
+    return any(_get(row, c) is not None for c in TOKEN_COLS)
+
+
+def _iso_week(ts: float) -> str:
+    iso = datetime.fromtimestamp(ts, timezone.utc).isocalendar()
+    return f"{iso.year}-W{iso.week:02d}"
+
+
+def _date_label(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
+
+
+@dataclass
+class _Ctx:
+    conn: sqlite3.Connection
+    schema: SchemaInfo
+    since: float
+    until: float
+    subs: Subscriptions | None
+    peak: PeakWindow
+    th: Mapping[str, Any]
+    config: Any = None
+    _attempts: list[dict[str, Any]] | None = None
+    _quota: dict[str, list[Any]] | None = None
+    _bench: list[dict[str, Any]] | None = None
+
+    @property
+    def win(self) -> tuple[float, float]:
+        return (self.since, self.until)
+
+    @property
+    def min_n(self) -> int:
+        return int(self.th["min_sample_n"])
+
+    def attempts(self) -> list[dict[str, Any]]:
+        if self._attempts is None:
+            self._attempts = load_attempt_rows(self.conn, self.schema, since=self.since, until=self.until,
+                                               subs=self.subs, peak=self.peak)
+        return self._attempts
+
+    def quota(self) -> dict[str, list[Any]]:
+        if self._quota is None:
+            self._quota = load_quota_rows(self.conn, self.schema, since=self.since, until=self.until)
+        return self._quota
+
+    def bench(self) -> list[dict[str, Any]]:
+        if self._bench is None:
+            self._bench = load_benchmark_runs(self.conn, self.schema, since=self.since, until=self.until,
+                                              subs=self.subs)
+        return self._bench
+
+
+def load_attempt_rows(
+    conn: sqlite3.Connection, schema: SchemaInfo, *, since: float, until: float, subs: Subscriptions | None,
+    peak: PeakWindow,
+) -> list[dict[str, Any]]:
+    """Ended attempts in window, enriched with task role/origin/parent, known-token flag, cost and duration."""
+    if not schema.has("attempts", "attempt_id", "task_id", "status", "ended_at"):
+        return []
+    acols = ("turn_id", "worker_id", "account_id", "driver", "quota_scope_id", "model_id", "effort",
+             "config_generation", "running_started_at", "started_at", "error_code", "token_status", *TOKEN_COLS)
+    sel = ["a.attempt_id", "a.task_id", "a.status", "a.ended_at"] + [_col(schema, "attempts", c, "a") for c in acols]
+    join = ""
+    if schema.has("tasks", "task_id"):
+        join = " LEFT JOIN tasks t ON t.task_id = a.task_id"
+        sel += [_col(schema, "tasks", c, "t") for c in ("role", "origin", "parent_task_id")]
+        sel.append("t.model_id AS task_model_id" if "model_id" in schema.cols("tasks") else "NULL AS task_model_id")
+    else:
+        sel += ["NULL AS role", "NULL AS origin", "NULL AS parent_task_id", "NULL AS task_model_id"]
+    out: list[dict[str, Any]] = []
+    for r in _cursor(conn).execute(
+        f"SELECT {', '.join(sel)} FROM attempts a{join} "
+        "WHERE a.ended_at IS NOT NULL AND a.ended_at >= ? AND a.ended_at <= ? ORDER BY a.ended_at, a.attempt_id",
+        (since, until),
+    ):
+        d = dict(r)
+        known = attempt_tokens_known(d)
+        toks = [int(d[c] or 0) for c in TOKEN_COLS] if known else None
+        price = price_for(d.get("model_id"), subs) if known else None
+        start = _f(d.get("running_started_at")) or _f(d.get("started_at"))
+        end = _f(d.get("ended_at"))
+        dur = end - start if (start is not None and end is not None and end >= start) else None
+        d.update(
+            known=known,
+            tokens=toks,
+            output=toks[3] if toks else None,
+            cost=token_cost(toks, price) if (toks is not None and price is not None) else None,
+            unpriced=bool(known and price is None),
+            start=start,
+            duration=dur,
+            peak=peak.is_peak(start) if start is not None else None,
+            benchmark=d.get("origin") == BENCHMARK_ORIGIN,
+        )
+        out.append(d)
+    return out
+
+
+def load_quota_rows(conn: sqlite3.Connection, schema: SchemaInfo, *, since: float, until: float) -> dict[str, list[Any]]:
+    if not schema.has("quota_history", "observed_at", "quota_scope_id", "used_7d"):
+        return {}
+    q = "quota_history"
+    cols = ", ".join(_col(schema, q, c) for c in ("id", "driver", "bucket", "resets_7d", "used_5h", "resets_5h"))
+    order_id = ", id" if "id" in schema.cols(q) else ""
+    by_scope: dict[str, list[Any]] = defaultdict(list)
+    for r in _cursor(conn).execute(
+        f"SELECT observed_at, quota_scope_id, used_7d, {cols} FROM quota_history "
+        f"WHERE observed_at >= ? AND observed_at <= ? ORDER BY quota_scope_id, observed_at{order_id}",
+        (since, until),
+    ):
+        by_scope[str(r["quota_scope_id"])].append(r)
+    return dict(by_scope)
+
+
+def load_benchmark_runs(
+    conn: sqlite3.Connection, schema: SchemaInfo, *, since: float, until: float, subs: Subscriptions | None
+) -> list[dict[str, Any]]:
+    """Benchmark runs in window joined with their attempt (tokens / duration / config generation)."""
+    if not schema.has("benchmark_runs", "prompt_sha256", "question_id", "model_id", "status", "started_at"):
+        return []
+    a_join = schema.has("attempts", "attempt_id") and "attempt_id" in schema.cols("benchmark_runs")
+    asel = ", ".join(
+        [_col(schema, "attempts", c, "a") for c in ("config_generation", "running_started_at", *TOKEN_COLS)]
+        + [_col(schema, "attempts", "token_status", "a"),
+           ("a.started_at AS a_started_at" if "started_at" in schema.cols("attempts") else "NULL AS a_started_at"),
+           ("a.ended_at AS a_ended_at" if "ended_at" in schema.cols("attempts") else "NULL AS a_ended_at")]
+    ) if a_join else ", ".join(f"NULL AS {c}" for c in ("config_generation", "running_started_at", *TOKEN_COLS,
+                                                         "token_status", "a_started_at", "a_ended_at"))
+    t_join = schema.has("tasks", "task_id", "role")
+    sql = (
+        f"SELECT b.*, {asel}, {'t.role AS role' if t_join else 'NULL AS role'} FROM benchmark_runs b"
+        + (" LEFT JOIN attempts a ON a.attempt_id = b.attempt_id" if a_join else "")
+        + (" LEFT JOIN tasks t ON t.task_id = b.task_id" if t_join else "")
+        + " WHERE b.started_at >= ? AND b.started_at <= ? ORDER BY b.started_at"
+    )
+    out: list[dict[str, Any]] = []
+    for r in _cursor(conn).execute(sql, (since, until)):
+        d = dict(r)
+        known = attempt_tokens_known(d)
+        toks = [int(d[c] or 0) for c in TOKEN_COLS] if known else None
+        price = price_for(d.get("model_id"), subs) if known else None
+        start = _f(d.get("running_started_at")) or _f(d.get("a_started_at")) or _f(d.get("started_at"))
+        end = _f(d.get("a_ended_at")) or _f(d.get("ended_at"))
+        dur = end - start if (start is not None and end is not None and end > start) else None
+        d.update(output=toks[3] if toks else None, duration=dur,
+                 cost=token_cost(toks, price) if (toks is not None and price is not None) else None,
+                 role=d.get("role") or "explore")
+        out.append(d)
+    return out
+
+
+def _bench_effective(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Track-B speed: ``implied_speed`` (tok/s), objective ``pass_rate`` and ``effective_output_per_min``."""
+    answered = [r for r in runs if r.get("status") in ANSWERED_BENCH]
+    passed = sum(1 for r in answered if r.get("status") == "passed")
+    pass_rate = passed / len(answered) if answered else None
+    speeds = [r["output"] / r["duration"] for r in answered if r.get("output") is not None and r.get("duration")]
+    speed = _median(speeds)
+    eff = speed * 60.0 * pass_rate if (speed is not None and pass_rate is not None) else None
+    return {"n": len(answered), "passed": passed, "pass_rate": pass_rate, "implied_speed": speed,
+            "effective_output_per_min": eff}
+
+
+def _window_intervals(samples: Sequence[Any], used_key: str, resets_key: str) -> list[tuple[float, float, float]]:
+    """Reset-aware ``(start, end, delta_pct)`` increments for one window column (5h or 7d, never mixed)."""
+    pts = [
+        (float(_get(s, "observed_at")), float(_get(s, used_key)), _f(_get(s, resets_key)))
+        for s in samples
+        if _f(_get(s, "observed_at")) is not None and _f(_get(s, used_key)) is not None
+    ]
+    out: list[tuple[float, float, float]] = []
+    for (a_obs, a_u, a_r), (b_obs, b_u, b_r) in zip(pts, pts[1:]):
+        reset = (b_r is not None and a_r is not None and b_r > a_r + RESET_TOL_SECONDS) or (b_u < a_u - EARLY_DROP_PCT)
+        out.append((a_obs, b_obs, max(0.0, b_u) if reset else max(0.0, b_u - a_u)))
+    return out
+
+
+def _window_anchor(
+    intervals: Sequence[tuple[float, float, float]], attempts: Sequence[Mapping[str, Any]]
+) -> float | None:
+    """Median USD per 1% over >= 5h segments fully covered by known, priced attempt costs."""
+    if not intervals:
+        return None
+    ends = [iv[1] for iv in intervals]
+    cost = [0.0] * len(intervals)
+    dirty = [False] * len(intervals)
+    for a in attempts:
+        end = _f(a.get("ended_at"))
+        if end is None:
+            continue
+        i = bisect_left(ends, end)
+        if i < len(intervals) and intervals[i][0] < end <= intervals[i][1]:
+            if a.get("cost") is None:
+                dirty[i] = True
+            else:
+                cost[i] += float(a["cost"])
+    ratios: list[float] = []
+    seg_delta = seg_cost = 0.0
+    seg_dirty = False
+    seg_start: float | None = None
+    for i, (start, end, delta) in enumerate(intervals):
+        if seg_start is None:
+            seg_start = start
+        seg_delta += delta
+        seg_cost += cost[i]
+        seg_dirty = seg_dirty or dirty[i]
+        if end - seg_start >= SEGMENT_MIN_SECONDS or i == len(intervals) - 1:
+            if seg_delta >= ANCHOR_MIN_DELTA_PCT and seg_cost > 0 and not seg_dirty:
+                ratios.append(seg_cost / seg_delta)
+            seg_delta = seg_cost = 0.0
+            seg_dirty = False
+            seg_start = None
+    return float(statistics.median(ratios)) if len(ratios) >= ANCHOR_MIN_SEGMENTS else None
+
+
+def _scope_meta(ctx: _Ctx) -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
+    quota = ctx.quota()
+    accounts = resolve_scope_accounts(ctx.conn, ctx.schema, quota)
+    meta: dict[str, tuple[str, str]] = {}
+    for sid, rows_ in quota.items():
+        meta[sid] = scope_driver_bucket(sid, _get(rows_[0], "driver"), _get(rows_[0], "bucket"))
+    return accounts, meta
+
+
+def _window_type(subs: Subscriptions | None, account_id: str | None) -> str:
+    if subs is None or not account_id or account_id not in subs.accounts:
+        return "unknown"
+    return subs.accounts[account_id].window_type
+
+
+def _dual_pairs(ctx: _Ctx) -> list[dict[str, Any]]:
+    """Natural dual-review parents with exactly two child routes (benchmark excluded on both levels)."""
+    conn, schema = ctx.conn, ctx.schema
+    if not schema.has("tasks", "task_id", "parent_task_id", "role"):
+        return []
+    tsel = ", ".join(_col(schema, "tasks", c, "t") for c in ("origin", "created_at", "model_id"))
+    bench_sql = benchmark_filter_sql(schema, "t")
+    children: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in _cursor(conn).execute(
+        f"SELECT t.task_id, t.parent_task_id, t.role, {tsel} FROM tasks t "
+        f"WHERE t.parent_task_id IS NOT NULL AND {bench_sql}"
+    ):
+        created = _f(r["created_at"])
+        if created is not None and not (ctx.since <= created <= ctx.until):
+            continue
+        children[str(r["parent_task_id"])].append(dict(r))
+    if not children:
+        return []
+    bench_parents: set[str] = set()
+    if "origin" in schema.cols("tasks"):
+        bench_parents = {str(x[0]) for x in conn.execute("SELECT task_id FROM tasks WHERE origin = ?",
+                                                         (BENCHMARK_ORIGIN,))}
+    final_status: dict[str, str] = {}
+    reports: dict[str, dict[str, Any]] = {}
+    has_reports: set[str] = set()
+    if schema.has("turns", "task_id", "turn_id", "status"):
+        for r in _cursor(conn).execute(
+            f"SELECT task_id, turn_id, status, {_col(schema, 'turns', 'summary_json')} FROM turns ORDER BY task_id, turn_id"
+        ):
+            tid = str(r["task_id"])
+            final_status[tid] = str(r["status"])
+            if tid in children:
+                reps = _load_json(r["summary_json"]).get("reports")
+                if isinstance(reps, list):
+                    has_reports.add(tid)
+                    for rep in reps:
+                        if isinstance(rep, dict) and rep.get("child_task_id"):
+                            reports[str(rep["child_task_id"])] = rep
+    by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for a in ctx.attempts():
+        by_task[str(a["task_id"])].append(a)
+
+    out: list[dict[str, Any]] = []
+    for pid, kids in sorted(children.items()):
+        if pid in bench_parents or len(kids) != 2:
+            continue
+        routes = []
+        for k in kids:
+            cid = str(k["task_id"])
+            atts = by_task.get(cid, [])
+            rep = reports.get(cid, {})
+            last = atts[-1] if atts else {}
+            known = [a for a in atts if a["known"]]
+            completed = [a for a in atts if a["status"] == "completed"]
+            routes.append({
+                "task_id": cid,
+                "role": k["role"],
+                "model": last.get("model_id") or rep.get("model_id") or k.get("model_id") or "<unknown>",
+                "status": final_status.get(cid) or last.get("status") or "unknown",
+                "cost": (sum(a["cost"] for a in known) if known and all(a["cost"] is not None for a in known)
+                         else None),
+                "output": sum(a["output"] for a in known) if known else None,
+                "duration": completed[-1]["duration"] if completed else None,
+                "verdict": rep.get("review_verdict") if pid in has_reports else None,
+            })
+        routes.sort(key=lambda r: (str(r["model"]), r["task_id"]))
+        out.append({"parent": pid, "a": routes[0], "b": routes[1], "has_reports": pid in has_reports})
+    return out
+
+
+def _pair_groups(pairs: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str], list[Mapping[str, Any]]]:
+    groups: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
+    for p in pairs:
+        groups[(str(p["a"]["model"]), str(p["b"]["model"]))].append(p)
+    return groups
+
+
+def _verdict_stats(valid: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    judged = [p for p in valid if p["has_reports"] and p["a"]["verdict"] and p["b"]["verdict"]]
+    missing = len(valid) - len(judged)
+    rate = (sum(1 for p in judged if p["a"]["verdict"] != p["b"]["verdict"]) / len(judged)) if judged else None
+    label = HISTORICAL_MISSING_DISPLAY if (rate is None and missing) else ""
+    return {"disagree_rate": rate, "n_verdict_pairs": len(judged), "n_verdict_missing": missing,
+            "verdict_label": label}
+
+
+def _peak_label(flag: bool | None) -> str:
+    return "peak" if flag else "offpeak"
+
+
+# ---------------------------------------------------------------------------
+# Q2 — efficiency & quality (dual track)
+# ---------------------------------------------------------------------------
+
+
+def _q2_row(**kw: Any) -> dict[str, Any]:
+    base = {k: None for k in ("track", "pair_key", "prompt_sha256", "model_a", "model_b", "n_pairs", "cost_ratio",
+                              "output_ratio", "disagree_rate", "fail_rate_a", "fail_rate_b", "segment")}
+    base["weak_evidence"] = False
+    base.update(kw)
+    return base
+
+
+def compute_q2(ctx: _Ctx) -> Section:
+    win, min_pair, min_n = ctx.win, int(ctx.th["min_pair_n"]), ctx.min_n
+    rows: list[dict[str, Any]] = []
+    pairs = _dual_pairs(ctx)
+    covered: set[tuple[str, str]] = set()
+    total_pairs = total_missing = 0
+    for (ma, mb), plist in sorted(_pair_groups(pairs).items()):
+        role = plist[0]["a"]["role"]
+        for p in plist:
+            covered |= {(p["a"]["role"], str(p["a"]["model"])), (p["b"]["role"], str(p["b"]["model"]))}
+        valid = [p for p in plist if p["a"]["status"] == "completed" and p["b"]["status"] == "completed"]
+        cost_pairs = [p for p in valid if p["a"]["cost"] is not None and p["b"]["cost"] is not None]
+        out_pairs = [p for p in valid if p["a"]["output"] is not None and p["b"]["output"] is not None]
+        vs = _verdict_stats(valid)
+        total_pairs += len(valid)
+        total_missing += vs["n_verdict_missing"]
+        n_kids = len(plist)
+        rows.append(_q2_row(
+            track="A", pair_key=f"{ma}|{mb}", model_a=ma, model_b=mb, role=role, n_pairs=len(valid),
+            n_cost_pairs=len(cost_pairs),
+            cost_ratio=_div(sum(p["a"]["cost"] for p in cost_pairs), sum(p["b"]["cost"] for p in cost_pairs))
+            if cost_pairs else None,
+            output_ratio=_div(sum(p["a"]["output"] for p in out_pairs), sum(p["b"]["output"] for p in out_pairs))
+            if out_pairs else None,
+            **vs,
+            n_children_a=n_kids, n_children_b=n_kids,
+            fail_rate_a=sum(1 for p in plist if p["a"]["status"] in FAILED_STATUSES) / n_kids,
+            fail_rate_b=sum(1 for p in plist if p["b"]["status"] in FAILED_STATUSES) / n_kids,
+            segment="all",
+            status="insufficient_sample" if len(valid) < min_pair else "ok",
+        ))
+
+    # weak evidence: (role, model) without natural dual pairs, benchmark excluded, same role + same period
+    pool = [a for a in ctx.attempts() if not a["benchmark"] and a.get("parent_task_id") is None and a.get("role")]
+    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for a in pool:
+        for po in ("all", _peak_label(a["peak"]) if a["peak"] is not None else None):
+            if po:
+                groups[(str(a["role"]), str(a.get("model_id")), po)].append(a)
+    role_medians: dict[tuple[str, str], float | None] = {}
+    for (role, model, po), atts in groups.items():
+        role_medians.setdefault((role, po), _median(
+            x["cost"] for (r2, _m, p2), lst in groups.items() if r2 == role and p2 == po
+            for x in lst if x["status"] == "completed"))
+    for (role, model, po), atts in sorted(groups.items()):
+        if (role, model) in covered:
+            continue
+        done = [a for a in atts if a["status"] == "completed"]
+        med_cost = _median(a["cost"] for a in done)
+        rows.append(_q2_row(
+            track="A", weak_evidence=True, model_a=model, role=role, peak_offpeak=po, segment=po,
+            n=len(done), n_unknown=sum(1 for a in done if not a["known"]),
+            median_cost_usd=med_cost, median_output_tokens=_median(a["output"] for a in done),
+            fail_rate_a=sum(1 for a in atts if a["status"] in FAILED_STATUSES) / len(atts),
+            role_period_median_cost_usd=role_medians.get((role, po)),
+            cost_vs_role_median=_div(med_cost, role_medians.get((role, po))),
+            status="insufficient_sample" if len(done) < min_n else "ok",
+            note="weak evidence: same role + same period distribution, not a controlled pair",
+        ))
+
+    # track B: benchmark, same prompt_sha256 only, segmented by cli / effort / config generation
+    bench = ctx.bench()
+    min_weeks = int(ctx.th["min_trend_periods"])
+    series: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for r in bench:
+        seg = f"cli={r.get('cli_version')}|effort={r.get('effort')}|gen={r.get('config_generation')}"
+        series[(str(r["prompt_sha256"]), str(r["question_id"]), str(r["model_id"]), seg)].append(r)
+    n_trend_ok = 0
+    for (sha, qid, model, seg), runs in sorted(series.items()):
+        answered = [r for r in runs if r["status"] in ANSWERED_BENCH]
+        weeks: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for r in answered:
+            weeks[_iso_week(float(r["started_at"]))].append(r)
+        weekly = [{"week": w, "n": len(rs), "pass_rate": sum(1 for x in rs if x["status"] == "passed") / len(rs),
+                   "median_cost_usd": _median(x["cost"] for x in rs)} for w, rs in sorted(weeks.items())]
+        ok = len(weeks) >= min_weeks
+        n_trend_ok += int(ok)
+        rows.append(_q2_row(
+            track="B", prompt_sha256=sha, question_id=qid, model_a=model, segment=seg, n_weeks=len(weeks),
+            n_runs=len(answered), n_skipped=sum(1 for r in runs if r["status"] == "skipped"),
+            n_not_answered=sum(1 for r in runs if r["status"] not in ANSWERED_BENCH and r["status"] != "skipped"),
+            pass_rate=(sum(1 for r in answered if r["status"] == "passed") / len(answered)) if answered else None,
+            median_cost_usd=_median(r["cost"] for r in answered), weekly=weekly,
+            status="ok" if ok else "insufficient_sample",
+        ))
+
+    bench_missing = "benchmark_runs" not in ctx.schema.tables
+    metrics = [
+        Metric("track_a_pairs", total_pairs, "pairs", "ok" if total_pairs >= min_pair else "insufficient_sample",
+               total_pairs, win, f"min_pair_n={min_pair}"),
+        Metric("track_a_verdict_historical_missing", total_missing, "pairs", "ok", total_missing, win,
+               HISTORICAL_MISSING_DISPLAY if total_missing else ""),
+        Metric("track_b_series_ok", n_trend_ok, "series",
+               "field_missing" if bench_missing else ("ok" if n_trend_ok else "insufficient_sample"),
+               len(series), win, f"same prompt_sha256 only; min_weeks={min_weeks}"),
+    ]
+    return make_section(2, Q2_TITLE, metrics, rows)
+
+
+# ---------------------------------------------------------------------------
+# Q3 — speed
+# ---------------------------------------------------------------------------
+
+
+def compute_q3(ctx: _Ctx) -> Section:
+    win, min_n, min_pair = ctx.win, ctx.min_n, int(ctx.th["min_pair_n"])
+    rows: list[dict[str, Any]] = []
+    pool = [a for a in ctx.attempts()
+            if not a["benchmark"] and a["status"] == "completed" and a["duration"] is not None and a.get("role")]
+    by_role: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for a in pool:
+        by_role[str(a["role"])].append(a)
+    for role, ratts in sorted(by_role.items()):
+        by_model: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for a in ratts:
+            by_model[str(a.get("model_id"))].append(a)
+        for model, matts in sorted(by_model.items()):
+            stats = {po: duration_stats([a for a in matts if po == "all" or (a["peak"] is not None
+                                                                              and _peak_label(a["peak"]) == po)],
+                                        role=role) for po in ("all", "peak", "offpeak")}
+            for po, st in stats.items():
+                if po != "all" and not st["n"]:
+                    continue
+                row = {"kind": "role_duration", "role": role, "model_id": model, "peak_offpeak": po, **st,
+                       "unit": "seconds", "status": "insufficient_sample" if st["n"] < min_n else "ok"}
+                if po == "all":
+                    row["peak_offpeak_p50_ratio"] = _div(stats["peak"]["p50"], stats["offpeak"]["p50"])
+                rows.append(row)
+
+    # paired speed — natural dual pairs (no pass rate: agreement is never a per-route pass rate)
+    pairs = _dual_pairs(ctx)
+    n_dual = 0
+    for (ma, mb), plist in sorted(_pair_groups(pairs).items()):
+        valid = [p for p in plist if p["a"]["status"] == "completed" and p["b"]["status"] == "completed"]
+        speed = [p for p in valid if all(p[k]["output"] is not None and p[k]["duration"] for k in ("a", "b"))]
+        if not valid:
+            continue
+        n_dual += len(speed)
+        sa = [p["a"]["output"] / p["a"]["duration"] for p in speed]
+        sb = [p["b"]["output"] / p["b"]["duration"] for p in speed]
+        rows.append({
+            "kind": "paired_speed", "source": "dual", "role": plist[0]["a"]["role"], "model_a": ma, "model_b": mb,
+            "pair_key": f"{ma}|{mb}", "n_pairs": len(speed), "implied_speed_a": _median(sa),
+            "implied_speed_b": _median(sb), "speed_ratio": _median(x / y for x, y in zip(sa, sb) if y),
+            "disagree_rate": _verdict_stats(valid)["disagree_rate"], "pass_rate": None,
+            "effective_output_per_min": None, "tokens_per_second_stream": None, "unit": "tokens_per_second",
+            "status": "insufficient_sample" if len(speed) < min_pair else "ok",
+            "note": "effective_output_per_min only on benchmark (objective pass_rate); stream speed field_missing",
+        })
+
+    # paired speed — benchmark (objective pass rate)
+    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for r in ctx.bench():
+        groups[(str(r["prompt_sha256"]), str(r["question_id"]), str(r["model_id"]))].append(r)
+    for (sha, qid, model), runs in sorted(groups.items()):
+        eff = _bench_effective(runs)
+        if not eff["n"]:
+            continue
+        roles = {r["role"] for r in runs}
+        rows.append({
+            "kind": "paired_speed", "source": "benchmark", "role": roles.pop() if len(roles) == 1 else "explore",
+            "prompt_sha256": sha, "question_id": qid, "model_a": model, "model_b": None, **eff,
+            "tokens_per_second_stream": None, "unit": "tokens_per_second",
+            "status": "insufficient_sample" if eff["n"] < min_pair else "ok",
+        })
+
+    metrics = [
+        Metric("role_duration_attempts", len(pool), "attempts", "ok" if len(pool) >= min_n else "insufficient_sample",
+               len(pool), win, "benchmark excluded; per-role only (cross-role aggregation is rejected)"),
+        Metric("dual_speed_pairs", n_dual, "pairs", "ok" if n_dual >= min_pair else "insufficient_sample", n_dual,
+               win),
+        Metric("tokens_per_second_stream", None, "tokens_per_second", "field_missing", 0, win,
+               "per-message stream timing not collected"),
+    ]
+    return make_section(3, Q3_TITLE, metrics, rows)
+
+
+# ---------------------------------------------------------------------------
+# Q4 — generosity ranking
+# ---------------------------------------------------------------------------
+
+
+def compute_q4(ctx: _Ctx) -> Section:
+    win = ctx.win
+    quota = ctx.quota()
+    if not quota:
+        status = "field_missing" if "quota_history" not in ctx.schema.tables else "insufficient_sample"
+        return make_section(4, Q4_TITLE, [Metric("confirmed_early_resets", 0, "events", status, 0, win)], [])
+    accounts, meta = _scope_meta(ctx)
+    flat = [r for sid in sorted(quota) for r in quota[sid]]
+    det = detect_early_resets(flat, ctx.subs, scope_accounts=accounts)
+    by_scope: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for ev in det["events"]:
+        by_scope[ev["scope"]].append(ev)
+    min_conf = int(ctx.th["min_early_reset_confirmed"])
+    confirmed_total = sum(1 for ev in det["events"] if ev["counts_for_generosity"])
+    enough = confirmed_total >= min_conf
+    rows: list[dict[str, Any]] = []
+    for sid in sorted(quota):
+        acct = accounts.get(sid)
+        grayed = sid in det["grayed_scopes"]
+        evs = by_scope.get(sid, [])
+        counted = [e for e in evs if e["counts_for_generosity"]]
+        rows.append({
+            "driver": meta[sid][0], "scope": sid, "account_id": acct,
+            "window_type": det["grayed_scopes"].get(sid) or _window_type(ctx.subs, acct),
+            "early_clear_count": sum(1 for e in counted if e["kind"] == "early_clear"),
+            "partial_refill_count": sum(1 for e in counted if e["kind"] == "partial_refill"),
+            "gifted_pct_total": sum(e["gifted_pct"] for e in counted),
+            "last_event_at": max((e["observed_at"] for e in counted), default=None),
+            "pending_count": sum(1 for e in evs if e["status"] == "pending" and e["kind"] in GENEROSITY_KINDS),
+            "plan_change_count": sum(1 for e in evs if e["kind"] == "plan_change"),
+            "normal_reset_count": sum(1 for e in evs if e["kind"] == "normal_reset"),
+            "grayed": grayed, "rank": None,
+            "status": "field_missing" if grayed else ("ok" if enough else "insufficient_sample"),
+            "note": "window_type != weekly -> grayed" if grayed else "",
+        })
+    if enough:
+        ranked = sorted((r for r in rows if not r["grayed"]), key=lambda r: (-r["gifted_pct_total"], r["scope"]))
+        for i, r in enumerate(ranked, 1):
+            r["rank"] = i
+    metrics = [
+        Metric("confirmed_early_resets", confirmed_total, "events", "ok" if enough else "insufficient_sample",
+               confirmed_total, win, f"ranking requires >= {min_conf} confirmed events"),
+        Metric("grayed_scopes", len(det["grayed_scopes"]), "scopes", "ok", len(det["grayed_scopes"]), win,
+               ", ".join(sorted(det["grayed_scopes"]))),
+    ]
+    return make_section(4, Q4_TITLE, metrics, rows)
+
+
+# ---------------------------------------------------------------------------
+# Q5 — dispatch parameter calibration (suggestions only)
+# ---------------------------------------------------------------------------
+
+
+def _scope_anchors(ctx: _Ctx) -> dict[str, dict[str, Any]]:
+    """Per scope: 7d and 5h USD-per-1% anchors computed strictly separately (no cross-window fallback)."""
+    quota = ctx.quota()
+    accounts, meta = _scope_meta(ctx)
+    by_scope: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for a in ctx.attempts():  # all broker attempts consume quota (benchmark included for the anchor)
+        by_scope[str(a.get("quota_scope_id"))].append(a)
+    ref = ctx.th.get("cost_per_1pct_ref")
+    out: dict[str, dict[str, Any]] = {}
+    for sid, samples in quota.items():
+        key = "%s:%s" % meta[sid]
+        k7 = _ref_anchor(ref, (sid, key, accounts.get(sid)))
+        src7 = "ref" if k7 is not None else None
+        if k7 is None:
+            k7 = _window_anchor(_window_intervals(samples, "used_7d", "resets_7d"), by_scope.get(sid, []))
+            src7 = "median" if k7 is not None else None
+        has_5h = any((_f(_get(s, "used_5h")) or 0.0) > 0 for s in samples)
+        k5 = _window_anchor(_window_intervals(samples, "used_5h", "resets_5h"), by_scope.get(sid, [])) if has_5h else None
+        out[sid] = {"k7": k7, "k7_source": src7, "k5": k5, "has_5h": has_5h}
+    return out
+
+
+def _current_holds(config: Any, worker_id: str | None) -> tuple[float | None, float | None]:
+    workers = getattr(config, "workers", None)
+    accounts = getattr(config, "accounts", None)
+    if not isinstance(workers, Mapping) or not isinstance(accounts, Mapping) or worker_id not in workers:
+        return None, None
+    w = workers[worker_id]
+    acct = accounts.get(w.account)
+    if acct is None:
+        return None, None
+    h5, h7 = _router.resolve_inflight_hold_pcts(acct, w.quota_bucket, w)
+    return float(h5), float(h7)
+
+
+def _recommend(delta: float | None, *, n: int, min_n: int, unknown_flag: bool) -> str:
+    if delta is None or abs(delta) < KEEP_DELTA_PCT or n < min_n or unknown_flag:
+        return "keep"
+    return "raise" if delta > 0 else "lower"
+
+
+def compute_q5(ctx: _Ctx) -> Section:
+    win, min_n = ctx.win, ctx.min_n
+    gray = float(ctx.th["unknown_ratio_gray"])
+    anchors = _scope_anchors(ctx)
+    natural = [a for a in ctx.attempts() if not a["benchmark"]]
+    groups: dict[tuple[str, str], dict[str, list[dict[str, Any]]]] = defaultdict(lambda: {"done": [], "waste": []})
+    for a in natural:
+        key = (str(a.get("model_id")), str(a.get("role")))
+        if a["status"] == "completed":
+            groups[key]["done"].append(a)
+        elif a["status"] == "cancelled" or (a["status"] == "failed" and a.get("error_code") in HALFWAY_ERRORS):
+            groups[key]["waste"].append(a)
+    rows: list[dict[str, Any]] = []
+    has_config = isinstance(getattr(ctx.config, "workers", None), Mapping)
+    tot_known = tot_unknown = 0
+    for (model, role), g in sorted(groups.items()):
+        done, waste = g["done"], g["waste"]
+        known = [a for a in done if a["known"]]
+        unknown = len(done) - len(known)
+        n = len(known)
+        tot_known += n
+        tot_unknown += unknown
+        ratio = unknown / len(done) if done else None
+        unknown_flag = ratio is not None and ratio > gray
+        costs = [a["cost"] for a in known if a["cost"] is not None]
+        outs = [a["output"] for a in known]
+        task_cost: dict[str, float] = defaultdict(float)
+        for a in known:
+            if a["cost"] is not None:
+                task_cost[str(a["task_id"])] += a["cost"]
+        need7: list[float] = []
+        need5: list[float] = []
+        scopes = Counter(str(a.get("quota_scope_id")) for a in done + waste)
+        any_5h = any(anchors.get(s, {}).get("has_5h") for s in scopes)
+        for a in known:
+            anc = anchors.get(str(a.get("quota_scope_id")), {})
+            if a["cost"] is None:
+                continue
+            if anc.get("k7"):
+                need7.append(a["cost"] / anc["k7"])
+            if anc.get("k5"):
+                need5.append(a["cost"] / anc["k5"])
+        dom_scope = scopes.most_common(1)[0][0] if scopes else None
+        dom_anc = anchors.get(dom_scope or "", {})
+        workers = Counter(str(a.get("worker_id")) for a in done + waste)
+        dom_worker = workers.most_common(1)[0][0] if workers else None
+        cur5, cur7 = _current_holds(ctx.config, dom_worker)
+        p90_5 = quantile_linear(need5, 0.9)
+        p95_7 = quantile_linear(need7, 0.95)
+        sug5 = _ceil_pct(p90_5) if (p90_5 is not None and any_5h) else None
+        sug7 = _ceil_pct(p95_7) if p95_7 is not None else None
+        d5 = float(sug5 - cur5) if (sug5 is not None and cur5 is not None) else None
+        d7 = float(sug7 - cur7) if (sug7 is not None and cur7 is not None) else None
+        rec5 = _recommend(d5, n=n, min_n=min_n, unknown_flag=unknown_flag)
+        rec7 = _recommend(d7, n=n, min_n=min_n, unknown_flag=unknown_flag)
+        rec = "raise" if "raise" in (rec5, rec7) else ("lower" if "lower" in (rec5, rec7) else "keep")
+        status_5h = ("field_missing" if not any_5h else ("ok" if sug5 is not None else "insufficient_sample"))
+        status_7d = "ok" if sug7 is not None else "insufficient_sample"
+        flags = [status_7d]
+        if n < min_n or unknown_flag:
+            flags.append("insufficient_sample")
+        if not has_config:
+            flags.append("field_missing")
+        w_known = [a for a in waste if a["known"]]
+        rows.append({
+            "model_id": model, "role": role, "n": n, "unknown_count": unknown, "unknown_ratio": ratio,
+            "unknown_ratio_flag": unknown_flag, "quantile_method": QUANTILE_METHOD,
+            "p50_cost_usd": quantile_linear(costs, 0.5), "p90_cost_usd": quantile_linear(costs, 0.9),
+            "p95_cost_usd": quantile_linear(costs, 0.95),
+            "p50_output_tokens": quantile_linear(outs, 0.5), "p90_output_tokens": quantile_linear(outs, 0.9),
+            "p95_output_tokens": quantile_linear(outs, 0.95),
+            "task_p50_cost_usd": quantile_linear(task_cost.values(), 0.5),
+            "task_p90_cost_usd": quantile_linear(task_cost.values(), 0.9),
+            "scope": dom_scope, "worker_id": dom_worker,
+            "cost_per_1pct_7d": dom_anc.get("k7"), "cost_per_1pct_7d_source": dom_anc.get("k7_source"),
+            "cost_per_1pct_5h": dom_anc.get("k5") if any_5h else None,
+            "need_7d_n": len(need7), "need_5h_n": len(need5) if any_5h else 0,
+            "p90_need_5h_pct": p90_5 if any_5h else None, "p95_need_7d_pct": p95_7,
+            "need_5h_basis": "used_5h/resets_5h" if (any_5h and need5) else None,
+            "need_7d_basis": "used_7d/resets_7d" if need7 else None,
+            "current_5h": cur5, "current_7d": cur7, "suggest_5h": sug5, "suggest_7d": sug7,
+            "delta_5h": d5, "delta_7d": d7, "recommendation_5h": rec5, "recommendation_7d": rec7,
+            "recommendation": rec, "status_5h": status_5h, "status_7d": status_7d,
+            "waste_extracted_n": len(w_known),
+            "waste_extracted_cost_usd": sum(a["cost"] for a in w_known if a["cost"] is not None),
+            "waste_unknown_n": len(waste) - len(w_known),
+            "status": worst_status(flags),
+            "note": MANUAL_CONFIRM_NOTE,
+        })
+    total = tot_known + tot_unknown
+    overall_ratio = tot_unknown / total if total else None
+    metrics = [
+        Metric("groups", len(rows), "model_role", "ok" if rows else "insufficient_sample", len(rows), win,
+               "benchmark excluded; attempt granularity"),
+        Metric("unknown_ratio", overall_ratio, "ratio",
+               "insufficient_sample" if (overall_ratio is None or overall_ratio > gray) else "ok", total, win,
+               "unknown usage counted separately, never as 0"),
+        Metric("current_values", None, "", "ok" if has_config else "field_missing", 0, win,
+               "router.resolve_inflight_hold_pcts" if has_config else "broker config not provided"),
+        Metric("manual_confirmation", None, "", "ok", 0, win, MANUAL_CONFIRM_NOTE),
+    ]
+    return make_section(5, Q5_TITLE, metrics, rows)
+
+
+# ---------------------------------------------------------------------------
+# Q6 — waste structure & ROI
+# ---------------------------------------------------------------------------
+
+
+def _context_snowball(ctx: _Ctx) -> list[dict[str, Any]]:
+    schema = ctx.schema
+    if not schema.has("turns", "task_id", "turn_id", "summary_json") or not schema.has("tasks", "task_id", "role"):
+        return []
+    wsql, params = _window_sql(_turn_time_expr(schema), ctx.since, ctx.until)
+    per_task: dict[str, list[tuple[int, float]]] = defaultdict(list)
+    roles: dict[str, str] = {}
+    for r in _cursor(ctx.conn).execute(
+        "SELECT u.task_id, u.turn_id, u.summary_json, t.role FROM turns u JOIN tasks t ON t.task_id = u.task_id "
+        f"WHERE {benchmark_filter_sql(schema, 't')} AND {wsql} ORDER BY u.task_id, u.turn_id",
+        params,
+    ):
+        sc = _load_json(r["summary_json"]).get("session_context")
+        tok = _f(sc.get("latest_context_tokens")) if isinstance(sc, dict) else None
+        if tok is not None:
+            per_task[str(r["task_id"])].append((int(r["turn_id"]), tok))
+            roles[str(r["task_id"])] = str(r["role"])
+    growth: dict[str, list[tuple[float, float | None]]] = defaultdict(list)
+    for tid, seq in per_task.items():
+        for (t1, v1), (t2, v2) in zip(seq, seq[1:]):
+            if t2 == t1 + 1:
+                growth[roles[tid]].append((v2 - v1, _div(v2, v1)))
+    out = []
+    for role, gs in sorted(growth.items()):
+        out.append({"kind": "context_snowball", "role": role, "n_turn_pairs": len(gs),
+                    "median_growth_tokens": _median(g for g, _ in gs),
+                    "p90_growth_tokens": quantile_linear([g for g, _ in gs], 0.9),
+                    "median_growth_ratio": _median(r for _, r in gs),
+                    "status": "insufficient_sample" if len(gs) < ctx.min_n else "ok"})
+    return out
+
+
+def _scope_quota_row(ctx: _Ctx, sid: str, samples: Sequence[Any], acct: str | None, driver: str) -> dict[str, Any]:
+    wtype = _window_type(ctx.subs, acct)
+    sat_pct, sat_n = float(ctx.th["saturation_used_pct"]), int(ctx.th["saturation_streak"])
+    pts = [(float(_get(s, "observed_at")), float(_get(s, "used_7d")), _f(_get(s, "resets_7d")))
+           for s in samples if _f(_get(s, "used_7d")) is not None]
+    idle = sum(b[0] - a[0] for a, b in zip(pts, pts[1:]) if a[1] >= sat_pct) / 3600.0
+    saturated = max_saturation_streak(samples, sat_pct) >= sat_n
+    resets = [i + 1 for i, (a, b) in enumerate(zip(pts, pts[1:]))
+              if (a[2] is not None and b[2] is not None and b[2] > a[2] + RESET_TOL_SECONDS)
+              or b[1] < a[1] - EARLY_DROP_PCT]
+    weekly = wtype == "weekly"
+    wastes = [100.0 - pts[i - 1][1] for i in resets] if weekly else []
+    eta = rate = eta_at = None
+    fills_before_reset = None
+    if weekly and pts and not saturated:
+        cycle = pts[(resets[-1] if resets else 0):]
+        cycle = [p for p in cycle if p[0] >= cycle[-1][0] - 7 * 86400.0]
+        if len(cycle) >= 2 and cycle[-1][0] > cycle[0][0]:
+            burned = sum(max(0.0, b[1] - a[1]) for a, b in zip(cycle, cycle[1:]))
+            rate = burned / ((cycle[-1][0] - cycle[0][0]) / 3600.0)
+            if rate > 0:
+                eta = max(0.0, 100.0 - cycle[-1][1]) / rate
+                eta_at = cycle[-1][0] + eta * 3600.0
+                fills_before_reset = (eta_at < cycle[-1][2]) if cycle[-1][2] is not None else None
+    if not weekly:
+        status, note = "field_missing", f"window_type={wtype} -> reset waste / burn-down grayed"
+    elif saturated:
+        status, note = "quota_saturated", "saturated: no 'about to fill' forecast"
+    else:
+        status, note = ("ok" if eta is not None else "insufficient_sample"), ""
+    return {
+        "kind": "quota_scope", "scope": sid, "driver": driver, "account_id": acct, "window_type": wtype,
+        "latest_used_7d": pts[-1][1] if pts else None, "reset_count": len(resets) if weekly else None,
+        "reset_waste_pct": (sum(wastes) / len(wastes)) if wastes else None,
+        "idle_hours_after_saturation": idle, "saturated": saturated,
+        "burn_rate_pct_per_hour": rate, "eta_to_full_hours": eta, "eta_to_full_at": eta_at,
+        "fills_before_reset": fills_before_reset, "status": status, "note": note,
+    }
+
+
+def _main_chat_rows(ctx: _Ctx) -> list[Any]:
+    schema = ctx.schema
+    if not schema.has("main_chat_usage_hourly", "hour_bucket", "scope_key", "model", "origin", *TOKEN_COLS):
+        return []
+    return _cursor(ctx.conn).execute(
+        f"SELECT hour_bucket, scope_key, model, origin, {', '.join(TOKEN_COLS)}, "
+        f"{_col(schema, 'main_chat_usage_hourly', 'events')} FROM main_chat_usage_hourly "
+        "WHERE hour_bucket >= ? AND hour_bucket <= ?",
+        (ctx.since, ctx.until),
+    ).fetchall()
+
+
+def compute_q6(ctx: _Ctx) -> Section:
+    win, min_n = ctx.win, ctx.min_n
+    atts = ctx.attempts()
+    rows: list[dict[str, Any]] = []
+    bench_cost = sum(a["cost"] for a in atts if a["benchmark"] and a["cost"] is not None)
+    natural = [a for a in atts if not a["benchmark"]]
+    failed = [a for a in natural if a["status"] in FAILED_STATUSES]
+    failed_cost = sum(a["cost"] for a in failed if a["cost"] is not None)
+    failed_unknown = sum(1 for a in failed if not a["known"])
+
+    empties = extract_empty_patches(ctx.conn, since=ctx.since, until=ctx.until)
+    empty_keys = {(e["task_id"], e["turn_id"]) for e in empties if e["empty_patch"]}
+    empty_cost = sum(a["cost"] for a in natural if a["cost"] is not None
+                     and (str(a["task_id"]), int(a.get("turn_id") or 0)) in empty_keys)
+    empty_rate = len(empty_keys) / len(empties) if empties else None
+    rows.extend(_context_snowball(ctx))
+
+    accounts, meta = _scope_meta(ctx)
+    for sid, samples in sorted(ctx.quota().items()):
+        rows.append(_scope_quota_row(ctx, sid, samples, accounts.get(sid), meta[sid][0]))
+
+    # ROI: all channels of an account (broker + main chat), benchmark excluded, claude:fable merged once
+    acct_keys: dict[str, set[str]] = defaultdict(set)
+    for a in atts:
+        if a.get("account_id") and a.get("quota_scope_id"):
+            drv, bkt = scope_driver_bucket(str(a["quota_scope_id"]), a.get("driver"))
+            acct_keys[str(a["account_id"])] |= set(_main_scope_keys(drv, bkt))
+    owners: Counter[str] = Counter(k for keys in acct_keys.values() for k in keys)
+    main_rows = _main_chat_rows(ctx)
+    acct_ids = sorted({str(a["account_id"]) for a in natural if a.get("account_id")}
+                      | set((ctx.subs.accounts if ctx.subs is not None else {}).keys()))
+    first_ts = min([a["ended_at"] for a in natural] + [float(r["hour_bucket"]) for r in main_rows], default=None)
+    span_start = ctx.since if ctx.since > 0 else (first_ts if first_ts is not None else ctx.since)
+    days = max((ctx.until - span_start) / 86400.0, 1.0 / 24)
+    for acct in acct_ids:
+        mine = [a for a in natural if a.get("account_id") == acct]
+        broker_cost = sum(a["cost"] for a in mine if a["cost"] is not None)
+        unpriced = sorted({str(a.get("model_id")) for a in mine if a["unpriced"]})
+        keys = {k for k in acct_keys.get(acct, set()) if owners[k] == 1}
+        shared = sorted(k for k in acct_keys.get(acct, set()) if owners[k] > 1)
+        main_cost = 0.0
+        for r in main_rows:
+            if r["scope_key"] in keys and r["origin"] in MAIN_CHAT_CHANNELS:
+                agg = _main_agg(r, ctx.subs)
+                main_cost += agg.cost
+                unpriced += sorted(agg.unpriced)
+        total = broker_cost + main_cost
+        weekly = total * 7.0 / days
+        sub = ctx.subs.accounts.get(acct) if ctx.subs is not None else None
+        monthly = sub.monthly_cost_usd if sub is not None else None
+        roi = weekly * WEEKS_PER_MONTH / monthly if monthly else None
+        rows.append({
+            "kind": "roi", "account_id": acct, "plan": sub.plan if sub else None, "monthly_cost_usd": monthly,
+            "broker_cost_usd": broker_cost, "main_chat_cost_usd": main_cost, "api_equiv_usd": total,
+            "weekly_api_equiv_usd": weekly, "roi": roi, "main_chat_keys": sorted(keys),
+            "unknown_attempts": sum(1 for a in mine if not a["known"]), "unpriced_models": sorted(set(unpriced)),
+            "status": "field_missing" if (roi is None or unpriced) else "ok",
+            "note": ("subscription/monthly cost missing" if roi is None else "")
+            + (f"; shared main-chat keys not attributed: {shared}" if shared else ""),
+        })
+
+    snow = [r for r in rows if r["kind"] == "context_snowball"]
+    metrics = [
+        Metric("benchmark_cost", bench_cost, "usd", "ok", sum(1 for a in atts if a["benchmark"]), win,
+               "calibration overhead, listed separately"),
+        Metric("failed_cost", failed_cost, "usd", "ok", len(failed), win, "failed/cancelled, extracted usage only"),
+        Metric("unknown_cost_count", failed_unknown, "attempts", "ok", failed_unknown, win,
+               "failed/cancelled with unknown usage (never 0)"),
+        Metric("empty_patch_rate", empty_rate, "ratio",
+               "insufficient_sample" if len(empties) < min_n else "ok", len(empties), win),
+        Metric("empty_patch_cost", empty_cost, "usd", "ok", len(empty_keys), win),
+        Metric("context_snowball_median_growth", _median(r["median_growth_tokens"] for r in snow), "tokens",
+               "ok" if sum(r["n_turn_pairs"] for r in snow) >= min_n else "insufficient_sample",
+               sum(r["n_turn_pairs"] for r in snow), win),
+    ]
+    return make_section(6, Q6_TITLE, metrics, rows)
+
+
+# ---------------------------------------------------------------------------
+# Q7 — process & habit changes
+# ---------------------------------------------------------------------------
+
+
+def _segmenter(ctx: _Ctx) -> tuple[str, Any]:
+    """Milestone dates (preferred) or ``config_generation`` change points -> segment labeller."""
+    dates = sorted({m.date for m in (ctx.subs.milestones if ctx.subs is not None else ()) if m.date is not None})
+    if dates:
+        def by_time(ts: float | None, _gen: Any = None) -> str | None:
+            if ts is None:
+                return None
+            latest = None
+            for d in dates:
+                if d <= ts:
+                    latest = d
+            return f"before:{_date_label(dates[0])}" if latest is None else f"from:{_date_label(latest)}"
+        return "milestones", by_time
+    firsts: dict[Any, float] = {}
+    for a in ctx.attempts():
+        gen = a.get("config_generation")
+        if gen is not None and a.get("start") is not None:
+            firsts[gen] = min(firsts.get(gen, a["start"]), a["start"])
+    starts = sorted((t, g) for g, t in firsts.items())
+
+    def by_gen(ts: float | None, gen: Any = None) -> str | None:
+        if gen is not None:
+            return f"config_generation:{gen}"
+        if ts is None or not starts:
+            return None
+        cur = starts[0][1]
+        for t, g in starts:
+            if t <= ts:
+                cur = g
+        return f"config_generation:{cur}"
+    return "config_generation", by_gen
+
+
+def compute_q7(ctx: _Ctx) -> Section:
+    win, min_n = ctx.win, ctx.min_n
+    rows: list[dict[str, Any]] = []
+    adopt = extract_start_new_task_adoptions(ctx.conn, since=ctx.since, until=ctx.until)
+    c = adopt["counts"]
+    rows.append({"kind": "adoption", **c, "adoption_rate": adopt["adoption_rate"],
+                 "status": "insufficient_sample" if c["suggested"] < min_n else "ok"})
+
+    source, seg_of = _segmenter(ctx)
+    natural = [a for a in ctx.attempts() if not a["benchmark"] and a["status"] == "completed" and a.get("role")]
+    seg_role: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    turn_seg: dict[tuple[str, int], str] = {}
+    for a in natural:
+        seg = seg_of(a["start"], a.get("config_generation"))
+        if seg is None:
+            continue
+        seg_role[(seg, str(a["role"]))].append(a)
+        turn_seg[(str(a["task_id"]), int(a.get("turn_id") or 0))] = seg
+    empties = extract_empty_patches(ctx.conn, since=ctx.since, until=ctx.until)
+    emp_by_seg: dict[str, list[bool]] = defaultdict(list)
+    for e in empties:
+        seg = turn_seg.get((e["task_id"], e["turn_id"]))
+        if seg is not None:
+            emp_by_seg[seg].append(bool(e["empty_patch"]))
+    for (seg, role), lst in sorted(seg_role.items()):
+        speeds = [a["output"] / a["duration"] for a in lst if a["output"] is not None and a["duration"]]
+        emp = emp_by_seg.get(seg, []) if role == "implement" else []
+        rows.append({
+            "kind": "segment_role", "segment": seg, "segment_source": source, "role": role, "n": len(lst),
+            "implied_speed": _median(speeds), "median_cost_usd": _median(a["cost"] for a in lst),
+            "empty_patch_rate": (sum(emp) / len(emp)) if emp else None,
+            "status": "insufficient_sample" if len(lst) < min_n else "ok",
+        })
+
+    # cost_per_1pct per (segment, scope): all broker attempts (quota consumption) / burned 7d pct
+    by_scope_att: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for a in ctx.attempts():
+        by_scope_att[str(a.get("quota_scope_id"))].append(a)
+    min_burned = float(ctx.th["min_burned_pct"])
+    for sid, samples in sorted(ctx.quota().items()):
+        ivs = _window_intervals(samples, "used_7d", "resets_7d")
+        acc: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0])
+        ends = [iv[1] for iv in ivs]
+        for start, end, delta in ivs:
+            seg = seg_of(end)
+            if seg is not None:
+                acc[seg][0] += delta
+        for a in by_scope_att.get(sid, []):
+            i = bisect_left(ends, float(a["ended_at"]))
+            if i < len(ivs) and ivs[i][0] < a["ended_at"] <= ivs[i][1]:
+                seg = seg_of(ivs[i][1])
+                if seg is not None:
+                    if a["cost"] is None:
+                        acc[seg][2] += 1
+                    else:
+                        acc[seg][1] += a["cost"]
+        for seg, (burned, cost, unknown) in sorted(acc.items()):
+            ok = burned >= min_burned and not unknown
+            rows.append({"kind": "segment_cost", "segment": seg, "segment_source": source, "scope": sid,
+                         "burned_pct": burned, "cost_usd": cost, "unknown_attempts": int(unknown),
+                         "cost_per_1pct": cost / burned if ok else None,
+                         "status": "ok" if ok else "insufficient_sample"})
+
+    # optional track-B attachment: same prompt_sha256 on both sides of a boundary
+    bseg: dict[tuple[str, str, str], dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+    seg_order: list[str] = []
+    for r in ctx.bench():
+        seg = seg_of(_f(r.get("started_at")), r.get("config_generation") if source == "config_generation" else None)
+        if seg is None:
+            continue
+        if seg not in seg_order:
+            seg_order.append(seg)
+        bseg[(str(r["prompt_sha256"]), str(r["question_id"]), str(r["model_id"]))][seg].append(r)
+    for (sha, qid, model), segs in sorted(bseg.items()):
+        ordered = [s for s in seg_order if s in segs]
+        for before, after in zip(ordered, ordered[1:]):
+            eb, ea = _bench_effective(segs[before]), _bench_effective(segs[after])
+            if not eb["n"] or not ea["n"]:
+                continue
+            rows.append({
+                "kind": "segment_benchmark", "prompt_sha256": sha, "question_id": qid, "model_id": model,
+                "segment_before": before, "segment_after": after,
+                "effective_output_per_min_before": eb["effective_output_per_min"],
+                "effective_output_per_min_after": ea["effective_output_per_min"],
+                "n_before": eb["n"], "n_after": ea["n"],
+                "status": "insufficient_sample" if min(eb["n"], ea["n"]) < min_n else "ok",
+            })
+
+    seg_names = sorted({r["segment"] for r in rows if r["kind"] == "segment_role"})
+    metrics = [
+        Metric("adoption_rate", adopt["adoption_rate"], "ratio",
+               "insufficient_sample" if c["suggested"] < min_n else "ok", c["suggested"], win,
+               f"caller_missing={c['caller_missing']}"),
+        Metric("segments", len(seg_names), "segments", "ok" if len(seg_names) >= 2 else "insufficient_sample",
+               len(seg_names), win, f"source={source}"),
+    ]
+    return make_section(7, Q7_TITLE, metrics, rows)
+
+
+Q2_Q7 = (compute_q2, compute_q3, compute_q4, compute_q5, compute_q6, compute_q7)
+
+
+# ---------------------------------------------------------------------------
 # report entry point
 # ---------------------------------------------------------------------------
 
@@ -1304,7 +2388,11 @@ def build_report(
     tier_schedule_path: Path | str | None = None,
     config: Any = None,
 ) -> dict[str, Any]:
-    """Build the read-only analytics report. T7 provides Q1; T8 appends Q2–Q7 to ``sections``."""
+    """Build the read-only analytics report with sections for questions 1–7 (in order).
+
+    ``config`` may be a mapping (``peak_hours`` / ``thresholds`` overrides) or a ``BrokerConfig``-like object;
+    with the latter, Q5 reads current inflight holds via ``router.resolve_inflight_hold_pcts``.
+    """
     w_since, w_until, label = parse_window(window, since, until)
     warnings: list[str] = []
     if subs is None:
@@ -1323,12 +2411,15 @@ def build_report(
     conn = open_ro(p)
     if conn is None:
         warnings.append(f"db_missing:{p}")
-        sections.append(make_section(1, Q1_TITLE, [Metric("state_db", None, "", "field_missing", 0, win,
-                                                          "state.db not found")], []))
+        for q, title in SECTION_TITLES.items():
+            sections.append(make_section(q, title, [Metric("state_db", None, "", "field_missing", 0, win,
+                                                           "state.db not found")], []))
     else:
         try:
             schema = SchemaInfo(conn)
             sections.append(compute_q1(conn, schema, since=w_since, until=w_until, subs=subs, peak=peak, th=th))
+            ctx = _Ctx(conn, schema, w_since, w_until, subs, peak, th, config)
+            sections.extend(fn(ctx) for fn in Q2_Q7)
         finally:
             conn.close()
 
