@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import date as date_cls, datetime, time as dtime, timedelta
 import json
 import os
 from pathlib import Path
@@ -163,6 +164,154 @@ def _cmd_tmux_status(ns: argparse.Namespace, svc: BrokerService | None) -> int:
     return 0
 
 
+def _err(detail: str, code: str = ErrorCode.CONFIG_ERROR.value) -> int:
+    print(json.dumps({"error_code": code, "detail": detail}, ensure_ascii=False), file=sys.stderr)
+    return 2
+
+
+def _state_dir_arg(ns: argparse.Namespace) -> Path:
+    return Path(ns.state_dir).expanduser() if getattr(ns, "state_dir", None) else default_state_dir()
+
+
+def _load_config_readonly() -> object | None:
+    """Parse config.yaml (+ tier schedule) without publishing, locking or touching state.db; ``None`` on any failure."""
+    try:
+        from agent_broker.adapters import build_default_registry
+        from agent_broker.config import apply_tier_schedule, parse_and_validate_config
+        from agent_broker.runner import default_config_path
+
+        path = default_config_path()
+        if not path.is_file():
+            return None
+        cfg = parse_and_validate_config(
+            path.read_text(encoding="utf-8"), driver_buckets=build_default_registry().driver_buckets()
+        )
+        try:
+            cfg = apply_tier_schedule(cfg, path)
+        except Exception:
+            pass
+        return cfg
+    except Exception:
+        return None
+
+
+def _parse_day(text: str, flag: str) -> "date_cls":
+    try:
+        return date_cls.fromisoformat(text)
+    except ValueError:
+        raise ValueError(f"{flag} must be YYYY-MM-DD, got {text!r}") from None
+
+
+def _cmd_dashboard(ns: argparse.Namespace) -> int:
+    """`agent-broker dashboard`: strictly read-only (opens state.db with mode=ro; never migrates)."""
+    from agent_broker.analytics import build_report
+    from agent_broker.dashboard import default_reports_dir, render_terminal, report_to_json, write_snapshot
+
+    since: float | None = None
+    until: float | None = None
+    try:
+        if ns.date_from:
+            since = datetime.combine(_parse_day(ns.date_from, "--from"), dtime.min).timestamp()
+        if ns.date_to:
+            until = datetime.combine(_parse_day(ns.date_to, "--to") + timedelta(days=1), dtime.min).timestamp()
+        if since is not None and until is not None and until <= since:
+            raise ValueError("--to must not be earlier than --from")
+        sdir = _state_dir_arg(ns)
+        report = build_report(sdir / "state.db", window=ns.window, since=since, until=until,
+                              config=_load_config_readonly())
+    except ValueError as exc:
+        return _err(str(exc))
+    if ns.as_json:
+        print(report_to_json(report))
+    else:
+        print(render_terminal(report), end="")
+    if ns.snapshot:
+        out_dir = Path(ns.out).expanduser() if ns.out else default_reports_dir(sdir)
+        html_path, json_path = write_snapshot(report, out_dir)
+        stream = sys.stderr if ns.as_json else sys.stdout
+        print(f"snapshot html: {html_path}", file=stream)
+        print(f"snapshot json: {json_path}", file=stream)
+    return 0
+
+
+def _cmd_usage_backfill(ns: argparse.Namespace) -> int:
+    from agent_broker.db import BrokerDB
+    from agent_broker.log_usage import run_usage_backfill
+
+    sdir = _state_dir_arg(ns)
+    sdir.mkdir(parents=True, exist_ok=True)
+    res = run_usage_backfill(BrokerDB(sdir / "state.db"), sdir)
+    if ns.as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print("usage-backfill: " + " ".join(f"{k}={v}" for k, v in res.items()))
+    return 0
+
+
+def _cmd_mainchat_scan(ns: argparse.Namespace) -> int:
+    from dataclasses import asdict
+
+    from agent_broker.db import BrokerDB
+    from agent_broker.mainchat import SOURCES, scan_main_chat
+
+    sources = tuple(s.strip() for s in ns.sources.split(",") if s.strip()) if ns.sources else SOURCES
+    bad = [s for s in sources if s not in SOURCES]
+    if not sources or bad:
+        return _err(f"unknown main-chat source(s): {bad or sources}; allowed: {','.join(SOURCES)}")
+    if ns.max_files is not None and ns.max_files < 1:
+        return _err("--max-files must be >= 1")
+    sdir = _state_dir_arg(ns)
+    sdir.mkdir(parents=True, exist_ok=True)
+    res = scan_main_chat(BrokerDB(sdir / "state.db"), sources=sources, state_dir=sdir, max_files=ns.max_files)
+    if ns.as_json:
+        print(json.dumps(asdict(res), ensure_ascii=False, indent=2))
+        return 0
+    print(f"mainchat-scan: broker_sessions_excluded={res.broker_session_count}")
+    for name, st in res.sources.items():
+        print(
+            f"  {name:<6} status={st.status:<20} ingested={st.events_ingested} "
+            f"excluded_broker={st.events_excluded_broker} duplicate={st.events_duplicate} "
+            f"skipped={st.events_skipped} files={st.files_scanned}"
+            + (f" warnings={';'.join(st.warnings[:3])}" if st.warnings else "")
+        )
+    return 0
+
+
+def _cmd_benchmark_list(ns: argparse.Namespace) -> int:
+    from agent_broker.benchmark import BENCHMARK_QUESTIONS
+
+    items = [
+        {
+            "question_id": q.question_id,
+            "prompt": q.prompt,
+            "checks": [{"check": c.check_id, "kind": c.kind, "key": c.key, "expected": c.expected} for c in q.checks],
+        }
+        for q in BENCHMARK_QUESTIONS
+    ]
+    if ns.as_json:
+        print(json.dumps(items, ensure_ascii=False, indent=2, default=str))
+    else:
+        for it in items:
+            print(f"{it['question_id']}: {len(it['checks'])} checks ({', '.join(c['check'] for c in it['checks'])})")
+    return 0
+
+
+def _cmd_benchmark_run(ns: argparse.Namespace, svc: BrokerService) -> int:
+    from agent_broker import benchmark
+
+    try:
+        results = benchmark.run_benchmark(svc, only=ns.only, question=ns.question)
+    except ValueError as exc:
+        return _err(str(exc))
+    if ns.as_json:
+        print(json.dumps(results, ensure_ascii=False, indent=2, default=str))
+    else:
+        for r in results:
+            wid, qid, st = (str(r.get(k) or "-") for k in ("worker_id", "question_id", "status"))
+            print(f"{wid:<16} {qid:<20} {st}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args_list = sys.argv[1:] if argv is None else argv
 
@@ -315,7 +464,57 @@ def main(argv: list[str] | None = None) -> int:
     p_rep.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON instead of table")
     p_rep.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
 
+    p_ub = sub.add_parser(
+        "usage-backfill",
+        help="Normalize historical token_status and backfill tokens from on-disk logs (one-shot, idempotent)",
+    )
+    p_ub.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON instead of a summary line")
+    p_ub.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
+
+    p_mc = sub.add_parser("mainchat-scan", help="Incrementally scan local main-chat usage (mcode/claude/codex/agy)")
+    p_mc.add_argument(
+        "--sources",
+        default=None,
+        help="Comma-separated sources to scan (default: mcode,claude,codex,agy)",
+    )
+    p_mc.add_argument("--max-files", dest="max_files", type=int, default=None, help="Max files per source")
+    p_mc.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON instead of a table")
+    p_mc.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
+
+    p_bm = sub.add_parser("benchmark", help="Weekly fixed calibration questions (list / run)")
+    bm_sub = p_bm.add_subparsers(dest="bm_cmd", required=True)
+    p_bm_list = bm_sub.add_parser("list", help="List the fixed benchmark questions")
+    p_bm_list.add_argument("--json", dest="as_json", action="store_true")
+    p_bm_run = bm_sub.add_parser("run", help="Run each question once on each enabled read-only worker (serial)")
+    p_bm_run.add_argument("--only", default=None, help="Only this worker_id")
+    p_bm_run.add_argument("--question", default=None, help="Only this question_id")
+    p_bm_run.add_argument("--json", dest="as_json", action="store_true")
+
+    p_dash = sub.add_parser("dashboard", help="Read-only usage analytics: terminal summary, JSON or offline HTML")
+    p_dash.add_argument("--window", default="30d", help="Lookback window: 7d, 30d, all (also 12h / 2w)")
+    p_dash.add_argument("--from", dest="date_from", default=None, help="Start date YYYY-MM-DD (local time, inclusive)")
+    p_dash.add_argument("--to", dest="date_to", default=None, help="End date YYYY-MM-DD (local time, inclusive)")
+    p_dash.add_argument("--json", dest="as_json", action="store_true", help="Emit the full report as JSON")
+    p_dash.add_argument(
+        "--snapshot",
+        action="store_true",
+        help="Also write dashboard-YYYY-MM-DD.html + .json (default dir: <state_dir>/reports)",
+    )
+    p_dash.add_argument("--out", default=None, help="Snapshot output directory")
+    p_dash.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
+
     ns = parser.parse_args(args_list)
+
+    # Read-only analytics: no BrokerService, no BrokerDB (no locks, no publish, no migration).
+    if ns.cmd == "dashboard":
+        return _cmd_dashboard(ns)
+    if ns.cmd == "benchmark" and ns.bm_cmd == "list":
+        return _cmd_benchmark_list(ns)
+    # Write commands that only need the DB (BrokerDB.immediate()), not the scheduler service.
+    if ns.cmd == "usage-backfill":
+        return _cmd_usage_backfill(ns)
+    if ns.cmd == "mainchat-scan":
+        return _cmd_mainchat_scan(ns)
 
     if ns.cmd == "usage-report":
         from agent_broker.usage_report import build_usage_report, format_usage_report
@@ -414,6 +613,8 @@ def main(argv: list[str] | None = None) -> int:
             res = svc.worktree_action(tid, "discard")
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
+        if ns.cmd == "benchmark" and ns.bm_cmd == "run":
+            return _cmd_benchmark_run(ns, svc)
         if ns.cmd == "clear-cooldown":
             res = svc.db.clear_cooldowns(ns.scope)
             print(json.dumps(res, ensure_ascii=False, indent=2))
