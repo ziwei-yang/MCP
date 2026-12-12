@@ -330,18 +330,25 @@ def test_terminal_q5_always_ends_with_manual_confirmation() -> None:
 
 def test_terminal_q5_shows_measured_pct_against_current_hold() -> None:
     q5 = "\n".join(_blocks(render_terminal(normal_report()))[5])
-    assert "claude:acc1:default" in q5
-    assert "实占" in q5 and "预扣" in q5 and "raise" in q5
+    assert "7d" in q5
+    assert "实测" in q5 and "预扣" in q5 and "raise" in q5
 
 
-def test_terminal_summary_shows_v2_key_numbers() -> None:
+def test_terminal_summary_shows_human_conclusions() -> None:
     blocks = _blocks(render_terminal(normal_report()))
-    assert "满周容量" in "\n".join(blocks[1])
-    assert "Token 比" in "\n".join(blocks[2])
-    assert "有效任务/小时" in "\n".join(blocks[3])
-    assert "确认 2 次" in "\n".join(blocks[4])
-    assert "同题真实月费" in "\n".join(blocks[6])
-    assert "中位 Token 变化" in "\n".join(blocks[7])
+    q1 = "\n".join(blocks[1])
+    assert "满周" in q1 and "亿" in q1 and "已用" in q1
+    q2 = "\n".join(blocks[2])
+    assert re.search(r"省 \d+(\.\d+)?% Token", q2), q2
+    q3 = "\n".join(blocks[3])
+    assert re.search(r"快 \d+\.\d+ 倍", q3), q3
+    assert "任务/小时" in q3
+    q4 = "\n".join(blocks[4])
+    assert "提前免费重置" in q4 and "次" in q4
+    q6 = "\n".join(blocks[6])
+    assert "更省钱" in q6 and "真实月费" in q6
+    q7 = "\n".join(blocks[7])
+    assert "中位 Token" in q7 and "start_new_task" in q7
 
 
 def test_render_terminal_explain_prints_methodology_per_question() -> None:
@@ -397,6 +404,13 @@ def test_html_is_offline_self_contained(kind: str, tmp_path: Path) -> None:
     for q in range(1, 8):
         assert f'id="q{q}"' in page
     assert "data-sort" in page and "filter" in page and "data-show" in page
+    assert page.count('<details class="raw-appendix"') == 1
+    for q in range(1, 8):
+        body = _section_body(page, q)
+        assert body.count("<svg") == 1, (kind, q)
+        assert 'class="takeaways"' in body and 'class="method-box"' in body, (kind, q)
+        assert "<table" not in body, (kind, q)
+    assert "<table" in _appendix_body(page)
 
 
 def test_html_escapes_dynamic_text() -> None:
@@ -425,35 +439,82 @@ def _section_body(page: str, q: int) -> str:
     return m.group(1)
 
 
-def test_html_charts_drawn_from_rows() -> None:
+def _appendix_body(page: str) -> str:
+    m = re.search(r'<details class="raw-appendix" id="raw-appendix">(.*?)</details>', page, re.S)
+    assert m, "raw appendix missing"
+    return m.group(1)
+
+
+def test_html_every_question_is_takeaways_plus_one_chart_plus_method() -> None:
     page = render_html(normal_report())
-    q1 = _section_body(page, 1)
-    assert 'class="chart line"' in q1 and "<polyline" in q1 and "claude:acc1:default" in q1
-    q6 = _section_body(page, 6)
-    assert 'class="chart bar"' in q6 and "<rect" in q6 and "acc1" in q6
+    for q in range(1, 8):
+        body = _section_body(page, q)
+        assert 'class="takeaways"' in body, q
+        assert 'class="chart-single"' in body, q
+        assert body.count("<svg") == 1, (q, body.count("<svg"))
+        assert '<div class="method-box">' in body, q
+        assert "<table" not in body and 'class="data"' not in body, q
+        assert not FORBIDDEN.search(body), q
+
+
+def test_html_takeaways_say_who_wins_in_plain_words() -> None:
+    page = render_html(normal_report())
+    q2 = _section_body(page, 2)
+    assert re.search(r"省 \d+(\.\d+)?% Token", q2), q2
+    assert "model-a" in q2 and "model-b" in q2
     q3 = _section_body(page, 3)
-    assert 'class="chart bar"' in q3 and 'class="chart quantile"' in q3 and "<circle" in q3
-    assert "<table" in page and 'data-v="' in page
+    assert re.search(r"快 \d+\.\d+ 倍", q3), q3
+    assert "任务/小时" in q3
+    q6 = _section_body(page, 6)
+    assert "更省钱" in q6 and re.search(r"便宜 \d+%", q6), q6
+    q1 = _section_body(page, 1)
+    assert "满周" in q1 and "亿" in q1
+    q4 = _section_body(page, 4)
+    assert "提前免费重置" in q4
+    q5 = _section_body(page, 5)
+    assert "实测" in q5 and "预扣" in q5
+    q7 = _section_body(page, 7)
+    assert "中位 Token" in q7
 
 
-def test_html_charts_v2_rows_render_inline_svg_with_real_labels() -> None:
+def test_html_single_chart_uses_real_row_labels() -> None:
     page = render_html(normal_report())
     expectations = {
-        1: ('class="chart line"', ("claude:acc1:default", "cycle:2026-11-26")),
-        2: ('class="chart bar"', ("model-a", "model-b")),
-        3: ('class="chart bar"', ("model-a", "model-b")),
-        4: ('class="chart bar"', ("codex:acc2:default",)),
-        5: ('class="chart bar"', ("claude:acc1:default", "7d")),
-        6: ('class="chart bar"', ("model-a", "acc1")),
-        7: ('class="chart bar"', ("implement", "model-a")),
+        1: ("Claude",),
+        2: ("model-a", "model-b"),
+        3: ("model-a", "model-b"),
+        4: ("Codex",),
+        5: ("7d",),
+        6: ("model-a", "model-b"),
+        7: ("implement",),
     }
-    for q, (cls, labels) in expectations.items():
+    for q, labels in expectations.items():
         body = _section_body(page, q)
-        assert "<svg" in body and cls in body, (q, cls)
+        assert body.count("<svg") == 1, q
         for label in labels:
             assert label in body, (q, label)
-        assert not FORBIDDEN.search(body), q
-    assert not FORBIDDEN.search(page)
+
+
+def test_html_raw_tables_live_in_collapsed_appendix() -> None:
+    page = render_html(normal_report())
+    assert page.count('<details class="raw-appendix"') == 1
+    tag = re.search(r'<details class="raw-appendix"[^>]*>', page)
+    assert tag and "open" not in tag.group(0), tag
+    assert "原始指标与完整明细表" in page
+    apx = _appendix_body(page)
+    assert "<table" in apx and 'class="data"' in apx and 'data-sort' in apx and 'data-filter' in apx
+    for q in range(1, 8):
+        assert f'id="q{q}-metrics"' in apx, q
+        assert f'id="q{q}-rows-0"' in apx, q
+    assert page.index('<details class="raw-appendix"') > page.index('id="q7"')
+    assert "<table" not in _section_body(page, 7)
+
+
+def test_html_appendix_holds_every_raw_table() -> None:
+    page = render_html(normal_report())
+    apx = _appendix_body(page)
+    assert page.count("<table") == apx.count("<table")
+    assert page.count('data-v="') == apx.count('data-v="')
 
 
 def test_html_renders_method_box_for_all_seven_questions() -> None:
@@ -500,16 +561,30 @@ def test_html_method_box_survives_legacy_json_without_methodology() -> None:
 
 
 def test_html_q7_verdict_colored_only_when_both_sides_have_10_samples() -> None:
-    q7 = _section_body(render_html(normal_report()), 7)
-    assert 'class="cell-good"' in q7  # n_before=67 / n_after=40 -> improved
-    assert 'class="cell-bad"' not in q7  # the insufficient_sample row must not be painted red
-    assert 'class="cell-muted"' in q7
+    apx = _appendix_body(render_html(normal_report()))
+    assert 'class="cell-good"' in apx  # n_before=67 / n_after=40 -> improved
+    assert 'class="cell-bad"' not in apx  # the insufficient_sample row must not be painted red
+    assert 'class="cell-muted"' in apx
 
 
 def test_html_empty_charts_show_placeholder(tmp_path: Path) -> None:
     page = render_html(empty_db_report(tmp_path))
     assert "chart-empty" in page and "暂无数据" in page
     assert not FORBIDDEN.search(page)
+    for q in range(1, 8):
+        body = _section_body(page, q)
+        assert body.count("<svg") == 1, q
+        assert 'class="takeaways"' in body and "<table" not in body, q
+
+
+def test_html_missing_db_still_has_one_chart_and_takeaways_per_question(tmp_path: Path) -> None:
+    page = render_html(missing_db_report(tmp_path))
+    for q in range(1, 8):
+        body = _section_body(page, q)
+        assert body.count("<svg") == 1, q
+        assert 'class="takeaways"' in body and "不下结论" in body, q
+        assert "<table" not in body, q
+    assert page.count('<details class="raw-appendix"') == 1
 
 
 def test_html_weird_values_do_not_break_svg() -> None:
