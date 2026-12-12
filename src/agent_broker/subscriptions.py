@@ -42,11 +42,13 @@ DEFAULT_PRICE_REFERENCE: dict[str, dict[str, float]] = {
     "claude-sonnet": {"input": 3.0, "cache_read": 0.3, "cache_write": 3.75, "output": 15.0},
     "claude-haiku": {"input": 1.0, "cache_read": 0.1, "cache_write": 1.25, "output": 5.0},
     # OpenAI / Codex (no cache-write surcharge)
+    "gpt-6": {"input": 1.25, "cache_read": 0.125, "cache_write": 0.0, "output": 10.0},
     "gpt-5": {"input": 1.25, "cache_read": 0.125, "cache_write": 0.0, "output": 10.0},
     # MiniMax
     "MiniMax-M4": {"input": 0.8, "cache_read": 0.08, "cache_write": 1.0, "output": 3.2},
     "MiniMax-M2": {"input": 0.3, "cache_read": 0.03, "cache_write": 0.375, "output": 1.2},
     # Google
+    "gemini-4-neon": {"input": 1.25, "cache_read": 0.31, "cache_write": 1.25, "output": 10.0},
     "gemini-2.5-pro": {"input": 1.25, "cache_read": 0.31, "cache_write": 1.25, "output": 10.0},
     "gemini-2.5-flash": {"input": 0.3, "cache_read": 0.075, "cache_write": 0.3, "output": 2.5},
 }

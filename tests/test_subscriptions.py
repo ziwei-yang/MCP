@@ -297,6 +297,14 @@ def test_price_for_builtin_exact_prefix_and_provider_prefix() -> None:
     # provider-prefixed model id (mcode rows look like "minimax/MiniMax-M4")
     assert price_for("minimax/MiniMax-M4") == price_for("MiniMax-M4")
     assert price_for("MiniMax-M4") is not None
+    # active GPT-6 / Gemini 4 Neon variants covered via family prefix
+    assert price_for("gpt-6") is not None
+    assert price_for("gpt-6.1-sol") == price_for("gpt-6")
+    assert price_for("gpt-6.2-sol") == price_for("gpt-6")
+    assert price_for("gemini-4-neon") is not None
+    assert price_for("gemini-4-neon-high") == price_for("gemini-4-neon")
+    # MiniMax-M3.1-Flash intentionally not priced
+    assert price_for("minimax/MiniMax-M3.1-Flash") is None
 
 
 def test_price_for_unknown_returns_none() -> None:
