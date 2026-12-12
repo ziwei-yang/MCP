@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
+import math
 import os
 from pathlib import Path
 import stat
@@ -30,6 +31,17 @@ DEFAULT_SUBSCRIPTIONS_PATH = Path.home() / ".config" / "agent-broker" / "subscri
 WINDOW_TYPES: tuple[str, ...] = ("weekly", "rolling_5h_mapped", "unknown")
 CHANGE_KINDS: tuple[str, ...] = ("upgrade", "downgrade", "same")
 PRICE_KEYS: tuple[str, ...] = ("input", "cache_read", "cache_write", "output")
+
+# Baseline monthly cost (USD) that the builtin ``inflight_hold_*_pct`` values were calibrated against.
+# ``monthly_cost_usd / baseline`` is the capacity multiplier used to auto-scale per-inflight holds.
+DEFAULT_PLAN_BASELINE_USD: Mapping[str, float] = MappingProxyType(
+    {
+        "codex": 20.0,
+        "claude": 200.0,
+        "agy": 200.0,
+        "minimax": 185.0,
+    }
+)
 
 # Reference list prices, USD / 1M tokens. 参考价，非账单 — calibrate via ``price_overrides``.
 # Keys are model ids or model-family prefixes; matching is exact first, then the longest prefix
@@ -73,7 +85,17 @@ _INT_THRESHOLDS = frozenset({"min_sample_n", "min_pair_n", "min_trend_periods", 
 
 _TOP_KEYS = frozenset({"schema_version", "accounts", "milestones", "price_overrides", "price_reference", "thresholds"})
 _ACCOUNT_KEYS = frozenset(
-    {"plan", "monthly_cost_usd", "currency", "effective_from", "effective_to", "window_type", "notes", "changes"}
+    {
+        "plan",
+        "monthly_cost_usd",
+        "capacity_scale",
+        "currency",
+        "effective_from",
+        "effective_to",
+        "window_type",
+        "notes",
+        "changes",
+    }
 )
 _CHANGE_KEYS = frozenset({"date", "kind", "from_plan", "to_plan", "notes"})
 _MILESTONE_KEYS = frozenset({"date", "label", "notes"})
@@ -114,6 +136,7 @@ class Subscription:
     notes: str | None
     changes: tuple[PlanChange, ...]
     field_missing: tuple[str, ...] = ()
+    capacity_scale: float | None = None
 
 
 @dataclass(frozen=True)
@@ -219,6 +242,16 @@ def _non_neg_number(val: Any, ctx: str) -> float:
     return float(val)
 
 
+def _pos_finite_number(val: Any, ctx: str) -> float:
+    """Strictly positive finite number: rejects bool / str / NaN / Inf / <= 0."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise SubscriptionsValidationError(f"{ctx} must be a finite number > 0")
+    f = float(val)
+    if not math.isfinite(f) or f <= 0:
+        raise SubscriptionsValidationError(f"{ctx} must be a finite number > 0")
+    return f
+
+
 def _parse_date(val: Any) -> float | None:
     """Return UTC epoch seconds or ``None`` when absent/unparseable."""
     if isinstance(val, datetime):
@@ -282,6 +315,8 @@ def _parse_account(account_id: str, raw: Any, warnings: list[str]) -> Subscripti
         raise SubscriptionsValidationError(f"{ctx}.window_type must be one of {list(WINDOW_TYPES)}")
     cost = acc.get("monthly_cost_usd")
     monthly = None if cost is None else _non_neg_number(cost, f"{ctx}.monthly_cost_usd")
+    cap = acc.get("capacity_scale")
+    capacity_scale = None if cap is None else _pos_finite_number(cap, f"{ctx}.capacity_scale")
     currency = _opt_str(acc.get("currency"), f"{ctx}.currency") or "USD"
 
     missing: list[str] = []
@@ -309,6 +344,7 @@ def _parse_account(account_id: str, raw: Any, warnings: list[str]) -> Subscripti
         notes=_opt_str(acc.get("notes"), f"{ctx}.notes"),
         changes=changes,
         field_missing=tuple(missing),
+        capacity_scale=capacity_scale,
     )
 
 
@@ -447,3 +483,90 @@ def load_subscriptions(
         ),
         warnings,
     )
+
+# ---------------------------------------------------------------------------
+# plan capacity scaling for builtin inflight holds
+# ---------------------------------------------------------------------------
+
+
+def plan_capacity_scale(subs: Subscriptions | None, account_id: str, driver: str) -> float:
+    """Capacity multiplier ``S`` for ``account_id`` (``1.0`` == the plan the builtin holds were calibrated for).
+
+    Resolution order:
+    1. explicit ``capacity_scale`` (non-price-linear plans, e.g. Claude Max 20x -> 5x => ``0.25``);
+    2. ``monthly_cost_usd / DEFAULT_PLAN_BASELINE_USD[driver]``;
+    3. ``1.0`` (missing file, unparsed account, unknown driver, or any non-finite / <= 0 value).
+
+    Never raises: routing must never be blocked by a sidecar problem.
+    """
+    if subs is None:
+        return 1.0
+    try:
+        acc = subs.accounts.get(account_id)
+    except Exception:  # noqa: BLE001 - defensive: never break routing
+        return 1.0
+    if acc is None:
+        return 1.0
+
+    cap = getattr(acc, "capacity_scale", None)
+    if cap is not None:
+        try:
+            f = float(cap)
+        except (TypeError, ValueError):
+            return 1.0
+        return f if (math.isfinite(f) and f > 0) else 1.0
+
+    baseline = DEFAULT_PLAN_BASELINE_USD.get(driver)
+    cost = getattr(acc, "monthly_cost_usd", None)
+    if baseline is None or cost is None:
+        return 1.0
+    try:
+        c = float(cost)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(c) or c <= 0:
+        return 1.0
+    s = c / baseline
+    return s if (math.isfinite(s) and s > 0) else 1.0
+
+
+def scale_inflight_hold_pct(
+    base_pct: float, scale: float, *, min_pct: float = 0.05, max_pct: float = 50.0
+) -> float:
+    """Scale a builtin per-inflight hold by the plan capacity multiplier ``scale``.
+
+    ``base_pct <= 0`` stays ``0.0`` (a window without a builtin hold never gets an invented one);
+    an unusable ``scale`` returns ``base_pct`` unchanged; otherwise ``base_pct / scale`` clamped to
+    ``[min_pct, max_pct]`` and rounded to 2 decimals.
+    """
+    try:
+        b = float(base_pct)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(b) or b <= 0.0:
+        return 0.0
+    try:
+        s = float(scale)
+    except (TypeError, ValueError):
+        return b
+    if not math.isfinite(s) or s <= 0:
+        return b
+    return round(min(max_pct, max(min_pct, b / s)), 2)
+
+
+def load_subscriptions_best_effort(path: Path | None = None) -> Subscriptions:
+    """Load the sidecar for routing paths; any failure silently falls back to the default profile.
+
+    Honours ``AGENT_BROKER_SUBSCRIPTIONS_PATH`` when ``path`` is not given. Never raises.
+    """
+    p = path
+    if p is None:
+        env_path = os.environ.get("AGENT_BROKER_SUBSCRIPTIONS_PATH")
+        p = Path(env_path).expanduser() if (env_path and env_path.strip()) else DEFAULT_SUBSCRIPTIONS_PATH
+    else:
+        p = Path(p)
+    try:
+        subs, _warnings = load_subscriptions(p)
+        return subs
+    except (OSError, SubscriptionsValidationError, UnicodeDecodeError):
+        return Subscriptions.default(p)

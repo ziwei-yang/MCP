@@ -547,6 +547,36 @@ def test_merge_active_segments_is_pure() -> None:
     assert segs[0]["n_done"] == 1 and segs[0]["k_max"] == 1
     assert segs[0]["eligible"] is True
 
+def test_q5_shows_plan_scale_and_only_counts_post_change_samples(env: Env) -> None:
+    cfg = SimpleNamespace(
+        accounts={"acc1": AccountConfig(account_id="acc1", driver="codex",
+                                        quota_overrides={"default": QuotaOverride(inflight_hold_5h_pct=10.0,
+                                                                            inflight_hold_7d_pct=1.5)})},
+        workers={"w1": WorkerConfig("w1", "acc1", "default", "model-a")},
+    )
+    env.quota(SC, [(T0 + i * H, float(i), T0 + 6 * D) for i in range(6)])
+    for i in range(4):
+        env.simple("review", model="model-a", started=T0 + i * H + 600, dur=600, out=1000)
+
+    # Codex $20 -> $200 => 10x capacity => builtin 10% / 1.5% shrinks to 1.0% / 0.15%
+    rep = env.report(_subs(_sub("acc1", monthly=200.0)), config=cfg)
+    r = one(rep, 5, scope=SC, window="7d")
+    assert r["plan_scale"] == pytest.approx(10.0)
+    assert r["current_hold_pct"] == pytest.approx(0.15)
+    assert r["sum_delta_pct"] == pytest.approx(4.0)
+    assert r["sum_n_done"] == 4
+    assert r["avg_pct_per_task"] == pytest.approx(1.0)
+
+    # plan change at T0 + 3H: only samples observed at/after the change are calibrated
+    rep2 = env.report(_subs(_sub("acc1", monthly=200.0, changes=(T0 + 3 * H,))), config=cfg)
+    r2 = one(rep2, 5, scope=SC, window="7d")
+    # 旧套餐时期的 3.0% 增量被裁掉，只剩换套餐后 1 个区间的 1.0%
+    assert r2["sum_delta_pct"] == pytest.approx(1.0)
+    assert r2["sum_n_done"] == 1
+    assert r2["avg_pct_per_task"] == pytest.approx(1.0)
+    assert "换套餐" in r2["window_note"]
+    assert r2["plan_scale"] == pytest.approx(10.0)
+
 
 # ---------------------------------------------------------------------------
 # Q6

@@ -8,16 +8,23 @@ from pathlib import Path
 
 import pytest
 
+from types import MappingProxyType
+
 from agent_broker import subscriptions as subs_mod
 from agent_broker.subscriptions import (
+    DEFAULT_PLAN_BASELINE_USD,
     DEFAULT_PRICE_REFERENCE,
     DEFAULT_SUBSCRIPTIONS_PATH,
     DEFAULT_THRESHOLDS,
     WINDOW_TYPES,
+    Subscription,
     Subscriptions,
     SubscriptionsValidationError,
     load_subscriptions,
+    load_subscriptions_best_effort,
+    plan_capacity_scale,
     price_for,
+    scale_inflight_hold_pct,
 )
 
 
@@ -347,3 +354,105 @@ def test_module_never_imports_config_publisher() -> None:
     src = Path(subs_mod.__file__).read_text(encoding="utf-8")
     assert "from agent_broker.config" not in src
     assert "from agent_broker import config" not in src
+
+# ---------------------------------------------------------------------------
+# plan capacity scaling (inflight_hold auto-scaling)
+# ---------------------------------------------------------------------------
+
+
+def _acc(account_id: str, *, monthly: float | None = None, capacity_scale: float | None = None) -> Subscription:
+    return Subscription(
+        account_id=account_id,
+        plan=None,
+        monthly_cost_usd=monthly,
+        currency="USD",
+        effective_from=None,
+        effective_to=None,
+        window_type="unknown",
+        notes=None,
+        changes=(),
+        capacity_scale=capacity_scale,
+    )
+
+
+def _mk_subs(*accs: Subscription) -> Subscriptions:
+    return Subscriptions(accounts=MappingProxyType({a.account_id: a for a in accs}), loaded=True)
+
+
+def test_default_plan_baseline_usd_table() -> None:
+    assert dict(DEFAULT_PLAN_BASELINE_USD) == {"codex": 20.0, "claude": 200.0, "agy": 200.0, "minimax": 185.0}
+
+
+def test_capacity_scale_valid_value_parses(tmp_path: Path) -> None:
+    subs, warnings = load_subscriptions(_write(tmp_path, "accounts:\n  a1:\n    capacity_scale: 0.25\n"))
+    assert warnings == []
+    assert subs.accounts["a1"].capacity_scale == 0.25
+    subs2, _ = load_subscriptions(_write(tmp_path, "accounts:\n  a1:\n    capacity_scale: 4\n"))
+    assert subs2.accounts["a1"].capacity_scale == 4.0
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["0", "-0.5", "true", "'0.5'", ".nan", ".inf", "-.inf", "[1]", "{a: 1}"],
+)
+def test_capacity_scale_invalid_rejected(tmp_path: Path, value: str) -> None:
+    with pytest.raises(SubscriptionsValidationError, match="capacity_scale"):
+        load_subscriptions(_write(tmp_path, f"accounts:\n  a1:\n    capacity_scale: {value}\n"))
+
+
+def test_plan_capacity_scale_price_ratio_and_explicit_override() -> None:
+    assert plan_capacity_scale(None, "codex_acc01", "codex") == 1.0
+    assert plan_capacity_scale(Subscriptions.default(), "codex_acc01", "codex") == 1.0
+    assert plan_capacity_scale(_mk_subs(_acc("codex_acc01", monthly=20.0)), "codex_acc01", "codex") == 1.0
+    assert plan_capacity_scale(_mk_subs(_acc("codex_acc01", monthly=200.0)), "codex_acc01", "codex") == 10.0
+    # explicit capacity_scale wins over the price ratio (non-linear plans)
+    assert plan_capacity_scale(_mk_subs(_acc("codex_acc01", monthly=200.0, capacity_scale=0.25)), "codex_acc01", "codex") == 0.25
+    # unknown account / unknown driver / missing cost all fall back to 1.0
+    assert plan_capacity_scale(_mk_subs(_acc("codex_acc01", monthly=200.0)), "other", "codex") == 1.0
+    assert plan_capacity_scale(_mk_subs(_acc("codex_acc01", monthly=200.0)), "codex_acc01", "kimi") == 1.0
+    assert plan_capacity_scale(_mk_subs(_acc("codex_acc01")), "codex_acc01", "codex") == 1.0
+    # defensive: non-finite / <= 0 never breaks routing
+    assert plan_capacity_scale(_mk_subs(_acc("codex_acc01", monthly=float("nan"))), "codex_acc01", "codex") == 1.0
+    assert plan_capacity_scale(_mk_subs(_acc("codex_acc01", monthly=0.0)), "codex_acc01", "codex") == 1.0
+    assert plan_capacity_scale(_mk_subs(_acc("codex_acc01", monthly=20.0, capacity_scale=float("inf"))), "codex_acc01", "codex") == 1.0
+    assert plan_capacity_scale(_mk_subs(_acc("codex_acc01", monthly=20.0, capacity_scale=float("nan"))), "codex_acc01", "codex") == 1.0
+    assert plan_capacity_scale(_mk_subs(_acc("codex_acc01", monthly=20.0, capacity_scale=-1.0)), "codex_acc01", "codex") == 1.0
+
+
+def test_scale_inflight_hold_pct_clamps_and_preserves_zero() -> None:
+    assert scale_inflight_hold_pct(10.0, 10.0) == 1.0
+    assert scale_inflight_hold_pct(1.5, 10.0) == 0.15
+    # a window with no builtin hold never gets an invented hold
+    assert scale_inflight_hold_pct(0.0, 0.25) == 0.0
+    assert scale_inflight_hold_pct(0.3, 0.25) == 1.2
+    # clamps
+    assert scale_inflight_hold_pct(0.3, 1000.0) == 0.05
+    assert scale_inflight_hold_pct(15.0, 0.1) == 50.0
+    # invalid scale -> base value untouched
+    assert scale_inflight_hold_pct(10.0, float("nan")) == 10.0
+    assert scale_inflight_hold_pct(10.0, float("inf")) == 10.0
+    assert scale_inflight_hold_pct(10.0, 0.0) == 10.0
+    assert scale_inflight_hold_pct(10.0, -2.0) == 10.0
+
+
+def test_load_subscriptions_best_effort_never_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AGENT_BROKER_SUBSCRIPTIONS_PATH", raising=False)
+    missing = load_subscriptions_best_effort(tmp_path / "nope" / "subscriptions.yaml")
+    assert missing.loaded is False
+    assert dict(missing.accounts) == {}
+    broken = load_subscriptions_best_effort(_write(tmp_path, "accounts: {a1: {plan: x}\n"))
+    assert broken.loaded is False
+    assert dict(broken.accounts) == {}
+    good = load_subscriptions_best_effort(_write(tmp_path, "accounts:\n  a1:\n    monthly_cost_usd: 200.0\n"))
+    assert good.loaded is True
+    assert good.accounts["a1"].monthly_cost_usd == 200.0
+
+
+def test_load_subscriptions_best_effort_env_var(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    good = _write(tmp_path, "accounts:\n  a1:\n    monthly_cost_usd: 42.0\n")
+    monkeypatch.setenv("AGENT_BROKER_SUBSCRIPTIONS_PATH", str(good))
+    subs = load_subscriptions_best_effort()
+    assert subs.loaded is True
+    assert subs.accounts["a1"].monthly_cost_usd == 42.0
+    monkeypatch.setenv("AGENT_BROKER_SUBSCRIPTIONS_PATH", str(tmp_path / "gone.yaml"))
+    assert load_subscriptions_best_effort().loaded is False

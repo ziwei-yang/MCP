@@ -36,6 +36,7 @@ from .subscriptions import (
     Subscriptions,
     SubscriptionsValidationError,
     load_subscriptions,
+    plan_capacity_scale,
     price_for,
 )
 
@@ -1954,7 +1955,9 @@ def _scope_anchors(ctx: _Ctx) -> dict[str, dict[str, Any]]:
     return out
 
 
-def _current_holds(config: Any, worker_id: str | None) -> tuple[float | None, float | None]:
+def _current_holds(
+    config: Any, worker_id: str | None, subs: Subscriptions | None = None
+) -> tuple[float | None, float | None]:
     workers = getattr(config, "workers", None)
     accounts = getattr(config, "accounts", None)
     if not isinstance(workers, Mapping) or not isinstance(accounts, Mapping) or worker_id not in workers:
@@ -1963,8 +1966,21 @@ def _current_holds(config: Any, worker_id: str | None) -> tuple[float | None, fl
     acct = accounts.get(w.account)
     if acct is None:
         return None, None
-    h5, h7 = _router.resolve_inflight_hold_pcts(acct, w.quota_bucket, w)
+    h5, h7 = _router.resolve_inflight_hold_pcts(acct, w.quota_bucket, w, subs=subs)
     return float(h5), float(h7)
+
+
+def _plan_scale_for_worker(
+    config: Any, worker_id: str | None, subs: Subscriptions | None, account_id: str | None, driver: str
+) -> float:
+    """Capacity multiplier behind the hold shown by :func:`_current_holds` (same account/driver pair)."""
+    workers = getattr(config, "workers", None)
+    accounts = getattr(config, "accounts", None)
+    if isinstance(workers, Mapping) and isinstance(accounts, Mapping) and worker_id in workers:
+        acct = accounts.get(workers[worker_id].account)
+        if acct is not None:
+            return plan_capacity_scale(subs, acct.account_id, acct.driver)
+    return plan_capacity_scale(subs, str(account_id) if account_id else "", driver)
 
 
 def _recommend(delta: float | None, *, n: int, min_n: int, unknown_flag: bool) -> str:
@@ -3448,6 +3464,16 @@ def compute_q5(ctx: "_Ctx") -> Section:
     for sid in sorted(quota):
         samples = quota[sid]
         driver, bucket = meta[sid]
+        account_id = accounts.get(sid)
+        # 换套餐后只统计新套餐时期的采样段（旧套餐的占比不能混进新套餐的校准）。
+        change_dates = [d for d in plan_change_dates(ctx.subs, account_id) if d <= ctx.until]
+        latest_change = max(change_dates) if change_dates else None
+        change_note = ""
+        if latest_change is not None:
+            trimmed = [s for s in samples if (_f(_get(s, "observed_at")) or 0.0) >= latest_change]
+            if trimmed:
+                samples = trimmed
+                change_note = "仅统计换套餐后（%s 起）的采样段" % _date_label(latest_change)
         keys = set(_main_scope_keys(driver, bucket))
         obs = [float(_get(s, "observed_at")) for s in samples if _f(_get(s, "observed_at")) is not None]
         if len(obs) < 2:
@@ -3458,7 +3484,8 @@ def compute_q5(ctx: "_Ctx") -> Section:
         covered = scan.get(driver)
         workers = Counter(str(a.get("worker_id")) for a in atts if a.get("worker_id"))
         dom_worker = workers.most_common(1)[0][0] if workers else None
-        cur5, cur7 = _current_holds(ctx.config, dom_worker)
+        cur5, cur7 = _current_holds(ctx.config, dom_worker, subs=ctx.subs)
+        plan_scale = _plan_scale_for_worker(ctx.config, dom_worker, ctx.subs, account_id, driver)
         for window_kind, cur_hold in (("7d", cur7), ("5h", cur5)):
             if window_kind == "5h":
                 observable = any((_f(_get(s, "used_5h")) or 0.0) > 0 for s in samples)
@@ -3467,7 +3494,7 @@ def compute_q5(ctx: "_Ctx") -> Section:
             base = {
                 "kind": "hold_calibration", "scope": sid, "account_id": accounts.get(sid),
                 "worker_id": dom_worker, "window": window_kind, "window_observable": observable,
-                "current_hold_pct": cur_hold, "note": MANUAL_CONFIRM_NOTE,
+                "current_hold_pct": cur_hold, "plan_scale": plan_scale, "note": MANUAL_CONFIRM_NOTE,
             }
             if not observable:
                 rows.append({**base, "segments_total": 0, "segments_eligible": 0, "avg_pct_per_task": None,
@@ -3517,7 +3544,7 @@ def compute_q5(ctx: "_Ctx") -> Section:
                 "recommendation": rec,
                 "segments": segs,
                 "status": "ok" if eligible else "insufficient_sample",
-                "window_note": "",
+                "window_note": change_note,
             })
     has_config = isinstance(getattr(ctx.config, "workers", None), Mapping)
     metrics = [

@@ -38,6 +38,7 @@ from agent_broker.router import (
     resolve_dynamic_reserve_policy,
     route_turn,
 )
+from agent_broker.subscriptions import Subscriptions
 
 
 SCHEMA_SQL = """
@@ -1126,6 +1127,7 @@ class BrokerDB:
         runner_start_time: str,
         *,
         now: float | None = None,
+        subs: Subscriptions | None = None,
     ) -> ClaimResult:
         """Atomically claim (task_id, turn_id) as `starting` inside BEGIN IMMEDIATE."""
         ts = time.time() if now is None else now
@@ -1273,10 +1275,11 @@ class BrokerDB:
                     role_name,
                     requested_worker=(req_worker or orig_worker_id) if (role_name == "planner" or sticky_fable) else None,
                     explicit_override=bool(req_worker),
+                    subs=subs,
                 )
             else:
                 req_worker = task["requested_worker"] if "requested_worker" in task.keys() else None
-                decision = route_turn(config, state, role_name, requested_worker=req_worker)
+                decision = route_turn(config, state, role_name, requested_worker=req_worker, subs=subs)
 
             if decision.selected_worker_id is None:
                 err = decision.error_code or ErrorCode.QUOTA_BLOCKED
@@ -1535,6 +1538,7 @@ class BrokerDB:
         token_status: str | None = None,
         token_source: str | None = None,
         now: float | None = None,
+        subs: Subscriptions | None = None,
     ) -> tuple[bool, str | None]:
         """Unconditionally record 429 cooldown + invalidated_seq; atomically create retry attempt if eligible (§3.2).
 
@@ -1620,7 +1624,7 @@ class BrokerDB:
             if can_retry:
                 state = self.build_routing_state(conn, config, ts)
                 req_worker = task["requested_worker"] if "requested_worker" in task.keys() else None
-                decision = route_turn(config, state, task["role"], requested_worker=req_worker)
+                decision = route_turn(config, state, task["role"], requested_worker=req_worker, subs=subs)
                 if decision.selected_worker_id is not None:
                     wid = decision.selected_worker_id
                     wcfg = config.workers[wid]

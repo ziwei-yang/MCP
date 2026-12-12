@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import time
+from types import MappingProxyType
 
 import yaml
 
@@ -18,7 +19,16 @@ from agent_broker.models import (
     StickyBlockState,
     WindowUsage,
 )
-from agent_broker.router import compute_subject_hash, make_quota_scope_id, route_turn
+from agent_broker.router import (
+    _evaluate_worker_base,
+    aggregate_planner_shared_scopes,
+    compute_subject_hash,
+    make_quota_scope_id,
+    resolve_inflight_hold_pcts,
+    route_turn,
+    route_turn_fanout,
+)
+from agent_broker.subscriptions import Subscription, Subscriptions
 
 
 def _base_state(now: float = 1000.0) -> tuple:
@@ -922,3 +932,189 @@ def test_db_claim_attempt_enforces_inflight_quota_hold_across_concurrent_claims(
     )
     _, c6 = _new_review_and_claim(6)
     assert c6.claimed and c6.decision.selected_worker_id == "codex_acc01"
+
+# ---------------------------------------------------------------------------
+# plan-scaled inflight_hold (subscriptions.yaml capacity scaling)
+# ---------------------------------------------------------------------------
+
+
+def _sub_entry(account_id: str, *, monthly: float | None = None, capacity_scale: float | None = None) -> Subscription:
+    return Subscription(
+        account_id=account_id,
+        plan=None,
+        monthly_cost_usd=monthly,
+        currency="USD",
+        effective_from=None,
+        effective_to=None,
+        window_type="unknown",
+        notes=None,
+        changes=(),
+        capacity_scale=capacity_scale,
+    )
+
+
+def _subs_map(*entries: Subscription) -> Subscriptions:
+    return Subscriptions(accounts=MappingProxyType({e.account_id: e for e in entries}), loaded=True)
+
+
+def test_inflight_hold_auto_scales_with_plan_capacity() -> None:
+    cfg, _state, _scopes = _base_state()
+
+    # subs=None must keep today's behaviour exactly (never reads $HOME in pure unit tests)
+    assert resolve_inflight_hold_pcts(cfg.accounts["codex_acc01"], "default", cfg.workers["codex_acc01"]) == (10.0, 1.5)
+
+    # Codex $20 -> $200 == 10x capacity => 10% -> 1.0%, 1.5% -> 0.15%
+    up = _subs_map(_sub_entry("codex_acc01", monthly=200.0))
+    assert resolve_inflight_hold_pcts(cfg.accounts["codex_acc01"], "default", cfg.workers["codex_acc01"], subs=up) == (1.0, 0.15)
+
+    # Claude Max 20x -> 5x (non-linear): explicit capacity_scale 0.25 => 0.0 stays 0.0, 0.3 * 4 = 1.2
+    down = _subs_map(_sub_entry("claude_acc01", monthly=200.0, capacity_scale=0.25))
+    assert resolve_inflight_hold_pcts(cfg.accounts["claude_acc01"], "default", cfg.workers["opus_acc01"], subs=down) == (0.0, 1.2)
+
+    # clamps: tiny -> 0.05 floor, huge -> 50.0 ceiling
+    tiny = _subs_map(_sub_entry("agy_acc01", capacity_scale=1000.0))
+    assert resolve_inflight_hold_pcts(cfg.accounts["agy_acc01"], "gemini", cfg.workers["neo_acc01"], subs=tiny) == (0.05, 0.05)
+    huge = _subs_map(_sub_entry("agy_acc01", capacity_scale=0.001))
+    assert resolve_inflight_hold_pcts(cfg.accounts["agy_acc01"], "3p", cfg.workers["agy_opus_acc01"], subs=huge) == (50.0, 50.0)
+
+
+def test_config_explicit_inflight_hold_override_survives_rebuild_branches() -> None:
+    d = yaml.safe_load(DEFAULT_CONFIG_YAML)
+    # claude_acc01 is planner-shared -> hits the planner-shared QuotaOverride rebuild branch
+    d["accounts"]["claude_acc01"]["quota_overrides"]["default"]["inflight_hold_7d_pct"] = 2.0
+    # agy_acc01:gemini -> hits the max_reserve_5h_pct rebuild branch
+    d["accounts"]["agy_acc01"]["quota_overrides"]["gemini"]["inflight_hold_7d_pct"] = 2.0
+    cfg = parse_and_validate_config(yaml.safe_dump(d))
+
+    ov_cl = cfg.accounts["claude_acc01"].quota_overrides["default"]
+    assert ov_cl.inflight_hold_7d_explicit is True
+    assert ov_cl.inflight_hold_5h_explicit is False
+    ov_ag = cfg.accounts["agy_acc01"].quota_overrides["gemini"]
+    assert ov_ag.inflight_hold_7d_explicit is True
+    assert ov_ag.inflight_hold_5h_explicit is False
+
+    # a 10x capacity bump must NOT scale manually pinned values
+    ten_x = _subs_map(_sub_entry("claude_acc01", capacity_scale=10.0), _sub_entry("agy_acc01", capacity_scale=10.0))
+    assert resolve_inflight_hold_pcts(cfg.accounts["claude_acc01"], "default", cfg.workers["opus_acc01"], subs=ten_x) == (0.0, 2.0)
+    assert resolve_inflight_hold_pcts(cfg.accounts["agy_acc01"], "gemini", cfg.workers["neo_acc01"], subs=ten_x) == (0.1, 2.0)
+
+
+def test_fanout_and_429_retry_use_plan_scaled_holds(tmp_path: Path) -> None:
+    cfg, state, scopes = _base_state(now=70_000.0)
+    H = 3600.0
+    # Codex 5h threshold is 100%: used 89% + 2 inflight * 10% hold = 109% (blocked), but 2 * 1.0% = 91% (ok).
+    state.snapshots[scopes["cx"]] = QuotaSnapshot(
+        scopes["cx"], "codex", "default",
+        {"5h": WindowUsage("5h", 89.0, 70_000.0 + 2 * H), "7d": WindowUsage("7d", 50.0, 70_000.0 + 100 * H)},
+        True, 50, 69999.0, 70_000.0,
+    )
+    state.scope_inflight[scopes["cx"]] = 2
+    up = _subs_map(_sub_entry("codex_acc01", monthly=200.0))
+
+    # engine_status / _evaluate_worker_base path
+    shared, unresolved = aggregate_planner_shared_scopes(cfg, state)
+    assert _evaluate_worker_base(cfg, state, "codex_acc01", "review", shared, unresolved).eligible is False
+    assert _evaluate_worker_base(cfg, state, "codex_acc01", "review", shared, unresolved, subs=up).eligible is True
+
+    # dual-review fanout=2 path
+    f0 = route_turn_fanout(cfg, state, "review", fanout=2)
+    assert "codex_acc01" not in f0.selected_worker_ids
+    assert next(e for e in f0.evaluations if e.worker_id == "codex_acc01").eligible is False
+    f1 = route_turn_fanout(cfg, state, "review", fanout=2, subs=up)
+    assert "codex_acc01" in f1.selected_worker_ids
+    assert next(e for e in f1.evaluations if e.worker_id == "codex_acc01").eligible is True
+
+    # 429 retry path (db.cas_handle_429) must scale identically
+    def _seed(name: str):
+        db = BrokerDB(tmp_path / f"{name}.db")
+        c = db.publish_config_text(DEFAULT_CONFIG_YAML)
+        now = 90_000.0
+        for aid, subj, snaps in (
+            (
+                "codex_acc01",
+                "codex-sub",
+                [
+                    QuotaSnapshot(
+                        "", "codex", "default",
+                        {"5h": WindowUsage("5h", 89.0, now + 2 * H), "7d": WindowUsage("7d", 40.0, now + 100 * H)},
+                        True, 1, now - 1, now,
+                    )
+                ],
+            ),
+            (
+                "agy_acc01",
+                "agy-sub",
+                [
+                    QuotaSnapshot(
+                        "", "agy", "gemini",
+                        {"5h": WindowUsage("5h", 1.0, now + 5 * H), "7d": WindowUsage("7d", 99.0, now + 100 * H)},
+                        True, 1, now - 1, now,
+                    ),
+                    QuotaSnapshot(
+                        "", "agy", "3p",
+                        {"5h": WindowUsage("5h", 1.0, now + 5 * H), "7d": WindowUsage("7d", 99.0, now + 100 * H)},
+                        True, 1, now - 1, now,
+                    ),
+                ],
+            ),
+            (
+                "claude_acc01",
+                "claude-sub",
+                [
+                    QuotaSnapshot(
+                        "", "claude", "default",
+                        {"5h": WindowUsage("5h", 10.0, now + 5 * H), "7d": WindowUsage("7d", 30.0, now + 100 * H)},
+                        True, 1, now - 1, now,
+                    )
+                ],
+            ),
+        ):
+            seq = db.acquire_probe_lease(aid, 10.0, now=now)
+            assert seq is not None
+            db.commit_probe_snapshot(c, aid, subj, f"fp-{aid}", seq, now - 1, snaps, now=now)
+
+        def _claim(role: str, idx: int):
+            tid, _ = db.create_task(
+                role=role,
+                mode="read_only" if role == "review" else "write",
+                prompt=f"{role} #{idx}",
+                repo_root="/tmp",
+                workdir="/tmp",
+                target_branch="main",
+                base_oid="0" * 40,
+                now=now + idx,
+            )
+            cl = db.claim_attempt(c, tid, 1, 1000 + idx, f"t{idx}", now=now + idx)
+            assert cl.claimed and cl.attempt_id is not None, (role, idx, cl.error_code)
+            db.cas_start_running(cl.attempt_id, 2000 + idx, f"s{idx}", 900, now=now + idx)
+            return cl
+
+        # 2 running Codex review attempts -> codex inflight = 2
+        c1 = _claim("review", 1)
+        c2 = _claim("review", 2)
+        assert (c1.decision.selected_worker_id, c2.decision.selected_worker_id) == ("codex_acc01", "codex_acc01")
+        # the attempt that will hit 429 lands on Claude (Codex already at the unscaled hold limit)
+        c3 = _claim("implement", 3)
+        assert c3.decision.selected_worker_id == "opus_acc01"
+        return db, c, c3.attempt_id, now
+
+    db_a, cfg_a, att_a, now_a = _seed("unscaled")
+    won_a, retry_a = db_a.cas_handle_429(
+        cfg_a, att_a, cooldown_until=now_a + 1800,
+        clean_baseline_for_retry=True, runner_pid=100, runner_start_time="t0", now=now_a + 10,
+    )
+    assert won_a is True
+    assert retry_a is None  # unscaled 10% hold still blocks the Codex retry
+
+    db_b, cfg_b, att_b, now_b = _seed("scaled")
+    won_b, retry_b = db_b.cas_handle_429(
+        cfg_b, att_b, cooldown_until=now_b + 1800,
+        clean_baseline_for_retry=True, runner_pid=100, runner_start_time="t0", now=now_b + 10, subs=up,
+    )
+    assert won_b is True
+    assert retry_b is not None  # scaled 1.0% hold lets the retry through
+    with db_b.readonly() as conn:
+        row = conn.execute(
+            "SELECT worker_id FROM attempts WHERE attempt_id = ?", (retry_b,)
+        ).fetchone()
+    assert row["worker_id"] == "codex_acc01"

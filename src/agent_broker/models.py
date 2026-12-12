@@ -231,6 +231,10 @@ class QuotaOverride:
     max_reserve_5h_pct: float | None = None
     inflight_hold_5h_pct: float | None = None
     inflight_hold_7d_pct: float | None = None
+    # True only when the raw config.yaml dict explicitly contained the key above (never for builtin
+    # defaults injected by the parser). Manually pinned holds must never be auto-scaled by plan capacity.
+    inflight_hold_5h_explicit: bool = False
+    inflight_hold_7d_explicit: bool = False
 
 
 @dataclass(frozen=True)

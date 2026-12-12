@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import os
 from pathlib import Path
@@ -190,6 +191,8 @@ def _parse_quota_override(raw: Any, ctx: str) -> QuotaOverride:
         max_reserve_5h_pct=r_5h,
         inflight_hold_5h_pct=h_5h,
         inflight_hold_7d_pct=h_7d,
+        inflight_hold_5h_explicit="inflight_hold_5h_pct" in d,
+        inflight_hold_7d_explicit="inflight_hold_7d_pct" in d,
     )
 
 
@@ -487,17 +490,8 @@ def parse_and_validate_config(
             if gem_ov is None:
                 qov["gemini"] = QuotaOverride(max_reserve_5h_pct=10.0)
             elif gem_ov.max_reserve_5h_pct is None:
-                qov["gemini"] = QuotaOverride(
-                    block_above_5h_pct=gem_ov.block_above_5h_pct,
-                    block_above_7d_pct=gem_ov.block_above_7d_pct,
-                    local_window_budget=gem_ov.local_window_budget,
-                    reserve_per_hour_pct=gem_ov.reserve_per_hour_pct,
-                    reserve_per_day_pct=gem_ov.reserve_per_day_pct,
-                    max_reserve_pct=gem_ov.max_reserve_pct,
-                    max_reserve_5h_pct=10.0,
-                    inflight_hold_5h_pct=gem_ov.inflight_hold_5h_pct,
-                    inflight_hold_7d_pct=gem_ov.inflight_hold_7d_pct,
-                )
+                # dataclasses.replace keeps every other field (incl. inflight_hold_*_explicit) intact.
+                qov["gemini"] = replace(gem_ov, max_reserve_5h_pct=10.0)
 
         # Built-in dynamic reserve for planner-shared Claude account when reserve keys are omitted:
         # 1%/hour within each day, capped at 15%/day, overall capped at 50%.
@@ -514,16 +508,11 @@ def parse_and_validate_config(
                 and cur.reserve_per_day_pct is None
                 and cur.max_reserve_pct is None
             ):
-                qov["default"] = QuotaOverride(
-                    block_above_5h_pct=cur.block_above_5h_pct,
-                    block_above_7d_pct=cur.block_above_7d_pct,
-                    local_window_budget=cur.local_window_budget,
+                qov["default"] = replace(
+                    cur,
                     reserve_per_hour_pct=1.0,
                     reserve_per_day_pct=15.0,
                     max_reserve_pct=50.0,
-                    max_reserve_5h_pct=cur.max_reserve_5h_pct,
-                    inflight_hold_5h_pct=cur.inflight_hold_5h_pct,
-                    inflight_hold_7d_pct=cur.inflight_hold_7d_pct,
                 )
 
         # Built-in empirical per-inflight quota holds (5h, 7d) per driver/bucket when omitted:
@@ -544,14 +533,9 @@ def parse_and_validate_config(
             if cur is None:
                 qov[h_bkt] = QuotaOverride(inflight_hold_5h_pct=def_h5, inflight_hold_7d_pct=def_h7)
             elif cur.inflight_hold_5h_pct is None or cur.inflight_hold_7d_pct is None:
-                qov[h_bkt] = QuotaOverride(
-                    block_above_5h_pct=cur.block_above_5h_pct,
-                    block_above_7d_pct=cur.block_above_7d_pct,
-                    local_window_budget=cur.local_window_budget,
-                    reserve_per_hour_pct=cur.reserve_per_hour_pct,
-                    reserve_per_day_pct=cur.reserve_per_day_pct,
-                    max_reserve_pct=cur.max_reserve_pct,
-                    max_reserve_5h_pct=cur.max_reserve_5h_pct,
+                # Only fill the missing builtin hold; a manually pinned one keeps its *_explicit flag.
+                qov[h_bkt] = replace(
+                    cur,
                     inflight_hold_5h_pct=def_h5 if cur.inflight_hold_5h_pct is None else cur.inflight_hold_5h_pct,
                     inflight_hold_7d_pct=def_h7 if cur.inflight_hold_7d_pct is None else cur.inflight_hold_7d_pct,
                 )

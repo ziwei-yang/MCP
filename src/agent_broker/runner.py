@@ -88,6 +88,7 @@ from agent_broker.router import (
     route_turn_fanout,
 )
 from agent_broker.rules import build_rules_preamble, discover_repo_rules
+from agent_broker.subscriptions import load_subscriptions_best_effort
 
 
 _MANAGED_TASK_DIR_RE = re.compile(r"^t-[0-9a-f]{8,}$")
@@ -1355,7 +1356,7 @@ class BrokerService:
         ):
             with self.db.readonly() as conn:
                 rstate = self.db.build_routing_state(conn, config, time.time())
-            fdec = route_turn_fanout(config, rstate, task["role"], fanout=2)
+            fdec = route_turn_fanout(config, rstate, task["role"], fanout=2, subs=load_subscriptions_best_effort())
             if len(fdec.selected_worker_ids) >= 2:
                 return self._run_dual_review_turn(
                     config, task, turn, fdec.selected_worker_ids, warnings
@@ -1370,7 +1371,9 @@ class BrokerService:
 
         runner_pid = os.getpid()
         runner_start = get_process_start_time(runner_pid) or str(time.time())
-        claim = self.db.claim_attempt(config, task_id, turn_id, runner_pid, runner_start)
+        claim = self.db.claim_attempt(
+            config, task_id, turn_id, runner_pid, runner_start, subs=load_subscriptions_best_effort()
+        )
         if not claim.claimed or claim.attempt_id is None:
             return {
                 "task_id": task_id,
@@ -1623,6 +1626,7 @@ class BrokerService:
                     won, next_att = self.db.cas_handle_429(
                         config,
                         attempt_id,
+                        subs=load_subscriptions_best_effort(),
                         cooldown_until=parsed.retry_after_ts,
                         clean_baseline_for_retry=clean_for_retry,
                         runner_pid=runner_pid,
@@ -1816,7 +1820,8 @@ class BrokerService:
             }
 
         shared_scopes, unresolved_drivers = aggregate_planner_shared_scopes(config, state)
-        r_eff = compute_review_effective_reserved(config, state, shared_scopes, unresolved_drivers)
+        subs = load_subscriptions_best_effort()
+        r_eff = compute_review_effective_reserved(config, state, shared_scopes, unresolved_drivers, subs=subs)
 
         # Identify quota_keys whose enabled workers only participate in review (and optional
         # fallback-only work tiers), never in a normal primary work tier. On the status bar
@@ -1863,7 +1868,8 @@ class BrokerService:
                 eval_role = rname
                 break
             ev = _evaluate_worker_base(
-                config, state, wid, eval_role, shared_scopes, unresolved_drivers, check_concurrency=True
+                config, state, wid, eval_role, shared_scopes, unresolved_drivers,
+                check_concurrency=True, subs=subs,
             )
             freshness = ev.freshness
             if snap is not None and freshness == Freshness.UNKNOWN:

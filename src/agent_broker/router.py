@@ -22,6 +22,7 @@ from agent_broker.models import (
     is_model_forbidden,
     pick_highest_priority_error,
 )
+from agent_broker.subscriptions import Subscriptions, plan_capacity_scale, scale_inflight_hold_pct
 
 
 def tier_is_active(tier: TierConfig, now: float) -> bool:
@@ -163,22 +164,43 @@ def resolve_inflight_hold_pcts(
     acct: AccountConfig,
     bucket: str,
     worker: WorkerConfig | None = None,
+    *,
+    subs: Subscriptions | None = None,
 ) -> tuple[float, float]:
-    """Return `(hold_5h_pct, hold_7d_pct)` reserved per currently inflight attempt in hard-block checks."""
+    """Return `(hold_5h_pct, hold_7d_pct)` reserved per currently inflight attempt in hard-block checks.
+
+    When ``subs`` is provided, holds that were NOT hand-pinned in ``config.yaml`` are auto-scaled by the
+    account's plan capacity (see ``subscriptions.plan_capacity_scale``). ``subs=None`` keeps today's
+    behaviour byte-for-byte and never touches ``$HOME`` (pure unit tests stay hermetic).
+    """
     h5 = 0.0
     h7 = 0.0
+    h5_explicit = False
+    h7_explicit = False
     acct_ov = acct.quota_overrides.get(bucket)
     if acct_ov:
         if acct_ov.inflight_hold_5h_pct is not None:
             h5 = acct_ov.inflight_hold_5h_pct
+            h5_explicit = bool(getattr(acct_ov, "inflight_hold_5h_explicit", False))
         if acct_ov.inflight_hold_7d_pct is not None:
             h7 = acct_ov.inflight_hold_7d_pct
+            h7_explicit = bool(getattr(acct_ov, "inflight_hold_7d_explicit", False))
     if worker and worker.quota_overrides:
         if worker.quota_overrides.inflight_hold_5h_pct is not None:
             h5 = worker.quota_overrides.inflight_hold_5h_pct
+            h5_explicit = bool(getattr(worker.quota_overrides, "inflight_hold_5h_explicit", False))
         if worker.quota_overrides.inflight_hold_7d_pct is not None:
             h7 = worker.quota_overrides.inflight_hold_7d_pct
-    return (max(0.0, h5), max(0.0, h7))
+            h7_explicit = bool(getattr(worker.quota_overrides, "inflight_hold_7d_explicit", False))
+    h5 = max(0.0, h5)
+    h7 = max(0.0, h7)
+    if subs is not None:
+        scale = plan_capacity_scale(subs, acct.account_id, acct.driver)
+        if not h5_explicit:
+            h5 = scale_inflight_hold_pct(h5, scale)
+        if not h7_explicit:
+            h7 = scale_inflight_hold_pct(h7, scale)
+    return (h5, h7)
 
 
 FABLE_CLAUDE_SHARE_PCT = 50.0
@@ -461,6 +483,7 @@ def _evaluate_worker_base(
     *,
     check_concurrency: bool = True,
     explicit_override: bool = False,
+    subs: Subscriptions | None = None,
 ) -> CandidateEvaluation:
     """Evaluate a single worker candidate (without cross-pool guaranteed_slots check)."""
     worker = config.workers.get(worker_id)
@@ -713,7 +736,7 @@ def _evaluate_worker_base(
         # while parallel bursts automatically narrow as remaining headroom shrinks).
         reserve_policy = resolve_dynamic_reserve_policy(acct, worker.quota_bucket, worker)
         max_reserve_5h = resolve_dynamic_reserve_5h_pct(acct, worker.quota_bucket, worker)
-        hold_5h_pct, hold_7d_pct = resolve_inflight_hold_pcts(acct, worker.quota_bucket, worker)
+        hold_5h_pct, hold_7d_pct = resolve_inflight_hold_pcts(acct, worker.quota_bucket, worker, subs=subs)
         fable_used = _companion_fable_used_pct(
             acct.driver, worker.quota_bucket, acct_info.subject_hash, state.snapshots, state.now
         )
@@ -851,6 +874,7 @@ def review_all_roles_runnable(
     state: RuntimeRoutingState,
     shared_scopes: set[str],
     unresolved_shared_drivers: set[str],
+    subs: Subscriptions | None = None,
 ) -> bool:
     """True iff every role in `review` pool has >= 1 eligible candidate in tier 1."""
     review_pool = config.pools.get("review")
@@ -866,7 +890,8 @@ def review_all_roles_runnable(
     for rname in review_roles:
         ok = any(
             _evaluate_worker_base(
-                config, state, wid, rname, shared_scopes, unresolved_shared_drivers, check_concurrency=True
+                config, state, wid, rname, shared_scopes, unresolved_shared_drivers,
+                check_concurrency=True, subs=subs,
             ).eligible
             for wid in tier1_workers
         )
@@ -880,6 +905,7 @@ def compute_review_effective_reserved(
     state: RuntimeRoutingState,
     shared_scopes: set[str],
     unresolved_shared_drivers: set[str],
+    subs: Subscriptions | None = None,
 ) -> int:
     """R_eff ∈ {0, 1} per §4.1.2."""
     review_pool = config.pools.get("review")
@@ -887,7 +913,7 @@ def compute_review_effective_reserved(
         return 0
     if state.review_inflight > 0:
         return 0
-    return 1 if review_all_roles_runnable(config, state, shared_scopes, unresolved_shared_drivers) else 0
+    return 1 if review_all_roles_runnable(config, state, shared_scopes, unresolved_shared_drivers, subs=subs) else 0
 
 
 def route_turn(
@@ -897,6 +923,7 @@ def route_turn(
     *,
     requested_worker: str | None = None,
     explicit_override: bool = False,
+    subs: Subscriptions | None = None,
 ) -> RouteDecision:
     """Deterministic 4-step tier arbitration & routing (§4.1.2 & §4.1.3).
 
@@ -929,7 +956,7 @@ def route_turn(
         )
 
     shared_scopes, unresolved_shared_drivers = aggregate_planner_shared_scopes(config, state)
-    r_eff = compute_review_effective_reserved(config, state, shared_scopes, unresolved_shared_drivers)
+    r_eff = compute_review_effective_reserved(config, state, shared_scopes, unresolved_shared_drivers, subs=subs)
     is_review_pool = pool.pool_name == "review"
 
     all_evals: list[CandidateEvaluation] = []
@@ -945,6 +972,7 @@ def route_turn(
             unresolved_shared_drivers,
             check_concurrency=True,
             explicit_override=override,
+            subs=subs,
         )
         # Enforce review guaranteed_slots on non-review claims!
         if ev.eligible and not is_review_pool and r_eff > 0:
@@ -953,7 +981,7 @@ def route_turn(
             gmax = config.execution_defaults.global_max_concurrency
             global_ok = True if gmax is None else (state_after.global_in_use <= (gmax - r_eff))
             review_ok = review_all_roles_runnable(
-                config, state_after, shared_scopes, unresolved_shared_drivers
+                config, state_after, shared_scopes, unresolved_shared_drivers, subs=subs
             )
             if not (global_ok and review_ok):
                 ev = replace(
@@ -1186,6 +1214,7 @@ def route_turn_fanout(
     role_name: str,
     *,
     fanout: int = 2,
+    subs: Subscriptions | None = None,
 ) -> FanoutRouteDecision:
     """Select up to ``fanout`` (1 or 2) eligible workers from distinct model families, highest tiers first.
 
@@ -1194,7 +1223,7 @@ def route_turn_fanout(
     Automatically degrades to 1 worker when only 1 distinct model is eligible.
     """
     if fanout <= 1:
-        dec = route_turn(config, state, role_name)
+        dec = route_turn(config, state, role_name, subs=subs)
         if dec.selected_worker_id is None:
             return FanoutRouteDecision((), False, dec.fallback_reason, dec.error_code, dec.evaluations)
         return FanoutRouteDecision((dec.selected_worker_id,), False, None, None, dec.evaluations)
@@ -1219,7 +1248,8 @@ def route_turn_fanout(
                 continue
             seen_wids.add(wid)
             ev = _evaluate_worker_base(
-                config, state, wid, role_name, shared_scopes, unresolved_shared_drivers, check_concurrency=True
+                config, state, wid, role_name, shared_scopes, unresolved_shared_drivers,
+                check_concurrency=True, subs=subs,
             )
             ordered.append((tier_idx, wid, ev))
 
@@ -1256,6 +1286,7 @@ def route_turn_fanout(
                 shared_scopes,
                 unresolved_shared_drivers,
                 check_concurrency=True,
+                subs=subs,
             )
             if not ev2.eligible:
                 continue
