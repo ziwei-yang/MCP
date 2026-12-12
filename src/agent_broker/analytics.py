@@ -96,6 +96,7 @@ class Section:
     status: str  # worst status among metrics
     metrics: tuple[Metric, ...]
     rows: list[dict[str, Any]] = field(default_factory=list)
+    methodology: dict[str, Any] = field(default_factory=dict)
 
 
 def worst_status(statuses: Iterable[str | None]) -> str:
@@ -107,8 +108,15 @@ def worst_status(statuses: Iterable[str | None]) -> str:
     return STATUS_ORDER[idx]
 
 
-def make_section(question: int, title: str, metrics: Sequence[Metric], rows: list[dict[str, Any]]) -> Section:
-    return Section(question, title, worst_status(m.status for m in metrics), tuple(metrics), rows)
+def make_section(
+    question: int,
+    title: str,
+    metrics: Sequence[Metric],
+    rows: list[dict[str, Any]],
+    methodology: Mapping[str, Any] | None = None,
+) -> Section:
+    return Section(question, title, worst_status(m.status for m in metrics), tuple(metrics), list(rows),
+                   dict(methodology) if methodology else {})
 
 
 def section_to_dict(sec: Section) -> dict[str, Any]:
@@ -118,6 +126,7 @@ def section_to_dict(sec: Section) -> dict[str, Any]:
         "status": sec.status,
         "metrics": [{**asdict(m), "window": list(m.window)} for m in sec.metrics],
         "rows": sec.rows,
+        "methodology": sec.methodology,
     }
 
 
@@ -1081,7 +1090,7 @@ def _q1_row(
     return row
 
 
-def compute_q1(
+def _v1_compute_q1(
     conn: sqlite3.Connection,
     schema: SchemaInfo,
     *,
@@ -1430,6 +1439,8 @@ def load_attempt_rows(
         (since, until),
     ):
         d = dict(r)
+        if str(d.get("model_id") or "") in SYNTHETIC_MODELS:
+            continue  # Claude CLI 占位行，绝不进入任何统计
         known = attempt_tokens_known(d)
         toks = [int(d[c] or 0) for c in TOKEN_COLS] if known else None
         price = price_for(d.get("model_id"), subs) if known else None
@@ -1686,7 +1697,7 @@ def _q2_row(**kw: Any) -> dict[str, Any]:
     return base
 
 
-def compute_q2(ctx: _Ctx) -> Section:
+def _v1_compute_q2(ctx: _Ctx) -> Section:
     win, min_pair, min_n = ctx.win, int(ctx.th["min_pair_n"]), ctx.min_n
     rows: list[dict[str, Any]] = []
     pairs = _dual_pairs(ctx)
@@ -1790,7 +1801,7 @@ def compute_q2(ctx: _Ctx) -> Section:
 # ---------------------------------------------------------------------------
 
 
-def compute_q3(ctx: _Ctx) -> Section:
+def _v1_compute_q3(ctx: _Ctx) -> Section:
     win, min_n, min_pair = ctx.win, ctx.min_n, int(ctx.th["min_pair_n"])
     rows: list[dict[str, Any]] = []
     pool = [a for a in ctx.attempts()
@@ -1868,7 +1879,7 @@ def compute_q3(ctx: _Ctx) -> Section:
 # ---------------------------------------------------------------------------
 
 
-def compute_q4(ctx: _Ctx) -> Section:
+def _v1_compute_q4(ctx: _Ctx) -> Section:
     win = ctx.win
     quota = ctx.quota()
     if not quota:
@@ -1962,7 +1973,7 @@ def _recommend(delta: float | None, *, n: int, min_n: int, unknown_flag: bool) -
     return "raise" if delta > 0 else "lower"
 
 
-def compute_q5(ctx: _Ctx) -> Section:
+def _v1_compute_q5(ctx: _Ctx) -> Section:
     win, min_n = ctx.win, ctx.min_n
     gray = float(ctx.th["unknown_ratio_gray"])
     anchors = _scope_anchors(ctx)
@@ -2155,7 +2166,7 @@ def _main_chat_rows(ctx: _Ctx) -> list[Any]:
     ).fetchall()
 
 
-def compute_q6(ctx: _Ctx) -> Section:
+def _v1_compute_q6(ctx: _Ctx) -> Section:
     win, min_n = ctx.win, ctx.min_n
     atts = ctx.attempts()
     rows: list[dict[str, Any]] = []
@@ -2271,7 +2282,7 @@ def _segmenter(ctx: _Ctx) -> tuple[str, Any]:
     return "config_generation", by_gen
 
 
-def compute_q7(ctx: _Ctx) -> Section:
+def _v1_compute_q7(ctx: _Ctx) -> Section:
     win, min_n = ctx.win, ctx.min_n
     rows: list[dict[str, Any]] = []
     adopt = extract_start_new_task_adoptions(ctx.conn, since=ctx.since, until=ctx.until)
@@ -2370,6 +2381,1443 @@ def compute_q7(ctx: _Ctx) -> Section:
     return make_section(7, Q7_TITLE, metrics, rows)
 
 
+# ===========================================================================
+# V2 口径（plan_v2.md 第 1 部分 + 第 2 部分 §6）
+# ===========================================================================
+
+SYNTHETIC_MODELS = frozenset({"<synthetic>"})  # Claude CLI 系统占位行，过滤掉不参与任何统计
+
+V2_MIN_BURNED_PCT = 10.0
+V2_MIN_PAIRS = 10
+V2_MIN_Q7_N = 10
+V2_TREND_BAND_PCT = 5.0
+V2_SAT_STREAK = 6
+V2_SAT_USED_PCT = 99.5
+V2_UNATTRIBUTED_MAX = 0.20
+V2_MIN_OBSERVED_HOURS = 24.0
+V2_RESET_JUMP_SECONDS = 3600.0
+V2_SCAN_SLACK_SECONDS = 60.0
+DAYS_PER_MONTH = 30.4375
+DUAL_PARENT_ROLES = ("review", "plan_review", "code_review")
+UNFINISHED_STATUSES = ("queued", "starting", "running", "cancelling")
+METHODOLOGY_DOCS: Mapping[int, dict[str, Any]] = {
+    1: {
+        "how": "只盯一件事：同一个周额度周期里，烧掉 1% 额度能换到多少 Token，跨周比有没有变少。"
+               "不再用公开 API 美元标价绕弯子，也不比任何账单金额。",
+        "formulas": [
+            "观测窗口 = [win_start, win_end]，win_start = min(max(周期起点, 该周期第一次采样时间), win_end)",
+            "burned_pct（分母）= 周期末 used_7d − 周期初 used_7d（净涨幅，周期内的小回落不重复累加）",
+            "每 1% 额度对应 Token = 窗口内已归因 Token ÷ burned_pct（仅 burned_pct ≥ 10% 才算）",
+            "推算满周 100% 容量 = 每 1% 额度对应 Token × 100",
+            "cache_read 占比 = cache_read Token ÷ 总 Token",
+        ],
+        "explain": "每 1% 额度对应 Token 变小，说明同样的额度换到的活变少了（可能是缩水）；变大说明换到更多。"
+                   "因为线上 cache_read 占总 Token 的绝大多数，四类 Token（input / cache_read / cache_write / output）"
+                   "必须分列看，否则会把『自己少用缓存』误判成『厂商缩水』。",
+        "caveats": [
+            "只有 burned_pct ≥ 10% 的周期才折算每 1% 对应 Token，分母太小不算。",
+            "主对话小时桶只有完全落在窗口内的整小时才计入；跨界的首尾小时桶单独记在 boundary_hour_tokens，不硬塞进窗口。",
+            "缺主对话记录的额度桶（未归因比例高）只能算上界，行内会标明。",
+            "跨周期下『缩水 / 扩容』结论需要同时满足：≥2 个可比周期、未饱和、未归因 ≤20%、四类 Token 同向；否则只展示数字不下结论。",
+        ],
+    },
+    2: {
+        "how": "直接比双路审核里干同一份任务的两个引擎：先按父审核轮次配好同题，再按无序模型对合并。不比不同题的样本。",
+        "formulas": [
+            "同题总 Token 比 (A ÷ B) = A 平均总 Token ÷ B 平均总 Token（同步给中位数比与 output 比）",
+            "各自失败率 = 该路失败的双路轮次数 ÷ 该路全部已结束双路轮次数",
+            "结论分歧率 = 两路 verdict 不一致的轮次 ÷ 两路都有 verdict 的轮次",
+        ],
+        "explain": "Token 比 < 1 说明 A 干同一件事更省 Token。失败率覆盖全部已结束轮次，避免只挑成功的比。"
+                   "verdict 只反映两路一致性，不代表绝对对错。",
+        "caveats": [
+            "无独立 verdict 的老数据诚实标『历史缺失』，绝不当成 0% 分歧。",
+            "同模型自配对单独列在 same_model_pair 行，不和跨模型对比混在一起。",
+            "只要有效配对 n ≥ 10 就正常展示；没有标定题数据不影响本题。",
+        ],
+    },
+    3: {
+        "how": "直接比双路审核里干同一份任务谁先干完，并把耗时拆成『原始吐字速度 × Q2 同题 Token 效率』两项原因。",
+        "formulas": [
+            "单次端到端耗时 = ended_at − running_started_at（缺 running_started_at 回退 started_at）",
+            "同题完成耗时比 (A ÷ B) = 中位耗时(A) ÷ 中位耗时(B)",
+            "有效干活速率（等价任务/小时）= (1 − 失败率) × 3600 ÷ 中位耗时(秒)",
+            "原始产出速度 = output_tokens ÷ 秒",
+        ],
+        "explain": "耗时比 < 1 说明干完同一份活 A 更快。有效干活速率把成功率和耗时合成一个数，"
+                   "避免『失败得快反而排第一』。裸 token/秒 单独列出来只作原因拆解，不当主指标。",
+        "caveats": [
+            "只要双路配对 n ≥ 10 就正常展示，缺逐条流式时间戳不影响本题。",
+            "同角色全量耗时只作附表，跨角色聚合被硬性禁止。",
+            "高峰 / 低谷分组按本机时区（Asia/Hong_Kong）切分。",
+        ],
+    },
+    4: {
+        "how": "直接比各家免费提前重置（early clear / partial refill）的确认次数和累计白送的周额度%。",
+        "formulas": [
+            "提前重置判定 = 观测时间早于原定重置时间 ≥5 分钟，且 used_7d 回落 ≥5%，并经连续 ≥2 次采样确认",
+            "排行 = 先按确认次数降序，次数相同再按累计白送额度% 降序",
+            "观测天数 = (最后一次采样 − 第一次采样) ÷ 86400",
+        ],
+        "explain": "确认次数多、累计白送额度高 = 这家厂商最大方。次数为 0 也是事实，照常展示。",
+        "caveats": [
+            "只有快照、没有历史采样的额度桶单独标『缺历史观测』。",
+            "非周窗口（滚动 5h 映射）不参与排行，行内标明原因。",
+            "总确认次数少时只在备注写明『当前观测 N 天，持续累积中』，不藏数字。",
+        ],
+    },
+    5: {
+        "how": "直接对比：并行跑完整批任务时云端实际涨了多少额度，和当前 inflight_hold 预扣设置差多少。只出建议，绝不改配置。",
+        "formulas": [
+            "整段实涨 Δpct = 段末 used − 段初 used（段内真实的 0 增量间隔照样保留）",
+            "平均每完成 1 个任务实占% = ΣΔpct ÷ ΣN_done（只算首尾都闭合、未跨重置的完整段）",
+            "并行同尺度对照 = 平均最大并行数 × 每任务实占% 对比 平均最大并行数 × 当前预扣%",
+        ],
+        "explain": "每任务实占% 明显高于当前预扣 = 预扣偏低，容易把额度打超；明显低于 = 预扣偏高，白白压住并发。",
+        "caveats": [
+            "首采样时已有任务在跑（缺起点基线）、末采样时仍有任务在跑（缺终点）、段内跨重置的段，全部排除出均值与建议。",
+            "5h 窗口只有真的观测到 used_5h > 0 才算可观测；恒为 0 的占位值绝不当成实测零消耗。",
+            "段内有主对话活动、或主对话扫描覆盖不到段末的，实占% 只是上界，禁止据此下调预扣。",
+            "raise / lower 建议只由干净完整段且完成任务数 ≥ 20 驱动；建议需人工确认。",
+        ],
+    },
+    6: {
+        "how": "不再用公开 API 标价折算『值不值』；改按干同一件事烧掉哪家订阅的真实月费更少来比，并保留浪费结构。",
+        "formulas": [
+            "每 1% 周额度真实月费 = 该订阅月费 ÷ 4.345 ÷ 100",
+            "单题消耗周额度% = 双路同题平均 Token ÷ 该额度桶在 Q1 的每 1% 对应 Token",
+            "同题单次真实月费 = 每 1% 周额度真实月费 × 单题消耗周额度%",
+            "活跃日有效任务单价 = 月费 × (账号有活动自然日数 ÷ 30.4375) ÷ 成功且非空补丁任务数",
+        ],
+        "explain": "同题真实月费低 = 干同样的活更省钱。有效任务单价按账号真实有活动的自然日折算，"
+                   "避免把没跑任务的空窗日摊进成本。",
+        "caveats": [
+            "只有该额度桶在 Q1 达到 burned_pct ≥ 10% 且归因干净时才折算美元；否则成本列留空并写明原因，同题 Token / 耗时 / 失败率照常展示。",
+            "同一订阅下的多个周桶各自独立折算，绝不把别的桶的未归因涨幅摊过来。",
+            "活跃日按本机时区（Asia/Hong_Kong）去重，只数真正有完成任务的日子。",
+        ],
+    },
+    7: {
+        "how": "按配置变更点或手工里程碑，对比改动前后同一 (角色, 模型, effort 档位) 的单任务 Token 用量。",
+        "formulas": [
+            "中位 Token 变化% = (改动后中位 Token − 改动前中位 Token) ÷ 改动前中位 Token × 100%",
+            "均值变化% 同理，用平均 Token 计算",
+            "打标带宽 = ±5%（负值省 Token 标绿，正值变费标红，落在带宽内标持平）",
+        ],
+        "explain": "固定同一 (角色, 模型, effort) 才能看出流程改进本身有没有省 Token；"
+                   "混着换模型看会把『换了更啰嗦的模型』错当成『流程改坏了』。",
+        "caveats": [
+            "只有改动前后两侧样本数都 ≥ 10 才打绿 / 红标，否则标『样本不足』并照常展示描述数字。",
+            "早期未记录 effort（空串或 NULL）且两侧只差记录状态时，允许回退对比并注明『早期未记录 effort』。",
+            "标定题不参与本题对比。",
+        ],
+    },
+}
+
+
+def _v2_quota_rows(
+    conn: sqlite3.Connection, schema: SchemaInfo, since: float, until: float
+) -> dict[str, list[dict[str, Any]]]:
+    if not schema.has("quota_history", "observed_at", "quota_scope_id", "used_7d"):
+        return {}
+    cols = ", ".join(_col(schema, "quota_history", c) for c in ("driver", "bucket", "resets_7d", "used_5h", "resets_5h"))
+    order = ", id" if "id" in schema.cols("quota_history") else ""
+    out: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in _cursor(conn).execute(
+        f"SELECT observed_at, quota_scope_id, used_7d, {cols} FROM quota_history "
+        f"WHERE observed_at >= ? AND observed_at <= ? ORDER BY quota_scope_id, observed_at{order}",
+        (since, until),
+    ):
+        out[str(r["quota_scope_id"])].append(dict(r))
+    return dict(out)
+
+
+def _v2_attempt_rows(
+    conn: sqlite3.Connection, schema: SchemaInfo, since: float, until: float
+) -> dict[str, list[dict[str, Any]]] | None:
+    """已结束 attempts（按 quota_scope_id 分组）；返回 None 表示列缺失（未迁移老库）。"""
+    if not schema.has("attempts", "quota_scope_id", "ended_at", "model_id", *TOKEN_COLS):
+        return None
+    out: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in _cursor(conn).execute(
+        f"SELECT quota_scope_id, model_id, ended_at, {', '.join(TOKEN_COLS)} FROM attempts "
+        "WHERE ended_at IS NOT NULL AND ended_at >= ? AND ended_at <= ?",
+        (since, until),
+    ):
+        if str(_get(r, "model_id") or "") in SYNTHETIC_MODELS:
+            continue
+        out[str(r["quota_scope_id"])].append(dict(r))
+    return dict(out)
+
+
+def _v2_main_rows(
+    conn: sqlite3.Connection, schema: SchemaInfo, since: float, until: float
+) -> list[dict[str, Any]]:
+    if not schema.has("main_chat_usage_hourly", "hour_bucket", "scope_key", "model", "origin", *TOKEN_COLS):
+        return []
+    rows = _cursor(conn).execute(
+        f"SELECT hour_bucket, scope_key, model, origin, {', '.join(TOKEN_COLS)}, "
+        f"{_col(schema, 'main_chat_usage_hourly', 'events')} FROM main_chat_usage_hourly "
+        "WHERE hour_bucket >= ? AND hour_bucket <= ?",
+        (since, until),
+    ).fetchall()
+    return [dict(r) for r in rows if str(_get(r, "model") or "") not in SYNTHETIC_MODELS]
+
+
+def _v2_scan_state(conn: sqlite3.Connection, schema: SchemaInfo) -> dict[str, float | None]:
+    """source -> last_scan_at；有 last_error 的源记为 None（覆盖不足）。"""
+    if not schema.has("main_chat_scan_state", "source", "last_scan_at", "last_error"):
+        return {}
+    out: dict[str, float | None] = {}
+    for r in _cursor(conn).execute("SELECT source, last_scan_at, last_error FROM main_chat_scan_state"):
+        out[str(r["source"])] = None if _get(r, "last_error") is not None else _f(_get(r, "last_scan_at"))
+    return out
+
+
+def _assign_reset_clusters(samples: Sequence[Any]) -> list[str]:
+    """把配额采样按「同一次周重置」聚成簇，返回与输入等长的簇标签。
+
+    只有两种情况才切新簇：① 用量回落 ≥5%；② used_7d > 0 时重置时间跳变 >3600 秒。
+    used_7d == 0 空置期间 resets_7d 随时间前移几百秒的滚动漂移不算重置，±1 秒抖动也自动合并。
+    """
+    pts: list[tuple[float, int, float, float | None]] = []
+    for i, s in enumerate(samples):
+        obs, used, resets = _f(_get(s, "observed_at")), _f(_get(s, "used_7d")), _f(_get(s, "resets_7d"))
+        if obs is None or used is None:
+            continue
+        pts.append((obs, i, used, resets))
+    pts.sort(key=lambda p: (p[0], p[1]))
+
+    labels: dict[int, int] = {}
+    cluster_info: dict[int, tuple[float | None, float]] = {}
+    cluster_no = -1
+    prev: tuple[float, float, float | None] | None = None
+    for obs, i, used, resets in pts:
+        if prev is None:
+            cluster_no += 1
+        else:
+            p_used, p_resets = prev[1], prev[2]
+            drop = p_used - used
+            jump = p_resets is not None and resets is not None and abs(resets - p_resets) > V2_RESET_JUMP_SECONDS
+            if drop >= EARLY_DROP_PCT or (p_used > 0 and jump):
+                cluster_no += 1
+        cluster_info.setdefault(cluster_no, (resets, obs))
+        labels[i] = cluster_no
+        prev = (obs, used, resets)
+
+    names: dict[int, str] = {}
+    seen: set[str] = set()
+    for no in sorted(cluster_info):
+        resets, obs = cluster_info[no]
+        base = _period_key(resets, obs)
+        name = base
+        n = 2
+        while name in seen:
+            name = f"{base}#{n}"
+            n += 1
+        seen.add(name)
+        names[no] = name
+    return [names[labels[i]] if i in labels else "unknown" for i in range(len(samples))]
+
+
+def _q1_cluster_row(
+    *,
+    scope: str,
+    account_id: str | None,
+    driver: str,
+    bucket: str,
+    period: str,
+    cluster: Sequence[Any],
+    attempts: Sequence[Any],
+    main_rows: Sequence[Any],
+    scope_keys: set[str],
+    tokens_missing: bool,
+    mainchat_source_present: bool,
+    saturated: bool,
+    is_combined_bucket: bool,
+) -> dict[str, Any]:
+    """单个 (额度桶, 重置周期) 的同窗口分子 / 分母。"""
+    first_ts = float(_get(cluster[0], "observed_at"))
+    last_ts = float(_get(cluster[-1], "observed_at"))
+    reset_ts = _f(_get(cluster[-1], "resets_7d"))
+    if reset_ts is None:
+        reset_ts = _f(_get(cluster[0], "resets_7d"))
+    period_start = reset_ts - 7 * 86400.0 if reset_ts is not None else first_ts
+    win_end = last_ts
+    win_start = min(max(period_start, first_ts), win_end)
+    observed_hours = (win_end - win_start) / 3600.0
+    start_used = float(_get(cluster[0], "used_7d"))
+    end_used = float(_get(cluster[-1], "used_7d"))
+    burned = max(0.0, end_used - start_used)
+
+    broker_tok = [0, 0, 0, 0]
+    n_att = n_unknown = 0
+    for a in attempts:
+        end = _f(_get(a, "ended_at"))
+        if end is None or end < win_start or end > win_end:
+            continue
+        vals = [_get(a, c) for c in TOKEN_COLS]
+        if all(v is None for v in vals):
+            n_unknown += 1
+            continue
+        n_att += 1
+        for i, v in enumerate(vals):
+            broker_tok[i] += int(v or 0)
+
+    main_tok = [0, 0, 0, 0]
+    boundary_hour_tokens = 0
+    for r in main_rows:
+        if str(_get(r, "scope_key")) not in scope_keys or str(_get(r, "origin")) not in MAIN_CHAT_CHANNELS:
+            continue
+        hour = float(_get(r, "hour_bucket"))
+        vals = [int(_get(r, c, 0) or 0) for c in TOKEN_COLS]
+        if hour >= win_start and hour + 3600.0 <= win_end:
+            for i, v in enumerate(vals):
+                main_tok[i] += v
+        elif hour < win_end and hour + 3600.0 > win_start:
+            boundary_hour_tokens += sum(vals)
+
+    tot = [broker_tok[i] + main_tok[i] for i in range(4)]
+    total_tokens = sum(tot)
+
+    zero_delta = tot_delta = 0.0
+    for a_s, b_s in zip(cluster, cluster[1:]):
+        d = max(0.0, float(_get(b_s, "used_7d")) - float(_get(a_s, "used_7d")))
+        if d <= 0:
+            continue
+        tot_delta += d
+        t0, t1 = float(_get(a_s, "observed_at")), float(_get(b_s, "observed_at"))
+        has = False
+        for x in attempts:
+            e = _f(_get(x, "ended_at"))
+            if e is not None and t0 < e <= t1 and any(_get(x, c) is not None for c in TOKEN_COLS):
+                has = True
+                break
+        if not has:
+            for r in main_rows:
+                if str(_get(r, "scope_key")) in scope_keys and str(_get(r, "origin")) in MAIN_CHAT_CHANNELS:
+                    hour = float(_get(r, "hour_bucket"))
+                    if hour >= t0 and hour + 3600.0 <= t1 and sum(int(_get(r, c, 0) or 0) for c in TOKEN_COLS) > 0:
+                        has = True
+                        break
+        if not has:
+            zero_delta += d
+
+    zero_pct = (zero_delta / tot_delta) if tot_delta > 0 else None
+    upper_pct = 1.0 if not mainchat_source_present else zero_pct
+    comparable = burned >= V2_MIN_BURNED_PCT and observed_hours >= V2_MIN_OBSERVED_HOURS
+
+    row: dict[str, Any] = {
+        "kind": "weekly_capacity",
+        "scope": scope,
+        "account_id": account_id,
+        "driver": driver,
+        "bucket": bucket,
+        "channel": "all",
+        "peak_offpeak": "all",
+        "period": period,
+        "period_start": period_start,
+        "reset_ts": reset_ts,
+        "win_start": win_start,
+        "win_end": win_end,
+        "observed_hours": observed_hours,
+        "burned_pct": burned,
+        "start_used_7d": start_used,
+        "end_used_7d": end_used,
+        "attempts": n_att,
+        "unknown_attempts": n_unknown,
+        "boundary_hour_tokens": boundary_hour_tokens,
+        "is_combined_bucket": is_combined_bucket,
+        "mainchat_source_present": mainchat_source_present,
+        "saturated": saturated,
+        "comparable": comparable,
+        "zero_activity_unattributed_pct": zero_pct,
+        "unattributed_pct": upper_pct,
+        "cache_read_share": (tot[1] / total_tokens) if total_tokens else None,
+        "tokens_total": None if tokens_missing else total_tokens,
+        "trend_verdict": "observing",
+        "note": "",
+    }
+    for i, k in enumerate(TOKEN_KEYS):
+        row[f"tokens_{k}"] = None if tokens_missing else tot[i]
+    for i, k in enumerate(TOKEN_KEYS):
+        row[f"tokens_per_1pct_{k}"] = (tot[i] / burned) if (not tokens_missing and burned >= V2_MIN_BURNED_PCT) else None
+    row["tokens_per_1pct_total"] = (total_tokens / burned) if (not tokens_missing and burned >= V2_MIN_BURNED_PCT) else None
+    row["weekly_capacity_tokens"] = (row["tokens_per_1pct_total"] * 100.0) if row["tokens_per_1pct_total"] is not None else None
+
+    flags: list[str] = []
+    if tokens_missing:
+        flags.append("field_missing")
+    if not mainchat_source_present:
+        flags.append("high_unattributed")
+    if burned < V2_MIN_BURNED_PCT:
+        flags.append("insufficient_sample")
+    if saturated:
+        flags.append("quota_saturated")
+    if zero_pct is not None and zero_pct > V2_UNATTRIBUTED_MAX:
+        flags.append("high_unattributed")
+    row["status"] = worst_status(flags)
+    notes = []
+    if boundary_hour_tokens:
+        notes.append(f"跨界小时桶 {boundary_hour_tokens} Token 未计入（不确定范围）")
+    if not mainchat_source_present:
+        notes.append("缺主对话记录：实占为上界，仅含子代理")
+    row["note"] = "; ".join(notes)
+    return row
+
+
+def _q1_trend_verdict(cluster_rows: Sequence[Mapping[str, Any]], *, saturated: bool, mainchat_source_present: bool) -> str:
+    """四重护栏：≥2 可比周期 + 未饱和 + 未归因 ≤20% + 四类 Token 同向，才允许下趋势结论。"""
+    comp = [r for r in cluster_rows if r["comparable"]]
+    if len(comp) < 2 or saturated or not mainchat_source_present:
+        return "observing"
+    if any((r["zero_activity_unattributed_pct"] or 0.0) > V2_UNATTRIBUTED_MAX for r in comp):
+        return "observing"
+    first, last = comp[0], comp[-1]
+
+    def _chg(k: str) -> float | None:
+        a, b = first.get(k), last.get(k)
+        if a is None or b is None or not a:
+            return None
+        return (b - a) / abs(a)
+
+    out_c = _chg("tokens_per_1pct_output")
+    ref_c = _chg("tokens_per_1pct_input")
+    if ref_c is None:
+        ref_c = _chg("tokens_per_1pct_cache_read")
+    total_c = _chg("weekly_capacity_tokens")
+    if out_c is None or ref_c is None or total_c is None:
+        return "observing"
+    if (out_c < 0) != (ref_c < 0):
+        return "observing"
+    if total_c <= -V2_TREND_BAND_PCT / 100.0:
+        return "shrinking"
+    if total_c >= V2_TREND_BAND_PCT / 100.0:
+        return "expanding"
+    return "flat"
+
+
+def compute_q1(
+    conn: sqlite3.Connection,
+    schema: SchemaInfo,
+    *,
+    since: float,
+    until: float,
+    subs: Subscriptions | None,
+    peak: PeakWindow,
+    th: Mapping[str, Any],
+) -> Section:
+    """Q1 v2：每周总 Token 容量趋势（分子分母严格同窗口，分母用单周期净涨幅）。"""
+    win = (since, until)
+    if not schema.has("quota_history", "observed_at", "quota_scope_id", "used_7d"):
+        return make_section(1, Q1_TITLE, [Metric("quota_history", None, "", "field_missing", 0, win,
+                                                 "quota_history table/columns missing")], [], METHODOLOGY_DOCS[1])
+    quota = _v2_quota_rows(conn, schema, since, until)
+    attempts_by_scope = _v2_attempt_rows(conn, schema, since, until)
+    tokens_missing = attempts_by_scope is None
+    attempts_by_scope = attempts_by_scope or {}
+    main_rows = _v2_main_rows(conn, schema, since, until)
+    scan = _v2_scan_state(conn, schema)
+    accounts = resolve_scope_accounts(conn, schema, quota)
+
+    rows: list[dict[str, Any]] = []
+    saturated_scopes: list[str] = []
+    for sid in sorted(quota):
+        samples = quota[sid]
+        driver, bucket = scope_driver_bucket(sid, _get(samples[0], "driver"), _get(samples[0], "bucket"))
+        key = f"{driver}:{bucket}"
+        scope_keys = set(_main_scope_keys(driver, bucket))
+        acct = accounts.get(sid)
+        mainchat_present = (driver in scan) or any(str(_get(r, "scope_key")) in scope_keys for r in main_rows)
+        clusters = _assign_reset_clusters(samples)
+        grouped: dict[str, list[Any]] = defaultdict(list)
+        for s, c in zip(samples, clusters):
+            grouped[c].append(s)
+        ordered = sorted(grouped.items(), key=lambda kv: float(_get(kv[1][0], "observed_at")))
+        saturated = max_saturation_streak(samples, V2_SAT_USED_PCT) >= V2_SAT_STREAK
+        if saturated:
+            saturated_scopes.append(sid)
+        atts = attempts_by_scope.get(sid, [])
+        crows = [
+            _q1_cluster_row(
+                scope=sid, account_id=acct, driver=driver, bucket=bucket, period=label, cluster=cl,
+                attempts=atts, main_rows=main_rows, scope_keys=scope_keys, tokens_missing=tokens_missing,
+                mainchat_source_present=mainchat_present, saturated=saturated,
+                is_combined_bucket=key in MAIN_CHAT_TOTAL_BUCKETS,
+            )
+            for label, cl in ordered
+        ]
+        verdict = _q1_trend_verdict(crows, saturated=saturated, mainchat_source_present=mainchat_present)
+        for r in crows:
+            r["trend_verdict"] = verdict
+        rows.extend(crows)
+
+    comp = [r for r in rows if r["comparable"] and r["weekly_capacity_tokens"] is not None]
+    tot_delta = sum(r["burned_pct"] for r in rows)
+    zero_share = None
+    if tot_delta > 0:
+        zero_share = sum((r["zero_activity_unattributed_pct"] or 0.0) * r["burned_pct"] for r in rows) / tot_delta
+    shares = [r["cache_read_share"] for r in rows if r["cache_read_share"] is not None]
+    metrics = [
+        Metric("weekly_capacity_rows", len(rows), "rows", "ok" if rows else "insufficient_sample", len(rows), win,
+               "" if rows else "no quota_history samples in window"),
+        Metric("comparable_rows", len(comp), "rows", "ok" if comp else "insufficient_sample", len(comp), win,
+               f"burned_pct >= {V2_MIN_BURNED_PCT} and observed_hours >= {V2_MIN_OBSERVED_HOURS}"),
+        Metric("zero_activity_unattributed_pct", zero_share, "ratio",
+               "insufficient_sample" if zero_share is None else
+               ("high_unattributed" if zero_share > V2_UNATTRIBUTED_MAX else "ok"), len(rows), win,
+               "非自指下限：Token 零活动区间的额度涨幅占比"),
+        Metric("weekly_capacity_tokens_median",
+               float(statistics.median([r["weekly_capacity_tokens"] for r in comp])) if comp else None,
+               "tokens", "ok" if comp else "insufficient_sample", len(comp), win, "仅可比周期"),
+        Metric("cache_read_share_median", float(statistics.median(shares)) if shares else None, "ratio",
+               "ok" if shares else "insufficient_sample", len(shares), win, "cache_read ÷ 总 Token"),
+        Metric("saturated_scopes", len(saturated_scopes), "count",
+               "quota_saturated" if saturated_scopes else "ok", len(saturated_scopes), win, ", ".join(saturated_scopes)),
+        Metric("broker_tokens", sum(r["attempts"] for r in rows), "attempts",
+               "field_missing" if tokens_missing else "ok", sum(r["attempts"] for r in rows), win,
+               "attempts token columns missing (unmigrated DB)" if tokens_missing else ""),
+    ]
+    return make_section(1, Q1_TITLE, metrics, rows, METHODOLOGY_DOCS[1])
+
+
+def _dual_side(
+    child_id: str,
+    rep: Mapping[str, Any],
+    *,
+    child_turn1: Mapping[str, Mapping[str, Any]],
+    attempts_by_id: Mapping[str, Mapping[str, Any]],
+    attempts_by_turn: Mapping[tuple[str, int], Sequence[Mapping[str, Any]]],
+) -> dict[str, Any]:
+    """子任务第 1 轮（turn_id = 1）的实际执行：优先 active_attempt_id，缺失回退该轮最新 attempt。"""
+    t1 = child_turn1.get(child_id) or {}
+    aid = _get(t1, "active_attempt_id")
+    att = attempts_by_id.get(str(aid)) if aid else None
+    if att is None:
+        cands = attempts_by_turn.get((child_id, 1), ())
+        att = cands[-1] if cands else None
+    att = att or {}
+    model = _get(att, "model_id") or rep.get("model_id")
+    status = _get(att, "status") or _get(t1, "status") or rep.get("status")
+    ended = _f(_get(att, "ended_at")) is not None or (status is not None and str(status) not in UNFINISHED_STATUSES)
+    vals = [_get(att, c) for c in TOKEN_COLS]
+    tokens = [int(v or 0) for v in vals] if any(v is not None for v in vals) else None
+    start = _f(_get(att, "running_started_at")) or _f(_get(att, "started_at"))
+    end = _f(_get(att, "ended_at"))
+    duration = (end - start) if (start is not None and end is not None and end > start) else None
+    return {
+        "task_id": child_id,
+        "model": str(model) if model else None,
+        "status": str(status) if status else None,
+        "ended": bool(ended),
+        "tokens": tokens,
+        "total_tokens": sum(tokens) if tokens else None,
+        "output": tokens[3] if tokens else None,
+        "duration": duration,
+        "start": start,
+        "quota_scope_id": _get(att, "quota_scope_id"),
+        "account_id": _get(att, "account_id"),
+        "verdict": rep.get("review_verdict") if isinstance(rep, Mapping) else None,
+    }
+
+
+def extract_dual_review_pairs(
+    conn: sqlite3.Connection, schema: SchemaInfo, *, since: float | None = None, until: float | None = None
+) -> dict[str, Any]:
+    """父轮次双路配对（Q2 / Q3 / Q6 共用）。
+
+    先按父审核轮次把两条子任务配成同题（优先父轮 summary_json.reports[].child_task_id，
+    老数据回退同 parent_task_id 且同秒 created_at），每条子任务严格只取 turn_id = 1 的实际执行；
+    配好之后再按无序模型对归一化。绝不跨轮混配。
+    """
+    out: dict[str, Any] = {"pairs": [], "degraded_single_count": 0, "missing_model_pairs": 0, "parent_rounds": 0}
+    if not schema.has("turns", "task_id", "turn_id") or not schema.has("tasks", "task_id", "role"):
+        return out
+    tcols = schema.cols("tasks")
+    bench_sql = benchmark_filter_sql(schema, "t")
+
+    children: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    if "parent_task_id" in tcols:
+        for r in _cursor(conn).execute(
+            f"SELECT task_id, parent_task_id, {_col(schema, 'tasks', 'created_at')}, "
+            f"{_col(schema, 'tasks', 'model_id')} FROM tasks WHERE parent_task_id IS NOT NULL"
+        ):
+            children[str(r["parent_task_id"])].append(dict(r))
+
+    bench_tasks: set[str] = set()
+    if "origin" in tcols:
+        bench_tasks = {str(x[0]) for x in conn.execute(
+            "SELECT task_id FROM tasks WHERE origin = ?", (BENCHMARK_ORIGIN,))}
+
+    attempts_by_id: dict[str, dict[str, Any]] = {}
+    attempts_by_turn: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
+    if schema.has("attempts", "attempt_id", "task_id", "turn_id"):
+        sel = ", ".join(_col(schema, "attempts", c, "a") for c in (
+            "status", "model_id", "quota_scope_id", "account_id", "worker_id", "running_started_at",
+            "started_at", "ended_at", *TOKEN_COLS))
+        for r in _cursor(conn).execute(f"SELECT a.attempt_id, a.task_id, a.turn_id, {sel} FROM attempts a"):
+            d = dict(r)
+            if str(d.get("model_id") or "") in SYNTHETIC_MODELS:
+                continue
+            attempts_by_id[str(d["attempt_id"])] = d
+            attempts_by_turn[(str(d["task_id"]), int(d["turn_id"] or 0))].append(d)
+    for v in attempts_by_turn.values():
+        v.sort(key=lambda d: (_f(d.get("running_started_at")) or _f(d.get("started_at")) or 0.0,
+                             str(d["attempt_id"])))
+
+    child_turn1: dict[str, dict[str, Any]] = {}
+    if schema.has("turns", "active_attempt_id"):
+        for r in _cursor(conn).execute(
+            "SELECT task_id, turn_id, status, active_attempt_id FROM turns WHERE turn_id = 1"
+        ):
+            child_turn1[str(r["task_id"])] = dict(r)
+
+    texpr = _turn_time_expr(schema)
+    wsql, params = _window_sql(texpr, since, until)
+    parents = _cursor(conn).execute(
+        f"SELECT u.task_id, u.turn_id, {_col(schema, 'turns', 'summary_json', 'u')}, {texpr} AS t_end "
+        f"FROM turns u JOIN tasks t ON t.task_id = u.task_id "
+        f"WHERE t.role IN ({', '.join('?' for _ in DUAL_PARENT_ROLES)}) AND {bench_sql} AND {wsql} "
+        "ORDER BY u.task_id, u.turn_id",
+        [*DUAL_PARENT_ROLES, *params],
+    ).fetchall()
+
+    for p in parents:
+        pid, pturn = str(p["task_id"]), int(p["turn_id"])
+        if pid in bench_tasks:
+            continue
+        summ = _load_json(p["summary_json"])
+        dual = summ.get("dual_review") if isinstance(summ.get("dual_review"), dict) else {}
+        if bool(dual.get("degraded_to_single")):
+            out["degraded_single_count"] += 1
+            continue
+        reps = summ.get("reports") if isinstance(summ.get("reports"), list) else None
+        rounds: list[list[tuple[str, Mapping[str, Any]]]] = []
+        if reps is not None:
+            items = [(str(rp["child_task_id"]), rp) for rp in reps
+                     if isinstance(rp, dict) and rp.get("child_task_id")]
+            if items:
+                rounds.append(items)
+        if not rounds:
+            groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
+            for k in children.get(pid, []):
+                c = _f(k.get("created_at"))
+                if c is None:
+                    continue
+                groups[int(round(c))].append(k)
+            for g in sorted(groups):
+                rounds.append([(str(k["task_id"]), {}) for k in sorted(groups[g], key=lambda x: str(x["task_id"]))])
+        for ri, rnd in enumerate(rounds):
+            if len(rnd) == 1:
+                out["degraded_single_count"] += 1
+                continue
+            if len(rnd) != 2:
+                continue
+            sides = [
+                _dual_side(cid, rep, child_turn1=child_turn1, attempts_by_id=attempts_by_id,
+                           attempts_by_turn=attempts_by_turn)
+                for cid, rep in rnd
+            ]
+            m1, m2 = sides[0]["model"], sides[1]["model"]
+            if not m1 or not m2:
+                out["missing_model_pairs"] += 1
+                continue
+            same = m1 == m2
+            if not same and m2 < m1:
+                sides = [sides[1], sides[0]]
+            out["pairs"].append({
+                "parent_task_id": pid,
+                "parent_turn_id": pturn,
+                "round_index": ri,
+                "same_model_pair": same,
+                "a": sides[0],
+                "b": sides[1],
+            })
+            out["parent_rounds"] += 1
+    return out
+
+
+def _dual_groups(pairs: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str, bool], list[Mapping[str, Any]]]:
+    groups: dict[tuple[str, str, bool], list[Mapping[str, Any]]] = defaultdict(list)
+    for p in pairs:
+        groups[(str(p["a"]["model"]), str(p["b"]["model"]), bool(p["same_model_pair"]))].append(p)
+    return groups
+
+
+def _dual_pair_stats(plist: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """分项有效计数：全部已结束轮 / token 配对 / 耗时配对 / verdict 配对。"""
+    ended = [p for p in plist if p["a"]["ended"] and p["b"]["ended"]]
+    n_total = len(ended)
+    tok_pairs = [p for p in ended
+                 if p["a"]["status"] == "completed" and p["b"]["status"] == "completed"
+                 and p["a"]["tokens"] is not None and p["b"]["tokens"] is not None]
+    dur_pairs = [p for p in ended
+                 if p["a"]["status"] == "completed" and p["b"]["status"] == "completed"
+                 and p["a"]["duration"] and p["b"]["duration"]]
+    ver_pairs = [p for p in ended if p["a"]["verdict"] and p["b"]["verdict"]]
+    fail_a = sum(1 for p in ended if p["a"]["status"] in FAILED_STATUSES)
+    fail_b = sum(1 for p in ended if p["b"]["status"] in FAILED_STATUSES)
+    avg_a = _mean([p["a"]["total_tokens"] for p in tok_pairs])
+    avg_b = _mean([p["b"]["total_tokens"] for p in tok_pairs])
+    med_a = _median([p["a"]["total_tokens"] for p in tok_pairs])
+    med_b = _median([p["b"]["total_tokens"] for p in tok_pairs])
+    out_a = _mean([p["a"]["output"] for p in tok_pairs])
+    out_b = _mean([p["b"]["output"] for p in tok_pairs])
+    disagree = sum(1 for p in ver_pairs if p["a"]["verdict"] != p["b"]["verdict"])
+    return {
+        "n_rounds_total": n_total,
+        "n_pairs_token": len(tok_pairs),
+        "n_pairs_duration": len(dur_pairs),
+        "n_pairs_verdict": len(ver_pairs),
+        "verdict_missing_pairs": n_total - len(ver_pairs),
+        "avg_tokens_a": avg_a,
+        "avg_tokens_b": avg_b,
+        "median_tokens_a": med_a,
+        "median_tokens_b": med_b,
+        "token_ratio_avg": _div(avg_a, avg_b),
+        "token_ratio_median": _div(med_a, med_b),
+        "output_ratio_avg": _div(out_a, out_b),
+        "fail_rate_a": (fail_a / n_total) if n_total else None,
+        "fail_rate_b": (fail_b / n_total) if n_total else None,
+        "disagree_rate": (disagree / len(ver_pairs)) if ver_pairs else None,
+        "_tok_pairs": tok_pairs,
+        "_dur_pairs": dur_pairs,
+    }
+
+
+def _mean(values: Iterable[float | None]) -> float | None:
+    vals = [float(v) for v in values if v is not None]
+    return (sum(vals) / len(vals)) if vals else None
+
+
+def compute_q2(ctx: "_Ctx") -> Section:
+    """Q2 v2：双路同题效率与质量（主表来自父轮次双路配对）。"""
+    win = ctx.win
+    res = extract_dual_review_pairs(ctx.conn, ctx.schema, since=ctx.since, until=ctx.until)
+    rows: list[dict[str, Any]] = []
+    max_tok = 0
+    for (ma, mb, same), plist in sorted(_dual_groups(res["pairs"]).items()):
+        st = _dual_pair_stats(plist)
+        max_tok = max(max_tok, st["n_pairs_token"])
+        rows.append({
+            "kind": "same_model_pair" if same else "dual_pair",
+            "track": "A",
+            "pair_key": f"{ma}|{mb}",
+            "model_a": ma,
+            "model_b": mb,
+            "same_model_pair": same,
+            "n_rounds_total": st["n_rounds_total"],
+            "n_pairs_token": st["n_pairs_token"],
+            "n_pairs_duration": st["n_pairs_duration"],
+            "n_pairs_verdict": st["n_pairs_verdict"],
+            "verdict_missing_pairs": st["verdict_missing_pairs"],
+            "avg_tokens_a": st["avg_tokens_a"],
+            "avg_tokens_b": st["avg_tokens_b"],
+            "median_tokens_a": st["median_tokens_a"],
+            "median_tokens_b": st["median_tokens_b"],
+            "token_ratio_avg": st["token_ratio_avg"],
+            "token_ratio_median": st["token_ratio_median"],
+            "output_ratio_avg": st["output_ratio_avg"],
+            "fail_rate_a": st["fail_rate_a"],
+            "fail_rate_b": st["fail_rate_b"],
+            "disagree_rate": st["disagree_rate"],
+            "verdict_label": HISTORICAL_MISSING_DISPLAY if (st["disagree_rate"] is None
+                                                            and st["verdict_missing_pairs"]) else "",
+            "weak_evidence": False,
+            "segment": "all",
+            "status": "ok" if st["n_pairs_token"] >= V2_MIN_PAIRS else "insufficient_sample",
+            "note": "",
+        })
+    bench = ctx.bench()
+    series: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for r in bench:
+        seg = f"cli={r.get('cli_version')}|effort={r.get('effort')}|gen={r.get('config_generation')}"
+        series[(str(r["prompt_sha256"]), str(r["question_id"]), str(r["model_id"]), seg)].append(r)
+    for (sha, qid, model, seg), runs in sorted(series.items()):
+        answered = [r for r in runs if r["status"] in ANSWERED_BENCH]
+        weeks: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for r in answered:
+            weeks[_iso_week(float(r["started_at"]))].append(r)
+        weekly = [{"week": w, "n": len(rs),
+                   "pass_rate": sum(1 for x in rs if x["status"] == "passed") / len(rs),
+                   "median_tokens": _median(x["output"] for x in rs)} for w, rs in sorted(weeks.items())]
+        rows.append({
+            "kind": "track_b", "track": "B", "prompt_sha256": sha, "question_id": qid, "model_a": model,
+            "segment": seg, "n_weeks": len(weeks), "n_runs": len(answered), "weekly": weekly,
+            "pass_rate": (sum(1 for r in answered if r["status"] == "passed") / len(answered)) if answered else None,
+            "status": "ok" if len(weeks) >= int(ctx.th["min_trend_periods"]) else "insufficient_sample",
+            "note": "标定题附表，不影响 Q2 主表状态",
+        })
+    metrics = [
+        Metric("dual_pair_max_token_pairs", max_tok, "pairs", "ok" if max_tok >= V2_MIN_PAIRS else "insufficient_sample",
+               max_tok, win, f"跨模型主表最大有效配对数；n >= {V2_MIN_PAIRS} 即为 ok"),
+        Metric("dual_rounds_total", res["parent_rounds"], "rounds", "ok", res["parent_rounds"], win,
+               "父审核轮次已配对数"),
+        Metric("degraded_single_count", res["degraded_single_count"], "rounds", "ok",
+               res["degraded_single_count"], win, "单路降级，单独计数不混进两两配对"),
+        Metric("missing_model_pairs", res["missing_model_pairs"], "pairs", "ok", res["missing_model_pairs"], win,
+               "缺 model_id 无法归一化"),
+        Metric("track_b_series", len(series), "series", "ok", len(series), win,
+               "标定题附表；缺失绝不影响 Q2 主表状态"),
+    ]
+    return make_section(2, Q2_TITLE, metrics, rows, METHODOLOGY_DOCS[2])
+
+
+def compute_q3(ctx: "_Ctx") -> Section:
+    """Q3 v2：双路同题完成耗时为主，拆解为原始吐字速度 × Q2 同题 Token 效率。"""
+    win, min_n = ctx.win, ctx.min_n
+    rows: list[dict[str, Any]] = []
+    pool = [a for a in ctx.attempts()
+            if not a["benchmark"] and a["status"] == "completed" and a["duration"] is not None and a.get("role")]
+    by_role: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for a in pool:
+        by_role[str(a["role"])].append(a)
+    for role, ratts in sorted(by_role.items()):
+        by_model: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for a in ratts:
+            by_model[str(a.get("model_id"))].append(a)
+        for model, matts in sorted(by_model.items()):
+            stats = {po: duration_stats([a for a in matts if po == "all" or (a["peak"] is not None
+                                                                             and _peak_label(a["peak"]) == po)],
+                                        role=role) for po in ("all", "peak", "offpeak")}
+            for po, st in stats.items():
+                if po != "all" and not st["n"]:
+                    continue
+                row = {"kind": "role_duration", "role": role, "model_id": model, "peak_offpeak": po, **st,
+                       "unit": "seconds", "status": "insufficient_sample" if st["n"] < min_n else "ok"}
+                if po == "all":
+                    row["peak_offpeak_p50_ratio"] = _div(stats["peak"]["p50"], stats["offpeak"]["p50"])
+                rows.append(row)
+
+    res = extract_dual_review_pairs(ctx.conn, ctx.schema, since=ctx.since, until=ctx.until)
+    max_dur = 0
+    for (ma, mb, same), plist in sorted(_dual_groups(res["pairs"]).items()):
+        st = _dual_pair_stats(plist)
+        dur_pairs = st["_dur_pairs"]
+        if not dur_pairs:
+            continue
+        max_dur = max(max_dur, len(dur_pairs))
+        sa = [float(p["a"]["duration"]) for p in dur_pairs]
+        sb = [float(p["b"]["duration"]) for p in dur_pairs]
+        med_a, med_b = _median(sa), _median(sb)
+        tps_a = _median([p["a"]["output"] / p["a"]["duration"] for p in dur_pairs if p["a"]["output"] is not None])
+        tps_b = _median([p["b"]["output"] / p["b"]["duration"] for p in dur_pairs if p["b"]["output"] is not None])
+
+        def _ratio(sub: Sequence[Mapping[str, Any]]) -> float | None:
+            if not sub:
+                return None
+            return _div(_median([float(p["a"]["duration"]) for p in sub]),
+                        _median([float(p["b"]["duration"]) for p in sub]))
+
+        peak_sub = [p for p in dur_pairs if p["a"]["start"] is not None and ctx.peak.is_peak(float(p["a"]["start"]))]
+        off_sub = [p for p in dur_pairs if p["a"]["start"] is not None and not ctx.peak.is_peak(float(p["a"]["start"]))]
+        rows.append({
+            "kind": "dual_speed",
+            "model_a": ma, "model_b": mb, "same_model_pair": same,
+            "n_pairs_duration": len(dur_pairs),
+            "n_rounds_total": st["n_rounds_total"],
+            "median_sec_a": med_a, "median_sec_b": med_b,
+            "avg_sec_a": _mean(sa), "avg_sec_b": _mean(sb),
+            "duration_ratio": _div(med_a, med_b),
+            "fail_rate_a": st["fail_rate_a"], "fail_rate_b": st["fail_rate_b"],
+            "effective_tasks_per_hour_a": ((1.0 - st["fail_rate_a"]) * 3600.0 / med_a)
+            if (med_a and st["fail_rate_a"] is not None) else None,
+            "effective_tasks_per_hour_b": ((1.0 - st["fail_rate_b"]) * 3600.0 / med_b)
+            if (med_b and st["fail_rate_b"] is not None) else None,
+            "raw_output_tps_a": tps_a, "raw_output_tps_b": tps_b,
+            "q2_token_ratio_avg": st["token_ratio_avg"],
+            "peak_duration_ratio": _ratio(peak_sub),
+            "offpeak_duration_ratio": _ratio(off_sub),
+            "unit": "seconds",
+            "status": "ok" if len(dur_pairs) >= V2_MIN_PAIRS else "insufficient_sample",
+            "note": "",
+        })
+    metrics = [
+        Metric("role_duration_attempts", len(pool), "attempts", "ok" if len(pool) >= min_n else "insufficient_sample",
+               len(pool), win, "benchmark excluded; per-role only (cross-role aggregation is rejected)"),
+        Metric("dual_speed_pairs", max_dur, "pairs", "ok" if max_dur >= V2_MIN_PAIRS else "insufficient_sample",
+               max_dur, win, f"n >= {V2_MIN_PAIRS} 即为 ok，不因缺流式时间戳置灰"),
+    ]
+    return make_section(3, Q3_TITLE, metrics, rows, METHODOLOGY_DOCS[3])
+
+
+def compute_q4(ctx: "_Ctx") -> Section:
+    """Q4 v2：提前免费重置次数排行（有 weekly 观测即亮 ok；仅快照的桶标 no_history）。"""
+    win = ctx.win
+    quota = ctx.quota()
+    if not quota and "quota_history" not in ctx.schema.tables:
+        return make_section(4, Q4_TITLE, [Metric("confirmed_early_resets", 0, "events", "field_missing", 0, win,
+                                                 "quota_history missing")], [], METHODOLOGY_DOCS[4])
+    accounts, meta = _scope_meta(ctx) if quota else ({}, {})
+    flat = [r for sid in sorted(quota) for r in quota[sid]]
+    det = detect_early_resets(flat, ctx.subs, scope_accounts=accounts)
+    by_scope: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for ev in det["events"]:
+        by_scope[ev["scope"]].append(ev)
+
+    rows: list[dict[str, Any]] = []
+    for sid in sorted(quota):
+        samples = quota[sid]
+        obs = [float(_get(s, "observed_at")) for s in samples if _f(_get(s, "observed_at")) is not None]
+        observed_days = ((max(obs) - min(obs)) / 86400.0) if len(obs) >= 2 else 0.0
+        acct = accounts.get(sid)
+        grayed = sid in det["grayed_scopes"]
+        evs = by_scope.get(sid, [])
+        counted = [e for e in evs if e["counts_for_generosity"]]
+        rows.append({
+            "kind": "scope_rank",
+            "driver": meta[sid][0], "scope": sid, "account_id": acct,
+            "window_type": det["grayed_scopes"].get(sid) or _window_type(ctx.subs, acct),
+            "confirmed_total": len(counted),
+            "early_clear_count": sum(1 for e in counted if e["kind"] == "early_clear"),
+            "partial_refill_count": sum(1 for e in counted if e["kind"] == "partial_refill"),
+            "gifted_pct_total": sum(e["gifted_pct"] for e in counted),
+            "last_event_at": max((e["observed_at"] for e in counted), default=None),
+            "pending_count": sum(1 for e in evs if e["status"] == "pending" and e["kind"] in GENEROSITY_KINDS),
+            "plan_change_count": sum(1 for e in evs if e["kind"] == "plan_change"),
+            "normal_reset_count": sum(1 for e in evs if e["kind"] == "normal_reset"),
+            "observed_days": observed_days,
+            "grayed": grayed, "rank": None,
+            "status": "field_missing" if grayed else "ok",
+            "note": "window_type != weekly -> grayed" if grayed else "",
+        })
+    if ctx.schema.has("quota_snapshots", "quota_scope_id"):
+        for r in _cursor(ctx.conn).execute(
+            f"SELECT quota_scope_id, {_col(ctx.schema, 'quota_snapshots', 'driver')}, "
+            f"{_col(ctx.schema, 'quota_snapshots', 'bucket')} FROM quota_snapshots"
+        ):
+            sid = str(r["quota_scope_id"])
+            if sid in quota:
+                continue
+            rows.append({
+                "kind": "no_history", "driver": r["driver"], "bucket": r["bucket"], "scope": sid,
+                "account_id": accounts.get(sid), "window_type": _window_type(ctx.subs, accounts.get(sid)),
+                "confirmed_total": 0, "early_clear_count": 0, "partial_refill_count": 0, "gifted_pct_total": 0.0,
+                "last_event_at": None, "pending_count": 0, "plan_change_count": 0, "normal_reset_count": 0,
+                "observed_days": 0.0, "grayed": False, "rank": None, "status": "no_history",
+                "note": "仅快照、缺历史观测",
+            })
+    ranked = sorted((r for r in rows if r["kind"] == "scope_rank" and not r["grayed"]),
+                    key=lambda r: (-r["confirmed_total"], -r["gifted_pct_total"], r["scope"]))
+    for i, r in enumerate(ranked, 1):
+        r["rank"] = i
+    weekly_ok = [r for r in rows if r["kind"] == "scope_rank" and not r["grayed"]]
+    confirmed_total = sum(r["confirmed_total"] for r in weekly_ok)
+    if confirmed_total < int(ctx.th["min_early_reset_confirmed"]):
+        for r in weekly_ok:
+            r["note"] = (r["note"] + "; " if r["note"] else "") + \
+                f"当前观测 {max((x['observed_days'] for x in weekly_ok), default=0.0):.1f} 天、确认 {confirmed_total} 次，持续累积中"
+    metrics = [
+        Metric("confirmed_early_resets", confirmed_total, "events", "ok" if weekly_ok else "insufficient_sample",
+               confirmed_total, win, "有 weekly 历史观测即正常展示"),
+        Metric("no_history_scopes", sum(1 for r in rows if r["kind"] == "no_history"), "scopes", "ok",
+               len(rows), win, "仅快照、缺历史观测"),
+    ]
+    return make_section(4, Q4_TITLE, metrics, rows, METHODOLOGY_DOCS[4])
+
+
+def _q5_scope_attempts(
+    conn: sqlite3.Connection, schema: SchemaInfo, sid: str, first_ts: float, last_ts: float
+) -> list[dict[str, Any]]:
+    """与配额采样区间相交的全部 attempts（完整包含 ended_at IS NULL 的在跑任务）。"""
+    if not schema.has("attempts", "quota_scope_id", "started_at"):
+        return []
+    cols = ", ".join(_col(schema, "attempts", c) for c in (
+        "attempt_id", "status", "model_id", "worker_id", "account_id", "running_started_at", "started_at",
+        "ended_at"))
+    out: list[dict[str, Any]] = []
+    for r in _cursor(conn).execute(
+        f"SELECT {cols} FROM attempts WHERE quota_scope_id = ? "
+        "AND COALESCE(running_started_at, started_at) <= ? AND (ended_at IS NULL OR ended_at >= ?)",
+        (sid, last_ts, first_ts),
+    ):
+        d = dict(r)
+        if str(d.get("model_id") or "") in SYNTHETIC_MODELS:
+            continue
+        out.append(d)
+    return out
+
+
+def merge_active_segments(
+    samples: Sequence[Any],
+    attempts: Sequence[Mapping[str, Any]],
+    *,
+    window_kind: str,
+    mainchat_hours: Sequence[Any],
+    mainchat_scan_covered_until: float | None,
+) -> list[dict[str, Any]]:
+    """把相邻有活跃任务的采样间隔合并成完整并发段（首尾双端校验 + 跨重置判定）。"""
+    used_key = "used_7d" if window_kind == "7d" else "used_5h"
+    resets_key = "resets_7d" if window_kind == "7d" else "resets_5h"
+    pts = [
+        (float(_get(s, "observed_at")), float(_get(s, used_key)), _f(_get(s, resets_key)))
+        for s in samples
+        if _f(_get(s, "observed_at")) is not None and _f(_get(s, used_key)) is not None
+    ]
+    if len(pts) < 2:
+        return []
+    spans: list[tuple[float, float | None, Mapping[str, Any]]] = []
+    for a in attempts:
+        st = _f(a.get("running_started_at")) or _f(a.get("started_at"))
+        if st is None:
+            continue
+        spans.append((st, _f(a.get("ended_at")), a))
+
+    def _active(t0: float, t1: float) -> bool:
+        return any(st < t1 and (en is None or en > t0) for st, en, _ in spans)
+
+    intervals = [(pts[i], pts[i + 1], _active(pts[i][0], pts[i + 1][0])) for i in range(len(pts) - 1)]
+    runs: list[tuple[int, int]] = []
+    cur: list[int] | None = None
+    for i, (_a, _b, act) in enumerate(intervals):
+        if act:
+            if cur is None:
+                cur = [i, i]
+            else:
+                cur[1] = i
+        elif cur is not None:
+            runs.append((cur[0], cur[1]))
+            cur = None
+    if cur is not None:
+        runs.append((cur[0], cur[1]))
+
+    out: list[dict[str, Any]] = []
+    for i0, i1 in runs:
+        start_ts, start_used = pts[i0][0], pts[i0][1]
+        end_ts, end_used = pts[i1 + 1][0], pts[i1 + 1][1]
+        incomplete_start = any(st < start_ts and (en is None or en > start_ts) for st, en, _ in spans)
+        incomplete_end = any(st < end_ts and (en is None or en > end_ts) for st, en, _ in spans)
+        crossed = False
+        for j in range(i0, i1 + 1):
+            a_pt, b_pt = pts[j], pts[j + 1]
+            if (a_pt[2] is not None and b_pt[2] is not None and abs(b_pt[2] - a_pt[2]) >= RESET_TOL_SECONDS) \
+                    or (a_pt[1] - b_pt[1] >= EARLY_DROP_PCT):
+                crossed = True
+                break
+        n_done = sum(1 for _st, en, a in spans
+                     if en is not None and start_ts < en <= end_ts and str(a.get("status")) == "completed")
+        events: list[tuple[float, int]] = []
+        for st, en, _a in spans:
+            if st >= end_ts or (en is not None and en <= start_ts):
+                continue
+            events.append((max(st, start_ts), 1))
+            events.append((min(en if en is not None else end_ts, end_ts), -1))
+        events.sort(key=lambda e: (e[0], e[1]))
+        cur_n = k_max = 0
+        for _ts, d in events:
+            cur_n += d
+            k_max = max(k_max, cur_n)
+        has_mainchat = any(
+            float(_get(h, "hour_bucket")) < end_ts and float(_get(h, "hour_bucket")) + 3600.0 > start_ts
+            and sum(int(_get(h, c, 0) or 0) for c in TOKEN_COLS) > 0
+            for h in mainchat_hours
+        )
+        unscanned = (mainchat_scan_covered_until is None) or (
+            mainchat_scan_covered_until < end_ts + V2_SCAN_SLACK_SECONDS)
+        out.append({
+            "start_ts": start_ts,
+            "end_ts": end_ts,
+            "start_used": start_used,
+            "end_used": end_used,
+            "delta_pct": max(0.0, end_used - start_used),
+            "n_done": n_done,
+            "k_max": k_max,
+            "incomplete_start": incomplete_start,
+            "incomplete_end": incomplete_end,
+            "crossed_reset": crossed,
+            "has_mainchat": has_mainchat,
+            "unscanned": unscanned,
+            "has_mainchat_or_unscanned": has_mainchat or unscanned,
+            "eligible": not (incomplete_start or incomplete_end or crossed),
+        })
+    return out
+
+
+def compute_q5(ctx: "_Ctx") -> Section:
+    """Q5 v2：完整并发段实占% vs 当前预扣（只出建议）。"""
+    win = ctx.win
+    quota = ctx.quota()
+    if not quota:
+        return make_section(5, Q5_TITLE, [Metric("scopes", 0, "scopes", "insufficient_sample", 0, win,
+                                                 "no quota_history samples in window")], [], METHODOLOGY_DOCS[5])
+    accounts, meta = _scope_meta(ctx)
+    scan = _v2_scan_state(ctx.conn, ctx.schema)
+    main_rows = _v2_main_rows(ctx.conn, ctx.schema, ctx.since, ctx.until)
+    rows: list[dict[str, Any]] = []
+    n_eligible_total = 0
+    for sid in sorted(quota):
+        samples = quota[sid]
+        driver, bucket = meta[sid]
+        keys = set(_main_scope_keys(driver, bucket))
+        obs = [float(_get(s, "observed_at")) for s in samples if _f(_get(s, "observed_at")) is not None]
+        if len(obs) < 2:
+            continue
+        first_ts, last_ts = min(obs), max(obs)
+        atts = _q5_scope_attempts(ctx.conn, ctx.schema, sid, first_ts, last_ts)
+        hours = [r for r in main_rows if str(_get(r, "scope_key")) in keys]
+        covered = scan.get(driver)
+        workers = Counter(str(a.get("worker_id")) for a in atts if a.get("worker_id"))
+        dom_worker = workers.most_common(1)[0][0] if workers else None
+        cur5, cur7 = _current_holds(ctx.config, dom_worker)
+        for window_kind, cur_hold in (("7d", cur7), ("5h", cur5)):
+            if window_kind == "5h":
+                observable = any((_f(_get(s, "used_5h")) or 0.0) > 0 for s in samples)
+            else:
+                observable = any(_f(_get(s, "used_7d")) is not None for s in samples)
+            base = {
+                "kind": "hold_calibration", "scope": sid, "account_id": accounts.get(sid),
+                "worker_id": dom_worker, "window": window_kind, "window_observable": observable,
+                "current_hold_pct": cur_hold, "note": MANUAL_CONFIRM_NOTE,
+            }
+            if not observable:
+                rows.append({**base, "segments_total": 0, "segments_eligible": 0, "avg_pct_per_task": None,
+                             "recommendation": "keep", "status": "field_missing",
+                             "window_note": "缺该窗口真实观测（占位零值不算实测）"})
+                continue
+            segs = merge_active_segments(samples, atts, window_kind=window_kind, mainchat_hours=hours,
+                                         mainchat_scan_covered_until=covered)
+            eligible = [s for s in segs if s["eligible"]]
+            n_eligible_total += len(eligible)
+            sum_delta = sum(s["delta_pct"] for s in eligible)
+            sum_n = sum(s["n_done"] for s in eligible)
+            avg = (sum_delta / sum_n) if sum_n else None
+            par = [s for s in eligible if s["k_max"] >= 2]
+            par_delta = sum(s["delta_pct"] for s in par)
+            par_n = sum(s["n_done"] for s in par)
+            par_avg = (par_delta / par_n) if par_n else None
+            avg_k = _mean([float(s["k_max"]) for s in par])
+            clean = [s for s in eligible if not s["has_mainchat_or_unscanned"]]
+            clean_n = sum(s["n_done"] for s in clean)
+            clean_delta = sum(s["delta_pct"] for s in clean)
+            clean_avg = (clean_delta / clean_n) if clean_n else None
+            rec = "keep"
+            if clean_n >= 20 and clean_avg is not None and cur_hold is not None:
+                diff = clean_avg - cur_hold
+                if diff >= KEEP_DELTA_PCT:
+                    rec = "raise"
+                elif diff <= -KEEP_DELTA_PCT:
+                    rec = "lower"
+            rows.append({
+                **base,
+                "segments_total": len(segs),
+                "segments_eligible": len(eligible),
+                "segments_incomplete_start": sum(1 for s in segs if s["incomplete_start"]),
+                "segments_incomplete_end": sum(1 for s in segs if s["incomplete_end"]),
+                "segments_crossed_reset": sum(1 for s in segs if s["crossed_reset"]),
+                "segments_unscanned_or_mainchat": sum(1 for s in segs if s["has_mainchat_or_unscanned"]),
+                "sum_delta_pct": sum_delta,
+                "sum_n_done": sum_n,
+                "avg_pct_per_task": avg,
+                "parallel_avg_pct_per_task": par_avg,
+                "avg_k_max": avg_k,
+                "parallel_expected_pct": (avg_k * avg) if (avg_k is not None and avg is not None) else None,
+                "parallel_current_hold_total": (avg_k * cur_hold) if (avg_k is not None and cur_hold is not None) else None,
+                "clean_sum_n_done": clean_n,
+                "clean_avg_pct_per_task": clean_avg,
+                "recommendation": rec,
+                "segments": segs,
+                "status": "ok" if eligible else "insufficient_sample",
+                "window_note": "",
+            })
+    has_config = isinstance(getattr(ctx.config, "workers", None), Mapping)
+    metrics = [
+        Metric("scopes", len({r["scope"] for r in rows}), "scopes", "ok" if rows else "insufficient_sample",
+               len(rows), win, "按额度桶 × 窗口分别统计"),
+        Metric("eligible_segments", n_eligible_total, "segments", "ok" if n_eligible_total else "insufficient_sample",
+               n_eligible_total, win, "首尾闭合且未跨重置的完整段"),
+        Metric("current_values", None, "", "ok" if has_config else "field_missing", 0, win,
+               "router.resolve_inflight_hold_pcts" if has_config else "broker config not provided"),
+        Metric("manual_confirmation", None, "", "ok", 0, win, MANUAL_CONFIRM_NOTE),
+    ]
+    return make_section(5, Q5_TITLE, metrics, rows, METHODOLOGY_DOCS[5])
+
+
+def _local_date(ts: float) -> str:
+    try:
+        from zoneinfo import ZoneInfo
+
+        return datetime.fromtimestamp(ts, ZoneInfo(DEFAULT_PEAK_TZ)).strftime("%Y-%m-%d")
+    except Exception:  # noqa: BLE001
+        return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
+
+
+def compute_q6(ctx: "_Ctx") -> Section:
+    """Q6 v2：按具体额度桶的同题真实月费 + 活跃日有效任务单价 + 浪费结构。"""
+    win, min_n = ctx.win, ctx.min_n
+    q1 = compute_q1(ctx.conn, ctx.schema, since=ctx.since, until=ctx.until, subs=ctx.subs, peak=ctx.peak, th=ctx.th)
+    q1_by_scope: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in q1.rows:
+        q1_by_scope[str(r["scope"])].append(r)
+
+    def _q1_ref(sid: str) -> tuple[dict[str, Any] | None, bool]:
+        rs = q1_by_scope.get(sid, [])
+        if not rs:
+            return None, False
+        comp = [r for r in rs if r["comparable"] and r["tokens_per_1pct_total"]]
+        if comp:
+            r = max(comp, key=lambda x: x["win_end"])
+            clean = (r["zero_activity_unattributed_pct"] or 0.0) <= V2_UNATTRIBUTED_MAX and r["mainchat_source_present"]
+            return r, clean
+        enough = [r for r in rs if r["burned_pct"] >= V2_MIN_BURNED_PCT]
+        if enough:
+            return max(enough, key=lambda x: x["win_end"]), False
+        return max(rs, key=lambda x: x["win_end"]), False
+
+    rows: list[dict[str, Any]] = []
+    res = extract_dual_review_pairs(ctx.conn, ctx.schema, since=ctx.since, until=ctx.until)
+    for (ma, mb, same), plist in sorted(_dual_groups(res["pairs"]).items()):
+        if same:
+            continue
+        st = _dual_pair_stats(plist)
+        row: dict[str, Any] = {
+            "kind": "same_task_sub_cost", "model_a": ma, "model_b": mb,
+            "n_pairs_token": st["n_pairs_token"], "n_pairs_duration": st["n_pairs_duration"],
+            "n_rounds_total": st["n_rounds_total"],
+            "avg_tokens_a": st["avg_tokens_a"], "avg_tokens_b": st["avg_tokens_b"],
+            "median_sec_a": _median([p["a"]["duration"] for p in st["_dur_pairs"]]),
+            "median_sec_b": _median([p["b"]["duration"] for p in st["_dur_pairs"]]),
+            "fail_rate_a": st["fail_rate_a"], "fail_rate_b": st["fail_rate_b"],
+            "status": "ok" if st["n_pairs_token"] >= V2_MIN_PAIRS else "insufficient_sample",
+            "note": "",
+        }
+        for side in ("a", "b"):
+            scopes = Counter(str(p[side]["quota_scope_id"]) for p in st["_tok_pairs"] if p[side]["quota_scope_id"])
+            accts = Counter(str(p[side]["account_id"]) for p in st["_tok_pairs"] if p[side]["account_id"])
+            sid = scopes.most_common(1)[0][0] if scopes else None
+            acct = accts.most_common(1)[0][0] if accts else None
+            sub = ctx.subs.accounts.get(acct) if (ctx.subs is not None and acct) else None
+            monthly = sub.monthly_cost_usd if sub is not None else None
+            avg_tok = st[f"avg_tokens_{side}"]
+            ref, clean = _q1_ref(sid) if sid else (None, False)
+            per_1pct = (monthly / WEEKS_PER_MONTH / 100.0) if monthly else None
+            pct_per_task = real = None
+            note = ""
+            if sid is None:
+                note = "该侧缺 quota_scope_id，无法定位额度桶"
+            elif ref is None:
+                note = f"{sid} 在 Q1 无观测"
+            elif ref["burned_pct"] < V2_MIN_BURNED_PCT or ref["tokens_per_1pct_total"] is None:
+                note = f"{sid} 周耗仅 {ref['burned_pct']:.2f}% < {V2_MIN_BURNED_PCT}%，暂不折算"
+            elif not ref["comparable"]:
+                note = f"{sid} 观测窗口仅 {ref['observed_hours']:.1f} 小时 < {V2_MIN_OBSERVED_HOURS} 小时，暂不折算"
+            elif not clean:
+                note = f"{sid} 归因不足（缺主对话记录或未归因比例 > 20%），暂不折算"
+            elif monthly is None:
+                note = f"{sid} 缺订阅月费，暂不折算"
+            else:
+                pct_per_task = avg_tok / ref["tokens_per_1pct_total"] if (avg_tok and ref["tokens_per_1pct_total"]) else None
+                real = (per_1pct * pct_per_task) if (per_1pct is not None and pct_per_task is not None) else None
+            row[f"scope_{side}"] = sid
+            row[f"account_{side}"] = acct
+            row[f"monthly_cost_usd_{side}"] = monthly
+            row[f"sub_cost_per_1pct_{side}"] = per_1pct
+            row[f"q1_tokens_per_1pct_{side}"] = ref["tokens_per_1pct_total"] if ref else None
+            row[f"pct_per_task_{side}"] = pct_per_task
+            row[f"real_sub_cost_usd_{side}"] = real
+            row[f"cost_note_{side}"] = note
+        rows.append(row)
+
+    empties = extract_empty_patches(ctx.conn, since=ctx.since, until=ctx.until)
+    empty_keys = {(e["task_id"], e["turn_id"]) for e in empties if e["empty_patch"]}
+    natural = [a for a in ctx.attempts() if not a["benchmark"] and a["status"] == "completed"]
+    days_by_acct: dict[str, set[str]] = defaultdict(set)
+    for a in natural:
+        if a.get("account_id") and a.get("ended_at") is not None:
+            days_by_acct[str(a["account_id"])].add(_local_date(float(a["ended_at"])))
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for a in natural:
+        if a.get("account_id") and a.get("role"):
+            groups[(str(a["account_id"]), str(a["role"]))].append(a)
+    for (acct, role), lst in sorted(groups.items()):
+        eff = [a for a in lst if (str(a["task_id"]), int(a.get("turn_id") or 0)) not in empty_keys]
+        sub = ctx.subs.accounts.get(acct) if ctx.subs is not None else None
+        monthly = sub.monthly_cost_usd if sub is not None else None
+        active_days = len(days_by_acct.get(acct, ()))
+        prorated = (monthly * active_days / DAYS_PER_MONTH) if (monthly is not None and active_days) else None
+        rows.append({
+            "kind": "effective_task_cost", "account_id": acct, "role": role,
+            "n_effective": len(eff), "active_days": active_days,
+            "monthly_cost_usd": monthly, "prorated_cost_usd": prorated,
+            "cost_per_effective_task": (prorated / len(eff)) if (prorated is not None and eff) else None,
+            "status": "ok" if (eff and prorated is not None) else "insufficient_sample",
+            "note": "" if monthly is not None else "缺订阅月费",
+        })
+
+    rows.extend(_context_snowball(ctx))
+    accounts, meta = _scope_meta(ctx)
+    for sid, samples in sorted(ctx.quota().items()):
+        rows.append(_scope_quota_row(ctx, sid, samples, accounts.get(sid), meta[sid][0]))
+
+    failed = [a for a in ctx.attempts() if not a["benchmark"] and a["status"] in FAILED_STATUSES]
+    def _tok(a: Mapping[str, Any]) -> int:
+        return sum(a["tokens"]) if a.get("tokens") else 0
+    total_tok = sum(_tok(a) for a in ctx.attempts() if not a["benchmark"])
+    failed_tok = sum(_tok(a) for a in failed)
+    empty_rate = (len(empty_keys) / len(empties)) if empties else None
+    snow = [r for r in rows if r["kind"] == "context_snowball"]
+    metrics = [
+        Metric("same_task_cost_rows", sum(1 for r in rows if r["kind"] == "same_task_sub_cost"), "rows",
+               "ok" if any(r["kind"] == "same_task_sub_cost" for r in rows) else "insufficient_sample",
+               len(res["pairs"]), win, "按实际消耗的 quota_scope_id 匹配 Q1 分母"),
+        Metric("effective_task_cost_rows", sum(1 for r in rows if r["kind"] == "effective_task_cost"), "rows",
+               "ok" if any(r["kind"] == "effective_task_cost" for r in rows) else "insufficient_sample",
+               len(groups), win, "按账号有活动自然日折算月费"),
+        Metric("empty_patch_rate", empty_rate, "ratio",
+               "insufficient_sample" if len(empties) < min_n else "ok", len(empties), win, "implement 已完成但无有效改动"),
+        Metric("failed_token_share", (failed_tok / total_tok) if total_tok else None, "ratio",
+               "ok" if total_tok else "insufficient_sample", len(failed), win, "失败/取消消耗 Token 占比"),
+        Metric("context_snowball_median_growth", _median(r["median_growth_tokens"] for r in snow), "tokens",
+               "ok" if sum(r["n_turn_pairs"] for r in snow) >= min_n else "insufficient_sample",
+               sum(r["n_turn_pairs"] for r in snow), win, "上下文每轮膨胀"),
+    ]
+    return make_section(6, Q6_TITLE, metrics, rows, METHODOLOGY_DOCS[6])
+
+
+def _effort_norm(val: Any) -> str | None:
+    if val is None:
+        return None
+    s = str(val).strip()
+    return s or None
+
+
+def _q7_segments(ctx: "_Ctx", attempts: Sequence[Mapping[str, Any]]) -> tuple[str, Any, list[str]]:
+    dates = sorted({m.date for m in (ctx.subs.milestones if ctx.subs is not None else ()) if m.date is not None})
+    if dates:
+        def seg_of(a: Mapping[str, Any]) -> str | None:
+            ts = a.get("start")
+            if ts is None:
+                return None
+            latest = None
+            for d in dates:
+                if d <= ts:
+                    latest = d
+            return f"before:{_date_label(dates[0])}" if latest is None else f"from:{_date_label(latest)}"
+        order = [f"before:{_date_label(dates[0])}"] + [f"from:{_date_label(d)}" for d in dates]
+        return "milestones", seg_of, order
+    firsts: dict[Any, float] = {}
+    for a in attempts:
+        gen = a.get("config_generation")
+        if gen is not None and a.get("start") is not None:
+            firsts[gen] = min(firsts.get(gen, a["start"]), a["start"])
+    order = [f"config_generation:{g}" for _t, g in sorted((t, g) for g, t in firsts.items())]
+
+    def seg_of_gen(a: Mapping[str, Any]) -> str | None:
+        gen = a.get("config_generation")
+        return f"config_generation:{gen}" if gen is not None else None
+    return "config_generation", seg_of_gen, order
+
+
+def _q7_row(
+    pair_label: str, role: str, model: str, effort: str | None, before: Sequence[Mapping[str, Any]],
+    after: Sequence[Mapping[str, Any]], *, effort_note: str, emp_before: float | None, emp_after: float | None,
+) -> dict[str, Any]:
+    def _tot(a: Mapping[str, Any]) -> float:
+        return float(sum(a["tokens"])) if a.get("tokens") else 0.0
+    tb = [_tot(a) for a in before]
+    ta = [_tot(a) for a in after]
+    med_b, med_a = _median(tb), _median(ta)
+    avg_b, avg_a = _mean(tb), _mean(ta)
+    d_med = ((med_a - med_b) / med_b * 100.0) if (med_b and med_a is not None) else None
+    d_avg = ((avg_a - avg_b) / avg_b * 100.0) if (avg_b and avg_a is not None) else None
+    n_b, n_a = len(before), len(after)
+    if n_b >= V2_MIN_Q7_N and n_a >= V2_MIN_Q7_N and d_med is not None:
+        verdict = "improved" if d_med <= -V2_TREND_BAND_PCT else ("regressed" if d_med >= V2_TREND_BAND_PCT else "flat")
+    else:
+        verdict = "insufficient_sample"
+    row: dict[str, Any] = {
+        "kind": "before_after_tokens", "segment_pair": pair_label, "role": role, "model_id": model,
+        "effort": effort, "effort_note": effort_note,
+        "n_before": n_b, "n_after": n_a,
+        "median_tok_before": med_b, "median_tok_after": med_a,
+        "avg_tok_before": avg_b, "avg_tok_after": avg_a,
+        "delta_median_pct": d_med, "delta_avg_pct": d_avg,
+        "empty_patch_before": emp_before, "empty_patch_after": emp_after,
+        "verdict": verdict,
+        "status": "ok" if verdict != "insufficient_sample" else "insufficient_sample",
+        "note": effort_note,
+    }
+    for i, k in enumerate(TOKEN_KEYS):
+        row[f"median_{k}_before"] = _median([a["tokens"][i] for a in before if a.get("tokens")])
+        row[f"median_{k}_after"] = _median([a["tokens"][i] for a in after if a.get("tokens")])
+    return row
+
+
+def compute_q7(ctx: "_Ctx") -> Section:
+    """Q7 v2：同模型同档位（role, model_id, effort）改动前后 Token 对比。"""
+    win, min_n = ctx.win, ctx.min_n
+    rows: list[dict[str, Any]] = []
+    adopt = extract_start_new_task_adoptions(ctx.conn, since=ctx.since, until=ctx.until)
+    c = adopt["counts"]
+    rows.append({"kind": "adoption", **c, "adoption_rate": adopt["adoption_rate"],
+                 "status": "insufficient_sample" if c["suggested"] < min_n else "ok"})
+
+    natural = [a for a in ctx.attempts()
+               if not a["benchmark"] and a["status"] == "completed" and a.get("role") and a.get("tokens") is not None]
+    source, seg_of, order = _q7_segments(ctx, natural)
+    by_seg: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    turn_seg: dict[tuple[str, int], str] = {}
+    for a in natural:
+        seg = seg_of(a)
+        if seg is None:
+            continue
+        by_seg[seg].append(a)
+        turn_seg[(str(a["task_id"]), int(a.get("turn_id") or 0))] = seg
+    empties = extract_empty_patches(ctx.conn, since=ctx.since, until=ctx.until)
+    emp_by_seg: dict[str, list[bool]] = defaultdict(list)
+    for e in empties:
+        seg = turn_seg.get((e["task_id"], e["turn_id"]))
+        if seg is not None:
+            emp_by_seg[seg].append(bool(e["empty_patch"]))
+
+    present = [s for s in order if s in by_seg]
+    n_pairs = 0
+    for before, after in zip(present, present[1:]):
+        n_pairs += 1
+        bg: dict[tuple[str, str, str | None], list[dict[str, Any]]] = defaultdict(list)
+        ag: dict[tuple[str, str, str | None], list[dict[str, Any]]] = defaultdict(list)
+        for a in by_seg[before]:
+            bg[(str(a["role"]), str(a.get("model_id")), _effort_norm(a.get("effort")))].append(a)
+        for a in by_seg[after]:
+            ag[(str(a["role"]), str(a.get("model_id")), _effort_norm(a.get("effort")))].append(a)
+        label = f"{before} -> {after}"
+        matched = sorted(k for k in bg if k in ag)
+        for key in matched:
+            eb = emp_by_seg.get(before)
+            ea = emp_by_seg.get(after)
+            rows.append(_q7_row(label, key[0], key[1], key[2], bg[key], ag[key], effort_note="",
+                                emp_before=(sum(eb) / len(eb)) if eb else None,
+                                emp_after=(sum(ea) / len(ea)) if ea else None))
+        role_models = {(k[0], k[1]) for k in bg} & {(k[0], k[1]) for k in ag}
+        for rm in sorted(role_models):
+            if any(k[0] == rm[0] and k[1] == rm[1] for k in matched):
+                continue
+            b_eff = {k[2] for k in bg if k[0] == rm[0] and k[1] == rm[1]}
+            a_eff = {k[2] for k in ag if k[0] == rm[0] and k[1] == rm[1]}
+            if len(b_eff) != 1 or len(a_eff) != 1:
+                continue
+            bk = (rm[0], rm[1], next(iter(b_eff)))
+            ak = (rm[0], rm[1], next(iter(a_eff)))
+            if (bk[2] is None) == (ak[2] is None):
+                continue
+            eb = emp_by_seg.get(before)
+            ea = emp_by_seg.get(after)
+            rows.append(_q7_row(label, rm[0], rm[1], ak[2] or bk[2], bg[bk], ag[ak],
+                                effort_note="早期未记录 effort",
+                                emp_before=(sum(eb) / len(eb)) if eb else None,
+                                emp_after=(sum(ea) / len(ea)) if ea else None))
+    metrics = [
+        Metric("adoption_rate", adopt["adoption_rate"], "ratio",
+               "insufficient_sample" if c["suggested"] < min_n else "ok", c["suggested"], win,
+               f"caller_missing={c['caller_missing']}"),
+        Metric("segment_pairs", n_pairs, "pairs", "ok" if n_pairs else "insufficient_sample", n_pairs, win,
+               f"source={source}"),
+        Metric("compared_rows", sum(1 for r in rows if r["kind"] == "before_after_tokens"), "rows",
+               "ok" if any(r["kind"] == "before_after_tokens" for r in rows) else "insufficient_sample",
+               len(rows), win, f"n >= {V2_MIN_Q7_N} 才打绿 / 红标"),
+    ]
+    return make_section(7, Q7_TITLE, metrics, rows, METHODOLOGY_DOCS[7])
+
+
 Q2_Q7 = (compute_q2, compute_q3, compute_q4, compute_q5, compute_q6, compute_q7)
 
 
@@ -2413,7 +3861,7 @@ def build_report(
         warnings.append(f"db_missing:{p}")
         for q, title in SECTION_TITLES.items():
             sections.append(make_section(q, title, [Metric("state_db", None, "", "field_missing", 0, win,
-                                                           "state.db not found")], []))
+                                                           "state.db not found")], [], METHODOLOGY_DOCS.get(q, {})))
     else:
         try:
             schema = SchemaInfo(conn)
