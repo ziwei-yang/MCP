@@ -766,16 +766,16 @@ def test_inflight_quota_hold_blocks_excess_parallel_near_threshold() -> None:
     cfg, state, scopes = _base_state(now=70_000.0)
     H = 3600.0
 
-    # Verify built-in empirical per-bucket inflight holds.
-    assert resolve_inflight_hold_pcts(cfg.accounts["agy_acc01"], "gemini", cfg.workers["neo_acc01"]) == (2.0, 1.0)
+    # Verify built-in empirical per-bucket inflight holds (calibrated from Q5 live data).
+    assert resolve_inflight_hold_pcts(cfg.accounts["agy_acc01"], "gemini", cfg.workers["neo_acc01"]) == (1.0, 0.5)
     assert resolve_inflight_hold_pcts(cfg.accounts["agy_acc01"], "3p", cfg.workers["agy_opus_acc01"]) == (10.0, 15.0)
-    assert resolve_inflight_hold_pcts(cfg.accounts["claude_acc01"], "default", cfg.workers["opus_acc01"]) == (0.0, 0.5)
-    assert resolve_inflight_hold_pcts(cfg.accounts["codex_acc01"], "default", cfg.workers["codex_acc01"]) == (3.0, 1.0)
+    assert resolve_inflight_hold_pcts(cfg.accounts["claude_acc01"], "default", cfg.workers["opus_acc01"]) == (0.0, 0.3)
+    assert resolve_inflight_hold_pcts(cfg.accounts["codex_acc01"], "default", cfg.workers["codex_acc01"]) == (10.0, 1.5)
 
-    # 1. Codex near 5h=100% (used=94%, hold=3%): inflight=0 (94%) ok, inflight=1 (97%) ok, inflight=2 (100%) blocked -> review falls back!
+    # 1. Codex near 5h=100% (used=80%, hold=10%): inflight=0 (80%) ok, inflight=1 (90%) ok, inflight=2 (100%) blocked -> review falls back!
     state.snapshots[scopes["cx"]] = QuotaSnapshot(
         scopes["cx"], "codex", "default",
-        {"5h": WindowUsage("5h", 94.0, 70_000.0 + 2 * H), "7d": WindowUsage("7d", 50.0, 70_000.0 + 100 * H)},
+        {"5h": WindowUsage("5h", 80.0, 70_000.0 + 2 * H), "7d": WindowUsage("7d", 50.0, 70_000.0 + 100 * H)},
         True, 50, 69999.0, 70_000.0,
     )
     for inflight_n, expect_codex in ((0, True), (1, True), (2, False)):
@@ -803,10 +803,10 @@ def test_inflight_quota_hold_blocks_excess_parallel_near_threshold() -> None:
         assert ev.eligible is expect_ok
     state.scope_inflight[scopes["3p"]] = 0
 
-    # 3. AGY-G near 5h=90% (5h left -> threshold 90%, used=86%, hold=2%): inflight=0/1 ok, inflight=2 (90%) blocked!
+    # 3. AGY-G near 5h=90% (5h left -> threshold 90%, used=88%, hold=1%): inflight=0/1 ok, inflight=2 (90%) blocked!
     state.snapshots[scopes["gem"]] = QuotaSnapshot(
         scopes["gem"], "agy", "gemini",
-        {"5h": WindowUsage("5h", 86.0, 70_000.0 + 5 * H), "7d": WindowUsage("7d", 20.0, 70_000.0 + 100 * H)},
+        {"5h": WindowUsage("5h", 88.0, 70_000.0 + 5 * H), "7d": WindowUsage("7d", 20.0, 70_000.0 + 100 * H)},
         True, 52, 69999.0, 70_000.0,
     )
     for inflight_n, expect_ok in ((0, True), (1, True), (2, False)):

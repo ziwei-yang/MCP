@@ -530,12 +530,12 @@ def parse_and_validate_config(
         # prevents parallel subagent bursts from blowing past thresholds or triggering batch 429s,
         # while staying backward-compatible with existing config.yaml on running MCP servers.
         _builtin_holds: dict[tuple[str, str], tuple[float, float]] = {
-            ("agy", "gemini"): (2.0, 1.0),
+            ("agy", "gemini"): (1.0, 0.5),
             ("agy", "3p"): (10.0, 15.0),
-            ("claude", "default"): (0.0, 0.5),
-            ("codex", "default"): (3.0, 1.0),
+            ("claude", "default"): (0.0, 0.3),
+            ("codex", "default"): (10.0, 1.5),
             ("kimi", "default"): (5.0, 2.0),
-            ("minimax", "default"): (5.0, 0.5),
+            ("minimax", "default"): (0.0, 0.5),
         }
         for (h_drv, h_bkt), (def_h5, def_h7) in _builtin_holds.items():
             if drv_id != h_drv or h_bkt not in valid_buckets:
