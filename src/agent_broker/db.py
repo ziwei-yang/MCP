@@ -239,6 +239,63 @@ CREATE INDEX IF NOT EXISTS idx_apply_journals_repo_status ON apply_journals(repo
 CREATE INDEX IF NOT EXISTS idx_apply_journals_task ON apply_journals(task_id, status);
 """
 
+# Usage analytics tables (plan §2.2). Executed AFTER the additive ALTER migration block because
+# idx_tasks_origin depends on the tasks.origin column. Only numeric aggregates / IDs, never bodies.
+EXTRA_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS main_chat_usage_hourly (
+    hour_bucket INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    model TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL,
+    events INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (hour_bucket, source, scope_key, model, origin)
+);
+
+CREATE TABLE IF NOT EXISTS main_chat_scan_state (
+    source TEXT PRIMARY KEY,
+    cursor TEXT,
+    last_scan_at REAL,
+    last_error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS main_chat_seen_ids (
+    source TEXT NOT NULL,
+    dedup_id TEXT NOT NULL,
+    seen_at REAL NOT NULL,
+    PRIMARY KEY (source, dedup_id)
+);
+
+CREATE TABLE IF NOT EXISTS benchmark_runs (
+    run_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt_id TEXT,
+    worker_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    driver TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    effort TEXT,
+    cli_version TEXT,
+    prompt_sha256 TEXT NOT NULL,
+    question_id TEXT NOT NULL,
+    peak_offpeak TEXT,
+    started_at REAL NOT NULL,
+    ended_at REAL,
+    status TEXT NOT NULL,
+    checks_json TEXT,
+    PRIMARY KEY (run_id, task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_benchmark_prompt
+    ON benchmark_runs(prompt_sha256, question_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_origin ON tasks(origin) WHERE origin IS NOT NULL;
+"""
+
 
 class BrokerDBError(RuntimeError):
     def __init__(self, code: ErrorCode, message: str):
@@ -301,8 +358,16 @@ class BrokerDB:
                 for tok_col in ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens"):
                     if tok_col not in att_cols:
                         conn.execute(f"ALTER TABLE attempts ADD COLUMN {tok_col} INTEGER")
+                # Usage analytics (plan §2.2): additive token provenance + benchmark origin marker.
+                for col in ("token_status", "token_source"):
+                    if col not in att_cols:
+                        conn.execute(f"ALTER TABLE attempts ADD COLUMN {col} TEXT")
+                if "origin" not in task_cols:
+                    conn.execute("ALTER TABLE tasks ADD COLUMN origin TEXT")
                 conn.execute("INSERT OR IGNORE INTO sequences(name, val) VALUES ('quota_seq', 0)")
                 conn.execute("INSERT OR IGNORE INTO sequences(name, val) VALUES ('review_seq', 0)")
+            # After the ALTER block: idx_tasks_origin depends on tasks.origin existing.
+            conn.executescript(EXTRA_SCHEMA_SQL)
         finally:
             conn.close()
 
@@ -781,10 +846,12 @@ class BrokerDB:
         requested_worker: str | None = None,
         parent_task_id: str | None = None,
         plan_stage: str | None = None,
+        origin: str | None = None,
         now: float | None = None,
     ) -> tuple[str, int]:
         ts = time.time() if now is None else now
         tid = task_id or f"t-{uuid.uuid4().hex[:10]}"
+        origin_val = origin.strip() or None if isinstance(origin, str) else None
         title_val = title.strip() or None if isinstance(title, str) else None
         caller_val = caller.strip() or None if isinstance(caller, str) else None
         step_val = step.strip() or None if isinstance(step, str) else None
@@ -796,8 +863,8 @@ class BrokerDB:
                 "INSERT INTO tasks("
                 "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
                 "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
-                "title, caller, step, requested_worker, parent_task_id, plan_stage, created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "title, caller, step, requested_worker, parent_task_id, plan_stage, origin, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     tid,
                     role,
@@ -815,6 +882,7 @@ class BrokerDB:
                     req_worker_val,
                     parent_val,
                     plan_stage_val,
+                    origin_val,
                     ts,
                     ts,
                 ),
@@ -1366,6 +1434,9 @@ class BrokerDB:
         error_code: ErrorCode | None = None,
         review_verdict: ReviewVerdict | None = None,
         usage_tokens: tuple[int | None, int | None, int | None, int | None] | None = None,
+        log_path: str | None = None,
+        token_status: str | None = None,
+        token_source: str | None = None,
         now: float | None = None,
     ) -> bool:
         """Ownership CAS for normal completion/failure (§3.2 item 3)."""
@@ -1381,7 +1452,8 @@ class BrokerDB:
 
             cur = conn.execute(
                 "UPDATE attempts SET status=?, error_code=?, ended_at=?, "
-                "input_tokens=?, cache_read_tokens=?, cache_write_tokens=?, output_tokens=? "
+                "input_tokens=?, cache_read_tokens=?, cache_write_tokens=?, output_tokens=?, "
+                "log_path=COALESCE(?, log_path), token_status=?, token_source=? "
                 "WHERE attempt_id=? AND status='running'",
                 (
                     status.value,
@@ -1391,6 +1463,9 @@ class BrokerDB:
                     u_cr,
                     u_cw,
                     u_out,
+                    log_path,
+                    token_status,
+                    token_source,
                     attempt_id,
                 ),
             )
@@ -1455,6 +1530,10 @@ class BrokerDB:
         clean_baseline_for_retry: bool,
         runner_pid: int,
         runner_start_time: str,
+        usage_tokens: tuple[int | None, int | None, int | None, int | None] | None = None,
+        log_path: str | None = None,
+        token_status: str | None = None,
+        token_source: str | None = None,
         now: float | None = None,
     ) -> tuple[bool, str | None]:
         """Unconditionally record 429 cooldown + invalidated_seq; atomically create retry attempt if eligible (§3.2).
@@ -1462,6 +1541,7 @@ class BrokerDB:
         Returns (won_ownership, new_retry_attempt_id_or_None).
         """
         ts = time.time() if now is None else now
+        u_in, u_cr, u_cw, u_out = usage_tokens if usage_tokens is not None else (None, None, None, None)
         cd_until = cooldown_until if cooldown_until is not None else (ts + config.quota_defaults.cooldown_default_seconds)
         with self.immediate() as conn:
             att = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
@@ -1480,8 +1560,11 @@ class BrokerDB:
                     else AttemptStatus.FAILED.value
                 )
                 cur = conn.execute(
-                    "UPDATE attempts SET status=?, ended_at=? WHERE attempt_id=? AND status='cancelling'",
-                    (final_s, ts, attempt_id),
+                    "UPDATE attempts SET status=?, ended_at=?, "
+                    "input_tokens=?, cache_read_tokens=?, cache_write_tokens=?, output_tokens=?, "
+                    "log_path=COALESCE(?, log_path), token_status=?, token_source=? "
+                    "WHERE attempt_id=? AND status='cancelling'",
+                    (final_s, ts, u_in, u_cr, u_cw, u_out, log_path, token_status, token_source, attempt_id),
                 )
                 if cur.rowcount == 1:
                     conn.execute(
@@ -1498,9 +1581,11 @@ class BrokerDB:
                 return False, None
 
             cur = conn.execute(
-                "UPDATE attempts SET status='failed', error_code='quota_exceeded', ended_at=? "
+                "UPDATE attempts SET status='failed', error_code='quota_exceeded', ended_at=?, "
+                "input_tokens=?, cache_read_tokens=?, cache_write_tokens=?, output_tokens=?, "
+                "log_path=COALESCE(?, log_path), token_status=?, token_source=? "
                 "WHERE attempt_id=? AND status='running'",
-                (ts, attempt_id),
+                (ts, u_in, u_cr, u_cw, u_out, log_path, token_status, token_source, attempt_id),
             )
             if cur.rowcount != 1:
                 return False, None
@@ -1663,10 +1748,15 @@ class BrokerDB:
         attempt_id: str,
         *,
         expect_pgid_null: bool,
+        usage_tokens: tuple[int | None, int | None, int | None, int | None] | None = None,
+        log_path: str | None = None,
+        token_status: str | None = None,
+        token_source: str | None = None,
         now: float | None = None,
     ) -> bool:
         """Finalize a reaped attempt in a single transaction after runner_gone / pgid_gone."""
         ts = time.time() if now is None else now
+        u_in, u_cr, u_cw, u_out = usage_tokens if usage_tokens is not None else (None, None, None, None)
         with self.immediate() as conn:
             att = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
             if att is None:
@@ -1691,9 +1781,24 @@ class BrokerDB:
 
             pgid_cond = "worker_pgid IS NULL" if expect_pgid_null else "worker_pgid IS NOT NULL"
             cur = conn.execute(
-                f"UPDATE attempts SET status=?, error_code=?, ended_at=? "
+                f"UPDATE attempts SET status=?, error_code=?, ended_at=?, "
+                f"input_tokens=?, cache_read_tokens=?, cache_write_tokens=?, output_tokens=?, "
+                f"log_path=COALESCE(?, log_path), token_status=?, token_source=? "
                 f"WHERE attempt_id=? AND {pgid_cond} AND status=?",
-                (final_status, err, ts, attempt_id, att["status"]),
+                (
+                    final_status,
+                    err,
+                    ts,
+                    u_in,
+                    u_cr,
+                    u_cw,
+                    u_out,
+                    log_path,
+                    token_status,
+                    token_source,
+                    attempt_id,
+                    att["status"],
+                ),
             )
             if cur.rowcount != 1:
                 return False

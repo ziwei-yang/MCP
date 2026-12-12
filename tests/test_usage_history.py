@@ -9,10 +9,10 @@ import time
 from agent_broker import cli
 from agent_broker.config import DEFAULT_CONFIG_YAML
 from agent_broker.db import BrokerDB
+from agent_broker.log_usage import attempt_log_path, run_usage_backfill
 from agent_broker.models import AttemptStatus, QuotaSnapshot, WindowUsage
 from agent_broker.runner import BrokerService
 from agent_broker.usage_report import (
-    backfill_attempt_tokens,
     build_usage_report,
     extract_attempt_tokens,
     format_usage_report,
@@ -179,7 +179,8 @@ def test_quota_history_dedup_heartbeat_reset_and_usage_report(tmp_path: Path, ca
     assert any(r["service"] == "claude:default" for r in out_json["rows"])
 
 
-def test_backfill_attempt_tokens_idempotent(tmp_path: Path) -> None:
+def test_usage_backfill_codex_log_idempotent(tmp_path: Path) -> None:
+    """Migrated from the removed ``backfill_attempt_tokens``: codex cached input is not double counted."""
     db_path = tmp_path / "state.db"
     db = BrokerDB(db_path)
     now = time.time()
@@ -202,26 +203,28 @@ def test_backfill_attempt_tokens_idempotent(tmp_path: Path) -> None:
             (tid, now + 60, now, now + 5),
         )
         conn.execute(
-            "UPDATE turns SET active_attempt_id='a-bf', status='completed', summary_json=? WHERE task_id=? AND turn_id=1",
-            (
-                json.dumps(
-                    {
-                        "session_context": {
-                            "turn_input_tokens": 500_000,
-                            "turn_cached_input_tokens": 450_000,
-                            "turn_output_tokens": 5_000,
-                        }
-                    }
-                ),
-                tid,
-            ),
+            "UPDATE turns SET active_attempt_id='a-bf', status='completed' WHERE task_id=? AND turn_id=1",
+            (tid,),
         )
         conn.commit()
+    log = attempt_log_path(tmp_path, tid, 1, "a-bf")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(
+        json.dumps(
+            {
+                "type": "turn.completed",
+                "usage": {"input_tokens": 500_000, "cached_input_tokens": 450_000, "output_tokens": 5_000},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
-    assert backfill_attempt_tokens(db_path) == 1
-    assert backfill_attempt_tokens(db_path) == 0  # idempotent
+    assert run_usage_backfill(db, tmp_path)["backfilled"] == 1
+    assert run_usage_backfill(db, tmp_path)["backfilled"] == 0  # idempotent
     with sqlite3.connect(db_path) as conn:
         row = conn.execute(
-            "SELECT input_tokens, cache_read_tokens, cache_write_tokens, output_tokens FROM attempts WHERE attempt_id='a-bf'"
+            "SELECT input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, token_status FROM attempts "
+            "WHERE attempt_id='a-bf'"
         ).fetchone()
-    assert row == (50_000, 450_000, 0, 5_000)
+    assert row == (50_000, 450_000, 0, 5_000, "backfilled")

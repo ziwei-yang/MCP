@@ -52,10 +52,21 @@ from agent_broker.proc import (
     get_process_start_time,
     inspect_pgid,
     reap_stale_attempts,
+    reaped_usage_kwargs,
     terminate_pgid,
     terminate_runner,
 )
 from agent_broker.progress import IncrementalLogTailer, _sanitize_terminal_text, derive_task_title
+from agent_broker.log_usage import (
+    TOKEN_SOURCE_LOG_MISSING,
+    TOKEN_SOURCE_PARSE,
+    TOKEN_STATUS_RECORDED,
+    LogUsage,
+    agy_prior_baseline,
+    attempt_log_path,
+    scan_log_usage,
+    usage_to_columns,
+)
 from agent_broker.usage_report import extract_attempt_tokens
 from agent_broker.router import (
     FABLE_EXPLICIT_ROLES,
@@ -589,6 +600,7 @@ class BrokerService:
         step: str | None = None,
         worker: str | None = None,
         plan_stage: str | None = None,
+        origin: str | None = None,
     ) -> dict[str, Any]:
         config, warnings = self.load_config()
         if role not in config.roles:
@@ -715,6 +727,7 @@ class BrokerService:
             step=clean_step,
             requested_worker=clean_worker,
             plan_stage=clean_plan_stage,
+            origin=origin,
         )
         result: dict[str, Any] = {
             "task_id": task_id,
@@ -755,14 +768,60 @@ class BrokerService:
             if res["worker_pgid"] is not None:
                 st = terminate_pgid(int(res["worker_pgid"]), str(res["worker_start_time"] or ""), aid, grace)
                 if st == ProcessState.CONFIRMED_GONE:
-                    self.db.cas_finalize_reaped(aid, expect_pgid_null=False)
+                    self.db.cas_finalize_reaped(aid, expect_pgid_null=False, **self._reaped_usage_for(aid))
                     res["state"] = "cancelled"
             else:
                 st = terminate_runner(int(res["runner_pid"]), str(res["runner_start_time"]), grace)
                 if st == ProcessState.CONFIRMED_GONE:
-                    self.db.cas_finalize_reaped(aid, expect_pgid_null=True)
+                    self.db.cas_finalize_reaped(aid, expect_pgid_null=True, **self._reaped_usage_for(aid))
                     res["state"] = "cancelled"
         return res
+
+    # --- Token usage capture on attempt end paths (plan §2.3); scans always run OUTSIDE immediate() ---
+
+    def _agy_baseline(self, driver: str, task_id: str, turn_id: int) -> tuple[int, int, int, int] | None:
+        if (driver or "").lower() != "agy" or int(turn_id) <= 1:
+            return None
+        with self.db.readonly() as conn:
+            return agy_prior_baseline(conn, task_id, int(turn_id))
+
+    def _collect_attempt_usage_for_reap(self, att: dict[str, Any]) -> tuple[LogUsage | None, str | None]:
+        """``usage_collector`` for ``reap_stale_attempts`` / ``cancel_task``: ``(usage, log_path or None)``."""
+        try:
+            task_id, turn_id, aid = str(att["task_id"]), int(att["turn_id"]), str(att["attempt_id"])
+            driver = str(att.get("driver") or "")
+            path = Path(str(att["log_path"])) if att.get("log_path") else attempt_log_path(
+                self.state_dir, task_id, turn_id, aid
+            )
+            if not path.is_file():
+                return None, None
+            prior = self._agy_baseline(driver, task_id, turn_id)
+            return scan_log_usage(path, driver, prior, partial=True), str(path)
+        except Exception:
+            return None, None
+
+    def _reaped_usage_for(self, attempt_id: str) -> dict[str, Any]:
+        try:
+            with self.db.readonly() as conn:
+                row = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+            if row is None:
+                return {}
+            usage, log_path = self._collect_attempt_usage_for_reap(dict(row))
+            return reaped_usage_kwargs(usage, log_path)
+        except Exception:
+            return {}
+
+    def _scan_end_usage(self, task_id: str, turn_id: int, driver: str, stdout_log: Path) -> dict[str, Any]:
+        """Failure-path kwargs (``usage_tokens`` / ``log_path`` / ``token_status`` / ``token_source``)."""
+        try:
+            if not stdout_log.is_file():
+                return {"log_path": None, "token_status": "unknown", "token_source": TOKEN_SOURCE_LOG_MISSING}
+            prior = self._agy_baseline(driver, task_id, turn_id)
+            usage = scan_log_usage(stdout_log, driver, prior, partial=True)
+        except Exception:
+            usage = None
+        tokens, status, source = usage_to_columns(usage)
+        return {"usage_tokens": tokens, "log_path": str(stdout_log), "token_status": status, "token_source": source}
 
     def get_result(self, task_id: str, turn_id: int | None = None) -> dict[str, Any]:
         task, turn = self.db.get_task_and_turn(task_id, turn_id)
@@ -1230,7 +1289,7 @@ class BrokerService:
         expect_review_verdict: bool = False,
     ) -> dict[str, Any]:
         config, warnings = self.load_config()
-        reap_stale_attempts(self.db, config)
+        reap_stale_attempts(self.db, config, usage_collector=self._collect_attempt_usage_for_reap)
 
         task, turn = self.db.get_task_and_turn(task_id, turn_id)
         clean_worker = worker.strip() or None if isinstance(worker, str) else None
@@ -1511,11 +1570,13 @@ class BrokerService:
                 # Defense-in-depth post-run credential fingerprint verification
                 post_fp = compute_cred_fingerprint([Path(p) for p in plan.cred_paths])
                 if post_fp != plan.expected_cred_fingerprint:
+                    end_usage = self._scan_end_usage(task_id, turn_id, str(att["driver"] or ""), stdout_log)
                     self.db.cas_complete_attempt(
                         attempt_id,
                         status=AttemptStatus.FAILED,
                         summary={"error": "Pinned credential fingerprint changed mid-run"},
                         error_code=ErrorCode.AUTH_IDENTITY_MISMATCH,
+                        **end_usage,
                     )
                     _emit_finished("failed")
                     return {
@@ -1526,11 +1587,13 @@ class BrokerService:
                     }
 
                 if timed_out:
+                    end_usage = self._scan_end_usage(task_id, turn_id, str(att["driver"] or ""), stdout_log)
                     self.db.cas_complete_attempt(
                         attempt_id,
                         status=AttemptStatus.FAILED,
                         summary={"error": "Turn deadline exceeded"},
                         error_code=ErrorCode.TIMEOUT,
+                        **end_usage,
                     )
                     _emit_finished("timeout")
                     return {"task_id": task_id, "turn_id": turn_id, "status": "failed", "error_code": "timeout"}
@@ -1554,6 +1617,9 @@ class BrokerService:
                     clean_for_retry = True
                     if wt_path is not None and wt_path.exists():
                         clean_for_retry = is_working_tree_clean(wt_path)
+                    # Worker already exited and the log is flushed: scan before the 429 CAS (covers both
+                    # the main branch and the cancelling branch inside cas_handle_429).
+                    end_usage = self._scan_end_usage(task_id, turn_id, str(att["driver"] or ""), stdout_log)
                     won, next_att = self.db.cas_handle_429(
                         config,
                         attempt_id,
@@ -1561,6 +1627,7 @@ class BrokerService:
                         clean_baseline_for_retry=clean_for_retry,
                         runner_pid=runner_pid,
                         runner_start_time=runner_start,
+                        **end_usage,
                     )
                     if won and next_att is not None:
                         _emit_finished("retrying")
@@ -1677,27 +1744,28 @@ class BrokerService:
                     session_context,
                     parsed.raw_usage,
                 )
-                if (
-                    str(att["driver"] or "").lower() == "agy"
-                    and turn_id > 1
-                    and any(x is not None for x in usage_tokens)
-                ):
-                    with self.db.readonly() as rconn:
-                        prev_row = rconn.execute(
-                            "SELECT COALESCE(SUM(input_tokens), 0) AS s_in, "
-                            "COALESCE(SUM(cache_read_tokens), 0) AS s_cr, "
-                            "COALESCE(SUM(output_tokens), 0) AS s_out "
-                            "FROM attempts WHERE task_id=? AND turn_id < ? AND status='completed'",
-                            (task_id, turn_id),
-                        ).fetchone()
-                    if prev_row is not None:
+                driver_name = str(att["driver"] or "")
+                if any(x is not None for x in usage_tokens):
+                    # Unified agy cross-turn baseline: earlier completed rounds AND earlier failed rounds
+                    # whose tokens already landed as recorded/backfilled (see log_usage.agy_prior_baseline).
+                    prior = self._agy_baseline(driver_name, task_id, turn_id)
+                    if prior is not None:
                         u_in, u_cr, u_cw, u_out = usage_tokens
                         usage_tokens = (
-                            max(0, (u_in or 0) - int(prev_row["s_in"] or 0)),
-                            max(0, (u_cr or 0) - int(prev_row["s_cr"] or 0)),
+                            max(0, (u_in or 0) - prior[0]),
+                            max(0, (u_cr or 0) - prior[1]),
                             u_cw,
-                            max(0, (u_out or 0) - int(prev_row["s_out"] or 0)),
+                            max(0, (u_out or 0) - prior[3]),
                         )
+                    end_usage: dict[str, Any] = {
+                        "usage_tokens": usage_tokens,
+                        "log_path": str(stdout_log),
+                        "token_status": TOKEN_STATUS_RECORDED,
+                        "token_source": TOKEN_SOURCE_PARSE,
+                    }
+                else:
+                    # Parse found no usage: full-log streaming fallback (backfilled), else unknown (never 0).
+                    end_usage = self._scan_end_usage(task_id, turn_id, driver_name, stdout_log)
 
                 won = self.db.cas_complete_attempt(
                     attempt_id,
@@ -1710,7 +1778,7 @@ class BrokerService:
                     worktree_path=str(wt_path) if wt_path else None,
                     error_code=final_err,
                     review_verdict=gate_verdict,
-                    usage_tokens=usage_tokens,
+                    **end_usage,
                 )
                 out_status = final_status.value if won else "superseded"
                 _emit_finished(out_status)
@@ -1736,7 +1804,7 @@ class BrokerService:
 
     def engine_status(self, *, refresh: bool = False) -> dict[str, Any]:
         config, warnings = self.load_config()
-        reaped = reap_stale_attempts(self.db, config)
+        reaped = reap_stale_attempts(self.db, config, usage_collector=self._collect_attempt_usage_for_reap)
         refresh_info = self.refresh_quotas(config, role_name=None, force=refresh) if refresh else None
 
         now = time.time()
@@ -2031,7 +2099,9 @@ class BrokerService:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
     def _gc_unlocked(self, config: BrokerConfig, ts: float) -> dict[str, Any]:
-        reaped = reap_stale_attempts(self.db, config, now=ts)
+        reaped = reap_stale_attempts(
+            self.db, config, now=ts, usage_collector=self._collect_attempt_usage_for_reap
+        )
 
         ed = config.execution_defaults
         log_cutoff = ts - (ed.log_retention_days * 86400)

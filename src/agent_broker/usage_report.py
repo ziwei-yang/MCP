@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime
-import json
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -264,55 +263,5 @@ def format_usage_report(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def backfill_attempt_tokens(db_path: Path) -> int:
-    """Idempotently populate missing token columns on historical attempts from ``turns.summary_json``."""
-    p = Path(db_path).expanduser()
-    if not p.is_file():
-        return 0
-    conn = sqlite3.connect(str(p), timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    updated = 0
-    try:
-        att_cols = {r["name"] for r in conn.execute("PRAGMA table_info(attempts)").fetchall()}
-        if "input_tokens" not in att_cols:
-            return 0
-        rows = conn.execute(
-            "SELECT a.attempt_id, a.task_id, a.turn_id, a.driver, tu.summary_json "
-            "FROM attempts a "
-            "JOIN turns tu ON tu.task_id=a.task_id AND tu.turn_id=a.turn_id AND tu.active_attempt_id=a.attempt_id "
-            "WHERE a.input_tokens IS NULL AND a.output_tokens IS NULL AND tu.summary_json IS NOT NULL "
-            "ORDER BY a.task_id ASC, a.turn_id ASC"
-        ).fetchall()
-        agy_prev: dict[str, tuple[int, int, int]] = {}
-        updates: list[tuple[int | None, int | None, int | None, int | None, str]] = []
-        for r in rows:
-            try:
-                summary = json.loads(r["summary_json"])
-            except Exception:
-                continue
-            if not isinstance(summary, dict):
-                continue
-            sc = summary.get("session_context")
-            v_in, v_cr, v_cw, v_out = extract_attempt_tokens(str(r["driver"]), sc)
-            if v_in is None and v_cr is None and v_cw is None and v_out is None:
-                continue
-            if str(r["driver"]).lower() == "agy":
-                tid = str(r["task_id"])
-                p_in, p_cr, p_out = agy_prev.get(tid, (0, 0, 0))
-                d_in = max(0, (v_in or 0) - p_in)
-                d_cr = max(0, (v_cr or 0) - p_cr)
-                d_out = max(0, (v_out or 0) - p_out)
-                agy_prev[tid] = (v_in or 0, v_cr or 0, v_out or 0)
-                v_in, v_cr, v_out = d_in, d_cr, d_out
-            updates.append((v_in, v_cr, v_cw, v_out, str(r["attempt_id"])))
-        if updates:
-            with conn:
-                conn.executemany(
-                    "UPDATE attempts SET input_tokens=?, cache_read_tokens=?, cache_write_tokens=?, output_tokens=? "
-                    "WHERE attempt_id=? AND input_tokens IS NULL AND output_tokens IS NULL",
-                    updates,
-                )
-            updated = len(updates)
-    finally:
-        conn.close()
-    return updated
+# NOTE: the former ``backfill_attempt_tokens`` (no call sites, buggy agy cross-turn diff) was removed in
+# favour of ``agent_broker.log_usage.run_usage_backfill`` (plan §2.3, T2).

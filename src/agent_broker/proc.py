@@ -11,7 +11,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Callable
+from typing import Any, Callable
 
 from agent_broker.db import BrokerDB
 from agent_broker.models import BrokerConfig, ProcessState
@@ -357,6 +357,30 @@ def terminate_pgid(
     return inspector(pgid, worker_start_time, attempt_id)
 
 
+def reaped_usage_kwargs(usage: Any, log_path: str | None) -> dict[str, Any]:
+    """Map a ``(LogUsage | None, log_path)`` collector result to ``cas_finalize_reaped`` kwargs.
+
+    A falsy ``log_path`` means the stdout log is gone -> ``unknown`` / ``log_missing``; never writes 0.
+    """
+    if usage is None:
+        return {
+            "log_path": log_path or None,
+            "token_status": "unknown",
+            "token_source": None if log_path else "log_missing",
+        }
+    return {
+        "usage_tokens": (
+            usage.input_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+            usage.output_tokens,
+        ),
+        "log_path": log_path,
+        "token_status": "backfilled",
+        "token_source": usage.source,
+    }
+
+
 def reap_stale_attempts(
     db: BrokerDB,
     config: BrokerConfig,
@@ -366,8 +390,23 @@ def reap_stale_attempts(
     pgid_inspector: Callable[[int, str, str], ProcessState] = inspect_pgid,
     runner_terminator: Callable[[int, str, float], ProcessState] | None = None,
     pgid_terminator: Callable[[int, str, str, float], ProcessState] | None = None,
+    usage_collector: Callable[[dict], tuple[Any, str]] | None = None,
 ) -> list[str]:
-    """Phase A orphan attempt takeover & reaping (Branch A: worker_pgid IS NULL; Branch B: IS NOT NULL)."""
+    """Phase A orphan attempt takeover & reaping (Branch A: worker_pgid IS NULL; Branch B: IS NOT NULL).
+
+    ``usage_collector(att) -> (LogUsage | None, log_path)`` is optional and only invoked after the
+    attempt is CONFIRMED_GONE, right before ``cas_finalize_reaped``; when omitted behaviour is unchanged.
+    """
+
+    def _usage_kwargs(att_row: dict) -> dict[str, Any]:
+        if usage_collector is None:
+            return {}
+        try:
+            usage, log_path = usage_collector(att_row)
+        except Exception:
+            return {}
+        return reaped_usage_kwargs(usage, log_path)
+
     ts = time.time() if now is None else now
     grace = float(config.execution_defaults.kill_grace_seconds)
     r_term = runner_terminator or (
@@ -408,7 +447,7 @@ def reap_stale_attempts(
                     continue
                 r_state = r_term(r_pid, r_start, grace)
             if r_state == ProcessState.CONFIRMED_GONE:
-                if db.cas_finalize_reaped(aid, expect_pgid_null=True, now=ts):
+                if db.cas_finalize_reaped(aid, expect_pgid_null=True, now=ts, **_usage_kwargs(att)):
                     reaped.append(aid)
         else:
             # --- Branch B: worker_pgid IS NOT NULL (running + post-gate cancelling) ---
@@ -427,7 +466,7 @@ def reap_stale_attempts(
             if p_state == ProcessState.CONFIRMED_ALIVE:
                 p_state = p_term(pgid, w_start, aid, grace)
             if p_state == ProcessState.CONFIRMED_GONE:
-                if db.cas_finalize_reaped(aid, expect_pgid_null=False, now=ts):
+                if db.cas_finalize_reaped(aid, expect_pgid_null=False, now=ts, **_usage_kwargs(att)):
                     reaped.append(aid)
 
     return reaped
