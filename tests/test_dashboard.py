@@ -13,7 +13,16 @@ from typing import Any
 import pytest
 
 from agent_broker import analytics, cli
-from agent_broker.analytics import MANUAL_CONFIRM_NOTE, SECTION_TITLES, Metric, build_report, make_section, section_to_dict
+from agent_broker import dashboard as dashboard_mod
+from agent_broker.analytics import (
+    MANUAL_CONFIRM_NOTE,
+    METHODOLOGY_DOCS,
+    SECTION_TITLES,
+    Metric,
+    build_report,
+    make_section,
+    section_to_dict,
+)
 from agent_broker.benchmark import BENCHMARK_QUESTIONS
 from agent_broker.dashboard import render_html, render_terminal, write_snapshot
 from agent_broker.db import BrokerDB
@@ -33,45 +42,170 @@ def _m(key: str, value: Any, unit: str = "", status: str = "ok", n: int = 25, no
 
 
 def _normal_sections() -> list[dict[str, Any]]:
+    """v2 report fixtures: row shapes mirror the real `analytics.compute_q1..q7` output."""
     q1_rows = [
-        {"period": f"cycle:2026-11-{d:02d}", "scope": scope, "channel": "broker", "peak_offpeak": "all",
-         "burned_pct": 20.0 + d, "cost_usd": 100.0 + d, "cost_per_1pct": 4.0 + d / 10 + off, "status": "ok"}
-        for d in (3, 10, 17, 24) for scope, off in (("claude:h1:default", 0.0), ("codex:h2:default", 1.5))
+        {"kind": "weekly_capacity", "scope": "claude:acc1:default", "account_id": "acc1", "driver": "claude",
+         "bucket": "default", "channel": "all", "peak_offpeak": "all", "period": period,
+         "observed_hours": 120.0, "burned_pct": burned, "start_used_7d": 0.0, "end_used_7d": burned,
+         "attempts": 40, "boundary_hour_tokens": 0, "is_combined_bucket": False,
+         "mainchat_source_present": True, "saturated": False, "comparable": True,
+         "zero_activity_unattributed_pct": 0.05, "unattributed_pct": 0.05, "cache_read_share": 0.9,
+         "tokens_total": 3.0e7, "trend_verdict": "observing", "note": "",
+         "tokens_input": 1.0e6, "tokens_cache_read": 2.7e7, "tokens_cache_write": 0.0,
+         "tokens_output": 2.0e6, "tokens_per_1pct_input": 4.0e4, "tokens_per_1pct_cache_read": 1.08e6,
+         "tokens_per_1pct_cache_write": 0.0, "tokens_per_1pct_output": 8.0e4,
+         "tokens_per_1pct_total": 1.2e6, "weekly_capacity_tokens": cap, "status": "ok"}
+        for period, burned, cap in (("cycle:2026-11-26", 25.0, 1.2e9), ("cycle:2026-12-03", 40.0, 1.1e9))
+    ]
+    q2_rows = [
+        {"kind": "dual_pair", "track": "A", "pair_key": "model-a|model-b", "model_a": "model-a",
+         "model_b": "model-b", "same_model_pair": False, "n_rounds_total": 40, "n_pairs_token": 38,
+         "n_pairs_duration": 38, "n_pairs_verdict": 12, "verdict_missing_pairs": 28, "avg_tokens_a": 1.0e6,
+         "avg_tokens_b": 2.0e6, "median_tokens_a": 9.0e5, "median_tokens_b": 1.8e6, "token_ratio_avg": 0.5,
+         "token_ratio_median": 0.5, "output_ratio_avg": 1.2, "fail_rate_a": 0.05, "fail_rate_b": 0.02,
+         "disagree_rate": 0.25, "verdict_label": "", "weak_evidence": False, "segment": "all",
+         "status": "ok", "note": ""},
+        {"kind": "same_model_pair", "track": "A", "pair_key": "model-a|model-a", "model_a": "model-a",
+         "model_b": "model-a", "same_model_pair": True, "n_rounds_total": 12, "n_pairs_token": 12,
+         "n_pairs_duration": 12, "n_pairs_verdict": 0, "verdict_missing_pairs": 12, "avg_tokens_a": 1.1e6,
+         "avg_tokens_b": 1.1e6, "median_tokens_a": 1.0e6, "median_tokens_b": 1.0e6, "token_ratio_avg": 1.0,
+         "token_ratio_median": 1.0, "output_ratio_avg": 1.0, "fail_rate_a": 0.0, "fail_rate_b": 0.0,
+         "disagree_rate": None, "verdict_label": "历史缺失", "weak_evidence": True, "segment": "all",
+         "status": "ok", "note": ""},
+        {"kind": "track_b", "track": "B", "prompt_sha256": "abc", "question_id": "q1", "model_a": "model-a",
+         "model_b": "model-b", "n": 3, "status": "ok", "note": ""},
     ]
     q3_rows = [
+        {"kind": "dual_speed", "model_a": "model-a", "model_b": "model-b", "same_model_pair": False,
+         "n_pairs_duration": 38, "n_rounds_total": 40, "median_sec_a": 515.0, "median_sec_b": 308.0,
+         "avg_sec_a": 635.0, "avg_sec_b": 306.0, "duration_ratio": 1.67, "fail_rate_a": 0.05,
+         "fail_rate_b": 0.02, "effective_tasks_per_hour_a": 6.9, "effective_tasks_per_hour_b": 11.6,
+         "raw_output_tps_a": 69.0, "raw_output_tps_b": 103.0, "q2_token_ratio_avg": 0.5,
+         "peak_duration_ratio": 1.3, "offpeak_duration_ratio": 2.0, "unit": "seconds", "status": "ok",
+         "note": ""},
         {"kind": "role_duration", "role": "review", "model_id": "model-a", "peak_offpeak": "all", "n": 30,
-         "p50": 120.0, "p90": 300.0, "unit": "seconds", "status": "ok"},
+         "p50": 120.0, "p90": 300.0, "unit": "seconds", "status": "ok", "peak_offpeak_p50_ratio": 1.2},
         {"kind": "role_duration", "role": "review", "model_id": "model-b", "peak_offpeak": "all", "n": 30,
-         "p50": 90.0, "p90": 200.0, "unit": "seconds", "status": "ok"},
+         "p50": 90.0, "p90": 200.0, "unit": "seconds", "status": "ok", "peak_offpeak_p50_ratio": 1.1},
+    ]
+    q4_rows = [
+        {"kind": "scope_rank", "driver": "codex", "scope": "codex:acc2:default", "account_id": "acc2",
+         "window_type": "weekly", "confirmed_total": 2, "early_clear_count": 1, "partial_refill_count": 1,
+         "gifted_pct_total": 198.0, "last_event_at": 1_797_000_000.0, "pending_count": 0,
+         "plan_change_count": 0, "normal_reset_count": 3, "observed_days": 30.0, "grayed": False,
+         "rank": 1, "status": "ok", "note": "当前观测 30.0 天、确认 2 次，持续累积中"},
+        {"kind": "scope_rank", "driver": "claude", "scope": "claude:acc1:default", "account_id": "acc1",
+         "window_type": "weekly", "confirmed_total": 0, "early_clear_count": 0, "partial_refill_count": 0,
+         "gifted_pct_total": 0.0, "last_event_at": None, "pending_count": 0, "plan_change_count": 0,
+         "normal_reset_count": 4, "observed_days": 30.0, "grayed": False, "rank": 2, "status": "ok",
+         "note": ""},
+        {"kind": "no_history", "driver": "agy", "bucket": "argon", "scope": "agy:acc3:argon",
+         "account_id": None, "window_type": "unknown", "confirmed_total": 0, "early_clear_count": 0,
+         "partial_refill_count": 0, "gifted_pct_total": 0.0, "last_event_at": None, "pending_count": 0,
+         "plan_change_count": 0, "normal_reset_count": 0, "observed_days": 0.0, "grayed": False,
+         "rank": None, "status": "no_history", "note": "仅快照、缺历史观测"},
     ]
     q5_rows = [
-        {"model_id": "model-a", "role": "review", "n": 30, "p50_cost_usd": 1.0, "p90_cost_usd": 2.0,
-         "p95_cost_usd": 2.5, "current_7d": 1.0, "suggest_7d": 2.0, "current_5h": 10.0, "suggest_5h": 12.0,
-         "recommendation": "raise", "status": "ok", "note": MANUAL_CONFIRM_NOTE},
-        {"model_id": "model-b", "role": "explore", "n": 25, "p50_cost_usd": 0.5, "p90_cost_usd": 0.8,
-         "p95_cost_usd": 0.9, "current_7d": 3.0, "suggest_7d": 3.0, "current_5h": None, "suggest_5h": None,
-         "recommendation": "keep", "status": "ok", "note": MANUAL_CONFIRM_NOTE},
+        {"kind": "hold_calibration", "scope": "claude:acc1:default", "account_id": "acc1", "worker_id": "w1",
+         "window": "7d", "window_observable": True, "current_hold_pct": 2.0, "note": MANUAL_CONFIRM_NOTE,
+         "segments_total": 6, "segments_eligible": 5, "segments_incomplete_start": 1,
+         "segments_incomplete_end": 0, "segments_crossed_reset": 0, "segments_unscanned_or_mainchat": 1,
+         "sum_delta_pct": 60.0, "sum_n_done": 40, "avg_pct_per_task": 1.5,
+         "parallel_avg_pct_per_task": 1.6, "avg_k_max": 2.0, "parallel_expected_pct": 3.2,
+         "parallel_current_hold_total": 4.0, "clean_sum_n_done": 40, "clean_avg_pct_per_task": 1.5,
+         "recommendation": "raise", "segments": [{"start_ts": 1.0, "end_ts": 2.0}], "status": "ok",
+         "window_note": ""},
+        {"kind": "hold_calibration", "scope": "codex:acc2:default", "account_id": "acc2", "worker_id": "w2",
+         "window": "5h", "window_observable": False, "current_hold_pct": None, "note": MANUAL_CONFIRM_NOTE,
+         "segments_total": 0, "segments_eligible": 0, "segments_incomplete_start": 0,
+         "segments_incomplete_end": 0, "segments_crossed_reset": 0, "segments_unscanned_or_mainchat": 0,
+         "sum_delta_pct": 0.0, "sum_n_done": 0, "avg_pct_per_task": None, "parallel_avg_pct_per_task": None,
+         "avg_k_max": None, "parallel_expected_pct": None, "parallel_current_hold_total": None,
+         "clean_sum_n_done": 0, "clean_avg_pct_per_task": None, "recommendation": "keep", "segments": [],
+         "status": "ok", "window_note": "缺 5h 观测"},
     ]
     q6_rows = [
-        {"kind": "roi", "account_id": "acc1", "plan": "Max", "monthly_cost_usd": 200.0, "api_equiv_usd": 400.0,
-         "roi": 2.0, "main_chat_keys": ["claude:default"], "status": "ok"},
-        {"kind": "roi", "account_id": "acc2", "plan": "Pro", "monthly_cost_usd": 20.0, "api_equiv_usd": 10.0,
-         "roi": 0.5, "main_chat_keys": [], "status": "ok"},
+        {"kind": "same_task_sub_cost", "model_a": "model-a", "model_b": "model-b", "n_pairs_token": 38,
+         "n_pairs_duration": 38, "n_rounds_total": 40, "avg_tokens_a": 1.0e6, "avg_tokens_b": 2.0e6,
+         "median_sec_a": 515.0, "median_sec_b": 308.0, "fail_rate_a": 0.05, "fail_rate_b": 0.02,
+         "status": "ok", "note": "", "scope_a": "claude:acc1:default", "account_a": "acc1",
+         "monthly_cost_usd_a": 200.0, "sub_cost_per_1pct_a": 0.46, "q1_tokens_per_1pct_a": 1.2e6,
+         "pct_per_task_a": 0.83, "real_sub_cost_usd_a": 0.38, "cost_note_a": "",
+         "scope_b": "codex:acc2:default", "account_b": "acc2", "monthly_cost_usd_b": 20.0,
+         "sub_cost_per_1pct_b": 0.046, "q1_tokens_per_1pct_b": 2.0e6, "pct_per_task_b": 1.0,
+         "real_sub_cost_usd_b": 0.046, "cost_note_b": ""},
+        {"kind": "same_task_sub_cost", "model_a": "model-c", "model_b": "model-d", "n_pairs_token": 12,
+         "n_pairs_duration": 12, "n_rounds_total": 12, "avg_tokens_a": 5.0e5, "avg_tokens_b": 6.0e5,
+         "median_sec_a": 200.0, "median_sec_b": 250.0, "fail_rate_a": 0.0, "fail_rate_b": 0.0,
+         "status": "ok", "note": "", "scope_a": "agy:acc3:3p", "account_a": "acc3",
+         "monthly_cost_usd_a": 200.0, "sub_cost_per_1pct_a": 0.46, "q1_tokens_per_1pct_a": None,
+         "pct_per_task_a": None, "real_sub_cost_usd_a": None,
+         "cost_note_a": "agy:3p 周耗仅 4.99% < 10%，暂不折算",
+         "scope_b": "claude:acc1:default", "account_b": "acc1", "monthly_cost_usd_b": 200.0,
+         "sub_cost_per_1pct_b": 0.46, "q1_tokens_per_1pct_b": 1.2e6, "pct_per_task_b": 0.5,
+         "real_sub_cost_usd_b": 0.23, "cost_note_b": ""},
+        {"kind": "effective_task_cost", "account_id": "acc1", "role": "implement", "n_effective": 60,
+         "active_days": 15, "monthly_cost_usd": 200.0, "prorated_cost_usd": 98.56,
+         "cost_per_effective_task": 1.64, "status": "ok", "note": ""},
+        {"kind": "effective_task_cost", "account_id": "acc2", "role": "explore", "n_effective": 100,
+         "active_days": 20, "monthly_cost_usd": 20.0, "prorated_cost_usd": 13.14,
+         "cost_per_effective_task": 0.13, "status": "ok", "note": ""},
+        {"kind": "context_snowball", "role": "explore", "n_turn_pairs": 60, "median_growth_tokens": 32837.5,
+         "p90_growth_tokens": 81945.2, "median_growth_ratio": 1.24, "status": "ok"},
+        {"kind": "quota_scope", "scope": "claude:acc1:default", "driver": "claude", "account_id": "acc1",
+         "window_type": "weekly", "latest_used_7d": 80.0, "reset_count": 4, "reset_waste_pct": 20.0,
+         "idle_hours_after_saturation": 12.5, "saturated": False, "burn_rate_pct_per_hour": 0.5,
+         "eta_to_full_hours": 40.0, "eta_to_full_at": 1_797_000_000.0, "fills_before_reset": 1.0,
+         "status": "ok", "note": ""},
+    ]
+    q7_rows = [
+        {"kind": "before_after_tokens", "segment_pair": "config_generation:12 -> config_generation:13",
+         "role": "implement", "model_id": "model-a", "effort": "high", "effort_note": "", "n_before": 67,
+         "n_after": 40, "median_tok_before": 8.9e6, "median_tok_after": 7.4e6, "avg_tok_before": 1.8e7,
+         "avg_tok_after": 1.5e7, "delta_median_pct": -16.6, "delta_avg_pct": -18.0,
+         "empty_patch_before": 0.7, "empty_patch_after": 0.6, "verdict": "improved", "status": "ok",
+         "note": "", "median_input_before": 3.0e5, "median_input_after": 2.8e5,
+         "median_cache_read_before": 8.7e6, "median_cache_read_after": 7.0e6,
+         "median_cache_write_before": 0.0, "median_cache_write_after": 0.0,
+         "median_output_before": 7.0e4, "median_output_after": 6.0e4},
+        {"kind": "before_after_tokens", "segment_pair": "config_generation:12 -> config_generation:13",
+         "role": "review", "model_id": "model-b", "effort": None, "effort_note": "早期未记录 effort",
+         "n_before": 30, "n_after": 3, "median_tok_before": 1.0e6, "median_tok_after": 1.2e6,
+         "avg_tok_before": 1.1e6, "avg_tok_after": 1.2e6, "delta_median_pct": 20.0, "delta_avg_pct": 9.0,
+         "empty_patch_before": 0.1, "empty_patch_after": 0.1, "verdict": "insufficient_sample",
+         "status": "insufficient_sample", "note": "", "median_input_before": 1.0e5,
+         "median_input_after": 1.1e5, "median_cache_read_before": 8.0e5, "median_cache_read_after": 9.0e5,
+         "median_cache_write_before": 0.0, "median_cache_write_after": 0.0,
+         "median_output_before": 1.0e4, "median_output_after": 1.1e4},
+        {"kind": "adoption", "suggested": 30, "adopted": 18, "not_adopted": 4, "indeterminate": 8,
+         "caller_missing": 0, "adoption_rate": 0.82, "status": "ok"},
     ]
     secs = [
-        make_section(1, SECTION_TITLES[1], [_m("unattributed_pct", 0.05, "ratio"),
-                                            _m("cost_per_1pct_median", 4.2, "usd_per_pct")], q1_rows),
-        make_section(2, SECTION_TITLES[2], [_m("track_a_pairs", 12, "pairs")],
-                     [{"track": "A", "pair_key": "model-a|model-b", "n_pairs": 12, "cost_ratio": 1.4, "status": "ok"}]),
-        make_section(3, SECTION_TITLES[3], [_m("role_duration_attempts", 60, "attempts")], q3_rows),
-        make_section(4, SECTION_TITLES[4], [_m("confirmed_early_resets", 4, "events")],
-                     [{"driver": "claude", "scope": "claude:h1:default", "early_clear_count": 4, "rank": 1,
-                       "last_event_at": 1_797_000_000.0, "status": "ok"}]),
-        make_section(5, SECTION_TITLES[5], [_m("groups", 2, "model_role"),
-                                            _m("manual_confirmation", None, "", "ok", 0, MANUAL_CONFIRM_NOTE)], q5_rows),
-        make_section(6, SECTION_TITLES[6], [_m("benchmark_cost", 9.5, "usd")], q6_rows),
-        make_section(7, SECTION_TITLES[7], [_m("adoption_rate", 0.6, "ratio")],
-                     [{"kind": "adoption", "suggested": 30, "adopted": 18, "adoption_rate": 0.6, "status": "ok"}]),
+        make_section(1, SECTION_TITLES[1],
+                     [_m("weekly_capacity_rows", 2, "rows"),
+                      _m("zero_activity_unattributed_pct", 0.05, "ratio"),
+                      _m("weekly_capacity_tokens_median", 1.15e9, "tokens"),
+                      _m("cache_read_share_median", 0.9, "ratio")], q1_rows, METHODOLOGY_DOCS[1]),
+        make_section(2, SECTION_TITLES[2],
+                     [_m("dual_pair_max_token_pairs", 38, "pairs"),
+                      _m("dual_rounds_total", 52, "rounds")], q2_rows, METHODOLOGY_DOCS[2]),
+        make_section(3, SECTION_TITLES[3],
+                     [_m("role_duration_attempts", 60, "attempts"),
+                      _m("dual_speed_pairs", 38, "pairs")], q3_rows, METHODOLOGY_DOCS[3]),
+        make_section(4, SECTION_TITLES[4],
+                     [_m("confirmed_early_resets", 2, "events"),
+                      _m("no_history_scopes", 1, "scopes")], q4_rows, METHODOLOGY_DOCS[4]),
+        make_section(5, SECTION_TITLES[5],
+                     [_m("scopes", 2, "scopes"), _m("eligible_segments", 5, "segments"),
+                      _m("manual_confirmation", None, "", "ok", 0, MANUAL_CONFIRM_NOTE)],
+                     q5_rows, METHODOLOGY_DOCS[5]),
+        make_section(6, SECTION_TITLES[6],
+                     [_m("same_task_cost_rows", 2, "rows"),
+                      _m("effective_task_cost_rows", 2, "rows"),
+                      _m("empty_patch_rate", 0.3, "ratio")], q6_rows, METHODOLOGY_DOCS[6]),
+        make_section(7, SECTION_TITLES[7],
+                     [_m("adoption_rate", 0.82, "ratio"),
+                      _m("segment_pairs", 1, "pairs")], q7_rows, METHODOLOGY_DOCS[7]),
     ]
     return [section_to_dict(s) for s in secs]
 
@@ -99,13 +233,16 @@ def normal_report() -> dict[str, Any]:
 def partial_report() -> dict[str, Any]:
     secs = _normal_sections()
     q2 = section_to_dict(make_section(2, SECTION_TITLES[2], [
-        _m("track_a_pairs", 3, "pairs", "insufficient_sample", 3, "min_pair_n=10")], [
-        {"track": "A", "pair_key": "a|b", "n_pairs": 3, "status": "insufficient_sample"}]))
+        _m("dual_pair_max_token_pairs", 3, "pairs", "insufficient_sample", 3, "min_pair_n=10")], [
+        {"kind": "dual_pair", "track": "A", "pair_key": "a|b", "model_a": "a", "model_b": "b",
+         "n_pairs_token": 3, "token_ratio_avg": 0.9, "status": "insufficient_sample"}],
+        METHODOLOGY_DOCS[2]))
     q3 = section_to_dict(make_section(3, SECTION_TITLES[3], [
         _m("tokens_per_second_stream", None, "tokens_per_second", "field_missing", 0,
-           "per-message stream timing not collected")], []))
+           "per-message stream timing not collected")], [], METHODOLOGY_DOCS[3]))
     q6 = section_to_dict(make_section(6, SECTION_TITLES[6], [
-        _m("unattributed_pct", 0.4, "ratio", "high_unattributed", 5, "external usage")], secs[5]["rows"]))
+        _m("unattributed_pct", 0.4, "ratio", "high_unattributed", 5, "external usage")],
+        secs[5]["rows"], METHODOLOGY_DOCS[6]))
     secs[1], secs[2], secs[5] = q2, q3, q6
     return _report(secs, warnings=["subscriptions_missing"])
 
@@ -114,18 +251,19 @@ def evil_report() -> dict[str, Any]:
     secs = _normal_sections()
     secs[0]["title"] = EVIL
     secs[0]["rows"][0]["scope"] = EVIL
-    secs[4]["rows"][0]["model_id"] = EVIL
+    secs[4]["rows"][0]["scope"] = EVIL
     secs[1]["metrics"][0]["note"] = EVIL
     secs[1]["status"] = "insufficient_sample"
+    secs[0]["methodology"] = {"how": EVIL, "formulas": [EVIL], "explain": EVIL, "caveats": [EVIL]}
     return _report(secs, db_path=EVIL, warnings=[EVIL])
 
 
 def weird_values_report() -> dict[str, Any]:
     secs = _normal_sections()
-    secs[0]["rows"][0]["cost_per_1pct"] = float("nan")
-    secs[0]["rows"][1]["cost_per_1pct"] = float("inf")
-    secs[4]["rows"][0]["p90_cost_usd"] = None
-    secs[5]["rows"][0]["roi"] = None
+    secs[0]["rows"][0]["weekly_capacity_tokens"] = float("nan")
+    secs[0]["rows"][1]["weekly_capacity_tokens"] = float("inf")
+    secs[4]["rows"][0]["avg_pct_per_task"] = None
+    secs[5]["rows"][0]["real_sub_cost_usd_a"] = None
     secs[6]["rows"] = [{"kind": "adoption", "nested": {"a": [1, 2]}, "flag": True}]
     return _report(secs)
 
@@ -162,13 +300,13 @@ def _blocks(text: str) -> dict[int, list[str]]:
 # ---------------------------------------------------------------------------
 
 
-def test_terminal_has_all_seven_questions_with_3_to_6_lines_each() -> None:
+def test_terminal_has_all_seven_questions_with_3_to_8_lines_each() -> None:
     text = render_terminal(normal_report())
     blocks = _blocks(text)
     assert sorted(blocks) == [1, 2, 3, 4, 5, 6, 7]
     for q, lines in blocks.items():
         assert SECTION_TITLES[q] in lines[0]
-        assert 3 <= len(lines) <= 6, (q, lines)
+        assert 3 <= len(lines) <= 8, (q, lines)
     assert "置灰" not in text
 
 
@@ -185,10 +323,41 @@ def test_terminal_marks_non_ok_sections_gray_with_reason_and_no_conclusion() -> 
 
 def test_terminal_q5_always_ends_with_manual_confirmation() -> None:
     for rep in (normal_report(), partial_report()):
-        q5 = _blocks(render_terminal(rep))[5]
-        assert "建议需人工确认" in q5[-1]
+        for explain in (False, True):
+            q5 = _blocks(render_terminal(rep, explain=explain))[5]
+            assert "建议需人工确认" in q5[-1]
+
+
+def test_terminal_q5_shows_measured_pct_against_current_hold() -> None:
     q5 = "\n".join(_blocks(render_terminal(normal_report()))[5])
-    assert "model-a" in q5 and "raise" in q5
+    assert "claude:acc1:default" in q5
+    assert "实占" in q5 and "预扣" in q5 and "raise" in q5
+
+
+def test_terminal_summary_shows_v2_key_numbers() -> None:
+    blocks = _blocks(render_terminal(normal_report()))
+    assert "满周容量" in "\n".join(blocks[1])
+    assert "Token 比" in "\n".join(blocks[2])
+    assert "有效任务/小时" in "\n".join(blocks[3])
+    assert "确认 2 次" in "\n".join(blocks[4])
+    assert "同题真实月费" in "\n".join(blocks[6])
+    assert "中位 Token 变化" in "\n".join(blocks[7])
+
+
+def test_render_terminal_explain_prints_methodology_per_question() -> None:
+    rep = normal_report()
+    plain = render_terminal(rep)
+    assert "评估方式" not in plain and "计算公式" not in plain and "注意事项" not in plain
+    text = render_terminal(rep, explain=True)
+    for q in range(1, 8):
+        m = re.search(rf"^Q{q} .*?(?=^Q\d |\Z)", text, re.S | re.M)
+        assert m, q
+        body = m.group(0)
+        for label in ("评估方式", "计算公式", "怎么看", "注意事项"):
+            assert label in body, (q, label)
+        assert METHODOLOGY_DOCS[q]["formulas"][0] in body, q
+        assert METHODOLOGY_DOCS[q]["caveats"][0] in body, q
+    assert "建议需人工确认" in _blocks(text)[5][-1]
 
 
 def test_terminal_missing_and_empty_db(tmp_path: Path) -> None:
@@ -196,7 +365,7 @@ def test_terminal_missing_and_empty_db(tmp_path: Path) -> None:
         text = render_terminal(rep)
         blocks = _blocks(text)
         assert sorted(blocks) == [1, 2, 3, 4, 5, 6, 7]
-        assert all(3 <= len(b) <= 6 for b in blocks.values())
+        assert all(3 <= len(b) <= 8 for b in blocks.values())
         assert "建议需人工确认" in blocks[5][-1]
     blocks = _blocks(render_terminal(missing_db_report(tmp_path)))
     assert all("置灰" in "\n".join(b) and "field_missing" in b[0] for b in blocks.values())
@@ -250,15 +419,91 @@ def test_html_gray_sections_have_reason_labels() -> None:
     assert MANUAL_CONFIRM_NOTE in page
 
 
+def _section_body(page: str, q: int) -> str:
+    m = re.search(rf'id="q{q}"(.*?)</section>', page, re.S)
+    assert m, q
+    return m.group(1)
+
+
 def test_html_charts_drawn_from_rows() -> None:
     page = render_html(normal_report())
-    q1 = re.search(r'id="q1".*?</section>', page, re.S).group(0)
-    assert 'class="chart line"' in q1 and "<polyline" in q1
-    q6 = re.search(r'id="q6".*?</section>', page, re.S).group(0)
+    q1 = _section_body(page, 1)
+    assert 'class="chart line"' in q1 and "<polyline" in q1 and "claude:acc1:default" in q1
+    q6 = _section_body(page, 6)
     assert 'class="chart bar"' in q6 and "<rect" in q6 and "acc1" in q6
-    q5 = re.search(r'id="q5".*?</section>', page, re.S).group(0)
-    assert 'class="chart quantile"' in q5 and "<circle" in q5
+    q3 = _section_body(page, 3)
+    assert 'class="chart bar"' in q3 and 'class="chart quantile"' in q3 and "<circle" in q3
     assert "<table" in page and 'data-v="' in page
+
+
+def test_html_charts_v2_rows_render_inline_svg_with_real_labels() -> None:
+    page = render_html(normal_report())
+    expectations = {
+        1: ('class="chart line"', ("claude:acc1:default", "cycle:2026-11-26")),
+        2: ('class="chart bar"', ("model-a", "model-b")),
+        3: ('class="chart bar"', ("model-a", "model-b")),
+        4: ('class="chart bar"', ("codex:acc2:default",)),
+        5: ('class="chart bar"', ("claude:acc1:default", "7d")),
+        6: ('class="chart bar"', ("model-a", "acc1")),
+        7: ('class="chart bar"', ("implement", "model-a")),
+    }
+    for q, (cls, labels) in expectations.items():
+        body = _section_body(page, q)
+        assert "<svg" in body and cls in body, (q, cls)
+        for label in labels:
+            assert label in body, (q, label)
+        assert not FORBIDDEN.search(body), q
+    assert not FORBIDDEN.search(page)
+
+
+def test_html_renders_method_box_for_all_seven_questions() -> None:
+    page = render_html(normal_report())
+    esc = dashboard_mod._esc
+    assert page.count('<div class="method-box">') == 7
+    for q in range(1, 8):
+        body = _section_body(page, q)
+        assert '<div class="method-box">' in body
+        assert "评估方式与计算公式" in body
+        for label in ("怎么评估", "计算公式", "怎么看", "注意事项"):
+            assert label in body, (q, label)
+        doc = METHODOLOGY_DOCS[q]
+        assert esc(doc["how"]) in body, q
+        assert '<code class="formula">' + esc(doc["formulas"][0]) + "</code>" in body, q
+        assert esc(doc["explain"]) in body, q
+        assert esc(doc["caveats"][0]) in body, q
+        assert "<details" not in body and "display:none" not in body  # expanded by default
+
+
+def test_html_method_box_escapes_methodology_text() -> None:
+    page = render_html(evil_report())
+    assert page.count('<div class="method-box">') == 7
+    assert '<script>alert("x")</script>' not in page
+    assert "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;" in page
+    assert not FORBIDDEN.search(page)
+
+
+def _legacy_report() -> dict[str, Any]:
+    """Old snapshot JSON: sections carry no ``methodology`` key at all."""
+    secs = _normal_sections()
+    for s in secs:
+        s.pop("methodology", None)
+    return _report(secs)
+
+
+def test_html_method_box_survives_legacy_json_without_methodology() -> None:
+    page = render_html(_legacy_report())
+    assert page.count('<div class="method-box">') == 7
+    assert page.count("本报告未附带评估方式说明") == 7
+    assert not FORBIDDEN.search(page)
+    text = render_terminal(_legacy_report(), explain=True)
+    assert text.count("评估方式") >= 7
+
+
+def test_html_q7_verdict_colored_only_when_both_sides_have_10_samples() -> None:
+    q7 = _section_body(render_html(normal_report()), 7)
+    assert 'class="cell-good"' in q7  # n_before=67 / n_after=40 -> improved
+    assert 'class="cell-bad"' not in q7  # the insufficient_sample row must not be painted red
+    assert 'class="cell-muted"' in q7
 
 
 def test_html_empty_charts_show_placeholder(tmp_path: Path) -> None:
@@ -515,3 +760,14 @@ def test_cli_benchmark_run_uses_broker_service(cli_env: Path, monkeypatch, capsy
     assert cli.main(["benchmark", "run", "--only", "w1"]) == 0
     assert "passed" in capsys.readouterr().out
     assert cli.main(["benchmark", "run", "--only", "nope"]) == 2
+
+
+def test_cli_dashboard_explain_flag(cli_env: Path, monkeypatch, capsys) -> None:
+    _no_service(monkeypatch)
+    assert cli.main(["dashboard", "--explain"]) == 0
+    out = capsys.readouterr().out
+    for q in range(1, 8):
+        assert re.search(rf"^Q{q} ", out, re.M)
+    assert "评估方式" in out and "计算公式" in out and "怎么看" in out and "注意事项" in out
+    assert "建议需人工确认" in out
+    assert not (cli_env / "state.db").exists()  # still read-only: never creates/migrates a DB

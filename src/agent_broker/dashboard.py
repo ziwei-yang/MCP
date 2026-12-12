@@ -63,6 +63,18 @@ def _ts(v: Any) -> str:
         return "—"
 
 
+def _compact_tokens(f: float) -> str:
+    """Token counts in K / M / B so huge weekly-capacity numbers stay readable."""
+    a = abs(f)
+    if a >= 1e9:
+        return f"{f / 1e9:.2f}B"
+    if a >= 1e6:
+        return f"{f / 1e6:.2f}M"
+    if a >= 1e3:
+        return f"{f / 1e3:.1f}K"
+    return f"{f:,.0f}"
+
+
 def _fmt(v: Any, unit: str = "", key: str = "") -> str:
     """Human-friendly value text; ``—`` for missing / non-finite values."""
     if v is None:
@@ -81,8 +93,24 @@ def _fmt(v: Any, unit: str = "", key: str = "") -> str:
             return f"${f:,.2f}"
         if unit == "usd_per_pct":
             return f"${f:,.4g}/1%"
+        if unit == "usd4":
+            return f"${f:,.4f}"
         if unit == "seconds":
             return f"{f:,.0f}s"
+        if unit == "pct":
+            return f"{f:.2f}%"
+        if unit == "x":
+            return f"{f:.3f}×"
+        if unit == "per_hour":
+            return f"{f:.2f}/h"
+        if unit == "tps":
+            return f"{f:.1f} tok/s"
+        if unit == "hours":
+            return f"{f:.1f}h"
+        if unit == "days":
+            return f"{f:.1f}天"
+        if unit == "tokens":
+            return _compact_tokens(f)
         if isinstance(v, int):
             return f"{v:,}"
         return f"{f:.4g}"
@@ -166,21 +194,106 @@ def _pct(v: Any) -> str:
 
 
 def _q5_line(sec: Mapping[str, Any], gray: bool) -> str:
+    """v2 Q5: measured per-task % against the current inflight hold, per scope / window."""
+    rows = _rows(sec)
     parts: list[str] = []
-    for r in _rows(sec)[:2]:
-        p = f"{r.get('model_id', '?')}/{r.get('role', '?')}: 7d {_pct(r.get('current_7d'))}→{_pct(r.get('suggest_7d'))}"
-        if r.get("suggest_5h") is not None or r.get("current_5h") is not None:
-            p += f", 5h {_pct(r.get('current_5h'))}→{_pct(r.get('suggest_5h'))}"
-        p += f" ({r.get('recommendation', 'keep')})"
-        parts.append(p)
+    for r in rows[:3]:
+        tag = f"{_label(r, 'scope')}/{r.get('window', '?')}"
+        if r.get("window_observable") is False:
+            parts.append(f"{tag}: {r.get('window_note') or '缺窗口观测'}")
+            continue
+        parts.append(
+            f"{tag}: 实占 {_fmt(r.get('avg_pct_per_task'), 'pct')} vs 预扣 "
+            f"{_fmt(r.get('current_hold_pct'), 'pct')} ({r.get('recommendation', 'keep')})"
+        )
     if not parts:
         return "  建议：暂无可用分组"
-    extra = len(_rows(sec)) - len(parts)
+    extra = len(rows) - len(parts)
     text = "; ".join(parts) + (f"; 另有 {extra} 组" if extra > 0 else "")
     return ("  参考数值（置灰，仅列出不采纳）：" if gray else "  建议值：") + text
 
 
-def _terminal_block(sec: Mapping[str, Any]) -> list[str]:
+def _v2_line(sec: Mapping[str, Any]) -> str | None:
+    """One line of v2 headline numbers per question (everything read from ``Section.rows``)."""
+    q = sec.get("question")
+    rows = _rows(sec)
+    if q == 1:
+        ok = [r for r in rows if _num(r.get("weekly_capacity_tokens")) is not None]
+        if not ok:
+            return "  v2：暂无 burned_pct ≥ 10% 的达标周期，仅展示原始观测"
+        r = ok[-1]
+        return (f"  v2：{_label(r, 'scope')} {r.get('period')} 满周容量 "
+                f"{_fmt(r.get('weekly_capacity_tokens'), 'tokens')} Token（burned "
+                f"{_pct(r.get('burned_pct'))}，cache_read 占比 "
+                f"{_fmt(r.get('cache_read_share'), 'ratio')}）")
+    if q == 2:
+        pairs = [r for r in rows if r.get("kind") in ("dual_pair", "same_model_pair")
+                 and _num(r.get("token_ratio_avg")) is not None]
+        if not pairs:
+            return "  v2：暂无有效双路同题配对"
+        r = max(pairs, key=lambda x: _num(x.get("n_pairs_token")) or 0)
+        return (f"  v2：{_label(r, 'model_a')} vs {_label(r, 'model_b')} 同题 Token 比 "
+                f"{_fmt(r.get('token_ratio_avg'), 'x')}（n={r.get('n_pairs_token')}，失败率 "
+                f"{_fmt(r.get('fail_rate_a'), 'ratio')}/{_fmt(r.get('fail_rate_b'), 'ratio')}）")
+    if q == 3:
+        ds = [r for r in rows if r.get("kind") == "dual_speed"
+              and _num(r.get("duration_ratio")) is not None]
+        if not ds:
+            return "  v2：暂无有效双路耗时配对"
+        r = max(ds, key=lambda x: _num(x.get("n_pairs_duration")) or 0)
+        return (f"  v2：{_label(r, 'model_a')} vs {_label(r, 'model_b')} 中位耗时 "
+                f"{_fmt(r.get('median_sec_a'), 'seconds')}/{_fmt(r.get('median_sec_b'), 'seconds')}，"
+                f"有效任务/小时 {_fmt(r.get('effective_tasks_per_hour_a'), 'per_hour')}/"
+                f"{_fmt(r.get('effective_tasks_per_hour_b'), 'per_hour')}")
+    if q == 4:
+        ranked = [r for r in rows if r.get("kind") == "scope_rank"]
+        if not ranked:
+            return "  v2：暂无周额度历史观测"
+        r = ranked[0]
+        return (f"  v2：{_label(r, 'scope')} 确认 {r.get('confirmed_total')} 次、白送 "
+                f"{_fmt(r.get('gifted_pct_total'), 'pct')}，观测 "
+                f"{_fmt(r.get('observed_days'), 'days')}")
+    if q == 6:
+        st = [r for r in rows if r.get("kind") == "same_task_sub_cost"]
+        if not st:
+            return "  v2：暂无同题真实月费行"
+        r = st[0]
+        note = str(r.get("cost_note_a") or r.get("cost_note_b") or "")
+        tail = f"（{note}）" if note else ""
+        return (f"  v2：{_label(r, 'model_a')} vs {_label(r, 'model_b')} 同题真实月费 "
+                f"{_fmt(r.get('real_sub_cost_usd_a'), 'usd4')} / "
+                f"{_fmt(r.get('real_sub_cost_usd_b'), 'usd4')}{tail}")
+    if q == 7:
+        ba = [r for r in rows if r.get("kind") == "before_after_tokens"]
+        if not ba:
+            return "  v2：暂无前后对比行"
+        r = max(ba, key=lambda x: min(_num(x.get("n_before")) or 0, _num(x.get("n_after")) or 0))
+        return (f"  v2：{_label(r, 'role', 'model_id')} 中位 Token 变化 "
+                f"{_fmt(r.get('delta_median_pct'), 'pct')}（n={r.get('n_before')}→"
+                f"{r.get('n_after')}，{r.get('verdict')}）")
+    return None
+
+
+def _explain_lines(sec: Mapping[str, Any]) -> list[str]:
+    """Terminal ``--explain`` block: 评估方式 / 计算公式 / 怎么看 / 注意事项."""
+    m = sec.get("methodology")
+    if not isinstance(m, Mapping):
+        m = {}
+    how = str(m.get("how") or "")
+    formulas = [str(x) for x in (m.get("formulas") or []) if x not in (None, "")]
+    explain = str(m.get("explain") or "")
+    caveats = [str(x) for x in (m.get("caveats") or []) if x not in (None, "")]
+    if not (how or formulas or explain or caveats):
+        return ["  评估方式：本报告未附带评估方式说明（旧版 JSON 无 methodology 字段）"]
+    out = [f"  评估方式：{how or '—'}", "  计算公式："]
+    out.extend(f"    · {f}" for f in formulas)
+    out.append(f"  怎么看：{explain or '—'}")
+    out.append("  注意事项：")
+    out.extend(f"    · {c}" for c in caveats)
+    return out
+
+
+def _terminal_block(sec: Mapping[str, Any], explain: bool = False) -> list[str]:
     q = sec.get("question")
     st = _status(sec.get("status"))
     gray = st != "ok"
@@ -209,21 +322,31 @@ def _terminal_block(sec: Mapping[str, Any]) -> list[str]:
         lines.append(f"  明细：{len(rows)} 行{kind_txt}（完整表格见 --json 或 HTML 快照）")
     else:
         lines.append("  明细：暂无数据行")
+    v2 = _v2_line(sec)
+    if v2:
+        lines.append(v2)
     if q == 5:
         lines.append(_q5_line(sec, gray))
+    if explain:
+        lines.extend(_explain_lines(sec))
+    if q == 5:
         lines.append(f"  {MANUAL_CONFIRM_NOTE}")
     return lines
 
 
-def render_terminal(report: dict[str, Any]) -> str:
-    """Plain-text summary: a header plus 3–6 lines per question; non-``ok`` questions are grayed with reasons."""
+def render_terminal(report: dict[str, Any], *, explain: bool = False) -> str:
+    """Plain-text summary: a header plus a few lines per question.
+
+    Non-``ok`` questions are grayed with reasons; ``explain=True`` appends each question's
+    「评估方式 / 计算公式 / 怎么看 / 注意事项」 block.
+    """
     out = [f"agent-broker dashboard | {_window_text(report)} | db={report.get('db_path', '?')}"]
     warnings = [str(w) for w in (report.get("warnings") or [])]
     if warnings:
         out.append("warnings: " + "; ".join(warnings[:5]) + (f"; +{len(warnings) - 5}" if len(warnings) > 5 else ""))
     out.append("")
     for sec in _sections(report):
-        out.extend(_terminal_block(sec))
+        out.extend(_terminal_block(sec, explain))
         out.append("")
     return "\n".join(out).rstrip("\n") + "\n"
 
@@ -253,8 +376,53 @@ def _sort_value(v: Any) -> str:
     return _fmt(v)
 
 
+# column -> display unit, so v2 rows read as "12.50%" / "0.742×" instead of raw floats
+_EXACT_UNITS: Mapping[str, str] = {
+    "cache_read_share": "ratio", "zero_activity_unattributed_pct": "ratio", "unattributed_pct": "ratio",
+    "fail_rate_a": "ratio", "fail_rate_b": "ratio", "disagree_rate": "ratio", "adoption_rate": "ratio",
+    "empty_patch_before": "ratio", "empty_patch_after": "ratio", "empty_patch_rate": "ratio",
+    "token_ratio_avg": "x", "token_ratio_median": "x", "output_ratio_avg": "x", "duration_ratio": "x",
+    "q2_token_ratio_avg": "x", "peak_duration_ratio": "x", "offpeak_duration_ratio": "x",
+    "peak_offpeak_p50_ratio": "x", "median_growth_ratio": "x", "fills_before_reset": "x",
+    "gifted_pct_total": "pct", "burned_pct": "pct", "start_used_7d": "pct", "end_used_7d": "pct",
+    "latest_used_7d": "pct", "reset_waste_pct": "pct", "burn_rate_pct_per_hour": "pct",
+    "avg_pct_per_task": "pct", "parallel_avg_pct_per_task": "pct", "clean_avg_pct_per_task": "pct",
+    "current_hold_pct": "pct", "parallel_expected_pct": "pct", "parallel_current_hold_total": "pct",
+    "sum_delta_pct": "pct", "delta_median_pct": "pct", "delta_avg_pct": "pct",
+    "median_sec_a": "seconds", "median_sec_b": "seconds", "avg_sec_a": "seconds",
+    "avg_sec_b": "seconds", "p50": "seconds", "p90": "seconds",
+    "effective_tasks_per_hour_a": "per_hour", "effective_tasks_per_hour_b": "per_hour",
+    "raw_output_tps_a": "tps", "raw_output_tps_b": "tps",
+    "observed_hours": "hours", "idle_hours_after_saturation": "hours", "eta_to_full_hours": "hours",
+    "observed_days": "days",
+    "weekly_capacity_tokens": "tokens", "tokens_total": "tokens", "avg_tokens_a": "tokens",
+    "avg_tokens_b": "tokens", "median_tokens_a": "tokens", "median_tokens_b": "tokens",
+    "q1_tokens_per_1pct_a": "tokens", "q1_tokens_per_1pct_b": "tokens",
+    "median_tok_before": "tokens", "median_tok_after": "tokens", "avg_tok_before": "tokens",
+    "avg_tok_after": "tokens", "median_growth_tokens": "tokens", "p90_growth_tokens": "tokens",
+    "real_sub_cost_usd_a": "usd4", "real_sub_cost_usd_b": "usd4",
+    "sub_cost_per_1pct_a": "usd_per_pct", "sub_cost_per_1pct_b": "usd_per_pct",
+}
+
+
+def _col_unit(col: str) -> str:
+    """Display unit for a row column name (empty string = plain number)."""
+    unit = _EXACT_UNITS.get(col)
+    if unit is not None:
+        return unit
+    if col.startswith(("tokens_", "median_input_", "median_cache_read_", "median_cache_write_",
+                       "median_output_")):
+        return "tokens"
+    if col.endswith(("_usd", "_usd_a", "_usd_b")):
+        return "usd"
+    if col.endswith(("_pct", "_7d")) or col.startswith("pct_per_task"):
+        return "pct"
+    return ""
+
+
 def _table(tid: str, columns: Sequence[str], rows: Sequence[Mapping[str, Any]], *,
-           units: Callable[[Mapping[str, Any], str], str] | None = None) -> str:
+           units: Callable[[Mapping[str, Any], str], str] | None = None,
+           cell_cls: Callable[[Mapping[str, Any], str], str] | None = None) -> str:
     num_cols = {
         c for c in columns
         if any(r.get(c) is not None for r in rows)
@@ -271,8 +439,10 @@ def _table(tid: str, columns: Sequence[str], rows: Sequence[Mapping[str, Any]], 
         cells = []
         for c in columns:
             v = r.get(c)
-            unit = units(r, c) if units else ""
-            cells.append(f'<td data-v="{_esc(_sort_value(v))}">{_esc(_fmt(v, unit, c))}</td>')
+            unit = units(r, c) if units else _col_unit(c)
+            cls = cell_cls(r, c) if cell_cls else ""
+            attr = f' class="{_esc(cls)}"' if cls else ""
+            cells.append(f'<td{attr} data-v="{_esc(_sort_value(v))}">{_esc(_fmt(v, unit, c))}</td>')
         body.append(f"<tr{cls}>{''.join(cells)}</tr>")
     more = ""
     if len(rows) > MAX_TABLE_ROWS:
@@ -477,38 +647,118 @@ def _kind(rows: Iterable[Mapping[str, Any]], kind: str) -> list[Mapping[str, Any
     return [r for r in rows if r.get("kind") == kind]
 
 
+def _dual_bars(rows: Sequence[Mapping[str, Any]], key_fmt: str,
+                *, model_key: str = "model") -> list[tuple[str, float]]:
+    """One bar per side (A / B) of a dual-review row; ``key_fmt`` uses ``{}`` for the side letter."""
+    out: list[tuple[str, float]] = []
+    for r in rows:
+        for side in ("a", "b"):
+            v = _num(r.get(key_fmt.format(side)))
+            if v is None:
+                continue
+            name = _label(r, model_key + "_" + side)
+            out.append((f"{side.upper()}: {name}", v))
+    return out
+
+
 def _charts(q: int, rows: list[dict[str, Any]], gray: bool) -> list[str]:
+    """Inline-SVG charts for the v2 row shapes (every value comes from ``Section.rows``)."""
     if q == 1:
+        base = [r for r in rows if r.get("kind") in (None, "weekly_capacity")] or rows
         pts = []
-        base = [r for r in rows if r.get("peak_offpeak") in (None, "all")] or rows
         for r in base:
-            y = _num(r.get("cost_per_1pct"))
+            y = _num(r.get("weekly_capacity_tokens"))
             if y is not None and r.get("period") is not None:
-                pts.append((_label(r, "scope", "channel"), str(r.get("period")), y))
-        return [_line_chart("cost_per_1pct 趋势（按重置周期，USD / 1%）", pts, gray)]
-    if q == 2:
-        track_a = [r for r in rows if r.get("track") == "A"]
-        return [_bar_chart("Track A 单位消耗比 cost_ratio（a ÷ b）", _bars(track_a, "cost_ratio", "pair_key", "role",
-                                                                          "segment"), gray)]
-    if q == 3:
-        rd = _kind(rows, "role_duration")
-        return [_quantile_chart("同角色端到端耗时 p50 / p90（秒）",
-                                _quantiles(rd, (("p50", "p50"), ("p90", "p90")), "role", "model_id", "peak_offpeak"),
-                                gray, "seconds")]
-    if q == 4:
-        return [_bar_chart("免费提前 Reset 次数（early_clear）", _bars(rows, "early_clear_count", "scope"), gray)]
-    if q == 5:
-        return [_quantile_chart("单任务成本分位 p50 / p90 / p95（USD）",
-                                _quantiles(rows, (("p50", "p50_cost_usd"), ("p90", "p90_cost_usd"),
-                                                  ("p95", "p95_cost_usd")), "model_id", "role"), gray, "usd")]
-    if q == 6:
+                pts.append((_label(r, "scope"), str(r.get("period")), y))
+        per_pct = []
+        for r in base:
+            v = _num(r.get("tokens_per_1pct_total"))
+            if v is not None:
+                per_pct.append((f"{_label(r, 'scope')} {r.get('period')}", v))
         return [
-            _bar_chart("订阅 ROI（API 等值成本 ÷ 月费）", _bars(_kind(rows, "roi"), "roi", "account_id"), gray),
-            _bar_chart("各额度 scope 最新 7d 已用 %", _bars(_kind(rows, "quota_scope"), "latest_used_7d", "scope"), gray),
+            _line_chart("推算满周 100% Token 容量（按重置周期）", pts, gray),
+            _bar_chart("每 1% 额度对应 Token（总量）", per_pct, gray, "tokens"),
+        ]
+    if q == 2:
+        pairs = [r for r in rows if r.get("kind") in ("dual_pair", "same_model_pair")]
+        ratio = []
+        for r in pairs:
+            v = _num(r.get("token_ratio_avg"))
+            if v is not None:
+                ratio.append((f"{_label(r, 'model_a')} vs {_label(r, 'model_b')}", v))
+        return [
+            _bar_chart("同题总 Token 比 token_ratio_avg（A ÷ B，< 1 = A 更省）", ratio, gray, "x"),
+            _bar_chart("双路同题平均总 Token", _dual_bars(pairs, "avg_tokens_{}"), gray, "tokens"),
+        ]
+    if q == 3:
+        ds = _kind(rows, "dual_speed")
+        out = [
+            _bar_chart("有效干活速率（等价任务/小时，越高越快）",
+                       _dual_bars(ds, "effective_tasks_per_hour_{}"), gray, "per_hour"),
+            _bar_chart("同题中位端到端耗时（秒，越低越快）",
+                       _dual_bars(ds, "median_sec_{}"), gray, "seconds"),
+        ]
+        rd = _kind(rows, "role_duration")
+        if rd:
+            out.append(_quantile_chart(
+                "同角色端到端耗时 p50 / p90（秒）",
+                _quantiles(rd, (("p50", "p50"), ("p90", "p90")), "role", "model_id", "peak_offpeak"),
+                gray, "seconds"))
+        return out
+    if q == 4:
+        base = [r for r in rows if r.get("kind") in ("scope_rank", "no_history")] or rows
+        conf: list[tuple[str, float]] = []
+        gift: list[tuple[str, float]] = []
+        for r in base:
+            label = _label(r, "scope")
+            if r.get("kind") == "no_history":
+                label += "（缺历史观测）"
+            v = _num(r.get("confirmed_total"))
+            if v is not None:
+                conf.append((label, v))
+            g = _num(r.get("gifted_pct_total"))
+            if g is not None:
+                gift.append((label, g))
+        return [
+            _bar_chart("提前免费重置确认次数", conf, gray),
+            _bar_chart("累计白送周额度 %", gift, gray, "pct"),
+        ]
+    if q == 5:
+        base = _kind(rows, "hold_calibration") or rows
+        meas: list[tuple[str, float]] = []
+        par: list[tuple[str, float]] = []
+        for r in base:
+            tag = f"{_label(r, 'scope')}/{r.get('window', '?')}"
+            for key, name in (("avg_pct_per_task", "实占"), ("current_hold_pct", "预扣")):
+                v = _num(r.get(key))
+                if v is not None:
+                    meas.append((f"{tag} {name}", v))
+            for key, name in (("parallel_expected_pct", "并行实占"),
+                              ("parallel_current_hold_total", "并行预扣")):
+                v = _num(r.get(key))
+                if v is not None:
+                    par.append((f"{tag} {name}", v))
+        return [
+            _bar_chart("每任务实占% vs 当前预扣%", meas, gray, "pct"),
+            _bar_chart("并行同尺度：k_max × 实占% vs k_max × 预扣%", par, gray, "pct"),
+        ]
+    if q == 6:
+        st = _kind(rows, "same_task_sub_cost")
+        eff = _bars(_kind(rows, "effective_task_cost"), "cost_per_effective_task", "account_id", "role")
+        waste = _bars(_kind(rows, "quota_scope"), "idle_hours_after_saturation", "scope")
+        return [
+            _bar_chart("同题单次真实月费（USD，越低越省）", _dual_bars(st, "real_sub_cost_usd_{}"), gray, "usd4"),
+            _bar_chart("有效任务真实月费（按活跃日折算，USD）", eff, gray, "usd"),
+            _bar_chart("打满后空等小时数（浪费结构）", waste, gray, "hours"),
         ]
     if q == 7:
-        return [_bar_chart("各阶段同角色中位成本（USD）",
-                           _bars(_kind(rows, "segment_role"), "median_cost_usd", "segment", "role"), gray, "usd")]
+        ba = _kind(rows, "before_after_tokens")
+        delta: list[tuple[str, float]] = []
+        for r in ba:
+            v = _num(r.get("delta_median_pct"))
+            if v is not None:
+                delta.append((f"{_label(r, 'role', 'model_id')} {r.get('effort') or '—'}", v))
+        return [_bar_chart("改动前后中位 Token 变化%（负 = 省 Token）", delta, gray, "pct")]
     return []
 
 
@@ -586,6 +836,22 @@ footer{color:var(--muted);font-size:12px;padding:0 32px 30px}
 body[data-view=ok] section.q.grayed,body[data-view=ok] .card.grayed{display:none}
 body[data-view=gray] section.q:not(.grayed),body[data-view=gray] .card:not(.grayed){display:none}
 @media (max-width:720px){main,header.top,.toolbar{padding-left:14px;padding-right:14px}.charts{grid-template-columns:1fr}}
+.method-box{margin:0 0 12px;padding:12px 14px;border:1px solid #cfe0ff;background:#f5f9ff;border-radius:10px}
+.method-box h3{margin:0 0 8px;font-size:14px;color:#24448f}
+.method-box .m-row{display:flex;gap:10px;margin:6px 0;align-items:flex-start}
+.method-box .m-label{flex:0 0 72px;font-weight:600;color:#24448f;font-size:12.5px}
+.method-box .m-body{flex:1;min-width:0}
+.method-box p{margin:0}
+.method-box .m-fallback{margin:0;color:var(--muted)}
+.method-box .m-formulas{display:flex;flex-direction:column;gap:4px}
+.method-box code.formula{display:block;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+font-size:12.5px;background:#fff;border:1px solid var(--line);border-radius:6px;padding:4px 8px;
+white-space:pre-wrap;word-break:break-word}
+.method-box ul{margin:0;padding-left:18px}
+td.cell-good{color:var(--ok);font-weight:600}
+td.cell-bad{color:var(--bad);font-weight:600}
+td.cell-flat{color:var(--muted)}
+td.cell-muted{color:var(--muted)}
 """
 
 _JS = """
@@ -642,6 +908,64 @@ def _metric_units(r: Mapping[str, Any], col: str) -> str:
     return str(r.get("unit") or "") if col == "value" else ""
 
 
+_ROW_SKIP: Mapping[int, tuple[str, ...]] = {5: ("kind", "segments")}
+
+
+def _method_box(sec: Mapping[str, Any]) -> str:
+    """Always-expanded 「评估方式与计算公式」 card; tolerates legacy JSON without ``methodology``."""
+    m = sec.get("methodology")
+    if not isinstance(m, Mapping):
+        m = {}
+    how = m.get("how")
+    formulas = [str(x) for x in (m.get("formulas") or []) if x not in (None, "")]
+    explain = m.get("explain")
+    caveats = [str(x) for x in (m.get("caveats") or []) if x not in (None, "")]
+    parts = ['<div class="method-box">', "<h3>评估方式与计算公式</h3>"]
+    if not (how or formulas or explain or caveats):
+        parts.append('<p class="m-fallback">本报告未附带评估方式说明（旧版 JSON 无 methodology 字段）。</p>')
+        parts.append("</div>")
+        return "".join(parts)
+    parts.append(
+        '<div class="m-row"><span class="m-label">怎么评估</span>'
+        f'<div class="m-body"><p>{_esc(how) if how else "—"}</p></div></div>'
+    )
+    f_html = "".join(f'<code class="formula">{_esc(f)}</code>' for f in formulas)
+    parts.append(
+        '<div class="m-row"><span class="m-label">计算公式</span>'
+        f'<div class="m-body"><div class="m-formulas">{f_html}</div></div></div>'
+    )
+    parts.append(
+        '<div class="m-row"><span class="m-label">怎么看</span>'
+        f'<div class="m-body"><p>{_esc(explain) if explain else "—"}</p></div></div>'
+    )
+    c_html = "".join(f"<li>{_esc(c)}</li>" for c in caveats)
+    parts.append(
+        '<div class="m-row"><span class="m-label">注意事项</span>'
+        f'<div class="m-body"><ul>{c_html}</ul></div></div>'
+    )
+    parts.append("</div>")
+    return "".join(parts)
+
+
+def _q7_cell_cls(q: int) -> Callable[[Mapping[str, Any], str], str] | None:
+    """Q7 verdict cell colour: green / red only when both sides have n >= 10."""
+    if q != 7:
+        return None
+
+    def _cls(r: Mapping[str, Any], col: str) -> str:
+        if col != "verdict":
+            return ""
+        n_before, n_after = r.get("n_before"), r.get("n_after")
+        enough = (isinstance(n_before, int) and not isinstance(n_before, bool) and n_before >= 10
+                  and isinstance(n_after, int) and not isinstance(n_after, bool) and n_after >= 10)
+        if not enough:
+            return "cell-muted"
+        return {"improved": "cell-good", "regressed": "cell-bad", "flat": "cell-flat"}.get(
+            str(r.get("verdict")), "")
+
+    return _cls
+
+
 def _section_html(sec: Mapping[str, Any]) -> str:
     q_raw = sec.get("question")
     q = int(q_raw) if isinstance(q_raw, int) and not isinstance(q_raw, bool) else 0
@@ -652,6 +976,7 @@ def _section_html(sec: Mapping[str, Any]) -> str:
     parts = [
         f'<section class="q{" grayed" if gray else ""}" id="q{q}" data-status="{_esc(st)}">',
         f'<h2><span class="qn">Q{q}</span><span>{_esc(title)}</span>{_pill(st)}</h2>',
+        _method_box(sec),
     ]
     if gray:
         items = "".join(f"<li>{_esc(r)}</li>" for r in _gray_reasons(sec))
@@ -676,7 +1001,8 @@ def _section_html(sec: Mapping[str, Any]) -> str:
     for gi, (name, grows) in enumerate(groups.items()):
         tid = f"q{q}-rows-{gi}"
         parts.append(f'<div class="tbl-head"><h3>明细 · {_esc(name)}（{len(grows)}）</h3>{_filter_box(tid)}</div>')
-        parts.append(_table(tid, _columns(grows), grows))
+        parts.append(_table(tid, _columns(grows, skip=_ROW_SKIP.get(q, ("kind",))), grows,
+                            cell_cls=_q7_cell_cls(q)))
     if q == 5:
         parts.append(f'<p class="manual">{_esc(MANUAL_CONFIRM_NOTE)}</p>')
     parts.append("</section>")

@@ -224,7 +224,7 @@ def _cmd_dashboard(ns: argparse.Namespace) -> int:
     if ns.as_json:
         print(report_to_json(report))
     else:
-        print(render_terminal(report), end="")
+        print(render_terminal(report, explain=getattr(ns, "explain", False)), end="")
     if ns.snapshot:
         out_dir = Path(ns.out).expanduser() if ns.out else default_reports_dir(sdir)
         html_path, json_path = write_snapshot(report, out_dir)
@@ -495,6 +495,8 @@ def main(argv: list[str] | None = None) -> int:
     p_dash.add_argument("--from", dest="date_from", default=None, help="Start date YYYY-MM-DD (local time, inclusive)")
     p_dash.add_argument("--to", dest="date_to", default=None, help="End date YYYY-MM-DD (local time, inclusive)")
     p_dash.add_argument("--json", dest="as_json", action="store_true", help="Emit the full report as JSON")
+    p_dash.add_argument("--explain", action="store_true",
+                         help="Terminal mode: also print each question's 评估方式 / 计算公式 / 怎么看 / 注意事项")
     p_dash.add_argument(
         "--snapshot",
         action="store_true",
