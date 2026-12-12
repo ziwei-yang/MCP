@@ -38,6 +38,11 @@ from agent_broker.models import (
     WorkerConfig,
 )
 from agent_broker.proc import compute_cred_fingerprint
+from agent_broker.ro_sandbox import (
+    RO_READONLY_SYSTEM_PROMPT,
+    prepare_ro_sandbox,
+    wrap_cmd_seatbelt,
+)
 
 
 DEFAULT_KIMI_BASE_URL = "https://api.kimi.com/coding"
@@ -377,7 +382,26 @@ class KimiAdapter:
         if src_ssh.is_dir() and not dst_ssh.exists() and not dst_ssh.is_symlink():
             os.symlink(src_ssh, dst_ssh)
 
+        # 只读沙箱 + 防误推护栏：任何一环失败都返回 (None, {})，退回原无 Bash 只读模式
+        ro_spec, ro_env = (None, {})
         if role_mode == RoleMode.READ_ONLY:
+            ro_spec, ro_env = prepare_ro_sandbox(
+                pin_dir=pin_dir,
+                workdir=workdir,
+                account_env=account.auth_isolation.env,
+            )
+
+        if role_mode == RoleMode.READ_ONLY and ro_spec is not None:
+            tool_args = [
+                "--tools",
+                "Read,Glob,Grep,Bash",
+                "--disallowedTools",
+                "Agent,Task,Write,Edit,NotebookEdit",
+                "--append-system-prompt",
+                RO_READONLY_SYSTEM_PROMPT,
+                "--dangerously-skip-permissions",
+            ]
+        elif role_mode == RoleMode.READ_ONLY:
             tool_args = [
                 "--tools",
                 "Read,Glob,Grep",
@@ -413,6 +437,9 @@ class KimiAdapter:
         cmd.extend(driver.default_args)
         cmd.append(prompt)
 
+        if ro_spec is not None and ro_spec.backend == "seatbelt":
+            cmd = wrap_cmd_seatbelt(cmd, ro_spec.seatbelt_profile or "")
+
         pinned_overrides: dict[str, str] = {
             "HOME": str(pin_dir),
             "CLAUDE_CONFIG_DIR": str(pin_dir),
@@ -424,6 +451,7 @@ class KimiAdapter:
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": worker.model,
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         }
+        pinned_overrides.update(ro_env)
         env = build_isolated_env(
             account,
             pinned_overrides=pinned_overrides,
@@ -440,6 +468,7 @@ class KimiAdapter:
             cred_paths=[str(dst_key)],
             expected_cred_fingerprint=fp,
             pinned_dir=str(pin_dir),
+            ro_sandbox=ro_spec.to_gate_dict() if ro_spec else None,
         )
 
     def parse_turn_output(

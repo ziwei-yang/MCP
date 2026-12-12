@@ -8,11 +8,13 @@ whitelist (pytest's `tmp_path` would be writable inside the sandbox).
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +22,16 @@ from types import SimpleNamespace
 import pytest
 
 from agent_broker import ro_sandbox as rs
+from agent_broker.adapters import agy as agy_mod
+from agent_broker.adapters import claude as claude_mod
+from agent_broker.adapters import kimi as kimi_mod
+from agent_broker.models import (
+    AccountConfig,
+    AuthIsolationConfig,
+    DriverConfig,
+    RoleMode,
+    WorkerConfig,
+)
 
 SELFTEST_ROOT = Path.home() / ".cache" / "agent-broker-ro-selftest"
 
@@ -723,3 +735,359 @@ def test_real_sandbox_canary_helper(ro_real_env) -> None:
         assert not canary.exists()
     finally:
         canary.unlink(missing_ok=True)
+
+
+# --------------------------------------------------------------------------- #
+# §2.6.1-13 / 13c / 14  _exec-gate 沙箱施加（T6）
+# --------------------------------------------------------------------------- #
+
+_GATE_STDERR = "agent-broker: ro_sandbox enforcement failed"
+
+
+def _run_gate(spec: dict, *, go: dict | None = None, timeout: int = 30):
+    line = json.dumps(
+        go if go is not None else {"go": True, "turn_deadline_at": time.time() + 60}
+    ) + "\n"
+    return subprocess.run(
+        [sys.executable, "-m", "agent_broker.cli", "_exec-gate", json.dumps(spec)],
+        input=line, text=True, capture_output=True, timeout=timeout,
+    )
+
+
+def _gate_base(tmp_path: Path, marker: Path) -> dict:
+    return {
+        "cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('RAN')"],
+        "cwd": str(tmp_path),
+    }
+
+
+def test_exec_gate_applies_landlock_before_exec(tmp_path: Path) -> None:
+    marker = tmp_path / "executed.txt"
+    base = _gate_base(tmp_path, marker)
+
+    # 1. Landlock 施加失败（路径不存在 / 非 Linux）-> 129，绝不 exec
+    r = _run_gate(
+        {
+            **base,
+            "ro_sandbox": {
+                "backend": "landlock",
+                "writable_dirs": ["/nonexistent_ro_path"],
+                "writable_files": [],
+            },
+        }
+    )
+    assert r.returncode == 129, (r.returncode, r.stdout, r.stderr)
+    assert _GATE_STDERR in r.stderr
+    assert not marker.exists()
+    # 固定文案不得被 _PERM_ERR_RE 误归类为 PERMISSION_ERROR
+    assert "permission denied" not in r.stderr.lower()
+
+    # 2. seatbelt spec 但 cmd[0] 不是 /usr/bin/sandbox-exec -> 同样 129
+    r2 = _run_gate({**base, "ro_sandbox": {"backend": "seatbelt"}})
+    assert r2.returncode == 129
+    assert _GATE_STDERR in r2.stderr
+    assert not marker.exists()
+
+    # 3. 未知 backend -> 129
+    r3 = _run_gate({**base, "ro_sandbox": {"backend": "nope"}})
+    assert r3.returncode == 129
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(not DARWIN, reason="Seatbelt 仅 macOS")
+def test_exec_gate_seatbelt_valid_cmd_execs(tmp_path: Path) -> None:
+    marker = tmp_path / "executed.txt"
+    spec = {
+        "cmd": [
+            rs.SANDBOX_EXEC,
+            "-p",
+            "(version 1)(allow default)",
+            sys.executable,
+            "-c",
+            f"open({str(marker)!r}, 'w').write('RAN')",
+        ],
+        "cwd": str(tmp_path),
+        "ro_sandbox": {"backend": "seatbelt", "writable_dirs": [], "writable_files": []},
+    }
+    r = _run_gate(spec)
+    assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+    assert marker.read_text(encoding="utf-8") == "RAN"
+
+
+def test_exec_gate_ignores_absent_ro_sandbox(tmp_path: Path) -> None:
+    marker = tmp_path / "executed.txt"
+    r = _run_gate(_gate_base(tmp_path, marker))
+    assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+    assert marker.read_text(encoding="utf-8") == "RAN"
+
+
+# --------------------------------------------------------------------------- #
+# §2.6.2 三个 adapter 的只读参数（用例 15-20）
+# --------------------------------------------------------------------------- #
+
+
+def _fake_ro_spec(pin_dir: Path, backend: str = "seatbelt") -> rs.RoSandboxSpec:
+    return rs.RoSandboxSpec(
+        backend,
+        (str(pin_dir),),
+        ("/dev/null",),
+        str(pin_dir / rs.RO_HOOKS_DIRNAME),
+        seatbelt_profile="(version 1)\n(allow default)\n" if backend == "seatbelt" else None,
+        landlock_abi=None if backend == "seatbelt" else 8,
+    )
+
+
+def _fake_ro_env(pin_dir: Path) -> dict[str, str]:
+    return {
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "core.hooksPath",
+        "GIT_CONFIG_VALUE_0": str(pin_dir / rs.RO_HOOKS_DIRNAME),
+    }
+
+
+def _patch_adapter_ro(monkeypatch: pytest.MonkeyPatch, module, *, enabled: bool) -> list[int]:
+    calls: list[int] = []
+
+    def _fake(*, pin_dir, workdir=None, account_env=None):
+        calls.append(1)
+        if not enabled:
+            return None, {}
+        return _fake_ro_spec(pin_dir), _fake_ro_env(pin_dir)
+
+    monkeypatch.setattr(module, "prepare_ro_sandbox", _fake, raising=True)
+    return calls
+
+
+def _claude_ctx(tmp_path: Path):
+    cfg = tmp_path / "claude_cfg"
+    cfg.mkdir()
+    (cfg / ".credentials.json").write_text('{"claudeAiOauth":{}}', encoding="utf-8")
+    return (
+        DriverConfig(driver_id="claude", binary="claude"),
+        AccountConfig(
+            account_id="claude_acc01",
+            driver="claude",
+            auth_isolation=AuthIsolationConfig(
+                mode="isolated", env={"CLAUDE_CONFIG_DIR": str(cfg)}
+            ),
+        ),
+        WorkerConfig(
+            worker_id="opus_acc01",
+            account="claude_acc01",
+            quota_bucket="default",
+            model="claude-opus-5-5",
+        ),
+    )
+
+
+def _agy_ctx(tmp_path: Path):
+    home = tmp_path / "agy_home"
+    tok = home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    tok.parent.mkdir(parents=True)
+    tok.write_text("tok", encoding="utf-8")
+    return (
+        DriverConfig(driver_id="agy", binary="agy"),
+        AccountConfig(
+            account_id="agy_acc01",
+            driver="agy",
+            auth_isolation=AuthIsolationConfig(mode="isolated", env={"HOME": str(home)}),
+        ),
+        WorkerConfig(
+            worker_id="neo_acc01",
+            account="agy_acc01",
+            quota_bucket="gemini",
+            model="gemini-4-neon-high",
+        ),
+    )
+
+
+def _kimi_ctx(tmp_path: Path):
+    cfg = tmp_path / "kimi_cfg"
+    cfg.mkdir()
+    (cfg / "api_key").write_text("sk-kimi-secret-test-key\n", encoding="utf-8")
+    return (
+        DriverConfig(driver_id="kimi", binary="claude"),
+        AccountConfig(
+            account_id="kimi_acc01",
+            driver="kimi",
+            auth_isolation=AuthIsolationConfig(
+                mode="isolated",
+                env={
+                    "KIMI_CONFIG_DIR": str(cfg),
+                    "KIMI_BASE_URL": "https://api.kimi.com/coding/",
+                },
+            ),
+        ),
+        WorkerConfig(
+            worker_id="kimi_acc01",
+            account="kimi_acc01",
+            quota_bucket="default",
+            model="kimi-for-coding",
+        ),
+    )
+
+
+def test_claude_readonly_with_sandbox_enables_bash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    drv, acct, wrk = _claude_ctx(tmp_path)
+    pin = tmp_path / "pin_claude_ro"
+    _patch_adapter_ro(monkeypatch, claude_mod, enabled=True)
+
+    plan = claude_mod.ClaudeAdapter().prepare_pinned_execution(
+        drv, acct, wrk, RoleMode.READ_ONLY, tmp_path, "review X", "a-1", pin
+    )
+    tools_arg = plan.cmd[plan.cmd.index("--tools") + 1]
+    disallowed = plan.cmd[plan.cmd.index("--disallowedTools") + 1]
+    assert "Bash" in tools_arg.split(",")
+    assert "Bash" not in disallowed.split(",")
+    assert disallowed == "Agent,Task,Write,Edit,NotebookEdit"
+    assert "--append-system-prompt" in plan.cmd
+    assert plan.cmd[plan.cmd.index("--append-system-prompt") + 1] == rs.RO_READONLY_SYSTEM_PROMPT
+    assert plan.env["GIT_OPTIONAL_LOCKS"] == "0"
+    assert plan.env["GIT_CONFIG_KEY_0"] == "core.hooksPath"
+    if DARWIN:
+        assert plan.cmd[0] == rs.SANDBOX_EXEC
+        assert plan.cmd[-1] == "review X"
+    assert plan.ro_sandbox is not None
+    assert plan.ro_sandbox["backend"] == "seatbelt"
+    assert plan.ro_sandbox["hooks_dir"] == str(pin / rs.RO_HOOKS_DIRNAME)
+    assert "seatbelt_profile" not in plan.ro_sandbox
+
+
+def test_claude_readonly_without_sandbox_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    drv, acct, wrk = _claude_ctx(tmp_path)
+    pin = tmp_path / "pin_claude_ro_nosbx"
+    _patch_adapter_ro(monkeypatch, claude_mod, enabled=False)
+
+    plan = claude_mod.ClaudeAdapter().prepare_pinned_execution(
+        drv, acct, wrk, RoleMode.READ_ONLY, tmp_path, "review X", "a-2", pin
+    )
+    assert plan.cmd[plan.cmd.index("--tools") + 1] == "Read,Glob,Grep"
+    assert plan.cmd[plan.cmd.index("--disallowedTools") + 1] == "Agent,Task,Write,Edit,Bash,NotebookEdit"
+    assert "--append-system-prompt" not in plan.cmd
+    assert plan.cmd[0] == "claude"
+    assert plan.cmd[-1] == "review X"
+    assert plan.ro_sandbox is None
+    assert not any(k.startswith("GIT_") for k in plan.env)
+
+
+def test_agy_readonly_branch_a_and_b(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    drv, acct, wrk = _agy_ctx(tmp_path)
+
+    pin_b = tmp_path / "pin_agy_b"
+    _patch_adapter_ro(monkeypatch, agy_mod, enabled=True)
+    plan_b = agy_mod.AgyAdapter().prepare_pinned_execution(
+        drv, acct, wrk, RoleMode.READ_ONLY, tmp_path, "review", "a-1", pin_b
+    )
+    expected_mode = "plan" if rs.RO_AGY_PLAN_ALLOWS_COMMAND else "auto"
+    assert plan_b.cmd[plan_b.cmd.index("--mode") + 1] == expected_mode
+    s_b = json.loads(plan_b.cmd[plan_b.cmd.index("--settings") + 1])
+    assert s_b["enableTerminalSandbox"] is False
+    assert s_b["permissions"]["deny"] == ["write_file(*)", "mcp(*)"]
+    assert "command(*)" in s_b["permissions"]["allow"]
+    assert "read_file(*)" in s_b["permissions"]["allow"]
+    assert plan_b.ro_sandbox is not None
+    assert plan_b.env["GIT_OPTIONAL_LOCKS"] == "0"
+    if DARWIN:
+        assert plan_b.cmd[0] == rs.SANDBOX_EXEC
+
+    pin_a = tmp_path / "pin_agy_a"
+    _patch_adapter_ro(monkeypatch, agy_mod, enabled=False)
+    plan_a = agy_mod.AgyAdapter().prepare_pinned_execution(
+        drv, acct, wrk, RoleMode.READ_ONLY, tmp_path, "review", "a-2", pin_a
+    )
+    assert plan_a.cmd[plan_a.cmd.index("--mode") + 1] == "plan"
+    s_a = json.loads(plan_a.cmd[plan_a.cmd.index("--settings") + 1])
+    assert s_a["permissions"]["deny"] == ["write_file(*)", "command(*)", "mcp(*)"]
+    assert s_a["permissions"]["allow"] == ["read_file(*)"]
+    assert plan_a.ro_sandbox is None
+    assert plan_a.cmd[0] == "agy"
+    assert not any(k.startswith("GIT_") for k in plan_a.env)
+
+    # 每轮重建的固定文件必须原子替换：不留 .tmp 残留
+    cfg_dir = pin_a / ".gemini" / "config"
+    assert sorted(p.name for p in cfg_dir.iterdir()) == ["deny_subagent.sh", "hooks.json"]
+    cfg_b = pin_b / ".gemini" / "config"
+    assert sorted(p.name for p in cfg_b.iterdir()) == ["deny_subagent.sh", "hooks.json"]
+
+
+def test_agy_readonly_prompt_prepended(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    drv, acct, wrk = _agy_ctx(tmp_path)
+    pin = tmp_path / "pin_agy_prompt"
+    _patch_adapter_ro(monkeypatch, agy_mod, enabled=True)
+    prompt = "统计 git log 与只读 sqlite3"
+
+    plan = agy_mod.AgyAdapter().prepare_pinned_execution(
+        drv, acct, wrk, RoleMode.READ_ONLY, tmp_path, prompt, "a-1", pin
+    )
+    p_args = [a for a in plan.cmd if a.startswith("-p=")]
+    assert len(p_args) == 1
+    body = p_args[0][3:]
+    assert body.startswith(rs.RO_READONLY_SYSTEM_PROMPT)
+    assert body.endswith(prompt)
+
+
+def test_kimi_readonly_with_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    drv, acct, wrk = _kimi_ctx(tmp_path)
+    pin = tmp_path / "pin_kimi_ro"
+    pin.mkdir()
+    cjson = pin / ".claude.json"
+    sentinel = '{"hasCompletedOnboarding": true, "sentinel": 1}'
+    cjson.write_text(sentinel, encoding="utf-8")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-should-not-leak")
+    _patch_adapter_ro(monkeypatch, kimi_mod, enabled=True)
+
+    plan = kimi_mod.KimiAdapter().prepare_pinned_execution(
+        drv, acct, wrk, RoleMode.READ_ONLY, tmp_path, "review X", "a-1", pin
+    )
+    assert "Bash" in plan.cmd[plan.cmd.index("--tools") + 1].split(",")
+    assert plan.cmd[plan.cmd.index("--disallowedTools") + 1] == "Agent,Task,Write,Edit,NotebookEdit"
+    assert plan.cmd[plan.cmd.index("--append-system-prompt") + 1] == rs.RO_READONLY_SYSTEM_PROMPT
+    assert plan.env["GIT_OPTIONAL_LOCKS"] == "0"
+    assert plan.env["GIT_CONFIG_KEY_0"] == "core.hooksPath"
+    assert "ANTHROPIC_API_KEY" not in plan.env
+    assert plan.ro_sandbox is not None
+    if DARWIN:
+        assert plan.cmd[0] == rs.SANDBOX_EXEC
+    # 会话相关文件不得被重写
+    assert cjson.read_text(encoding="utf-8") == sentinel
+
+
+def test_write_mode_untouched_for_all_three(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c_drv, c_acct, c_wrk = _claude_ctx(tmp_path)
+    a_drv, a_acct, a_wrk = _agy_ctx(tmp_path)
+    k_drv, k_acct, k_wrk = _kimi_ctx(tmp_path)
+
+    c_calls = _patch_adapter_ro(monkeypatch, claude_mod, enabled=True)
+    a_calls = _patch_adapter_ro(monkeypatch, agy_mod, enabled=True)
+    k_calls = _patch_adapter_ro(monkeypatch, kimi_mod, enabled=True)
+
+    c_plan = claude_mod.ClaudeAdapter().prepare_pinned_execution(
+        c_drv, c_acct, c_wrk, RoleMode.WRITE, tmp_path, "do", "a1", tmp_path / "pin_c"
+    )
+    a_plan = agy_mod.AgyAdapter().prepare_pinned_execution(
+        a_drv, a_acct, a_wrk, RoleMode.WRITE, tmp_path, "do", "a2", tmp_path / "pin_a"
+    )
+    k_plan = kimi_mod.KimiAdapter().prepare_pinned_execution(
+        k_drv, k_acct, k_wrk, RoleMode.WRITE, tmp_path, "do", "a3", tmp_path / "pin_k"
+    )
+
+    # 写入模式绝不咨询只读沙箱
+    assert c_calls == [] and a_calls == [] and k_calls == []
+    for plan, binary in ((c_plan, "claude"), (a_plan, "agy"), (k_plan, "claude")):
+        assert plan.ro_sandbox is None
+        assert plan.cmd[0] == binary
+        assert "--append-system-prompt" not in plan.cmd
+        assert not any(k.startswith("GIT_") for k in plan.env)
+    assert c_plan.cmd[c_plan.cmd.index("--tools") + 1] == "Read,Glob,Grep,Edit,Write,Bash"
+    assert k_plan.cmd[k_plan.cmd.index("--tools") + 1] == "Read,Glob,Grep,Edit,Write,Bash"
+    assert a_plan.cmd[a_plan.cmd.index("--mode") + 1] == "auto"
+    a_s = json.loads(a_plan.cmd[a_plan.cmd.index("--settings") + 1])
+    assert a_s["permissions"] == {"deny": ["mcp(*)"]}
+    assert a_plan.cmd[-1] == "-p=do"

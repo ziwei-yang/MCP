@@ -482,5 +482,17 @@ def run_exec_gate(gate_spec_json: str) -> int:
             return 126
 
     os.chdir(cwd)
+
+    ro_spec = spec.get("ro_sandbox")
+    if ro_spec:
+        try:
+            from agent_broker.ro_sandbox import apply_ro_sandbox_in_gate
+
+            apply_ro_sandbox_in_gate(ro_spec, cmd=cmd)
+        except Exception:
+            # 固定文案（不含 Permission denied 等 errno 原文，避免被 _PERM_ERR_RE 误归类）
+            print("agent-broker: ro_sandbox enforcement failed", file=sys.stderr, flush=True)
+            return 129  # 沙箱施加失败 -> 零模型请求
+
     os.execvp(cmd[0], cmd)
     return 127

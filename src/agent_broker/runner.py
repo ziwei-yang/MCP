@@ -1389,14 +1389,15 @@ class BrokerService:
                     repo_root=Path(task["repo_root"]),
                 )
                 cred_paths_to_clean = list(plan.cred_paths)
-                gate_spec = json.dumps(
-                    {
-                        "cmd": plan.cmd,
-                        "cwd": plan.cwd,
-                        "cred_paths": plan.cred_paths,
-                        "expected_cred_fingerprint": plan.expected_cred_fingerprint,
-                    }
-                )
+                gate_spec_obj: dict[str, Any] = {
+                    "cmd": plan.cmd,
+                    "cwd": plan.cwd,
+                    "cred_paths": plan.cred_paths,
+                    "expected_cred_fingerprint": plan.expected_cred_fingerprint,
+                }
+                if plan.ro_sandbox:
+                    gate_spec_obj["ro_sandbox"] = plan.ro_sandbox
+                gate_spec = json.dumps(gate_spec_obj)
                 tailer = IncrementalLogTailer(stdout_log)
                 with open(stdout_log, "wb") as out_f, open(stderr_log, "wb") as err_f:
                     os.chmod(stdout_log, 0o600)

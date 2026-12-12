@@ -36,6 +36,12 @@ from agent_broker.models import (
     is_model_forbidden,
 )
 from agent_broker.proc import compute_cred_fingerprint
+from agent_broker.ro_sandbox import (
+    RO_AGY_PLAN_ALLOWS_COMMAND,
+    RO_READONLY_SYSTEM_PROMPT,
+    prepare_ro_sandbox,
+    wrap_cmd_seatbelt,
+)
 
 
 def _parse_iso_ts(val: str | None) -> float | None:
@@ -59,6 +65,18 @@ def _oauth_token_path(home_dir: Path) -> Path:
 
 def _keychains_dir(home_dir: Path) -> Path:
     return home_dir / "Library" / "Keychains"
+
+
+def _atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> None:
+    """写临时文件 + fsync + os.replace：每轮重建的固定文件绝不留下半截内容。"""
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, path)
 
 
 class AgyAdapter:
@@ -246,11 +264,11 @@ class AgyAdapter:
 
         # Install Stage 0 verified PreToolUse hook denying nested delegation
         deny_script = pin_cfg / "deny_subagent.sh"
-        deny_script.write_text(
+        _atomic_write_text(
+            deny_script,
             '#!/bin/sh\nprintf \'{"decision":"deny","reason":"Nested delegation disabled in agent-broker worker"}\'\n',
-            encoding="utf-8",
+            mode=0o755,
         )
-        os.chmod(deny_script, 0o755)
         hooks_cfg: dict[str, Any] = {
             "broker-no-nest": {
                 "PreToolUse": [
@@ -286,10 +304,7 @@ class AgyAdapter:
                     }
                 ]
             }
-        (pin_cfg / "hooks.json").write_text(
-            json.dumps(hooks_cfg),
-            encoding="utf-8",
-        )
+        _atomic_write_text(pin_cfg / "hooks.json", json.dumps(hooks_cfg))
 
         # Expose user's ~/.ssh inside isolated HOME so non-interactive ssh/nucsync works.
         src_ssh = Path.home() / ".ssh"
@@ -297,8 +312,37 @@ class AgyAdapter:
         if src_ssh.is_dir() and not dst_ssh.exists() and not dst_ssh.is_symlink():
             os.symlink(src_ssh, dst_ssh)
 
-        extra_dir_args: list[str] = []
+        # 只读沙箱 + 防误推护栏：任何一环失败都返回 (None, {})，退回原无 Bash 只读模式
+        ro_spec, ro_env = (None, {})
         if role_mode == RoleMode.READ_ONLY:
+            ro_spec, ro_env = prepare_ro_sandbox(
+                pin_dir=pin_dir,
+                workdir=workdir,
+                account_env=account.auth_isolation.env,
+            )
+
+        extra_dir_args: list[str] = []
+        if role_mode == RoleMode.READ_ONLY and ro_spec is not None:
+            # S0 实测：--mode plan 下放开 command 仍跑不了命令 -> 只读沙箱可用时走 --mode auto（分支 B）
+            mode_args = [
+                "--mode",
+                "plan" if RO_AGY_PLAN_ALLOWS_COMMAND else "auto",
+                "--dangerously-skip-permissions",
+            ]
+            settings_obj = {
+                "toolPermission": "always-proceed",
+                "enableTerminalSandbox": False,   # 保持关闭：避免与内核只读沙箱双重嵌套
+                "allowNonWorkspaceAccess": True,
+                "permissions": {
+                    "allow": ["read_file(*)", "command(*)"],
+                    "deny": ["write_file(*)", "mcp(*)"],
+                },
+            }
+            if len(pin_dir.parents) >= 3:
+                artifacts_dir = pin_dir.parents[2] / "artifacts"
+                if artifacts_dir.is_dir():
+                    extra_dir_args = ["--add-dir", str(artifacts_dir)]
+        elif role_mode == RoleMode.READ_ONLY:
             mode_args = ["--mode", "plan", "--dangerously-skip-permissions"]
             settings_obj = {
                 "toolPermission": "always-proceed",
@@ -341,13 +385,20 @@ class AgyAdapter:
         if worker.effort:
             cmd.extend(["--effort", worker.effort])
         cmd.extend(driver.default_args)
-        # Stage 0: attach prompt directly to -p=...
-        cmd.append(f"-p={prompt}")
+        # Stage 0: attach prompt directly to -p=...（agy 无 system prompt 参数，只读规则前置到 prompt）
+        if ro_spec is not None:
+            cmd.append(f"-p={RO_READONLY_SYSTEM_PROMPT}\n\n{prompt}")
+        else:
+            cmd.append(f"-p={prompt}")
+
+        if ro_spec is not None and ro_spec.backend == "seatbelt":
+            cmd = wrap_cmd_seatbelt(cmd, ro_spec.seatbelt_profile or "")
 
         pinned_overrides: dict[str, str] = {"HOME": str(pin_dir)}
         env_interval = os.environ.get("PRINCIPLE_REMINDER_INTERVAL")
         if env_interval is not None and "PRINCIPLE_REMINDER_INTERVAL" not in account.auth_isolation.env:
             pinned_overrides["PRINCIPLE_REMINDER_INTERVAL"] = env_interval
+        pinned_overrides.update(ro_env)
         env = build_isolated_env(
             account,
             pinned_overrides=pinned_overrides,
@@ -361,6 +412,7 @@ class AgyAdapter:
             cred_paths=cred_paths,
             expected_cred_fingerprint=fp,
             pinned_dir=str(pin_dir),
+            ro_sandbox=ro_spec.to_gate_dict() if ro_spec else None,
         )
 
     def parse_turn_output(

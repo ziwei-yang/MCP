@@ -169,6 +169,8 @@ class LaunchPlan:
     expected_cred_fingerprint: str
     pinned_dir: str
     extra_meta: dict[str, Any] = field(default_factory=dict)
+    # 只读沙箱 gate 规格（None = 旧行为：不启用只读沙箱）
+    ro_sandbox: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
