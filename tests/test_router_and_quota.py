@@ -350,11 +350,11 @@ def test_explore_uses_large_context_and_reviews_prefer_codex() -> None:
 
 def test_inflight_penalty_only_affects_score_not_hard_block_and_codex_threshold_is_100() -> None:
     cfg, state, scopes = _base_state()
-    # Codex at 82% 5h with 5 inflight + 2 unreconciled -> penalty=40% would project 122%,
-    # but real usage (82%) < 100% threshold so code_review MUST still route to codex_acc01!
+    # Codex at 42% 5h with 5 inflight + 2 unreconciled -> hold=50% (projected 92% < 100%),
+    # inflight_penalty only affects score, so code_review MUST still route to codex_acc01!
     state.snapshots[scopes["cx"]] = QuotaSnapshot(
         scopes["cx"], "codex", "default",
-        {"5h": WindowUsage("5h", 82.0), "7d": WindowUsage("7d", 53.0)},
+        {"5h": WindowUsage("5h", 42.0), "7d": WindowUsage("7d", 53.0)},
         True, 1, 999.0, 1000.0,
     )
     state.scope_inflight[scopes["cx"]] = 5
@@ -833,8 +833,8 @@ def test_db_claim_attempt_enforces_inflight_quota_hold_across_concurrent_claims(
     H = 3600.0
 
     # Seed real cloud snapshots in SQLite:
-    # - Codex: 5h=94% (threshold 100%, hold 3% -> allows 2 concurrent, 3rd deflected)
-    # - AGY-G: 5h=86% with 5h left (threshold 90%, hold 2% -> allows 2 concurrent, 3rd blocked)
+    # - Codex: 5h=80% (threshold 100%, hold 10% -> allows 2 concurrent, 3rd deflected)
+    # - AGY-G: 5h=88% with 5h left (threshold 90%, hold 1% -> allows 2 concurrent, 3rd blocked)
     # - AGY-3P & Claude: already exhausted on 7d
     for aid, subj, snaps in (
         (
@@ -843,7 +843,7 @@ def test_db_claim_attempt_enforces_inflight_quota_hold_across_concurrent_claims(
             [
                 QuotaSnapshot(
                     "", "codex", "default",
-                    {"5h": WindowUsage("5h", 94.0, now + 2 * H), "7d": WindowUsage("7d", 40.0, now + 100 * H)},
+                    {"5h": WindowUsage("5h", 80.0, now + 2 * H), "7d": WindowUsage("7d", 40.0, now + 100 * H)},
                     True, 1, now - 1, now,
                 )
             ],
@@ -854,7 +854,7 @@ def test_db_claim_attempt_enforces_inflight_quota_hold_across_concurrent_claims(
             [
                 QuotaSnapshot(
                     "", "agy", "gemini",
-                    {"5h": WindowUsage("5h", 86.0, now + 5 * H + 60), "7d": WindowUsage("7d", 20.0, now + 100 * H)},
+                    {"5h": WindowUsage("5h", 88.0, now + 5 * H + 60), "7d": WindowUsage("7d", 20.0, now + 100 * H)},
                     True, 1, now - 1, now,
                 ),
                 QuotaSnapshot(
