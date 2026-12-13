@@ -1,6 +1,6 @@
 # 多个进程同时打开一份还不是 WAL 模式的库时，偶尔报 `database is locked`
 
-状态：第 1 部分使用者已定案（2026-12-13），审核两轮收敛；第 2 部分技术细节起草中。还没有改任何代码。
+状态：第 1 部分使用者已定案（2026-12-13），审核两轮收敛；第 2 部分技术细节已起草，送审核中。还没有改任何代码。
 
 使用者原话：「我不喜欢用锁，我觉得没有特别的场景，真的不需要用锁。我们应该从根本上消除这一句。」
 
@@ -68,6 +68,70 @@
 
 1. 范围：只做「同一类问题」的第 1 条。第 2、3 条实验里没有复现出错，这个 issue 里不改。（主会话的建议，使用者没有提出异议。）
 2. 代码改动等工具拦截计划并入 `master` 之后再做（两者都改 `db.py`）。计划的审核现在就做。
+
+## 第 2 部分：技术细节
+
+### 1. 已核实的事实表
+
+环境：`/Users/hft/Proj/mcp/.venv/bin/python`，Python `3.12.16`，SQLite `3.53.1`（所有数据库实验均在 `tempfile.TemporaryDirectory` 临时库完成；代码行号以工作副本 `feat/principle-gates` 为准）。
+
+| 编号 | 事实 | 来源 / 实测结果 |
+|---|---|---|
+| F1 | `BrokerDB._connect()` 每次建连执行 `PRAGMA journal_mode=WAL;`、`PRAGMA busy_timeout=5000;`、`PRAGMA foreign_keys=ON;`，连接参数 `timeout=5.0, isolation_level=None` | `src/agent_broker/db.py:580-590`（旧版 `master` 在 `/Users/hft/Proj/mcp/src/agent_broker/db.py:326-336`） |
+| F2 | `_init_schema()` 先 `_connect()`，紧接 `conn.executescript(SCHEMA_SQL)`、`_immediate_on(conn)`（加列与初始化 `sequences`）、`conn.executescript(EXTRA_SCHEMA_SQL)` | `src/agent_broker/db.py:592-649` |
+| F3 | `immediate()` 与 `readonly()` 均调用 `_connect()`；`_immediate_on()` 仅对 `BEGIN IMMEDIATE` 的 `locked` 重试最多 8 次（`0.02 * attempt`） | `src/agent_broker/db.py:651-690` |
+| F4 | 现有 `fcntl.flock` 仅用于 `publish_config_from_file`；`_connect`/`_init_schema` 无锁；`read_plan_gate_settings_readonly` 以 `mode=ro` 打开且不设 `journal_mode` | `src/agent_broker/db.py:7,347-377,778,814` |
+| F5 | `AGENT_BROKER_WORKER=1` 时禁止调用 CLI/MCP 入口；双版本兼容测试用 `[sys.executable, "-B", "-c", ...]` + `PYTHONPATH` 直调 Python API，不删环境变量 | `src/agent_broker/cli.py:415`、`src/agent_broker/mcp_server.py:22`、`tests/test_plan_gate_rollback.py:25-94` |
+| F6 | 现有时过时不过用例在 `test_concurrent_init_on_legacy_db_never_duplicates_columns`；SQL 跟踪示例见 `test_db_create_task_origin_written_in_single_insert`（`set_trace_callback`） | `tests/test_token_status_migration.py:35-58,106-139` |
+| E(a) | 非 WAL 库（含表或 0 字节空库）被另一连接 `BEGIN IMMEDIATE` 占住、`busy_timeout=5000`：`PRAGMA journal_mode;` 立即返回 `'delete'`（0.04–0.08 ms，不被拒）；`PRAGMA journal_mode=WAL;` 忽略 5 秒超时，0.02 ms 立刻报 `OperationalError: database is locked` | 临时库实测 |
+| E(b) | 非 WAL 库被 `BEGIN EXCLUSIVE` 占住：`PRAGMA journal_mode;` 按 `busy_timeout` 等待（永不释放+500 ms 超时 -> 571.1 ms 报错；占 80 ms+5000 ms 超时 -> 98.7 ms 返回 `'delete'`）。同条件下 `PRAGMA journal_mode=WAL;` 也会等释放后成功（101.8–102.5 ms）；裸 `BEGIN` 不拿锁，直接成功（0.6–1.1 ms） | 临时库实测 |
+| E(c) | 已是 WAL 的库上，另一连接持 `BEGIN IMMEDIATE` 或 `BEGIN EXCLUSIVE`：`PRAGMA journal_mode;`（0.10–0.11 ms）与 `PRAGMA journal_mode=WAL;`（0.00–0.01 ms）均直接返回 `'wal'`，0 报错 | 临时库实测 |
+| E(d) | 刚 `sqlite3.connect(..., timeout=0)`、未执行任何语句时执行 `PRAGMA journal_mode;`：在已有非 WAL 库和 0 字节空库上，`BEGIN IMMEDIATE` 下返回 `'delete'`、`BEGIN EXCLUSIVE` 下立刻报 `database is locked`（说明需拿 SHARED 读锁，遵守 `busy_timeout`）；全新不存在路径上返回 `'delete'` 并留 0 字节文件 | 临时库实测 |
+| E(e) | `PRAGMA journal_mode=WAL;` 首次切成功与被他人抢先切成功后均返回 `'wal'`；在 `:memory:` 上返回 `'memory'` 且不抛错（因此必须核对返回值）。切换被拒后同一连接 `in_transaction=False`，释放锁后可直接在同一连接重试成功 | 临时库实测 |
+
+### 2. 具体改法（仅改 `src/agent_broker/db.py`）
+
+1. **`_connect()`（`src/agent_broker/db.py:580-590`）**：删除第 587 行 `conn.execute("PRAGMA journal_mode=WAL;")`。保留 `timeout=5.0, isolation_level=None`、`conn.row_factory = sqlite3.Row`，并按原先后保留 `PRAGMA busy_timeout=5000;`（第 588 行）与 `PRAGMA foreign_keys=ON;`（第 589 行）——`busy_timeout` 必须先于后续读页查询生效，`foreign_keys` 为连接级设置必须每次建连执行。
+2. **新增 `BrokerDB._ensure_wal_mode(self, conn: sqlite3.Connection, *, max_retries: int = 12) -> None`**（文件顶部补充 `import random`），并在 **`_init_schema()`（`src/agent_broker/db.py:592-595`）** 内 `conn = self._connect()` 之后、`try:` 块最开头、**`conn.executescript(SCHEMA_SQL)` 之前**调用 `self._ensure_wal_mode(conn)`：
+   - 循环 `for attempt in range(max_retries + 1):`
+   - 先执行 `row = conn.execute("PRAGMA journal_mode;").fetchone()`；若 `row is not None and str(row[0]).lower() == "wal"`，直接 `return`（已是 WAL 时永不执行切换；并发竞争中落败方在他人切成功后重试查到 `wal` 也直接返回）。
+   - 仅把切换一句放进 `try:`：`res = conn.execute("PRAGMA journal_mode=WAL;").fetchone()`。
+   - `except sqlite3.OperationalError as exc:`：令 `msg = str(exc).lower()`，**仅当** `("locked" in msg or "busy" in msg) and attempt < max_retries` 时，休眠 `min(0.01 * (attempt + 1), 0.08) * random.uniform(0.5, 1.5)` 秒后 `continue`；其他错误（如只读库、磁盘 I/O）或重试用完均执行裸 `raise`，原样抛出 `sqlite3.OperationalError`。
+   - 核对返回值：`mode = str(res[0]).lower() if res is not None else ""`；若 `mode == "wal"` 则 `return`，否则立即 `raise sqlite3.OperationalError(f"failed to enable WAL journal_mode: got {mode!r}")`，绝不在非 WAL 模式下继续建表。
+3. **参数与边界理由**：12 次重试的 12 次基础休眠为 `10, 20, 30, 40, 50, 60, 70, 80×5` ms（总和 680 ms），乘 `[0.5, 1.5]` 均匀随机抖动后：理论最短总等待 **340 ms**（覆盖 S1(1) 的 50 ms 占用达 6.8 倍），期望 **680 ms**，理论最长 **1020 ms**（永久被占时约 0.7 s 内快速失败，远低于 5 s `busy_timeout`），且与现有 `_immediate_on` 总退避（720 ms）同量级。不新增任何锁（禁止 `threading.Lock`、`multiprocessing.Lock`、`fcntl.flock` 等），不对整个 `_init_schema()` 做宽泛重试。
+
+### 3. 技术步骤拆分（T1–T4，对应 S1–S4）
+
+| 步骤 | 对应 | 改动文件 | 测试名与核心断言 | 验收命令 |
+|---|---|---|---|---|
+| **T1** | S1（先红） | 新增 `tests/test_wal_init_concurrency.py` | ① `test_init_on_non_wal_db_succeeds_during_50ms_immediate_tx`：连跑 10 轮，每轮对非 WAL 旧库起后台线程执行 `BEGIN IMMEDIATE` -> `ready.set()` -> 睡 `0.05s` -> `ROLLBACK`；主线程 `ready.wait(5.0)` 后调 `BrokerDB(p)`，断言最终 `PRAGMA journal_mode;` 为 `'wal'` 且表完整。**不能用裸 `BEGIN`**（不拿锁，旧代码直接过）或 **`BEGIN EXCLUSIVE`**（卡在拿 SHARED 锁阶段会等 5 秒 `busy_timeout`，旧代码反而过，见 E(b)）。<br>② `test_concurrent_threads_init_non_wal_and_empty_db`：非 WAL 旧库与全新空库各 30 轮 × 4 线程（`threading.Barrier(4)`），断言每轮 0 异常且模式为 `'wal'`。<br>③ `test_concurrent_processes_init_non_wal_and_empty_db`：4 个长驻子进程（`[sys.executable, "-B", "-c", ...]`，保留 `os.environ` 含 `AGENT_BROKER_WORKER=1`，不调 CLI），每轮收到新库路径后打印 `READY`、等父进程统一写 `GO` 再调 `BrokerDB(p)`，非 WAL 旧库与全新空库各 30 轮，断言全 0 报错且模式为 `'wal'`。 | `/Users/hft/Proj/mcp/.venv/bin/pytest -q tests/test_wal_init_concurrency.py`（未修代码上：① 10/10 必败；②③ 整体失败） |
+| **T2** | S2（转绿） | 修改 `src/agent_broker/db.py`；补充 `tests/test_wal_init_concurrency.py` | 补 3 个测试：<br>① `test_wal_db_never_executes_journal_mode_write_on_init_read_write`：先建好 WAL 库，再用 `monkeypatch.setattr(db_mod.sqlite3, "connect", ...)` 挂载 `set_trace_callback`（注意必须包住 `sqlite3.connect` 而非仅包 `BrokerDB._connect` 返回后，否则漏掉 `_connect()` 内语句），依次执行 `BrokerDB(p)`、`db.immediate()` 写、`db.readonly()` 读，断言捕获语句中 0 条匹配 `(?i)journal_mode\s*=`，且 `PRAGMA journal_mode;` 仅在初始化出现 1 次、读写均为 0 次。<br>② `test_wal_switch_retry_exhaustion_raises_operational_error_with_no_tables`：0 字节非 WAL 库上另一连接持续占 `BEGIN IMMEDIATE`，调 `BrokerDB(p)` 断言抛 `sqlite3.OperationalError`（含 `locked`）；释放锁后查 `sqlite_master` 断言表集合为空、`PRAGMA journal_mode;` 仍为 `'delete'`。<br>③ `test_wal_switch_non_lock_error_and_non_wal_return_do_not_proceed`：非锁错误（如模拟 `OperationalError("disk I/O error")`）不重试且立即抛；模拟切换返回 `'delete'` 时抛 `OperationalError` 且未建表。 | 1. `/Users/hft/Proj/mcp/.venv/bin/pytest -q tests/test_wal_init_concurrency.py` 全过。<br>2. 原抖动用例连跑 200 次全过：`/Users/hft/Proj/mcp/.venv/bin/python -c "import tempfile; from pathlib import Path; from tests.test_token_status_migration import test_concurrent_init_on_legacy_db_never_duplicates_columns as f; [f(Path(d)) for _ in range(200) for d in [tempfile.mkdtemp()]]"`（改为 `with tempfile.TemporaryDirectory() as d:` 循环 200 次，自动清理，约 3 秒）。 |
+| **T3** | S3（双版本） | 补充 `tests/test_wal_init_concurrency.py` | 参照 `tests/test_plan_gate_rollback.py:25-94` 用 `PYTHONPATH` 分别加载 `NEW_SRC` 与 `OLD_SRC=/Users/hft/Proj/mcp/src`（带 `-B`、保留 `AGENT_BROKER_WORKER=1`）；探测 `OLD_SRC` 的 `BrokerDB._connect` 源码确含 `PRAGMA journal_mode=WAL`（不存在或已含本修法时才 `pytest.skip`）。<br>① `test_dual_version_wal_db_old_continuous_rw_with_new_init_and_rw`：已是 WAL 的库上，旧版子进程循环执行 `immediate()`（更新 `sequences` 计数）+ `readonly()`（回读）并收集异常列表，打印 `READY` 后持续运行直到父进程发 `STOP`（内置 10 s 兜底）；新版进程完成 20 轮 `BrokerDB(p)` + `immediate()` + `readonly()` 后发 `STOP`，断言旧版迭代 ≥ 20 次且两边均 0 报错。<br>② `test_dual_version_non_wal_db_simultaneous_start`：10 轮非 WAL 旧库上管道同步同时起跑 1 旧版 + 1 新版子进程调 `BrokerDB(p)`，断言新版 10/10 0 报错；记录旧版报错次数并在验收报告写明（旧版同瞬起跑本就会报错，真实库已是 WAL 不会发生）。 | `/Users/hft/Proj/mcp/.venv/bin/pytest -q -s tests/test_wal_init_concurrency.py -k dual_version`（并入 `master` 前须确认 `2 passed, 0 skipped`） |
+| **T4** | S4（回归） | 无代码改动 | 跑全套测试；点名跑两个切 `DELETE` 的现有测试；检查无新增锁与自查三问。 | 1. `/Users/hft/Proj/mcp/.venv/bin/pytest -q`<br>2. `/Users/hft/Proj/mcp/.venv/bin/pytest -q tests/test_plan_gate_compat.py -k "delete_mode or immediate_lock_wal" tests/test_plan_gate_hook.py -k "read_phase_lock or write_lock"`<br>3. `git diff -- src/` 中确认无新增 `Lock`/`RLock`/`Semaphore`/`flock`/`lockf`/`fcntl`。 |
+
+### 4. 测试稳定性与时间余量
+
+- **S1(1)**：用 `threading.Event` 确认 `BEGIN IMMEDIATE` 已持锁再起跑，无 `sleep` 竞态；持锁 50 ms 对比最小重试总窗口 340 ms（**6.8× 余量**，期望 680 ms 为 **13.6×**），即便调度抖动到 150 ms 仍稳定通过。
+- **S1(2) 进程并发**：4 个长驻子进程用管道 `READY`/`GO` 同步，每轮对齐误差 < 1 ms 且总耗时 < 1 s，避免每次冷启动带来的导入抖动；子进程收尾设 15 s 超时（实际 < 0.5 s，**>30× 余量**）。
+- **S2 重试耗尽**：实测约 0.7 s 报错（理论上限 1.02 s），不断言过紧的时间下限，仅可选断言 `< 5.0 s`（**~5× 余量**）。
+- **S3(a) 持续读写**：由 `READY` 信号与新版完成 20 轮后的 `STOP` 信号驱动，不靠猜固定时长；旧版循环仅做轻量 `sequences` 读写，确保与新版初始化真实重叠且 ≥ 20 次迭代。
+
+### 5. 对现有测试的影响（逐个排查）
+
+全仓检索 `journal_mode`、`_connect`、`-wal`，没有任何现有测试在手工切 `DELETE` 后复用同一 `BrokerDB` 实例，所有现有测试均无需修改：
+- `tests/test_plan_gate_hook.py:1051-1080`（`test_read_phase_lock_fail_opens_within_budget`）：建库后直连切 `DELETE` 并占 `BEGIN EXCLUSIVE`，仅调 `handle_hook`（不经 `BrokerDB`），之后不再复用 `svc.db` -> **不受影响**。
+- `tests/test_plan_gate_compat.py:2252-2309`（`test_db_contention_read_phase_exclusive_lock_delete_mode_fails_open_within_budget`）：同上，切 `DELETE` 后仅调 `handle_hook` -> **不受影响**。
+- `tests/test_plan_gate_compat.py:2311-2400`：校验初始化后为 `wal` -> **不受影响**（初始化仍切 WAL）。
+- `tests/test_token_status_migration.py:106-114`：原抖动用例 -> **变为稳定通过**。
+- `tests/test_token_status_migration.py:121-149`、`tests/test_mainchat_scan.py:737-770`：包裹 `_connect` 仅断言 DML 语句，未断言 `PRAGMA journal_mode=WAL;` -> **不受影响**。
+- `tests/test_step_handoff.py:79,90`、`tests/test_rule_dict_preamble.py:158`：在已是 WAL 的库上调用 `svc.db._connect()` 做 `UPDATE turns` -> **不受影响**。
+- `tests/test_plan_apply.py:1208-1240`、`tests/test_analytics_q1.py:373-397`、`tests/test_ro_sandbox.py:640-648`：均直接用 `sqlite3.connect` 或只读分析，不经 `BrokerDB` -> **不受影响**。
+
+### 6. 回退办法、需使用者批准事项与不由子代理做的事
+
+- **回退办法**：本次仅改 `src/agent_broker/db.py` 逻辑，不改表结构与文件格式；出现任何异常可直接 `git revert <commit>`（或提交前还原 `db.py`），已有库无副作用。
+- **需使用者批准事项**：`git commit`、合并进 `master`、任何 `git push`，以及如需新增锁或将范围扩展到同类问题第 2、3 条。
+- **不由子代理做的事**：将 `feat/principle-gates` 并入 `master`（执行 T1–T4 的前置步骤）；执行本改动的提交、合并或推送；操作正在使用的 `~/.local/state/agent-broker/state.db` 或向运行中进程发信号；修改本计划第 1 部分。
 
 ## 评审记录
 
