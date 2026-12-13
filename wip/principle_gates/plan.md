@@ -384,7 +384,7 @@
 - **先写会失败的测试**：`tests/test_plan_gate_hook.py` 覆盖：Claude/AGY payload、AGY 字符串化 `"false"`/`"true"`/`'["wip/p.md"]'` 解码与拒绝 JSON；`rd_mode="legacy"` 与无字典仓仍拦截；开关关/缺表放行；全部前置条件逐条不满足时放行且零拒绝记录（含 `require_review_match=True` 无审核记录继续查、有未过审核放行）；有代码无计划拒且记 `plan_apply_rejections`；**多份计划一份收敛一份写错/路径无效整次拒绝**；备注/任务书固定行/纯文档含改计划正文放行并记 `plan_apply_hook_checks`；已判拒但写记录抛锁错或 `remaining <= 0.15s` 仍立刻返回拒绝；读阶段遇锁在预算内 fail-open；非合入调用零重导入（复跑 `test_rule_dict_hooks.py:682`）。
 - **验收命令**：`.venv/bin/python -B -m pytest -q -p no:cacheprovider tests/test_plan_gate_hook.py tests/test_rule_dict_hooks.py`
 
-- **记下客户端进程，供上线核对用**：hook 每次被调用时，用一次 `ps -axo pid=,ppid=,lstart=` 找出自己往上最多 6 层的祖先进程号和启动时间，写进 `state.json` 里本会话条目的 `client_pids`；条目里已有且不到一天的不重查、不重写。这一步放在所有判断之后、只在还有剩余时间时做，出任何错都忽略，不影响 hook 的放行或拒绝结果，也不计入合入检查的时限预算（单独给 0.3 秒上限）。沿用 `state.json` 现有的写法，不新增锁。测试：假的进程表下能记到父进程和祖父进程；一天内不重记；`ps` 失败时 hook 的输出不变。
+- **记下客户端进程，供上线核对用**：**只在做合入检查的那一种 hook 里记**，也就是两个客户端的 `PreToolUse` 入口（`agy-pre-tool`、`claude-pre-tool`）的 `_pre_tool`，并且只写进 `rd:<engine>:<hash16>`（或 `rdobs:<engine>:<hash16>`）条目的 `client_pids` 和 `client_pids_at` 两个字段。旧的周期提醒那一套 hook（AGY 的 `PreInvocation`、Claude Code 的 `PostToolUse`，写的是 `agy_*`、`claude_*` 条目，走 `update_counter`）不记、不改，`rd_mode` 是 `legacy` 时提前返回的那条路也不记、不建文件。原因：一个只挂了周期提醒、没挂 `PreToolUse` 的旧会话，合入检查对它不起作用，不能让它留下的记录被当成「hook 在起作用」。做法：用一次 `LC_ALL=C ps -axo pid=,ppid=,lstart=` 找出自己往上最多 6 层的祖先进程号和启动时间；`client_pids_at` 不到一天的不重查、不重写；`ps` 失败时也写 `client_pids_at`（`client_pids` 为空），免得每次调用都重跑 `ps`。这一步放在所有判断之后、只在还有剩余时间时做，出任何错都忽略，不影响 hook 的放行或拒绝结果，单独给 0.3 秒上限。沿用 `state.json` 现有的写法，不新增锁。测试：假的进程表下能记到父进程和祖父进程；一天内不重记；`ps` 失败时 hook 的输出不变且留下空记录；周期提醒那一套和 `legacy` 路径下 `state.json` 的内容与现在逐字段相同（`tests/test_rule_dict_hooks.py` 里整份比较和断言不建文件的现有用例照旧通过）。
 
 #### T13 新版合入进程与统计/归因同步
 
@@ -434,8 +434,8 @@
 3. 获使用者批准后，将 `01_shared_headers` 功能分支并入 `main`，本机跑 `bash /Users/hft/Proj/01_shared_headers/rules/sync_rules.sh` 与 `--check`（`hft_zwy` 走 `nucsync` → NUC 获准提交 → 本机 `git align`）。
 4. 修改 `~/.gemini/config/hooks.json:86` 的 `rule-dictionary` `PreToolUse` matcher 加入 `ask_question`（先记下修改前时间 `2026-12-11 05:03:39`；Claude Code 无 matcher 不动）。
 5. **核对每个开着会话的 hook 都在起作用**（由主会话做；能逐个对应才算通过，按个数和时间对上不算）：
-   - 依据是 T12 让 hook 留下的进程记录：hook 每次被调用时，把自己往上的祖先进程号（到客户端进程为止，最多取 6 层）和各自的启动时间记进 `state.json` 里这个会话的条目（字段 `client_pids`，条目已有且不到一天的不重记）。hook 是客户端起的子进程，它的祖先里一定有那个客户端进程；`agent-broker-mcp` 也是同一个客户端进程起的。所以「某个开着的会话的 hook 在起作用」就等于「这个会话的 `agent-broker-mcp` 的父进程号，连同启动时间，出现在某条 hook 记录的 `client_pids` 里，且记录时间在 `mcp` 并入主分支之后」。这样两种客户端都能逐个对应，不需要知道会话号。
-   - 做法：`mcp` 并入主分支后等各会话照常使用一段时间；主会话运行 `ps -axo pid=,ppid=,lstart=,command=` 列出全部活着的 `agent-broker-mcp` 及其父进程，逐个到 `state.json` 的 `client_pids` 里找（进程号和启动时间都要对上，防进程号被重用）。
+   - 依据是 T12 让 hook 留下的进程记录：hook 每次被调用时，把自己往上的祖先进程号（到客户端进程为止，最多取 6 层）和各自的启动时间记进 `state.json` 里这个会话的条目（字段 `client_pids`，条目已有且不到一天的不重记）。hook 是客户端起的子进程，它的祖先里一定有那个客户端进程；`agent-broker-mcp` 也是同一个客户端进程起的。所以「某个开着的会话的 hook 在起作用」就等于「这个会话的 `agent-broker-mcp` 的父进程号，连同启动时间，出现在某条 `rd:` 或 `rdobs:` 条目的 `client_pids` 里，且 `client_pids_at` 在 `mcp` 并入主分支之后」。只认这两类条目：它们是做合入检查的那种 hook 写的；`agy_*`、`claude_*` 条目是周期提醒写的，不算数。这样两种客户端都能逐个对应，不需要知道会话号。
+   - 做法：`mcp` 并入主分支后等各会话照常使用一段时间；主会话运行 `LC_ALL=C ps -axo pid=,ppid=,lstart=,command=` 列出全部活着的 `agent-broker-mcp` 及其父进程，逐个到 `state.json` 的 `client_pids` 里找（进程号和启动时间都要对上，防进程号被重用）。
    - **通过标准**：每一个活着的 `agent-broker-mcp` 的父进程都找到了并入之后的 hook 记录。
    - **还没找到的**分两种：并入之后这个会话还没有调用过任何工具（它在闲着，闲着的会话也做不了合入）——等它下一次用工具后再查，或请使用者在那个会话里随便说一句让它动一下；用过工具却仍然没有记录——说明这个会话的 hook 没在起作用。只要还有一个没找到，就不打开开关，把进程号、启动时间和属于哪种客户端报给使用者决定。
    - `claude bg-spare` 这类不是会话的后台进程：它如果带着 `agent-broker-mcp` 子进程，同样按上面的标准算；确认它不是会话、不会发起合入的依据要写明（例如它没有会话记录文件、没有对应的终端），拿不准就报给使用者。
@@ -636,3 +636,12 @@
 | 修订时把取提交号和分支名合成一条 `git` 命令，参数顺序写反，实际两行都是分支名；照做的话 hook 永远以为 `HEAD` 变了，检查一次都不触发 | P1 | 接受 | 改成正确的参数顺序并写明原因 |
 | 上线核对仍把已经证实行不通的 `lsof` 写成主办法；按个数和时间对上不能算通过 | P1 | 接受 | 换办法：T12 让 hook 记下自己的祖先进程号，上线时拿每个活着的 `agent-broker-mcp` 的父进程号去对，两种客户端都能逐个对应；对不上的不打开开关、报使用者 |
 | 冲突句对照表里的行号又漂了 | P2 | 接受 | 改成只写小节名 |
+
+第 2 部分 T9–T15 审核第 3 轮（单路 Neon）：0 个 P0 / 1 个 P1 / 1 个 P2。上一轮 2 个 P1 都确认已解决。三轮的 P1 个数是 3、2、1。
+
+| 问题 | 分级 | 接受或拒绝 | 应对或理由 |
+|---|---|---|---|
+| 记客户端进程号没有限定在做合入检查的那种 hook 里：只挂了周期提醒、没挂 `PreToolUse` 的旧会话也会留下记录，被误判成 hook 在起作用；还会破坏现有的几个测试 | P1 | 接受 | T12 和上线第 5 步：只在 `PreToolUse` 入口记，只写、只查 `rd:`、`rdobs:` 条目 |
+| `ps` 的输出格式受语言环境影响；`ps` 失败时会每次重跑；一处残留的 `lsof` | P2 | 接受 | 加 `LC_ALL=C`；失败也记时间；残留已删 |
+
+连续三轮没有收敛，按「连续 3 轮没过先停下对照方向」做了一次对照：三轮里第 1 部分的做法没有被质疑，T9–T14 的主体（开关存库、声明解析、开跑前绑定、hook 里的检查、统计、验收）第 1 轮之后没有再出 P1；第 2、3 轮的 P1 都出在同一件事上——上线时怎么确认每个开着的会话的 hook 在起作用——以及修订时新带进来的一处笔误。这件事的办法换过三次（看记录的个数、`lsof` 取会话号、hook 记祖先进程号），现在的办法两种客户端都能逐个对应，对不上时是不打开开关（往安全的方向失败）。方向不用改，再审一轮；这一轮还不收敛就停下交使用者决定。
