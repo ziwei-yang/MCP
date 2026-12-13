@@ -1,6 +1,6 @@
 # 用工具把住「改动合入主仓」这一关（计划）
 
-状态：T0–T6 的代码和隔离环境验收已做完，在功能分支上，没有并入主分支。使用者 2026-12-13 定下「新旧两个版本同时正常工作」的原则并说明其他决定围绕它来做；第 1 部分「上线方式」一节按此重写，正在送审。收敛后补第 2 部分、实现、测试，并入主分支和打开开关前回使用者批准。
+状态：T0–T6 的代码和隔离环境验收已做完，在功能分支上，没有并入主分支。使用者 2026-12-13 定下「新旧两个版本同时正常工作」的原则；第 1 部分「上线方式」一节三轮审核收敛；第 2 部分新增 T9–T15 一节，正在送审。收敛后实现、测试，并入主分支和打开开关前回使用者批准。
 
 ## 第 1 部分：目的、方向、逻辑步骤
 
@@ -308,6 +308,135 @@
 1. **要求都做了吗？** 对照步骤 1–8 的每条验收，附实跑结果，确认两仓都先有 failing test，两客户端都验证过。
 2. **有没有多做？** 对照授权与文件清单，确认派实现任务的入口照常、只增加约定的免检类别、未增加锁。
 3. **实现了有没有偏差？** 用任务结果、数据库里的轮次和实际合入文件核对双路、四种单路、失败、重试及关开关的行为。一轮还有发现就按任务边界处理，查到整轮无新增问题再交付。
+
+### 按「新旧两个版本同时正常工作」改上线方式（T9–T15）
+
+> 下面这一节按第 1 部分「上线方式：新旧两个版本同时正常工作」写，取代本部分 T6、T7、R3、R6、文件清单和「实现中发现的两处情况」里与它冲突的句子（冲突对照表在本节内）。原文暂时保留以便对照，实现以本节为准。
+
+本节在功能分支已实现的 T0–T6 代码上增量改造，落实第 1 部分「上线方式：新旧两个版本同时正常工作」。**硬约束**：不新增任何锁（含文件锁；沿用既有 `repo_lock`、SQLite `BEGIN IMMEDIATE`、`config.lock`、hook `.lock` 不算）；不为防恶意篡改加复杂度；数据库不加触发器、不拒绝旧进程任何写入；`config.yaml` 格式不变；不改分流与额度算法、不改 `rules.py` 规则开场；旧会话除「无审核收敛计划合入代码」和「专门声明写错且改动碰到代码」外全部行为照旧、不新增报错。
+
+#### 已核实的事实（增量）
+
+| 项目 | 核实结果（路径:行号） |
+|---|---|
+| `apply_task` 前置条件与确切先后 | 入口 `worktree_action` 仅 `action=="apply"` 进 `apply_task`（旧 [runner.py:846-883](file:///Users/hft/Proj/mcp/src/agent_broker/runner.py#L846-L883)，新 [runner.py:1006-1051](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/runner.py#L1006-L1051)）。`apply_task` 先后为（旧 [git_ops.py:315-454](file:///Users/hft/Proj/mcp/src/agent_broker/git_ops.py#L315-L454)，新 [git_ops.py:322-468](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/git_ops.py#L322-L468)）：(0) 新版 `:336` 过早调用 `validate_apply_plan_args`（T13 后移）；(1) `get_task_and_turn` 查任务和最新轮（旧 `:325`/新 `:337`）；(2) Step 1 查同仓未决 `applying`/`conflict_manual` journal，本任务 `applying` 进恢复（旧 `:330-359`/新 `:342-371`）；(3) Step 2 `apply_status in ('applied','resolved_applied')` 走幂等或报 `PATCH_MISMATCH`（旧 `:362-377`/新 `:374-389`）；(4) Step 3 查分支与 `HEAD`、工作区干净、`manifest.json` 存在并读出（旧 `:380-397`/新 `:392-409`）；(5) Step 4 事务内依次查 `apply_status in BLOCKED_TASK_APPLY_STATUSES`（含 `discarded`/`resolved_aborted`，[models.py:123-132](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/models.py#L123-L132)）、最新轮 `status=="completed"`、`patch_sha256==target_sha`、重查同仓未决 journal、若 `require_review_match=True`（MCP 默认 `False`，旧 [mcp_server.py:123](file:///Users/hft/Proj/mcp/src/agent_broker/mcp_server.py#L123)/新 [mcp_server.py:132](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/mcp_server.py#L132)）且 `reviews` 有该源任务记录则查无 `pending` 且最新 `review_seq` 为 `approved`（旧 `:402-454`/新 `:416-468`）。之后才到新版计划检查（新 `:470-536`）。 |
+| hook 参数解析、早退与异常 | Claude 读 `tool_name`（匹配 `^mcp__agent[-_]broker__worktree_action$`）与 `tool_input` dict（[principle_hook.py:63,364-385](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/principle_hook.py#L364-L385)）；AGY 读 `toolCall.name=="call_mcp_tool"` 及 `_coerce_args` 两层解码后的 `ServerName=="agent-broker"`、`ToolName`、`Arguments`（[principle_hook.py:295-306,330-361](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/principle_hook.py#L330-L361)），`hooks.json:86` matcher 亦含直接 `worktree_action`。`rd_mode=="legacy"` 在 [principle_hook.py:723-725](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/principle_hook.py#L723-L725) 提前静默返回；异常在 `:733-734` 吞成放行；两客户端拒绝 JSON 在 `:591-601`。客户端超时均为 5 秒（[settings.json:111](file:///Users/hft/.claude/settings.json#L111)、[hooks.json:91](file:///Users/hft/.gemini/config/hooks.json#L91)）。 |
+| `_run_turn_impl` 与双路子任务 | `_run_turn_impl` 在 [runner.py:1534](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/runner.py#L1534) 开头即取 `task, turn`（含 `role`、`repo_root`、`parent_task_id`、`latest_turn_id`、`prompt`），早于 `:1586` 双路分叉。双路子任务拼任务书（[runner.py:1085](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/runner.py#L1085)）和结算（[runner.py:2000](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/runner.py#L2000)）均写死 `get_plan_review(parent_tid, 1)`。`claim_dual_review_turn` 校验 `parent.latest_turn_id==turn_id`（[db.py:2151](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/db.py#L2151)），且父轮运行中禁止 `reply_task`（[db.py:1114](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/db.py#L1114)），故子任务执行期间父任务 `latest_turn_id` 恒等于本次父轮次。 |
+| 最近一次审核查询 | `get_latest_plan_review_for_plan`（[db.py:1197-1210](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/db.py#L1197-L1210)）和 `evaluate_plans_for_apply`（[plan_review.py:893-905](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/plan_review.py#L893-L905)）目前只查 `plan_reviews`，未核对 `turns` 中同任务更新的取消/失败/未跑轮次。 |
+| 两个旧配置键出现位置 | 源码：[config.py:361,367-381](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/config.py#L361-L381)、[models.py:198-199](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/models.py#L198-L199)、[runner.py:1032-1041](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/runner.py#L1032-L1041)、[git_ops.py:330,473,478-479](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/git_ops.py#L473-L479)、[rule_dict.py:520](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/rule_dict.py#L520)。测试：[test_analytics_guards.py:57-58](file:///Users/hft/Proj/mcp_principle_gates/tests/test_analytics_guards.py#L57-L58)、[test_config_and_rules.py:240-268](file:///Users/hft/Proj/mcp_principle_gates/tests/test_config_and_rules.py#L240-L268)、[test_worktree_and_apply.py:247](file:///Users/hft/Proj/mcp_principle_gates/tests/test_worktree_and_apply.py#L247)、[test_plan_apply.py:156-179](file:///Users/hft/Proj/mcp_principle_gates/tests/test_plan_apply.py#L156-L179) 等、[test_plan_gate_rollback.py:68,189-198,348-410](file:///Users/hft/Proj/mcp_principle_gates/tests/test_plan_gate_rollback.py#L189-L198)。 |
+| `plan_review` 无路径拒绝 | 实现在 [runner.py:722-733](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/runner.py#L722-L733)（文档 [mcp_server.py:82](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/mcp_server.py#L82)）；测试在 [test_plan_reviews.py:188-204](file:///Users/hft/Proj/mcp_principle_gates/tests/test_plan_reviews.py#L188-L204) 与 [test_planner_role.py:753-763](file:///Users/hft/Proj/mcp_principle_gates/tests/test_planner_role.py#L753-L763)（`:260-262` 断言别的配置错，不受影响）。 |
+| 统计、展示与改计划归因 | [analytics.py:3970-4028](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/analytics.py#L3970-L4028) 按 `apply_journals.apply_category='mechanical_batch'` 统计（`:676-679` 另查 `status='applied'`）；[dashboard.py:581-636,1243-1305](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/dashboard.py#L581-L636) 渲染；[runner.py:992-1003](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/runner.py#L992-L1003) 构造 `get_result.apply_exemption`；[plan_review.py:694-737](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/plan_review.py#L694-L737) `find_matching_plan_body_edit_journal` 只查 `apply_journals.plan_body_edits_json`。 |
+| 白名单与回退测试现状 | [test_analytics_guards.py](file:///Users/hft/Proj/mcp_principle_gates/tests/test_analytics_guards.py) 三份白名单：`_ALLOWED_KEYS_SNAPSHOT["defaults.safety"]`（`:55-59`）、`_APPROVED_NEW_COLUMNS`（`:80-84`）、`_APPROVED_NEW_TABLES`（`:85-94`）。[test_plan_gate_rollback.py:136-542](file:///Users/hft/Proj/mcp_principle_gates/tests/test_plan_gate_rollback.py#L136-L542) 当前测的是「新版写两配置键 → 旧版 `load_config` 报错 → 新版发旧 YAML → 旧版恢复」。 |
+| hook 状态与规则字典余量 | `~/.cache/agent-broker-hooks/rule_dict_mode` 当前为 `enforce`；`state.json` 记各会话 `<engine>_<hash16>` 与 `rd:<engine>:<hash16>` 的 `count`/`updated_at`（[principle_hook.py:68-96,156](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/principle_hook.py#L68-L96)）。`01_shared_headers_principle_gates/rules/rule_dictionary.md` 中 `dispatch` 占 1336 B（余 712 B，`block_first="true"`）、`review` 占 1275 B（余 773 B，`roles="review,code_review,plan_review"`，由 [rules.py:145](file:///Users/hft/Proj/mcp_principle_gates/src/agent_broker/rules.py#L145) 注入审稿子代理）；上限 `ENTRY_MAX=2048`，加粗词须在来源逐字出现（[rule_dict_check.py:12,42](file:///Users/hft/Proj/01_shared_headers_principle_gates/rules/rule_dict_check.py#L12-L42)）。 |
+
+#### 执行顺序（T9–T15）
+
+调整说明：建议的 6 步全部留在 `mcp` 仓（T9–T14）；`01_shared_headers` 的规则字典提示按「每步只动一仓」单拆为 T15（只依赖 T10 敲定前缀，可与 T11–T14 并行或收尾做）。
+
+| 步骤 | 仓库及交付 | 依赖 | 对应第 1 部分「上线方式」 |
+|---|---|---|---|
+| T9 | `mcp` 开关与共享字典路径搬到库表，撤两配置键，加 `plan-gate` 子命令 | T0–T6 | 第 6、7、10 条 |
+| T10 | `mcp` 实现声明解析与三来源优先级（任务书固定行、备注键值、正式参数） | T9 | 第 3、4 条 |
+| T11 | `mcp` 审计划绑定挪到开跑前、双路按父任务实际轮次取、撤无路径拒绝、最近审核按实际轮次算 | T10 | 第 4、5 条 |
+| T12 | `mcp` 合入检查进 `principle_hook.py`（只读预判、共用检查、记录与超时预算） | T9–T11 | 第 1、2、3、8、10 条 |
+| T13 | `mcp` 新版合入进程同步三来源与检查顺序，`analytics`/`dashboard`/`get_result`/归因补读 hook 记录 | T10–T12 | 第 1、3、8、9 条 |
+| T14 | `mcp` 新旧两版同库全矩阵验收、库写锁占用测试、按新做法重写 `test_plan_gate_rollback.py` | T13 | 动作表、三轮评审触发链、回退 |
+| T15 | `01_shared_headers` 在 `rule_dictionary.md` 的 `dispatch` 条目补固定行写法提示 | T10 | 第 3、4 条（派任务被退回时可见） |
+
+#### T9 开关与共享字典路径搬到库表，撤配置键
+
+- **改/加/撤**：在 `db.py` `SCHEMA_SQL` 新增两张表：`runtime_flags(key TEXT PRIMARY KEY, value TEXT, updated_at REAL NOT NULL)` 和 `plan_apply_hook_checks(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, turn_id INTEGER NOT NULL, repo_root TEXT NOT NULL, patch_sha256 TEXT NOT NULL, apply_category TEXT, plan_paths_json TEXT, plan_body_edits_json TEXT, created_at REAL NOT NULL)`（附索引 `(task_id, turn_id, patch_sha256, id DESC)`），只增量建表、不加触发器。新增 `BrokerDB.get_plan_gate_settings()` / `set_plan_gate_settings(...)` 及纯只读模块函数 `read_plan_gate_settings_readonly(db_path, busy_timeout_ms=1500)`（库或 `runtime_flags` 表不存在时返回 `(False, None)`）。在 `cli.py` 新增 `agent-broker plan-gate {status,enable,disable} [--shared-dict PATH] [--state-dir DIR]`：`enable` 先初始化 `BrokerDB` 并核对 `runtime_flags`/`plan_reviews`/`plan_apply_rejections`/`plan_apply_hook_checks` 及 `apply_journals` 三列均已就位，再写开关 `'1'`（给出 `--shared-dict` 时先校验可读且含有效 `edit_code` 分类配置）；`disable` 置 `'0'`；`status` 走只读连接不改库。撤掉 `config.py:361,367-381` 与 `models.py:198-199` 的两个配置键；`runner.py:1031-1044` 改为从 `self.db.get_plan_gate_settings()` 读开关（不再调 `load_config()`）；更新 `git_ops.py:478-479`、`rule_dict.py:520` 报错文案；更新 `test_analytics_guards.py` 白名单（`defaults.safety` 恢复仅 `extra_forbidden_models`，`_APPROVED_NEW_TABLES` 补 `runtime_flags` 与 `plan_apply_hook_checks`）及 `test_config_and_rules.py`、`test_worktree_and_apply.py`、`test_plan_apply.py` fixture。
+- **先写会失败的测试**：`test_plan_gate_settings.py`（或并入 `test_plan_apply.py`）覆盖：未建表旧库 `status` 只读返回关闭且不新建表；`enable` 先完成增量升级再置 `'1'` 并存共享字典路径；无效 `--shared-dict` 拒绝打开；`disable` 置 `'0'` 且保留历史路径与记录；`defaults.safety` 含旧两键被 `parse_and_validate_config` 拒绝；`worktree_action("apply")` 随库内开关生效。
+- **验收命令**：`.venv/bin/python -B -m pytest -q -p no:cacheprovider tests/test_analytics_guards.py tests/test_config_and_rules.py tests/test_worktree_and_apply.py tests/test_plan_apply.py`
+
+#### T10 声明解析与三来源优先级
+
+- **写法与规矩**（放进 `plan_review.py`，供 `runner.py`、`git_ops.py`、`principle_hook.py` 共用）：
+  - **任务书固定行**：排除围栏代码块（`^ {0,3}(`{3,}|~{3,})`，与 `rule_dict_check.py:79-94` 一致）与 `>` 引用行后，只认独占一行、行首最多 3 个空格、以 `计划路径：` 或 `计划路径:` 开头的路径行（多份计划写多行），以及审计划用的 `审核部分：1` / `审核部分：2`（兼容半角冒号）。中文前缀经 UTF-8 JSON 在 Claude Code 和 AGY 两端原样传递。正文顺带提路径不算。
+  - **备注键值**（`worktree_action` 的 `note`）：只认独立键值 token `plan=<路径>`（路径含空格写 `plan="<路径>"`；可重复）和 `category=<值>`（仅认 `mechanical_batch`），同样排除代码块和 `>` 引用；普通自由文本备注不算声明。
+  - **三来源先后（不合并）**：正式参数（`plan_paths` 或 `apply_category` 非空）> 备注（含 `plan=` 或 `category=` 前缀）> 实现任务书固定行（从 `latest_turn_id` 往 `1` 找最近一轮含 `计划路径：` 的轮次；只看这一轮，不继续往前翻）。
+  - **写错判定**：命中的最高优先级来源出现空值、未闭合引号、未知 `category`、计划与 `category` 混写，即返回明确 `malformed_plan_declaration`（指出哪一来源、错在哪、正确写法），绝不回退到低优先级或更早轮次。审计划任务书里多份计划、缺 `审核部分：`、只有 `审核部分：` 缺 `计划路径：`、部分不是 `1`/`2`、路径无法换算，均判声明写错并返回原因。
+- **先写会失败的测试**：`tests/test_plan_declarations.py` 覆盖：中文/半角冒号单份与多份计划；代码块与 `>` 引用里的假声明被忽略；普通正文路径与自由文本备注被忽略；`note` 含空格引号路径与多 `plan=`；三来源先后覆盖且不合并；高优先级写错（空值、混写、未知类别、未闭合引号）不回退低优先级；多轮实现任务取最近一轮声明、最近一轮写错不回退更早轮次；审计划缺部分/多计划/非法部分报错原因明确。
+- **验收命令**：`.venv/bin/python -B -m pytest -q -p no:cacheprovider tests/test_plan_declarations.py`
+
+#### T11 审计划绑定挪到开跑前与按实际轮次判定
+
+- **改/加/撤**：
+  - 撤掉 `runner.py:722-733` 对 `role=="plan_review"` 缺路径的拒绝（`mcp_server.py:82` 同步改文档）；正式参数仍保持「给了 `plan_path` 就须给 `plan_part`，反之亦然」。
+  - 在 `_run_turn_impl`（`runner.py:1534` 取到 `task, turn` 后、`:1586` 双路分叉前），仅对顶层审核任务（`not task.get("parent_task_id") and task["role"] in PLAN_REVIEW_ROLES`）调用 `ensure_plan_review_before_run`：若本轮已有 `plan_reviews` 行则保留；否则解析 `turn["prompt"]` 固定行——(a) 合法单计划则建 `plan_reviews` 行并算此刻指纹；(b) 有声明前缀但写错/多计划/路径无效：若无历史绑定则照常运行并在完结 `summary["plan_review_notice"]` 写明原因，若 `turn_id > 1` 且本任务已有历史 `plan_reviews` 则写入 `status='invalid_declaration', converged=0, reason=<原因>` 行（照常运行、不让上一轮收敛接着算数）；(c) 无声明前缀且有历史 `plan_reviews`（旧会话续审）则沿用其计划名和 `submitted_path` 重算指纹补插本轮行（文件已删时写 `status='plan_file_missing', converged=0` 仍不阻断旧会话）。新版 `reply_task`（`runner.py:821`、`db.py:1075`）若新 `prompt` 带声明前缀，不提前沿用旧计划，留给开跑前统一解析。
+  - 双路子任务在 `runner.py:1085` 和 `runner.py:2000` 均改为按父任务 `latest_turn_id` 查 `get_plan_review(parent_tid, parent_latest_turn_id)`，使首次在续审轮次声明计划的双路任务两路都能拿到路径与必答项。
+  - `get_latest_plan_review_for_plan`（`db.py:1197`）与 `evaluate_plans_for_apply`（`plan_review.py:893`）改为按实际轮次判定：取最新 `plan_reviews` 行 `latest_pr` 后，再查所有曾绑定该 `(plan_repo_root, plan_rel_path, plan_part)` 的任务在 `turns` 里是否存在「`turn_id > 该任务最大绑定轮次` 且 `NOT EXISTS` 对应 `plan_reviews` 行 且 `created_at >= latest_pr.created_at`」的轮次（排队/取消/失败/运行中）；若存在，则该轮次才是最近一轮且结果非收敛（`review_not_converged`，写明任务 ID、轮次与状态）。
+- **先写会失败的测试**：更新 `test_planner_role.py:753-763` 与 `test_plan_reviews.py:188-193`（断言 `plan_review` 无路径建任务成功且不建 `plan_reviews` 行）；新增用例覆盖：旧会话式仅在 prompt 写固定行开跑后建记录并收敛；首轮声明写错照常完成且 `summary` 带原因；续审不重写声明自动补行重算指纹；续审声明写错写入非收敛行并使上一轮收敛失效；续审后开跑前取消/失败/未跑使合入检查判未收敛；另开新任务晚于取消轮次并收敛时放行；双路任务第 1 轮无声明、第 2 轮首次写固定行时两子任务均拿到任务书并按双路收敛。
+- **验收命令**：`.venv/bin/python -B -m pytest -q -p no:cacheprovider tests/test_plan_reviews.py tests/test_dual_review.py tests/test_planner_role.py`
+
+#### T12 合入检查进 hook
+
+- **实现位置**：在 `plan_review.py` 新增共享函数 `evaluate_apply_plan_gate(conn, *, task_id, turn_id, repo_root, manifest, shared_dict_path, formal_plan_paths, formal_apply_category, note)`（空 manifest / 纯文档放行；有代码文件时按 T10 三来源校验并调 `evaluate_plans_for_apply`）及只读预判函数 `precheck_apply_for_hook(...)`；在 `principle_hook.py` 的 `handle_hook`（`:721` 之后、**:723 `rd_mode == "legacy"` 早退之前**）对 `agy-pre-tool` 与 `claude-pre-tool` 拦截 MCP `worktree_action`（`action=="apply"`，AGY 同时兼容 `call_mcp_tool` 与直接 `worktree_action` 工具名），支持可选参数 `state_dir` 供测试隔离。
+- **流程、预算与异常**：
+  1. 以只读 URI `file:<state_dir>/state.db?mode=ro`（`timeout=1.5`, `busy_timeout=1500`）读 `runtime_flags`；库或表不存在、或开关为关则直接进入既有规则字典逻辑。设整次检查总预算 `deadline = time.monotonic() + 3.5`（单次 `git` 子进程超时 `1.0s`）。
+  2. 只读按 `git_ops.py` 确切顺序逐条预判前置条件（任务/最新轮存在 → Step 1 同仓无未决 `applying`/`conflict_manual` → Step 2 非 `applied`/`resolved_applied` → Step 3 分支/`HEAD`/工作区干净/`manifest.json` 存在 → Step 4 非 `BLOCKED_TASK_APPLY_STATUSES`、最新轮 `completed`、`patch_sha256` 一致、`require_review_match=True` 且有审核记录时无 `pending` 且最新为 `approved`）。任一条不满足即不插手、不写任何库记录，交给原流程报原错。
+  3. 全部通过后调 `evaluate_apply_plan_gate`：
+     - **判拒绝**：在独立 `try/except` 中短忙等（`busy_timeout=800`）写 `plan_apply_rejections`，**写入失败也仍然返回拒绝**（AGY 输出 `{"decision":"deny","reason":...}`，Claude Code 输出 `permissionDecision:"deny"`）；不标记 `verify_subagent` 的 `edited`。
+     - **判放行**：计算 `plan_body_edits`（即使纯文档改动也算，以覆盖旧进程改计划正文），在独立 `try/except` 中短忙等写一条 `plan_apply_hook_checks`，再继续走既有规则字典流程。
+  4. 在得出拒绝结论之前发生的意外异常（如读库超时/库损坏），沿用外层 fail-open 返回静默放行。不受 `rule_dict_mode`（`legacy`/`observe`/`enforce`）影响，目标仓无本地字典时照常查。
+- **先写会失败的测试**：`tests/test_plan_gate_hook.py` 覆盖：Claude Code 与 AGY 两种 payload 及拒绝 JSON；`rd_mode="legacy"` 和目标仓无字典仍拦截；开关关/表未建直接放行；前置条件逐条不满足时（任务不存在、未决 journal/恢复、已合入幂等、`discarded`/`resolved_aborted`、分支或 `HEAD` 移动、脏树、缺 manifest、未完成轮次、patch SHA 不符、`require_review_match=True` 时代码审核 `pending`/未过，以及 `require_review_match=True` 但无审核记录时继续检查）均放行且零拒绝记录；有代码无计划拒且记 `plan_apply_rejections`；备注 `plan=` / `category=mechanical_batch` / 任务书固定行放行并写 `plan_apply_hook_checks`；纯文档含改计划正文放行并记 `plan_body_edits`；已判拒绝但库写锁被占（模拟写 `plan_apply_rejections` 抛 `OperationalError`）仍返回拒绝；读库被锁超时在 5 秒内 fail-open 放行。
+- **验收命令**：`.venv/bin/python -B -m pytest -q -p no:cacheprovider tests/test_plan_gate_hook.py tests/test_rule_dict_hooks.py`
+
+#### T13 新版合入进程与统计/归因同步
+
+- **改/加**：`runner.py:1034` 将 `note=note` 传进 `apply_task`（CLI `apply` 顺手加可选 `--note`）；`git_ops.py` 撤掉 `:336` 的提前 `validate_apply_plan_args`，在 Step 4 前置条件全部通过后、当 `require_plan_review` 为开时直接调共享 `evaluate_apply_plan_gate`（纯文档改动即使带错声明也放行；碰到代码且声明写错写 `plan_apply_rejections` 并抛 `PLAN_REVIEW_REQUIRED`）；通过后继续把 `apply_category`、`plan_paths_json`、`plan_body_edits_json` 写入 `apply_journals`。更新 `analytics.py:3970-4028`、`runner.py:992-1003`、`plan_review.py:694-737`：一律以 `apply_journals` 中 `status IN ('applied','resolved_applied')` 的记录为准，仅当其对应列为 `NULL` 且 `plan_apply_hook_checks` 表存在时，按 `(task_id, turn_id, patch_sha256)` 取最新一条 hook 记录补上说明。更新 `test_plan_apply.py:689-703,1070-1075` 对混合/非法参数报错码的预期（纯文档放行、代码改报 `PLAN_REVIEW_REQUIRED`）。
+- **先写会失败的测试**：`test_plan_apply.py` 与 `test_dashboard.py` 新增：新版 `worktree_action(apply)` 认正式参数/`note`/任务书三来源且与 hook 规则一致；写错声明在纯文档放行、在代码拒并记 `plan_apply_rejections`；旧进程写入 `apply_journals`（新三列为 `NULL`）配 hook 补充记录时，`analytics`/`dashboard`/`get_result` 计 1 次免检、下一次合入能指出是哪次旧进程合入改了计划正文；hook 放行后无生效 `apply_journals`（旧进程被原检查拒）时计 0 次且不误归因；新会话 hook + 新进程各写一条时仍只计 1 次。
+- **验收命令**：`.venv/bin/python -B -m pytest -q -p no:cacheprovider tests/test_plan_apply.py tests/test_dashboard.py`
+
+#### T14 新旧两版同库验收与回退测试改写
+
+- **做法**：在隔离临时库上用子进程分别加载 `OLD_SRC=/Users/hft/Proj/mcp/src` 与 `NEW_SRC` 直接调 Python 接口（因测试环境带 `AGENT_BROKER_WORKER=1`，不走命令行入口），按新做法重写 `tests/test_plan_gate_rollback.py` 并补充跨版本用例（或新增 `tests/test_plan_gate_compat.py`），逐项覆盖：
+  1. 第 1 部分动作表每一行（旧会话与新会话）：常规操作（派实现、放弃、解冲突、看结果、查额度、列任务、看改动、取消）零报错；重复合入/恢复/指纹不对/未完成轮次报原错或走原恢复；派审计划与续审；只改文档合入；有收敛计划（任务书固定行/备注/正式参数）合入；机械性批量工作合入；无收敛计划代码合入被拒。
+  2. 评审记录里全部具体触发链：续审后开跑前取消；双路续审首次写明计划；`require_review_match=True` 且代码审核未通过时合入（hook 放行、旧进程报 `review_not_approved`）；声明写错不回退（代码拒、纯文档放行）；hook 放行后旧进程被原有检查拒绝（不计入免检/不误归因）；新会话里 hook 与新版进程各查一次（不重复计数）。
+  3. 并发写事务占用库（另一连接持 `BEGIN IMMEDIATE` 未提交）：hook 读阶段在预算内 fail-open 放行（耗时 < 5s）；hook 已判拒绝但写拒绝记录遇锁仍返回拒绝。
+  4. 关掉库内开关后，新旧两版代码立刻恢复无计划检查合入；配置文件始终旧格式，新表/列和历史记录完整保留。
+- **先写会失败的测试**：上述全矩阵用例先按新预期写好并运行确认缺项失败，再补齐缺口直至全绿。
+- **验收命令**：`.venv/bin/python -B -m pytest -q -p no:cacheprovider tests/test_plan_gate_rollback.py tests/test_plan_gate_compat.py`，最后全套 `.venv/bin/python -B -m pytest -q -p no:cacheprovider`。
+
+#### T15 `01_shared_headers` 规则字典补充写法提示
+
+- **做法**：仅在 `/Users/hft/Proj/01_shared_headers_principle_gates/rules/rule_dictionary.md` 的 `dispatch` 条目末尾追加一行非加粗提示（约 170 B，条目总长约 1510 B ≤ 2048 B）：说明审计划或绑定计划可在任务书独占一行写 `计划路径：<路径>`（审计划加 `审核部分：1` 或 `2`），合入代码可在备注写 `plan=<路径>` 或 `category=mechanical_batch`。不改 `review` 条目（避免把主会话写法注入审稿子代理开场）。
+- **先写会失败的测试**：在 `rules/tests/test_rule_dict_check.py` 加用例校验 `dispatch` 含 `计划路径：` 提示且字节 ≤ 2048、全字典通过 `check`。
+- **验收命令**：`python3 -I -B -m unittest discover -s /Users/hft/Proj/01_shared_headers_principle_gates/rules/tests -q`（并入后由主会话跑 `sync_rules.sh --check`）。
+
+#### 原第 2 部分冲突句修订对照（供主会话更新原文）
+
+| 原文位置 | 原文冲突点 | 应改为 |
+|---|---|---|
+| [plan.md:285](file:///Users/hft/Proj/mcp_principle_gates/wip/principle_gates/plan.md#L285) | 「已经开着的会话里的 MCP 服务进程仍是旧版，直到换会话」 | 补明不换会话：合入检查由每次新起的 hook 承担，审计划绑定由每次新起的 `agent-broker run` 承担 |
+| [plan.md:287](file:///Users/hft/Proj/mcp_principle_gates/wip/principle_gates/plan.md#L287) | 「审计划必须带路径当场生效」「换掉仍开着的旧会话」「发布配置打开开关」及回退「发布去两键旧格式配置……最后换掉会话」 | 整段改为按下方上线/回退清单：撤无路径拒绝、不换会话、核对开着会话 hook 生效、用 `plan-gate enable/disable` 开关，配置文件无新键 |
+| [plan.md:288](file:///Users/hft/Proj/mcp_principle_gates/wip/principle_gates/plan.md#L288) | 「和 `defaults.safety` 的新配置键都登记在白名单里」 | 改为撤回两配置键，白名单改为新增 `runtime_flags`、`plan_apply_hook_checks` 两表 |
+| [plan.md:293-295](file:///Users/hft/Proj/mcp_principle_gates/wip/principle_gates/plan.md#L293-L295)（T6） | 关开关配置跑测试、改无路径 `plan_review` 用例、发新旧 YAML 测回退、换会话再发配置开开关 | 改为按 T14 同库双版本验收与新回退测试；上线不换会话、不改配置，走 `plan-gate enable` |
+| [plan.md:300-303](file:///Users/hft/Proj/mcp_principle_gates/wip/principle_gates/plan.md#L300-L303)（T7） | 仅按新版 `plan_paths` 与 `get_result` 走查 | 补入真实开着的旧会话走查（hook 拒绝、`note` `plan=`/`category=` 与任务书固定行放行、固定行审计划与续审） |
+| [plan.md:319](file:///Users/hft/Proj/mcp_principle_gates/wip/principle_gates/plan.md#L319)（R3） | 「把 `require_plan_review_on_apply` 设为 `false`，确认配置已生效」 | 改为执行 `agent-broker plan-gate disable` 并用 `plan-gate status` 确认 |
+| [plan.md:322](file:///Users/hft/Proj/mcp_principle_gates/wip/principle_gates/plan.md#L322)（R6） | 「用新版发布旧格式配置去掉两键……换回旧 CLI、MCP 服务和会话」 | 改为先 `plan-gate disable` 并处理未决 journal；配置无新键无需改配置或换会话，需退代码时直接退仓并同步即可 |
+| [plan.md:341-344](file:///Users/hft/Proj/mcp_principle_gates/wip/principle_gates/plan.md#L341-L344)（文件清单） | 列了 `config.py`/`models.py` 新键、`test_planner_role.py` 改无路径用例、主会话改 broker 配置 | 新增补 `test_plan_declarations.py`/`test_plan_gate_hook.py`/`test_plan_gate_compat.py`/`test_plan_gate_rollback.py`；修改撤两配置键与 `test_planner_role` 改动，白名单改两新表；主会话去掉改 broker 配置、改为跑 `plan-gate enable` |
+
+#### 上线步骤与回退步骤（主会话清单）
+
+**上线顺序**：
+1. 把 `mcp` `master` 同步进 `feat/principle-gates`，在合并后代码上跑全套 `mcp` 测试与 `01_shared_headers` 测试。
+2. 获使用者批准后，先将 `mcp` 功能分支并入 `master`（此时库内开关默认关闭，新旧会话合入行为均不变）。
+3. 获使用者批准后，将 `01_shared_headers` 功能分支并入 `main`，本机运行 `bash /Users/hft/Proj/01_shared_headers/rules/sync_rules.sh` 与 `--check`（`hft_zwy` 按现有 `nucsync` → NUC 获准提交 → 本机 `git align` 流程）。
+4. 修改 `~/.gemini/config/hooks.json:86` 的 `rule-dictionary` `PreToolUse` matcher，加入 `ask_question`（Claude Code 无 matcher 不动）。
+5. **核对所有开着会话的 hook 都在起作用**：先确认 `~/.cache/agent-broker-hooks/rule_dict_mode` 为 `enforce`（或 `observe`）；再读取 `~/.cache/agent-broker-hooks/state.json`，对照每个当前开着的 AGY/Claude 会话（其 `<engine>_<hash16>` 近期有更新），确认都存在同 `<hash16>` 的 `rd:<engine>:<hash16>`（或 `rdobs:...`）且 `updated_at` 近期更新。若发现任何开着的会话没有 `rd:*` 记录，**先不开开关，报给使用者决定**。
+6. 确认无未决 `applying`/`conflict_manual` journal 后，执行打开命令：
+   `agent-broker plan-gate enable --shared-dict /Users/hft/Proj/01_shared_headers/rules/rule_dictionary.md`，并跑 `agent-broker plan-gate status` 核对已开启。
+7. 真实会话验收（不关旧会话）：在旧会话走「无计划代码合入被 hook 拒 → 任务书固定行审计划与续审收敛 → 备注 `plan=` 合入放行」「备注 `category=mechanical_batch` 合入并在 `dashboard` 计 1 次」「纯文档改动直接合入」；在新会话走正式参数合入；在有字典仓两客户端各测一次提问工具首次退回与第二次放行。
+
+**回退步骤**：
+- 紧急关闭：执行 `agent-broker plan-gate disable`，跑 `agent-broker plan-gate status` 确认关闭。新旧会话合入当场恢复原样，不改配置文件、不换会话。
+- 整版退回代码（若需）：先执行 `plan-gate disable` 并处理未决 journal → 恢复 `~/.gemini/config/hooks.json` 原 matcher → 退回 `01_shared_headers` 并同步（`hft_zwy` 走 NUC 流程）→ 退回 `mcp` `master`；库内新增表、列与历史记录保留且旧版可读可写。
+
+#### 需要使用者批准的事项 / 不由子代理做的事
+
+- **需要使用者批准**：第 1 部分开工前提及后续正式提交、两仓并入主分支、共享规则同步与 `hft_zwy` 送往 NUC 提交；新拒绝条件、声明固定写法、`plan-gate` 命令行开关及上线启用时机（若第 5 步发现有旧会话未挂 hook，停下由使用者决定）。
+- **不由子代理做的事**：把本节放进 `plan.md` 并修改冲突句、组织审核、执行正式提交/合并/推送、修改 `~/.gemini/config/hooks.json`、运行 `sync_rules.sh` 写模式与 `nucsync`/`git align`、核对线上会话 `state.json`、执行 `plan-gate enable/disable` 及在真实会话里做第 7 步验收。
 
 ### 回退
 
