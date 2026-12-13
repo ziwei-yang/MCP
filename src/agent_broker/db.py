@@ -252,6 +252,25 @@ CREATE INDEX IF NOT EXISTS idx_plan_reviews_plan_latest
 CREATE INDEX IF NOT EXISTS idx_plan_reviews_created
     ON plan_reviews(created_at);
 
+CREATE TABLE IF NOT EXISTS plan_apply_rejections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    turn_id INTEGER NOT NULL,
+    repo_root TEXT NOT NULL,
+    patch_sha256 TEXT NOT NULL,
+    reason_code TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    plans_json TEXT,
+    code_files_json TEXT,
+    created_at REAL NOT NULL,
+    FOREIGN KEY (task_id, turn_id) REFERENCES turns(task_id, turn_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_apply_rejections_task_turn
+    ON plan_apply_rejections(task_id, turn_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_plan_apply_rejections_created
+    ON plan_apply_rejections(created_at);
+
 CREATE TABLE IF NOT EXISTS apply_journals (
     journal_id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL,
@@ -265,7 +284,10 @@ CREATE TABLE IF NOT EXISTS apply_journals (
     status TEXT NOT NULL,
     resolution_note TEXT,
     created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    apply_category TEXT,
+    plan_paths_json TEXT,
+    plan_body_edits_json TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_apply_journals_repo_status ON apply_journals(repo_root, status);
@@ -411,6 +433,14 @@ class BrokerDB:
                 ):
                     if pr_col not in pr_cols:
                         conn.execute(f"ALTER TABLE plan_reviews ADD COLUMN {pr_col} {pr_type}")
+                aj_cols = {row["name"] for row in conn.execute("PRAGMA table_info(apply_journals)").fetchall()}
+                for aj_col, aj_type in (
+                    ("apply_category", "TEXT"),
+                    ("plan_paths_json", "TEXT"),
+                    ("plan_body_edits_json", "TEXT"),
+                ):
+                    if aj_col not in aj_cols:
+                        conn.execute(f"ALTER TABLE apply_journals ADD COLUMN {aj_col} {aj_type}")
                 conn.execute("INSERT OR IGNORE INTO sequences(name, val) VALUES ('quota_seq', 0)")
                 conn.execute("INSERT OR IGNORE INTO sequences(name, val) VALUES ('review_seq', 0)")
             # After the ALTER block: idx_tasks_origin depends on tasks.origin existing.
@@ -1190,6 +1220,28 @@ class BrokerDB:
                 "ORDER BY p.id DESC"
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def list_plan_apply_rejections(self, task_id: str, turn_id: int | None = None) -> list[dict[str, Any]]:
+        with self.readonly() as conn:
+            if turn_id is None:
+                rows = conn.execute(
+                    "SELECT * FROM plan_apply_rejections WHERE task_id=? ORDER BY id ASC",
+                    (task_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM plan_apply_rejections WHERE task_id=? AND turn_id=? ORDER BY id ASC",
+                    (task_id, int(turn_id)),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_latest_apply_journal_for_turn(self, task_id: str, turn_id: int) -> dict[str, Any] | None:
+        with self.readonly() as conn:
+            row = conn.execute(
+                "SELECT * FROM apply_journals WHERE task_id=? AND turn_id=? ORDER BY updated_at DESC LIMIT 1",
+                (task_id, int(turn_id)),
+            ).fetchone()
+            return dict(row) if row is not None else None
 
     def build_routing_state(self, conn: sqlite3.Connection, config: BrokerConfig, now: float) -> RuntimeRoutingState:
         acct_info: dict[str, AccountRuntimeInfo] = {}

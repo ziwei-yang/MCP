@@ -8,7 +8,8 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any
+import sqlite3
+from typing import Any, Sequence
 
 from agent_broker.db import BrokerDBError
 from agent_broker.models import AttemptStatus, ErrorCode
@@ -25,6 +26,8 @@ _PLAN_BODY_END_MARKER_BYTES = PLAN_BODY_END_MARKER.encode("utf-8")
 
 VALID_PLAN_PARTS: frozenset[int] = frozenset({1, 2})
 PLAN_REVIEW_ROLES: frozenset[str] = frozenset({"review", "code_review", "plan_review"})
+APPLY_CATEGORY_MECHANICAL_BATCH = "mechanical_batch"
+VALID_APPLY_CATEGORIES: frozenset[str] = frozenset({APPLY_CATEGORY_MECHANICAL_BATCH})
 
 # Canonical single-lane reasons for plan reviews (persisted in plan_reviews.single_lane_reason).
 SINGLE_LANE_POOL_DEGRADED = "pool_degraded"
@@ -621,3 +624,355 @@ def build_plan_review_prompt_section(submitted_path: str, plan_part: int) -> str
         f"```\n"
         f"示例：`PLAN_REVIEW_RESULT P0=0 P1=0 P2=1 同类问题=有 根源消灭=不适用`"
     )
+
+
+def validate_apply_plan_args(
+    plan_paths: Sequence[str] | None,
+    apply_category: str | None,
+) -> tuple[tuple[str, ...], str | None]:
+    """Validate and normalize ``plan_paths`` and ``apply_category`` for ``apply``."""
+    cleaned_plans: list[str] = []
+    if plan_paths is not None:
+        if isinstance(plan_paths, (str, bytes)):
+            raise BrokerDBError(
+                ErrorCode.CONFIG_ERROR,
+                "plan_paths must be a list of file paths, not a single string",
+            )
+        for item in plan_paths:
+            if not isinstance(item, str) or not item.strip():
+                raise BrokerDBError(
+                    ErrorCode.CONFIG_ERROR,
+                    f"Each entry in plan_paths must be a non-empty path string (got {item!r})",
+                )
+            cleaned_plans.append(item.strip())
+
+    cleaned_category: str | None = None
+    if apply_category is not None:
+        if not isinstance(apply_category, str) or apply_category.strip() not in VALID_APPLY_CATEGORIES:
+            raise BrokerDBError(
+                ErrorCode.CONFIG_ERROR,
+                f"Invalid apply_category {apply_category!r}; only {sorted(VALID_APPLY_CATEGORIES)} is allowed",
+            )
+        cleaned_category = apply_category.strip()
+
+    if cleaned_plans and cleaned_category is not None:
+        raise BrokerDBError(
+            ErrorCode.CONFIG_ERROR,
+            "plan_paths and apply_category are mutually exclusive; provide either plan_paths or apply_category='mechanical_batch'",
+        )
+    return tuple(cleaned_plans), cleaned_category
+
+
+def canonical_repo_root_for_plan_match(repo_root: Path) -> str:
+    """Resolve ``repo_root`` to its canonical main checkout path matching ``plan_reviews.plan_repo_root``."""
+    resolved = Path(repo_root).resolve()
+    main_co = _resolve_git_main_checkout(resolved)
+    return str((main_co or resolved).resolve())
+
+
+def format_reviewed_plans_summary(conn: sqlite3.Connection, *, limit: int = 20) -> str:
+    """Format canonical reviewed plans (with their repos) currently recorded in ``plan_reviews``."""
+    rows = conn.execute(
+        "SELECT p.plan_repo_root, p.plan_rel_path, p.plan_part, p.status, p.converged "
+        "FROM plan_reviews p "
+        "INNER JOIN ("
+        "  SELECT plan_repo_root, plan_rel_path, plan_part, MAX(id) AS max_id "
+        "  FROM plan_reviews GROUP BY plan_repo_root, plan_rel_path, plan_part"
+        ") latest ON p.id = latest.max_id "
+        "ORDER BY p.id DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    if not rows:
+        return "Reviewed plans in DB: (none)."
+    items = [
+        f"repo={r['plan_repo_root']} plan={r['plan_rel_path']} part={int(r['plan_part'])} status={r['status']}"
+        for r in rows
+    ]
+    return "Reviewed plans in DB: " + "; ".join(items) + "."
+
+
+def find_matching_plan_body_edit_journal(
+    conn: sqlite3.Connection,
+    *,
+    plan_repo_root: str,
+    plan_rel_path: str,
+    current_body_sha256: str | None,
+    deleted: bool,
+) -> dict[str, Any] | None:
+    """Return the most recent applied journal whose recorded post-write state matches the plan's current state."""
+    rows = conn.execute(
+        "SELECT journal_id, task_id, turn_id, status, plan_body_edits_json, updated_at "
+        "FROM apply_journals "
+        "WHERE status IN ('applied', 'resolved_applied') AND plan_body_edits_json IS NOT NULL "
+        "ORDER BY updated_at DESC"
+    ).fetchall()
+    for r in rows:
+        try:
+            edits = json.loads(r["plan_body_edits_json"])
+        except Exception:
+            continue
+        if not isinstance(edits, list):
+            continue
+        for entry in edits:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("plan_repo_root") != plan_repo_root or entry.get("plan_rel_path") != plan_rel_path:
+                continue
+            if deleted:
+                if bool(entry.get("deleted")):
+                    return {
+                        "journal_id": r["journal_id"],
+                        "task_id": r["task_id"],
+                        "turn_id": int(r["turn_id"]),
+                        "edit": entry,
+                    }
+            else:
+                if not bool(entry.get("deleted")) and entry.get("after_body_sha256") == current_body_sha256:
+                    return {
+                        "journal_id": r["journal_id"],
+                        "task_id": r["task_id"],
+                        "turn_id": int(r["turn_id"]),
+                        "edit": entry,
+                    }
+    return None
+
+
+def compute_plan_body_edits_for_apply(
+    conn: sqlite3.Connection,
+    *,
+    repo_root: Path,
+    artifact_dir: Path,
+    manifest: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Compare pre-write and post-write plan bodies for any reviewed plan touched by ``manifest``."""
+    if not manifest:
+        return []
+    canon_root = canonical_repo_root_for_plan_match(repo_root)
+    reviewed_rel_rows = conn.execute(
+        "SELECT DISTINCT plan_rel_path FROM plan_reviews WHERE plan_repo_root=?",
+        (canon_root,),
+    ).fetchall()
+    if not reviewed_rel_rows:
+        return []
+    reviewed_rels = {str(r["plan_rel_path"]) for r in reviewed_rel_rows}
+    post_root = artifact_dir / "post_files"
+
+    edits: list[dict[str, Any]] = []
+    for entry in manifest:
+        rp = str(entry.get("path") or "")
+        if rp not in reviewed_rels:
+            continue
+        before_path = repo_root / rp
+        before_sha: str | None = None
+        before_has_marker: bool | None = None
+        if before_path.is_file():
+            try:
+                bfp = compute_plan_body_fingerprint(before_path)
+                before_sha = bfp.sha256
+                before_has_marker = bfp.has_marker
+            except (BrokerDBError, OSError):
+                before_sha = None
+                before_has_marker = None
+
+        if entry.get("post_hash") is None:
+            edits.append(
+                {
+                    "plan_repo_root": canon_root,
+                    "plan_rel_path": rp,
+                    "before_body_sha256": before_sha,
+                    "before_has_marker": before_has_marker,
+                    "after_body_sha256": None,
+                    "after_has_marker": None,
+                    "deleted": True,
+                }
+            )
+            continue
+
+        after_path = post_root / rp
+        if not after_path.is_file():
+            continue
+        afp = compute_plan_body_fingerprint(after_path)
+        if afp.sha256 != before_sha or afp.has_marker != before_has_marker:
+            edits.append(
+                {
+                    "plan_repo_root": canon_root,
+                    "plan_rel_path": rp,
+                    "before_body_sha256": before_sha,
+                    "before_has_marker": before_has_marker,
+                    "after_body_sha256": afp.sha256,
+                    "after_has_marker": afp.has_marker,
+                    "deleted": False,
+                }
+            )
+    return edits
+
+
+def evaluate_plans_for_apply(
+    conn: sqlite3.Connection,
+    *,
+    repo_root: Path,
+    plan_paths: Sequence[str],
+    code_files: Sequence[str],
+) -> tuple[list[dict[str, Any]] | None, tuple[str, str, list[dict[str, Any]]] | None]:
+    """Validate every plan in ``plan_paths`` against its latest Part 2 review and main-checkout body.
+
+    Returns ``(validated_plans, None)`` when all plans pass, or
+    ``(None, (reason_code, detail_message, involved_plans))`` on the first failure.
+    """
+    reviewed_summary = format_reviewed_plans_summary(conn)
+    code_preview = ", ".join(list(code_files)[:8]) + (
+        f" (+{len(code_files) - 8} more)" if len(code_files) > 8 else ""
+    )
+
+    if not plan_paths:
+        msg = (
+            f"Apply modifies code/config files ({code_preview}) without plan_paths or apply_category='mechanical_batch'. "
+            f"Next step: pass plan_paths referencing a plan whose Part 2 review has converged (with {PLAN_BODY_END_MARKER}), "
+            f"or pass apply_category='mechanical_batch' for mechanical batch work. {reviewed_summary}"
+        )
+        return None, ("missing_plan_path", msg, [])
+
+    validated: list[dict[str, Any]] = []
+    involved: list[dict[str, Any]] = []
+
+    for raw_path in plan_paths:
+        try:
+            ident = resolve_plan_identity(raw_path, base_repo_root=repo_root)
+        except BrokerDBError as exc:
+            involved.append({"raw_path": raw_path, "error": exc.message})
+            msg = (
+                f"Cannot resolve plan_path {raw_path!r} (Part 2 check): {exc.message} "
+                f"Next step: pass the plan's valid repo-relative path or absolute path inside its main Git repository. "
+                f"{reviewed_summary}"
+            )
+            return None, ("invalid_plan_path", msg, involved)
+
+        canon_label = f"{ident.plan_repo_root} + {ident.plan_rel_path} (Part 2)"
+        main_path = main_checkout_plan_path(ident.plan_repo_root, ident.plan_rel_path)
+        plan_entry: dict[str, Any] = {
+            "raw_path": raw_path,
+            "plan_repo_root": ident.plan_repo_root,
+            "plan_rel_path": ident.plan_rel_path,
+            "main_checkout_path": str(main_path),
+        }
+        involved.append(plan_entry)
+
+        if not main_path.is_file():
+            cause = find_matching_plan_body_edit_journal(
+                conn,
+                plan_repo_root=ident.plan_repo_root,
+                plan_rel_path=ident.plan_rel_path,
+                current_body_sha256=None,
+                deleted=True,
+            )
+            cause_note = (
+                f" This plan file was deleted by applied task {cause['task_id']} (journal {cause['journal_id']})."
+                if cause is not None
+                else ""
+            )
+            msg = (
+                f"Plan {canon_label} file is missing at main checkout {main_path}.{cause_note} "
+                f"Next step: restore/commit the plan in its main Git repository and complete a converged Part 2 review. "
+                f"{reviewed_summary}"
+            )
+            return None, ("plan_file_missing", msg, involved)
+
+        current_fp = compute_plan_body_fingerprint(main_path)
+        plan_entry["current_body_sha256"] = current_fp.sha256
+        plan_entry["current_has_marker"] = current_fp.has_marker
+
+        if not current_fp.has_marker:
+            msg = (
+                f"Plan {canon_label} at {main_path} is missing the standalone body-end marker line "
+                f"'{PLAN_BODY_END_MARKER}'. "
+                f"Next step: add the marker line after the plan body, then run a Part 2 plan_review until converged. "
+                f"{reviewed_summary}"
+            )
+            return None, ("missing_body_marker", msg, involved)
+
+        latest_p2 = conn.execute(
+            "SELECT * FROM plan_reviews "
+            "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=2 "
+            "ORDER BY id DESC LIMIT 1",
+            (ident.plan_repo_root, ident.plan_rel_path),
+        ).fetchone()
+        if latest_p2 is None:
+            p1_row = conn.execute(
+                "SELECT status, review_task_id, review_turn_id FROM plan_reviews "
+                "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=1 "
+                "ORDER BY id DESC LIMIT 1",
+                (ident.plan_repo_root, ident.plan_rel_path),
+            ).fetchone()
+            p1_note = (
+                f" (Part 1 was reviewed by {p1_row['review_task_id']} turn {p1_row['review_turn_id']}, status={p1_row['status']}; Part 2 has not been reviewed.)"
+                if p1_row is not None
+                else ""
+            )
+            msg = (
+                f"Plan {canon_label} has no Part 2 plan review record.{p1_note} "
+                f"Next step: run a plan_review task with plan_part=2 for {main_path} until converged, then re-apply. "
+                f"{reviewed_summary}"
+            )
+            return None, ("part2_not_reviewed", msg, involved)
+
+        plan_entry["review_task_id"] = latest_p2["review_task_id"]
+        plan_entry["review_turn_id"] = int(latest_p2["review_turn_id"])
+        plan_entry["submitted_path"] = latest_p2["submitted_path"]
+        plan_entry["reviewed_body_sha256"] = latest_p2["submitted_body_sha256"]
+
+        if not is_plan_review_converged(dict(latest_p2)):
+            msg = (
+                f"Plan {canon_label} latest Part 2 review ({latest_p2['review_task_id']} turn {latest_p2['review_turn_id']}) "
+                f"did not converge (status={latest_p2['status']}, reason={latest_p2['reason'] or 'n/a'}). "
+                f"Next step: address review findings in the plan and re-run Part 2 plan_review until converged, then re-apply. "
+                f"{reviewed_summary}"
+            )
+            return None, ("review_not_converged", msg, involved)
+
+        if not int(latest_p2["submitted_has_marker"] or 0) or not int(latest_p2["completed_has_marker"] or 0):
+            msg = (
+                f"Plan {canon_label} latest Part 2 review ({latest_p2['review_task_id']} turn {latest_p2['review_turn_id']}) "
+                f"was recorded without the standalone body-end marker '{PLAN_BODY_END_MARKER}'. "
+                f"Next step: ensure the marker line is present and re-run Part 2 plan_review until converged. "
+                f"{reviewed_summary}"
+            )
+            return None, ("missing_body_marker", msg, involved)
+
+        reviewed_sha = str(latest_p2["submitted_body_sha256"] or "")
+        completed_sha = str(latest_p2["completed_body_sha256"] or "")
+        if current_fp.sha256 != reviewed_sha or current_fp.sha256 != completed_sha:
+            submitted_src = str(latest_p2["submitted_path"] or "")
+            cause = find_matching_plan_body_edit_journal(
+                conn,
+                plan_repo_root=ident.plan_repo_root,
+                plan_rel_path=ident.plan_rel_path,
+                current_body_sha256=current_fp.sha256,
+                deleted=False,
+            )
+            if cause is not None:
+                reason_code = "body_changed_by_apply"
+                cause_detail = (
+                    f"Plan body for {canon_label} was modified by prior apply task {cause['task_id']} "
+                    f"(turn {cause['turn_id']}, journal {cause['journal_id']}). "
+                )
+            else:
+                reason_code = "body_changed_after_review"
+                cause_detail = f"Plan body for {canon_label} changed after its latest Part 2 review. "
+
+            diff_src_hint = (
+                f" Note: reviewed copy ({submitted_src}) differs from main checkout ({main_path}); unify both before re-review."
+                if submitted_src and submitted_src != str(main_path)
+                else ""
+            )
+            msg = (
+                f"{cause_detail}"
+                f"Reviewed fingerprint={reviewed_sha[:12]} (from {submitted_src}, review {latest_p2['review_task_id']} turn {latest_p2['review_turn_id']}); "
+                f"current fingerprint={current_fp.sha256[:12]} (from main checkout {main_path}).{diff_src_hint} "
+                f"Next step: re-submit the updated plan at {main_path} for Part 2 plan_review until converged, then re-apply. "
+                f"{reviewed_summary}"
+            )
+            return None, (reason_code, msg, involved)
+
+        validated.append(plan_entry)
+
+    return validated, None

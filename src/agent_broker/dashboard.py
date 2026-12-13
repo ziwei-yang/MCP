@@ -31,7 +31,7 @@ import re
 import tempfile
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from .analytics import MANUAL_CONFIRM_NOTE, SECTION_TITLES, STATUS_ORDER
+from .analytics import MANUAL_CONFIRM_NOTE, SECTION_TITLES, SINGLE_LANE_REASON_LABELS, STATUS_ORDER
 
 STATUS_LABELS: Mapping[str, str] = {
     "ok": "正常",
@@ -578,6 +578,64 @@ def _terminal_block(sec: Mapping[str, Any], explain: bool = False) -> list[str]:
     return lines
 
 
+def _terminal_plan_gates(pg: Mapping[str, Any]) -> list[str]:
+    lines = ["Plan Gates | 计划审核与合入治理"]
+    pr = pg.get("plan_reviews") if isinstance(pg.get("plan_reviews"), Mapping) else {}
+    mb = pg.get("mechanical_batch_applies") if isinstance(pg.get("mechanical_batch_applies"), Mapping) else {}
+    rj = pg.get("plan_apply_rejections") if isinstance(pg.get("plan_apply_rejections"), Mapping) else {}
+
+    if not pg.get("plan_reviews_available"):
+        lines.append("  单路计划审核：旧库无 plan_reviews 表，已只读跳过")
+    else:
+        total_r = int(_num(pr.get("total_rounds")) or 0)
+        dual_r = int(_num(pr.get("dual_rounds")) or 0)
+        single_r = int(_num(pr.get("single_lane_rounds")) or 0)
+        by_reason = pr.get("single_lane_by_reason") if isinstance(pr.get("single_lane_by_reason"), Mapping) else {}
+        if by_reason:
+            parts = [
+                f"{k}({SINGLE_LANE_REASON_LABELS.get(str(k), str(k))})={int(_num(v) or 0)}"
+                for k, v in sorted(by_reason.items())
+            ]
+            reason_txt = " — " + "、".join(parts)
+        else:
+            reason_txt = ""
+        lines.append(f"  单路计划审核：{single_r} 轮（总计划审核 {total_r} 轮，双路 {dual_r} 轮）{reason_txt}")
+        for row in (pr.get("single_lane_rows") or [])[:20]:
+            if not isinstance(row, Mapping):
+                continue
+            rk = str(row.get("single_lane_reason") or "unspecified")
+            lbl = str(row.get("single_lane_reason_label") or SINGLE_LANE_REASON_LABELS.get(rk, rk))
+            lines.append(
+                f"    · {row.get('review_task_id', '?')} t{row.get('review_turn_id', '?')} "
+                f"[{rk} / {lbl}] {row.get('plan_rel_path', '?')} part={row.get('plan_part', '?')} "
+                f"status={row.get('status', '?')}"
+            )
+
+    if not pg.get("apply_exemptions_available"):
+        lines.append("  机械性批量合入：旧库无 apply_journals.apply_category 列，已只读跳过")
+    else:
+        mb_total = int(_num(mb.get("total")) or 0)
+        lines.append(f"  机械性批量合入（mechanical_batch）：{mb_total} 次（按 journal 计）")
+        for row in (mb.get("rows") or [])[:20]:
+            if not isinstance(row, Mapping):
+                continue
+            lines.append(
+                f"    · {row.get('journal_id', '?')} {row.get('task_id', '?')} t{row.get('turn_id', '?')} "
+                f"[mechanical_batch] status={row.get('status', '?')} repo={row.get('repo_root', '?')}"
+            )
+
+    if pg.get("rejections_available"):
+        rj_total = int(_num(rj.get("total")) or 0)
+        by_code = rj.get("by_reason_code") if isinstance(rj.get("by_reason_code"), Mapping) else {}
+        code_txt = (
+            " — " + "、".join(f"{k}={int(_num(v) or 0)}" for k, v in sorted(by_code.items()))
+            if by_code
+            else ""
+        )
+        lines.append(f"  合入计划拒绝：{rj_total} 次{code_txt}")
+    return lines
+
+
 def render_terminal(report: dict[str, Any], *, explain: bool = False) -> str:
     """Plain-text summary: a header plus a few lines per question.
 
@@ -591,6 +649,10 @@ def render_terminal(report: dict[str, Any], *, explain: bool = False) -> str:
     out.append("")
     for sec in _sections(report):
         out.extend(_terminal_block(sec, explain))
+        out.append("")
+    pg = report.get("plan_gates")
+    if isinstance(pg, Mapping):
+        out.extend(_terminal_plan_gates(pg))
         out.append("")
     return "\n".join(out).rstrip("\n") + "\n"
 
@@ -972,9 +1034,9 @@ a.pill-nav:hover{border-color:var(--accent);color:var(--accent)}
 border-radius:999px;cursor:pointer;font:inherit;font-size:13px}
 .views button.active{background:var(--accent);border-color:var(--accent);color:#fff}
 main{padding:16px 32px 40px;max-width:1180px}
-section.q{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 22px;margin:0 0 18px;
+section.q,section.panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 22px;margin:0 0 18px;
 box-shadow:0 1px 3px rgba(16,24,40,.05)}
-section.q h2{margin:0 0 12px;font-size:17px;display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+section.q h2,section.panel h2{margin:0 0 12px;font-size:17px;display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 section.q h2 .qn{color:var(--accent)}
 section.q.grayed{background:#f8f9fb}
 section.q.grayed h2,section.q.grayed .chart-single{filter:grayscale(1);opacity:.78}
@@ -1178,7 +1240,72 @@ def _section_html(sec: Mapping[str, Any]) -> str:
     return "".join(parts)
 
 
-def _appendix_html(secs: Sequence[Mapping[str, Any]]) -> str:
+def _plan_gates_html(pg: Mapping[str, Any] | None) -> str:
+    """Standalone governance card for single-lane plan reviews and mechanical_batch applies (no raw tables here)."""
+    if not isinstance(pg, Mapping):
+        return ""
+    pr = pg.get("plan_reviews") if isinstance(pg.get("plan_reviews"), Mapping) else {}
+    mb = pg.get("mechanical_batch_applies") if isinstance(pg.get("mechanical_batch_applies"), Mapping) else {}
+    rj = pg.get("plan_apply_rejections") if isinstance(pg.get("plan_apply_rejections"), Mapping) else {}
+
+    items: list[str] = []
+    if not pg.get("plan_reviews_available"):
+        items.append("<li><strong>单路计划审核</strong>：旧库无 plan_reviews 表，保持只读并照常展示旧数据。</li>")
+    else:
+        total_r = int(_num(pr.get("total_rounds")) or 0)
+        dual_r = int(_num(pr.get("dual_rounds")) or 0)
+        single_r = int(_num(pr.get("single_lane_rounds")) or 0)
+        by_reason = pr.get("single_lane_by_reason") if isinstance(pr.get("single_lane_by_reason"), Mapping) else {}
+        if by_reason:
+            bits = "、".join(
+                f"{_esc(k)}（{_esc(SINGLE_LANE_REASON_LABELS.get(str(k), str(k)))}）× {int(_num(v) or 0)}"
+                for k, v in sorted(by_reason.items())
+            )
+            reason_tail = f"：{bits}"
+        else:
+            reason_tail = "（窗口内无单路记录）"
+        items.append(
+            f"<li><strong>单路计划审核：{single_r} 轮</strong>"
+            f"（共 {total_r} 轮，双路 {dual_r} 轮，按顶层审核轮次计一次）{reason_tail}</li>"
+        )
+
+    if not pg.get("apply_exemptions_available"):
+        items.append("<li><strong>机械性批量合入</strong>：旧库无 apply_journals.apply_category 列，保持只读并照常展示旧数据。</li>")
+    else:
+        mb_total = int(_num(mb.get("total")) or 0)
+        mb_rows = [r for r in (mb.get("rows") or []) if isinstance(r, Mapping)]
+        if mb_rows:
+            preview = "、".join(
+                f"{_esc(r.get('task_id', '?'))} ({_esc(r.get('journal_id', '?'))})" for r in mb_rows[:6]
+            )
+            more = f" 等共 {mb_total} 次" if mb_total > 6 else ""
+            mb_tail = f"：{preview}{more}"
+        else:
+            mb_tail = "（窗口内无免检记录）"
+        items.append(
+            f"<li><strong>机械性批量合入（mechanical_batch）：{mb_total} 次</strong>（按 journal 计一次）{mb_tail}</li>"
+        )
+
+    if pg.get("rejections_available"):
+        rj_total = int(_num(rj.get("total")) or 0)
+        by_code = rj.get("by_reason_code") if isinstance(rj.get("by_reason_code"), Mapping) else {}
+        code_tail = (
+            "：" + "、".join(f"{_esc(k)} × {int(_num(v) or 0)}" for k, v in sorted(by_code.items()))
+            if by_code
+            else ""
+        )
+        items.append(f"<li><strong>合入计划拒绝：{rj_total} 次</strong>{code_tail}</li>")
+
+    return (
+        '<section class="panel" id="plan-gates">'
+        '<h2><span>计划审核与合入治理（Plan Gates）</span></h2>'
+        f'<div class="takeaways"><ul>{"".join(items)}</ul></div>'
+        '<p class="muted">单路审核逐轮明细与机械性批量合入逐 journal 明细收在底部「原始指标与完整明细表」附录中。</p>'
+        "</section>"
+    )
+
+
+def _appendix_html(secs: Sequence[Mapping[str, Any]], *, plan_gates: Mapping[str, Any] | None = None) -> str:
     """All raw metrics / detail tables, collapsed by default, at the very bottom of the page."""
     parts = [
         '<details class="raw-appendix" id="raw-appendix">',
@@ -1207,6 +1334,36 @@ def _appendix_html(secs: Sequence[Mapping[str, Any]]) -> str:
                          f"{_filter_box(tid)}</div>")
             parts.append(_table(tid, _columns(grows, skip=_ROW_SKIP.get(q, ("kind",))), grows,
                                 cell_cls=_q7_cell_cls(q)))
+    if isinstance(plan_gates, Mapping):
+        pr = plan_gates.get("plan_reviews") if isinstance(plan_gates.get("plan_reviews"), Mapping) else {}
+        mb = (
+            plan_gates.get("mechanical_batch_applies")
+            if isinstance(plan_gates.get("mechanical_batch_applies"), Mapping)
+            else {}
+        )
+        rj = (
+            plan_gates.get("plan_apply_rejections")
+            if isinstance(plan_gates.get("plan_apply_rejections"), Mapping)
+            else {}
+        )
+        sl_rows = [r for r in (pr.get("single_lane_rows") or []) if isinstance(r, Mapping)]
+        mb_rows = [r for r in (mb.get("rows") or []) if isinstance(r, Mapping)]
+        rj_rows = [r for r in (rj.get("rows") or []) if isinstance(r, Mapping)]
+        parts.append('<h3 class="apx-q">Plan Gates · 单路计划审核与机械性批量合入</h3>')
+        if sl_rows:
+            tid = "pg-single-lane"
+            parts.append(f'<div class="tbl-head"><h4>单路计划审核（{len(sl_rows)} 轮）</h4>{_filter_box(tid)}</div>')
+            parts.append(_table(tid, _columns(sl_rows, skip=()), sl_rows))
+        if mb_rows:
+            tid = "pg-mechanical-batch"
+            parts.append(f'<div class="tbl-head"><h4>机械性批量合入（{len(mb_rows)} 次）</h4>{_filter_box(tid)}</div>')
+            parts.append(_table(tid, _columns(mb_rows, skip=()), mb_rows))
+        if rj_rows:
+            tid = "pg-apply-rejections"
+            parts.append(f'<div class="tbl-head"><h4>合入计划拒绝（{len(rj_rows)} 次）</h4>{_filter_box(tid)}</div>')
+            parts.append(_table(tid, _columns(rj_rows, skip=()), rj_rows))
+        if not (sl_rows or mb_rows or rj_rows):
+            parts.append('<p class="muted">Plan Gates 明细：窗口内暂无记录。</p>')
     parts.append("</div></details>")
     return "".join(parts)
 
@@ -1262,7 +1419,11 @@ def render_html(report: dict[str, Any]) -> str:
         f'<button type="button" data-show="gray">只看置灰（{n_gray}）</button></div></nav>',
         "<main>",
         "".join(_section_html(s) for s in secs),
-        _appendix_html(secs),
+        _plan_gates_html(report.get("plan_gates") if isinstance(report.get("plan_gates"), Mapping) else None),
+        _appendix_html(
+            secs,
+            plan_gates=report.get("plan_gates") if isinstance(report.get("plan_gates"), Mapping) else None,
+        ),
         "</main>",
         "<footer><p>非 ok 的问题一律置灰并列出原因，不下结论；所有数字都来自报告里的 metrics / rows，"
         "原始指标与明细表收在页面底部的折叠附录里。本页是离线单文件，不加载任何外部资源。</p></footer>",

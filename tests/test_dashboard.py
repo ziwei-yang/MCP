@@ -846,3 +846,73 @@ def test_cli_dashboard_explain_flag(cli_env: Path, monkeypatch, capsys) -> None:
     assert "评估方式" in out and "计算公式" in out and "怎么看" in out and "注意事项" in out
     assert "建议需人工确认" in out
     assert not (cli_env / "state.db").exists()  # still read-only: never creates/migrates a DB
+
+
+def test_dashboard_plan_gates_window_filtering_and_html_invariants(tmp_path: Path) -> None:
+    db_path = tmp_path / "state.db"
+    BrokerDB(db_path)
+    now = 1_797_000_000.0
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO tasks(task_id, role, mode, repo_root, workdir, target_branch, base_oid, created_at, updated_at) "
+            "VALUES ('t-pr-in','plan_review','read_only','/r','/r','main','a',?,?)",
+            (now - 100.0, now - 100.0),
+        )
+        conn.execute(
+            "INSERT INTO turns(task_id, turn_id, prompt, status, created_at, ended_at) "
+            "VALUES ('t-pr-in',1,'p','completed',?,?)",
+            (now - 100.0, now - 90.0),
+        )
+        conn.execute(
+            "INSERT INTO plan_reviews("
+            "review_task_id, review_turn_id, plan_repo_root, plan_rel_path, plan_part, "
+            "submitted_path, submitted_body_sha256, submitted_has_marker, completed_body_sha256, "
+            "completed_has_marker, review_mode, single_lane_reason, status, converged, reason, "
+            "lanes_json, created_at, completed_at"
+            ") VALUES ('t-pr-in',1,'/r','wip/a/plan.md',2,'/r/wip/a/plan.md','sha1',1,'sha1',1,"
+            "'single','pool_degraded','converged',1,'converged','[]',?,?)",
+            (now - 100.0, now - 90.0),
+        )
+        # Out-of-window plan review (must be excluded by since/until)
+        conn.execute(
+            "INSERT INTO tasks(task_id, role, mode, repo_root, workdir, target_branch, base_oid, created_at, updated_at) "
+            "VALUES ('t-pr-old','plan_review','read_only','/r','/r','main','a',?,?)",
+            (now - 90 * 86400.0, now - 90 * 86400.0),
+        )
+        conn.execute(
+            "INSERT INTO turns(task_id, turn_id, prompt, status, created_at, ended_at) "
+            "VALUES ('t-pr-old',1,'p','completed',?,?)",
+            (now - 90 * 86400.0, now - 90 * 86400.0),
+        )
+        conn.execute(
+            "INSERT INTO plan_reviews("
+            "review_task_id, review_turn_id, plan_repo_root, plan_rel_path, plan_part, "
+            "submitted_path, submitted_body_sha256, submitted_has_marker, completed_body_sha256, "
+            "completed_has_marker, review_mode, single_lane_reason, status, converged, reason, "
+            "lanes_json, created_at, completed_at"
+            ") VALUES ('t-pr-old',1,'/r','wip/old/plan.md',2,'/r/wip/old/plan.md','sha0',1,'sha0',1,"
+            "'single','explicit_worker','converged',1,'converged','[]',?,?)",
+            (now - 90 * 86400.0, now - 90 * 86400.0),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    rep = build_report(
+        db_path,
+        since=now - 3600.0,
+        until=now + 60.0,
+        tier_schedule_path=tmp_path / "none.yaml",
+    )
+    assert rep["plan_gates"]["plan_reviews"]["single_lane_rounds"] == 1
+    assert rep["plan_gates"]["plan_reviews"]["single_lane_by_reason"] == {"pool_degraded": 1}
+
+    page = render_html(rep)
+    apx = _appendix_body(page)
+    assert page.count('<section class="q') == 7
+    assert page.count("<table") == apx.count("<table")
+    assert page.count('data-v="') == apx.count('data-v="')
+    assert "pool_degraded" in page
+    assert "t-pr-old" not in page
+    assert not FORBIDDEN.search(page)

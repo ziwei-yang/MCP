@@ -130,16 +130,26 @@ def create_mcp_server(service: BrokerService | None = None) -> _MCPServer:
         action: str,
         expected_patch_sha256: str | None = None,
         require_review_match: bool = False,
+        plan_paths: list[str] | None = None,
+        apply_category: str | None = None,
         resolution: str | None = None,
         note: str = "",
     ) -> str:
-        """Perform diff, apply, discard, or resolve_conflict on a write task (code_review gate is opt-in via require_review_match=True)."""
+        """Perform diff, apply, discard, or resolve_conflict on a write task.
+
+        For ``action="apply"`` when code files are modified and plan-review enforcement is enabled:
+        - Pass ``plan_paths`` (list of repo-relative or absolute paths to plans with converged Part 2 reviews), OR
+        - Pass ``apply_category="mechanical_batch"`` for mechanical batch work (mutually exclusive with ``plan_paths``).
+        Code-review gate remains independently opt-in via ``require_review_match=True``.
+        """
         return _safe(
             lambda: svc.worktree_action(
                 task_id,
                 action,
                 expected_patch_sha256=expected_patch_sha256,
                 require_review_match=require_review_match,
+                plan_paths=plan_paths,
+                apply_category=apply_category,
                 resolution=resolution,
                 note=note,
             )

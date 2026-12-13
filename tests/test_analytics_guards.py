@@ -52,7 +52,11 @@ _ALLOWED_KEYS_SNAPSHOT: dict[str, tuple[str, ...]] = {
         "stale_max_age_seconds",
         "ttl_seconds",
     ),
-    "defaults.safety": ("extra_forbidden_models",),
+    "defaults.safety": (
+        "extra_forbidden_models",
+        "require_plan_review_on_apply",
+        "shared_rule_dictionary_path",
+    ),
 }
 
 # Snapshot of the pre-existing schema (taken before T1). Columns may only ever be ADDED.
@@ -74,11 +78,19 @@ _EXISTING_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
 
 # Only these additive columns / tables are approved by plan §2.2.
 _APPROVED_NEW_COLUMNS: dict[str, frozenset[str]] = {
+    "apply_journals": frozenset({"apply_category", "plan_paths_json", "plan_body_edits_json"}),
     "attempts": frozenset({"token_status", "token_source"}),
     "tasks": frozenset({"origin"}),
 }
 _APPROVED_NEW_TABLES = frozenset(
-    {"main_chat_usage_hourly", "main_chat_scan_state", "main_chat_seen_ids", "benchmark_runs", "plan_reviews"}
+    {
+        "main_chat_usage_hourly",
+        "main_chat_scan_state",
+        "main_chat_seen_ids",
+        "benchmark_runs",
+        "plan_reviews",
+        "plan_apply_rejections",
+    }
 )
 
 

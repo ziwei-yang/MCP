@@ -64,6 +64,7 @@ class ErrorCode(StrEnum):
     APPLY_IN_PROGRESS = "apply_in_progress"
     PATCH_MISMATCH = "patch_mismatch"
     REVIEW_NOT_APPROVED = "review_not_approved"
+    PLAN_REVIEW_REQUIRED = "plan_review_required"
     CONFLICT_MANUAL = "conflict_manual"
 
 
@@ -194,6 +195,8 @@ class ExecutionDefaults:
 @dataclass(frozen=True)
 class SafetyDefaults:
     extra_forbidden_models: tuple[str, ...] = ()
+    require_plan_review_on_apply: bool = False
+    shared_rule_dictionary_path: str | None = None
 
 
 @dataclass(frozen=True)

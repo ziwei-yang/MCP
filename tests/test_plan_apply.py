@@ -1,0 +1,1247 @@
+"""T3 tests: plan-gated apply, dictionary fallback, rejection logging, exemptions, git flows, and display."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import time
+from typing import Any
+
+import pytest
+import yaml
+
+from agent_broker.adapters.base import LaunchPlan, ParsedTurnResult
+from agent_broker.analytics import build_report
+import agent_broker.cli as cli_mod
+from agent_broker.config import DEFAULT_CONFIG_YAML, parse_and_validate_config
+from agent_broker.dashboard import render_html, render_terminal, report_to_json
+from agent_broker.db import BrokerDB, BrokerDBError
+from agent_broker.git_ops import (
+    apply_task,
+    capture_immutable_artifact,
+    create_worktree,
+    inspect_repo_baseline,
+)
+from agent_broker.mcp_server import create_mcp_server
+from agent_broker.models import (
+    AttemptStatus,
+    ErrorCode,
+    ProbeResult,
+    QuotaSnapshot,
+    ReviewVerdict,
+    WindowUsage,
+)
+from agent_broker.plan_review import (
+    PLAN_BODY_END_MARKER,
+    SINGLE_LANE_CONFIG_SINGLE,
+    SINGLE_LANE_EXPLICIT_WORKER,
+    SINGLE_LANE_POOL_DEGRADED,
+    SINGLE_LANE_STICKY_RESUME,
+    PlanReviewSettlement,
+    build_plan_review_binding,
+    compute_plan_body_fingerprint,
+)
+from agent_broker.proc import compute_cred_fingerprint
+from agent_broker.runner import AdapterRegistry, BrokerService
+
+FORBIDDEN_HTML_URL_RE = re.compile(r"https?://|//cdn", re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# Fixtures & helpers
+# ---------------------------------------------------------------------------
+
+
+def _sample_rule_dict_text(
+    *,
+    code_exts: list[str] | None = None,
+    code_names: list[str] | None = None,
+    config_exts: list[str] | None = None,
+    draft_dirs: list[str] | None = None,
+    malformed: bool = False,
+) -> str:
+    if malformed:
+        return (
+            "# Broken Dictionary\n"
+            "<!-- rule-dict:config:start -->\n"
+            "```json\n{not valid json\n```\n"
+            "<!-- rule-dict:config:end -->\n"
+        )
+    cfg = {
+        "version": 1,
+        "fresh_calls": 50,
+        "notes": {"block": "blocked", "stop": "stop", "danger": "danger"},
+        "edit_code": {
+            "code_exts": code_exts if code_exts is not None else [".py", ".sh", ".cpp", ".ts"],
+            "code_names": code_names if code_names is not None else ["Makefile", "Dockerfile"],
+            "config_exts": config_exts if config_exts is not None else [".yaml", ".yml", ".json", ".toml"],
+            "draft_dirs": draft_dirs if draft_dirs is not None else ["wip", "issues"],
+        },
+        "wrappers": {},
+        "command_triggers": [],
+        "deny": [],
+    }
+    return (
+        "# Rule Dictionary\n\n"
+        "<!-- rule-dict:index:start -->\n- test\n<!-- rule-dict:index:end -->\n\n"
+        "<!-- rule-dict:config:start -->\n```json\n"
+        + json.dumps(cfg, indent=2)
+        + "\n```\n<!-- rule-dict:config:end -->\n"
+    )
+
+
+def _install_repo_dictionary(repo: Path, dict_text: str | None = None, *, commit: bool = True) -> Path:
+    rules_dir = repo / "rules"
+    rules_dir.mkdir(parents=True, exist_ok=True)
+    dict_path = rules_dir / "rule_dictionary.md"
+    dict_path.write_text(dict_text if dict_text is not None else _sample_rule_dict_text(), encoding="utf-8")
+    (repo / "AGENTS.md").write_text(
+        '# Rules\n<!-- rule-dict:index:start src="rules/rule_dictionary.md" -->\n<!-- rule-dict:index:end -->\n',
+        encoding="utf-8",
+    )
+    if commit:
+        subprocess.run(["git", "add", "AGENTS.md", "rules/rule_dictionary.md"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add rule dictionary"], cwd=repo, check=True)
+    return dict_path
+
+
+def _init_repo(
+    path: Path,
+    *,
+    files: dict[str, str] | None = None,
+    with_dict: bool = False,
+    dict_text: str | None = None,
+) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=path, check=True)
+    base_files = {"README.md": "init\n", "src/app.py": "print('v1')\n"}
+    if files:
+        base_files.update(files)
+    for rel, content in base_files.items():
+        fp = path / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=path, check=True)
+    if with_dict:
+        _install_repo_dictionary(path, dict_text=dict_text, commit=True)
+    return path
+
+
+def _write_plan(
+    path: Path,
+    body: str = "# Plan\n\n## Part 1\nLogic.\n\n## Part 2\nDetails.\n",
+    *,
+    with_marker: bool = True,
+    tail: str = "## 评审记录\n初始。\n",
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if with_marker:
+        path.write_text(f"{body}{PLAN_BODY_END_MARKER}\n{tail}", encoding="utf-8")
+    else:
+        path.write_text(body, encoding="utf-8")
+    return path
+
+
+def _make_config_yaml(
+    *,
+    require_plan_review_on_apply: bool | None = True,
+    shared_rule_dictionary_path: str | None = None,
+) -> str:
+    d = yaml.safe_load(DEFAULT_CONFIG_YAML)
+    if require_plan_review_on_apply is not None:
+        d["defaults"]["safety"]["require_plan_review_on_apply"] = require_plan_review_on_apply
+    if shared_rule_dictionary_path is not None:
+        d["defaults"]["safety"]["shared_rule_dictionary_path"] = shared_rule_dictionary_path
+    return yaml.safe_dump(d, sort_keys=False)
+
+
+def _make_service(
+    tmp_path: Path,
+    *,
+    require_plan_review_on_apply: bool | None = True,
+    shared_rule_dictionary_path: str | None = None,
+    registry: AdapterRegistry | None = None,
+) -> tuple[BrokerService, Path, Path]:
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        _make_config_yaml(
+            require_plan_review_on_apply=require_plan_review_on_apply,
+            shared_rule_dictionary_path=shared_rule_dictionary_path,
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(cfg_path, 0o600)
+    state_dir = tmp_path / "state"
+    svc = BrokerService(config_path=cfg_path, state_dir=state_dir, registry=registry)
+    cfg, _ = svc.load_config()
+    # Seed fresh quota snapshots so claims/runs work cleanly without external CLI probes.
+    for acc_id, drv, bucket in (
+        ("agy_acc01", "agy", "gemini"),
+        ("codex_acc01", "codex", "default"),
+        ("claude_acc01", "claude", "default"),
+    ):
+        seq = svc.db.acquire_probe_lease(acc_id, 10.0)
+        if seq is not None:
+            svc.db.commit_probe_snapshot(
+                cfg,
+                acc_id,
+                f"{acc_id}@example.com",
+                compute_cred_fingerprint([]),
+                seq,
+                1.0,
+                [
+                    QuotaSnapshot(
+                        "",
+                        drv,
+                        bucket,
+                        {"5h": WindowUsage("5h", 5.0), "7d": WindowUsage("7d", 5.0)},
+                        True,
+                        seq,
+                        1.0,
+                        2.0,
+                    )
+                ],
+            )
+    return svc, cfg_path, state_dir
+
+
+def _create_completed_write_task(
+    svc: BrokerService,
+    repo: Path,
+    edits: dict[str, str | None],
+    *,
+    prompt: str = "implement change",
+) -> tuple[str, str, Path]:
+    """Create a write task, apply ``edits`` in its isolated worktree, capture artifact, and mark completed."""
+    base = inspect_repo_baseline(repo, require_clean=True)
+    tid, _ = svc.db.create_task(
+        role="implement",
+        mode="write",
+        prompt=prompt,
+        repo_root=str(base.repo_root),
+        workdir=str(repo),
+        target_branch=base.target_branch,
+        base_oid=base.base_oid,
+    )
+    wt = svc.state_dir / "worktrees" / tid
+    create_worktree(base.repo_root, base.base_oid, wt)
+    for rel, content in edits.items():
+        target = wt / rel
+        if content is None:
+            if target.exists() or target.is_symlink():
+                target.unlink()
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+    art = capture_immutable_artifact(wt, base.base_oid, svc.state_dir / "artifacts" / f"{tid}_t1")
+    cfg = svc.db.get_published_config()
+    assert cfg is not None
+    claim = svc.db.claim_attempt(cfg, tid, 1, 100, "s0")
+    assert claim.claimed and claim.attempt_id
+    svc.db.cas_start_running(claim.attempt_id, 101, "w0", 900)
+    svc.db.cas_complete_attempt(
+        claim.attempt_id,
+        status=AttemptStatus.COMPLETED,
+        summary={"ok": True},
+        session_id=f"sess-{tid}",
+        patch_sha256=art.patch_sha256,
+        artifact_dir=str(art.artifact_dir),
+        worktree_path=str(wt),
+    )
+    return tid, art.patch_sha256, wt
+
+
+def _record_plan_review_round(
+    svc: BrokerService,
+    *,
+    plan_path: str | Path,
+    base_repo_root: Path,
+    plan_part: int = 2,
+    converged: bool = True,
+    status: str | None = None,
+    review_mode: str = "dual",
+    single_lane_reason: str | None = None,
+    reason: str | None = None,
+    now: float | None = None,
+) -> tuple[str, int]:
+    """Create and settle a realistic top-level plan_review round in DB."""
+    binding = build_plan_review_binding(str(plan_path), plan_part, base_repo_root=base_repo_root)
+    base = inspect_repo_baseline(base_repo_root, require_clean=False)
+    ts = time.time() if now is None else now
+    tid, turn_id = svc.db.create_task(
+        role="plan_review",
+        mode="read_only",
+        prompt=f"review part {plan_part}",
+        repo_root=str(base.repo_root),
+        workdir=str(base.repo_root),
+        target_branch=base.target_branch,
+        base_oid=base.base_oid,
+        plan_review=binding,
+        now=ts,
+    )
+    cfg = svc.db.get_published_config()
+    assert cfg is not None
+    final_status = status if status is not None else ("converged" if converged else "not_converged")
+    final_reason = reason if reason is not None else ("converged" if converged else "blocking issues remain (P0=0, P1=1)")
+    lanes = (
+        {"worker_id": "codex_acc01", "status": "completed", "valid": True, "converged": converged, "p0": 0, "p1": 0 if converged else 1, "p2": 0},
+    ) if review_mode == "single" else (
+        {"worker_id": "codex_acc01", "status": "completed", "valid": True, "converged": converged, "p0": 0, "p1": 0 if converged else 1, "p2": 0},
+        {"worker_id": "opus_acc01", "status": "completed", "valid": True, "converged": converged, "p0": 0, "p1": 0, "p2": 0},
+    )
+    settlement = PlanReviewSettlement(
+        review_mode=review_mode,
+        single_lane_reason=single_lane_reason,
+        status=final_status,
+        converged=converged and final_status == "converged",
+        reason=final_reason,
+        completed_body_sha256=binding.body_sha256,
+        completed_has_marker=binding.has_marker,
+        lanes=lanes,
+    )
+    if status == "pending":
+        return tid, turn_id
+    claim = svc.db.claim_attempt(cfg, tid, turn_id, 200, "r0", now=ts)
+    assert claim.claimed and claim.attempt_id
+    svc.db.cas_start_running(claim.attempt_id, 201, "rw0", 900, now=ts)
+    svc.db.cas_complete_attempt(
+        claim.attempt_id,
+        status=AttemptStatus.COMPLETED,
+        summary={"plan_review": settlement.to_summary_dict()},
+        session_id=f"rs-{tid}",
+        plan_review_settlement=settlement,
+        now=ts + 1.0,
+    )
+    return tid, turn_id
+
+
+def _call_mcp_tool(mcp_server: Any, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    raw = asyncio.run(mcp_server.call_tool(name, arguments))
+    if hasattr(raw, "content"):
+        blocks = raw.content
+    elif isinstance(raw, tuple):
+        blocks = raw[0]
+    else:
+        blocks = raw
+    text = blocks[0].text if isinstance(blocks, list) else str(blocks)
+    return json.loads(text)
+
+
+def _git_head(repo: Path) -> str:
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+
+def _git_status(repo: Path) -> str:
+    return subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True).strip()
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# 1. Normal apply failing tests (all gate cases + dictionary resolution)
+# ---------------------------------------------------------------------------
+
+
+def test_apply_empty_manifest_and_docs_only_bypass_plan_check(tmp_path: Path) -> None:
+    # No dictionary configured at all -> empty manifest still succeeds directly!
+    repo_empty = _init_repo(tmp_path / "repo_empty", with_dict=False)
+    svc_no_dict, _, _ = _make_service(tmp_path / "svc1", require_plan_review_on_apply=True)
+    tid_empty, sha_empty, _ = _create_completed_write_task(svc_no_dict, repo_empty, {})
+    res_empty = svc_no_dict.worktree_action(tid_empty, "apply", expected_patch_sha256=sha_empty, require_review_match=False)
+    assert res_empty["status"] == "applied"
+
+    # Docs-only change in repo with dictionary -> passes without plan_paths
+    repo_doc = _init_repo(tmp_path / "repo_doc", with_dict=True)
+    svc_doc, _, _ = _make_service(tmp_path / "svc2", require_plan_review_on_apply=True)
+    tid_doc, sha_doc, _ = _create_completed_write_task(
+        svc_doc, repo_doc, {"docs/guide.md": "# Guide\n", "wip/notes.md": "draft\n"}
+    )
+    res_doc = svc_doc.worktree_action(tid_doc, "apply", expected_patch_sha256=sha_doc, require_review_match=False)
+    assert res_doc["status"] == "applied"
+    assert (repo_doc / "docs/guide.md").read_text(encoding="utf-8") == "# Guide\n"
+
+
+def test_apply_code_without_plan_rejected_preserves_state_and_logs_each_retry(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo", with_dict=True)
+    svc, _, _ = _make_service(tmp_path, require_plan_review_on_apply=True)
+    tid, sha, wt = _create_completed_write_task(svc, repo, {"src/app.py": "print('v2')\n"})
+
+    head_before = _git_head(repo)
+    app_before = (repo / "src/app.py").read_text(encoding="utf-8")
+
+    # 1st attempt without plan_paths -> rejected
+    with pytest.raises(BrokerDBError) as ei1:
+        svc.worktree_action(tid, "apply", expected_patch_sha256=sha, require_review_match=False)
+    assert ei1.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert "src/app.py" in ei1.value.message
+
+    # Target repo untouched, worktree & artifact intact, no apply_journal, apply_status='none'
+    assert _git_head(repo) == head_before
+    assert _git_status(repo) == ""
+    assert (repo / "src/app.py").read_text(encoding="utf-8") == app_before
+    assert wt.exists() and (wt / "src/app.py").read_text(encoding="utf-8") == "print('v2')\n"
+    task, turn = svc.db.get_task_and_turn(tid)
+    assert task["apply_status"] == "none"
+    assert turn["patch_sha256"] == sha
+    with svc.db.readonly() as conn:
+        j_cnt = conn.execute("SELECT COUNT(*) FROM apply_journals WHERE task_id=?", (tid,)).fetchone()[0]
+        r_rows = conn.execute("SELECT * FROM plan_apply_rejections WHERE task_id=? ORDER BY id ASC", (tid,)).fetchall()
+    assert j_cnt == 0
+    assert len(r_rows) == 1
+    assert r_rows[0]["reason_code"] == "missing_plan_path"
+    assert r_rows[0]["patch_sha256"] == sha
+
+    # 2nd identical retry -> still rejected AND appends a 2nd rejection row
+    with pytest.raises(BrokerDBError) as ei2:
+        svc.worktree_action(tid, "apply", expected_patch_sha256=sha, require_review_match=False)
+    assert ei2.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    res_info = svc.get_result(tid)
+    assert len(res_info["plan_apply_rejections"]) == 2
+    assert all(r["reason_code"] == "missing_plan_path" for r in res_info["plan_apply_rejections"])
+
+
+def test_apply_plan_gate_distinct_rejection_reasons_and_valid_pass(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo", with_dict=True)
+    plan_repo = _init_repo(tmp_path / "plan_repo")
+    svc, _, _ = _make_service(tmp_path, require_plan_review_on_apply=True)
+    tid, sha, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('v2')\n"})
+
+    # 1. Invalid plan path (outside git repo) -> rejected
+    outside_plan = _write_plan(tmp_path / "not_a_repo" / "plan.md")
+    with pytest.raises(BrokerDBError) as ei_inv:
+        svc.worktree_action(
+            tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(outside_plan)]
+        )
+    assert ei_inv.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert "Git" in ei_inv.value.message or "outside" in ei_inv.value.message
+
+    # 2. Only Part 1 reviewed -> rejected with part2_not_reviewed and lists reviewed plans with repo
+    p_part1 = _write_plan(plan_repo / "wip/p1/plan.md", with_marker=True)
+    _record_plan_review_round(svc, plan_path=p_part1, base_repo_root=plan_repo, plan_part=1, converged=True)
+    with pytest.raises(BrokerDBError) as ei_p1:
+        svc.worktree_action(
+            tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(p_part1)]
+        )
+    assert ei_p1.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert str(plan_repo.resolve()) in ei_p1.value.message
+    assert "wip/p1/plan.md" in ei_p1.value.message
+
+    # 3. Part 2 reviewed but NOT converged -> rejected
+    p_unconv = _write_plan(plan_repo / "wip/unconv/plan.md", with_marker=True)
+    _record_plan_review_round(svc, plan_path=p_unconv, base_repo_root=plan_repo, plan_part=2, converged=False)
+    with pytest.raises(BrokerDBError) as ei_uc:
+        svc.worktree_action(
+            tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(p_unconv)]
+        )
+    assert ei_uc.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert "wip/unconv/plan.md" in ei_uc.value.message
+
+    # 4. Missing marker (even if reviewed Part 2 converged on full file) -> rejected
+    p_nomark = _write_plan(plan_repo / "wip/nomark/plan.md", with_marker=False)
+    _record_plan_review_round(svc, plan_path=p_nomark, base_repo_root=plan_repo, plan_part=2, converged=True)
+    with pytest.raises(BrokerDBError) as ei_nm:
+        svc.worktree_action(
+            tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(p_nomark)]
+        )
+    assert ei_nm.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert PLAN_BODY_END_MARKER in ei_nm.value.message or "marker" in ei_nm.value.message.lower()
+
+    # 5. Body changed after Part 2 review -> rejected with fingerprint sources
+    p_changed = _write_plan(plan_repo / "wip/changed/plan.md", body="# Original Body\n", with_marker=True)
+    _record_plan_review_round(svc, plan_path=p_changed, base_repo_root=plan_repo, plan_part=2, converged=True)
+    _write_plan(p_changed, body="# Edited Body After Review\n", with_marker=True)
+    with pytest.raises(BrokerDBError) as ei_ch:
+        svc.worktree_action(
+            tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(p_changed)]
+        )
+    assert ei_ch.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert str(p_changed.resolve()) in ei_ch.value.message
+
+    # 6. Multi-plan where one is valid and one fails -> rejected
+    p_valid = _write_plan(plan_repo / "wip/valid/plan.md", body="# Valid Plan\n", with_marker=True)
+    _record_plan_review_round(svc, plan_path=p_valid, base_repo_root=plan_repo, plan_part=2, converged=True)
+    with pytest.raises(BrokerDBError) as ei_multi:
+        svc.worktree_action(
+            tid,
+            "apply",
+            expected_patch_sha256=sha,
+            require_review_match=False,
+            plan_paths=[str(p_valid), str(p_unconv)],
+        )
+    assert ei_multi.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+
+    # Verify distinct reason_codes were logged
+    rejs = svc.get_result(tid)["plan_apply_rejections"]
+    codes = [r["reason_code"] for r in rejs]
+    assert codes == [
+        "invalid_plan_path",
+        "part2_not_reviewed",
+        "review_not_converged",
+        "missing_body_marker",
+        "body_changed_after_review",
+        "review_not_converged",
+    ]
+
+    # 7. Append only after marker on valid plan -> STILL passes!
+    _write_plan(p_valid, body="# Valid Plan\n", with_marker=True, tail="## 评审记录\n第 2 轮收敛。\n")
+    res_ok = svc.worktree_action(
+        tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(p_valid)]
+    )
+    assert res_ok["status"] == "applied"
+    assert (repo / "src/app.py").read_text(encoding="utf-8") == "print('v2')\n"
+
+
+def test_apply_worktree_submitted_plan_differs_from_main_checkout_reports_both_sources(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo", with_dict=True)
+    plan_repo = _init_repo(tmp_path / "plan_repo")
+    main_plan = _write_plan(plan_repo / "wip/wt/plan.md", body="# Main checkout version\n", with_marker=True)
+    subprocess.run(["git", "add", "wip/wt/plan.md"], cwd=plan_repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add plan"], cwd=plan_repo, check=True)
+
+    wt_plan_repo = tmp_path / "plan_repo_wt"
+    subprocess.run(["git", "worktree", "add", "-q", "-b", "plan-branch", str(wt_plan_repo)], cwd=plan_repo, check=True)
+    wt_plan = wt_plan_repo / "wip/wt/plan.md"
+    _write_plan(wt_plan, body="# Worktree copy edited before review\n", with_marker=True)
+
+    svc, _, _ = _make_service(tmp_path, require_plan_review_on_apply=True)
+    # Submit the linked-worktree copy for review (canonicalizes to plan_repo/wip/wt/plan.md)
+    _record_plan_review_round(svc, plan_path=wt_plan, base_repo_root=wt_plan_repo, plan_part=2, converged=True)
+
+    tid, sha, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('v2')\n"})
+    with pytest.raises(BrokerDBError) as ei:
+        svc.worktree_action(
+            tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(main_plan)]
+        )
+    assert ei.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    # Must explicitly tell where BOTH fingerprints came from (submitted worktree path vs main checkout path)
+    assert str(wt_plan.resolve()) in ei.value.message
+    assert str(main_plan.resolve()) in ei.value.message
+
+
+def test_apply_dictionary_precedence_shared_fallback_and_both_unavailable(tmp_path: Path) -> None:
+    shared_dict = tmp_path / "shared_rules" / "rule_dictionary.md"
+    shared_dict.parent.mkdir(parents=True, exist_ok=True)
+    shared_dict.write_text(_sample_rule_dict_text(code_exts=[".py"]), encoding="utf-8")
+
+    # Case A: Target repo dictionary overrides shared dictionary (.custom treated as code ONLY in target repo)
+    repo_custom = _init_repo(
+        tmp_path / "repo_custom",
+        with_dict=True,
+        dict_text=_sample_rule_dict_text(code_exts=[".custom"], code_names=[], config_exts=[]),
+    )
+    svc_a, _, _ = _make_service(
+        tmp_path / "svc_a",
+        require_plan_review_on_apply=True,
+        shared_rule_dictionary_path=str(shared_dict),
+    )
+    tid_a, sha_a, _ = _create_completed_write_task(svc_a, repo_custom, {"mod.custom": "x = 1\n"})
+    with pytest.raises(BrokerDBError) as ei_a:
+        svc_a.worktree_action(tid_a, "apply", expected_patch_sha256=sha_a, require_review_match=False)
+    assert ei_a.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert "mod.custom" in ei_a.value.message
+
+    # Case B: Target repo has NO dictionary -> falls back to shared_rule_dictionary_path with target repo as workspace_root
+    repo_nodict = _init_repo(tmp_path / "repo_nodict", with_dict=False)
+    svc_b, _, _ = _make_service(
+        tmp_path / "svc_b",
+        require_plan_review_on_apply=True,
+        shared_rule_dictionary_path=str(shared_dict),
+    )
+    tid_b, sha_b, _ = _create_completed_write_task(svc_b, repo_nodict, {"src/app.py": "print('fallback')\n"})
+    with pytest.raises(BrokerDBError) as ei_b:
+        svc_b.worktree_action(tid_b, "apply", expected_patch_sha256=sha_b, require_review_match=False)
+    assert ei_b.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert "src/app.py" in ei_b.value.message
+
+    # Case C: Both unavailable (no target dict, shared_rule_dictionary_path unset) -> rejected with dictionary_unavailable
+    svc_c, _, _ = _make_service(tmp_path / "svc_c", require_plan_review_on_apply=True, shared_rule_dictionary_path=None)
+    tid_c, sha_c, _ = _create_completed_write_task(svc_c, repo_nodict, {"docs/readme.md": "hello\n"})
+    with pytest.raises(BrokerDBError) as ei_c:
+        svc_c.worktree_action(tid_c, "apply", expected_patch_sha256=sha_c, require_review_match=False)
+    assert ei_c.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert "shared_rule_dictionary_path" in ei_c.value.message
+    rejs_c = svc_c.get_result(tid_c)["plan_apply_rejections"]
+    assert len(rejs_c) == 1 and rejs_c[0]["reason_code"] == "dictionary_unavailable"
+
+    # Case D: Target repo dictionary malformed AND shared dictionary unreadable -> rejected
+    repo_bad = _init_repo(tmp_path / "repo_bad", with_dict=True, dict_text=_sample_rule_dict_text(malformed=True))
+    svc_d, _, _ = _make_service(
+        tmp_path / "svc_d",
+        require_plan_review_on_apply=True,
+        shared_rule_dictionary_path=str(tmp_path / "missing_dict.md"),
+    )
+    tid_d, sha_d, _ = _create_completed_write_task(svc_d, repo_bad, {"src/app.py": "print('x')\n"})
+    with pytest.raises(BrokerDBError) as ei_d:
+        svc_d.worktree_action(tid_d, "apply", expected_patch_sha256=sha_d, require_review_match=False)
+    assert ei_d.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert "missing_dict.md" in ei_d.value.message
+
+
+def test_apply_draft_dir_code_vs_config_and_code_deletion(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo", with_dict=True)
+    svc, _, _ = _make_service(tmp_path, require_plan_review_on_apply=True)
+
+    # 1. Config inside draft dir (wip/draft.yaml) -> NOT code -> passes directly
+    tid_dcfg, sha_dcfg, _ = _create_completed_write_task(svc, repo, {"wip/draft.yaml": "a: 1\n"})
+    assert svc.worktree_action(tid_dcfg, "apply", expected_patch_sha256=sha_dcfg, require_review_match=False)["status"] == "applied"
+    subprocess.run(["git", "add", "wip/draft.yaml"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "commit draft cfg"], cwd=repo, check=True)
+
+    # 2. Code inside draft dir (wip/helper.py) -> IS code -> rejected without plan
+    tid_dcode, sha_dcode, _ = _create_completed_write_task(svc, repo, {"wip/helper.py": "x = 1\n"})
+    with pytest.raises(BrokerDBError) as ei_dc:
+        svc.worktree_action(tid_dcode, "apply", expected_patch_sha256=sha_dcode, require_review_match=False)
+    assert ei_dc.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert "wip/helper.py" in ei_dc.value.message
+
+    # 3. Non-draft config (settings.yaml) -> IS code -> rejected without plan
+    tid_cfg, sha_cfg, _ = _create_completed_write_task(svc, repo, {"settings.yaml": "x: 1\n"})
+    with pytest.raises(BrokerDBError) as ei_cfg:
+        svc.worktree_action(tid_cfg, "apply", expected_patch_sha256=sha_cfg, require_review_match=False)
+    assert ei_cfg.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert "settings.yaml" in ei_cfg.value.message
+
+    # 4. Deleting a code file (src/app.py) -> IS code -> rejected without plan
+    tid_del, sha_del, _ = _create_completed_write_task(svc, repo, {"src/app.py": None})
+    with pytest.raises(BrokerDBError) as ei_del:
+        svc.worktree_action(tid_del, "apply", expected_patch_sha256=sha_del, require_review_match=False)
+    assert ei_del.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert "src/app.py" in ei_del.value.message
+
+
+def test_code_review_gate_and_plan_review_gate_are_independent(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo", with_dict=True)
+    plan_repo = _init_repo(tmp_path / "plan_repo")
+    plan = _write_plan(plan_repo / "wip/ind/plan.md", with_marker=True)
+    svc, _, _ = _make_service(tmp_path, require_plan_review_on_apply=True)
+    _record_plan_review_round(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2, converged=True)
+
+    tid, sha, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('v2')\n"})
+    # Create a pending code_review for tid -> require_review_match=True must block even with valid plan!
+    rev_id, _ = svc.db.create_task(
+        role="code_review",
+        mode="read_only",
+        prompt="review code",
+        repo_root=str(repo),
+        workdir=str(repo),
+        target_branch="main",
+        base_oid=_git_head(repo),
+        source_task_id=tid,
+        source_turn_id=1,
+        source_patch_sha256=sha,
+    )
+    with pytest.raises(BrokerDBError) as ei_rev:
+        svc.worktree_action(
+            tid, "apply", expected_patch_sha256=sha, require_review_match=True, plan_paths=[str(plan)]
+        )
+    assert ei_rev.value.code == ErrorCode.REVIEW_NOT_APPROVED
+    # Code review rejection must NOT write a plan_apply_rejections row
+    assert "plan_apply_rejections" not in svc.get_result(tid)
+
+    # Approve the code_review -> without plan_paths, plan gate STILL blocks!
+    cfg = svc.db.get_published_config()
+    assert cfg is not None
+    c = svc.db.claim_attempt(cfg, rev_id, 1, 300, "c0")
+    assert c.claimed and c.attempt_id
+    svc.db.cas_start_running(c.attempt_id, 301, "cw0", 900)
+    svc.db.cas_complete_attempt(
+        c.attempt_id,
+        status=AttemptStatus.COMPLETED,
+        summary={"v": "ok"},
+        session_id="cs1",
+        review_verdict=ReviewVerdict.APPROVED,
+    )
+    with pytest.raises(BrokerDBError) as ei_plan:
+        svc.worktree_action(tid, "apply", expected_patch_sha256=sha, require_review_match=True)
+    assert ei_plan.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+
+    # Both approved -> succeeds!
+    res = svc.worktree_action(
+        tid, "apply", expected_patch_sha256=sha, require_review_match=True, plan_paths=[str(plan)]
+    )
+    assert res["status"] == "applied"
+
+
+def test_mcp_and_cli_apply_plumbing_and_mutual_exclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("AGENT_BROKER_WORKER", raising=False)
+    repo = _init_repo(tmp_path / "repo", with_dict=True)
+    plan_repo = _init_repo(tmp_path / "plan_repo")
+    p1 = _write_plan(plan_repo / "wip/m1/plan.md", with_marker=True)
+    p2 = _write_plan(plan_repo / "wip/m2/plan.md", with_marker=True)
+    svc, cfg_path, state_dir = _make_service(tmp_path, require_plan_review_on_apply=True)
+    _record_plan_review_round(svc, plan_path=p1, base_repo_root=plan_repo, plan_part=2, converged=True)
+    _record_plan_review_round(svc, plan_path=p2, base_repo_root=plan_repo, plan_part=2, converged=True)
+
+    # MCP worktree_action: mutually exclusive plan_paths + apply_category rejected
+    tid1, sha1, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('mcp')\n"})
+    mcp = create_mcp_server(svc)
+    err_both = _call_mcp_tool(
+        mcp,
+        "worktree_action",
+        {
+            "task_id": tid1,
+            "action": "apply",
+            "expected_patch_sha256": sha1,
+            "plan_paths": [str(p1)],
+            "apply_category": "mechanical_batch",
+        },
+    )
+    assert err_both["error_code"] == ErrorCode.CONFIG_ERROR.value
+
+    ok_mcp = _call_mcp_tool(
+        mcp,
+        "worktree_action",
+        {
+            "task_id": tid1,
+            "action": "apply",
+            "expected_patch_sha256": sha1,
+            "plan_paths": [str(p1), str(p2)],
+        },
+    )
+    assert ok_mcp["status"] == "applied"
+    subprocess.run(["git", "add", "src/app.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "mcp apply"], cwd=repo, check=True)
+
+    # CLI apply with repeatable --plan-path and --apply-category mechanical_batch
+    tid2, sha2, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('cli')\n"})
+    monkeypatch.setenv("AGENT_BROKER_CONFIG", str(cfg_path))
+    monkeypatch.setenv("AGENT_BROKER_STATE_DIR", str(state_dir))
+    rc = cli_mod.main(
+        ["apply", tid2, "--expected-patch-sha256", sha2, "--no-review-check", "--plan-path", str(p1), "--plan-path", str(p2)]
+    )
+    assert rc == 0
+    out_cli = json.loads(capsys.readouterr().out)
+    assert out_cli["status"] == "applied"
+    subprocess.run(["git", "add", "src/app.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "cli apply"], cwd=repo, check=True)
+
+    tid3, sha3, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('mech')\n"})
+    rc3 = cli_mod.main(["apply", tid3, "--no-review-check", "--apply-category", "mechanical_batch"])
+    assert rc3 == 0
+    out_mech = json.loads(capsys.readouterr().out)
+    assert out_mech["status"] == "applied"
+    assert svc.get_result(tid3)["apply_exemption"]["apply_category"] == "mechanical_batch"
+
+
+# ---------------------------------------------------------------------------
+# 2. Real Git fixture tests: cross-repo supplemental review & same-repo transfer
+# ---------------------------------------------------------------------------
+
+
+def test_real_git_cross_repo_supplemental_review_allows_original_task_apply(tmp_path: Path) -> None:
+    target_repo = _init_repo(tmp_path / "target_repo", with_dict=True)
+    other_repo = _init_repo(tmp_path / "other_plans_repo")
+    svc, _, _ = _make_service(tmp_path, require_plan_review_on_apply=True)
+
+    # Complete a small code task without any plan
+    tid, sha, wt = _create_completed_write_task(svc, target_repo, {"src/app.py": "print('cross-repo-v2')\n"})
+    head_before = _git_head(target_repo)
+
+    # 1st apply rejected for missing plan
+    with pytest.raises(BrokerDBError) as ei:
+        svc.worktree_action(tid, "apply", expected_patch_sha256=sha, require_review_match=False)
+    assert ei.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert wt.exists()
+
+    # Write plan in ANOTHER repo and converge Part 2 review
+    cross_plan = _write_plan(other_repo / "wip/cross/plan.md", body="# Cross-repo plan\n", with_marker=True)
+    _record_plan_review_round(svc, plan_path=cross_plan, base_repo_root=other_repo, plan_part=2, converged=True)
+
+    # Target repo HEAD and working tree were NEVER touched
+    assert _git_head(target_repo) == head_before
+    assert _git_status(target_repo) == ""
+
+    # Original task re-applies with original patch_sha256 and cross-repo plan path -> succeeds!
+    res = svc.worktree_action(
+        tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(cross_plan)]
+    )
+    assert res["status"] == "applied"
+    assert res["patch_sha256"] == sha
+    assert (target_repo / "src/app.py").read_text(encoding="utf-8") == "print('cross-repo-v2')\n"
+    assert not wt.exists()
+
+
+class _PortingStubAdapter:
+    """Fixture worker that reads files from an old worktree and writes ONLY into its own new worktree."""
+
+    driver_id = "agy"
+    declared_buckets = frozenset({"gemini", "3p"})
+
+    def __init__(self, *, old_worktree: Path, files_to_port: list[str]) -> None:
+        self.old_worktree = old_worktree
+        self.files_to_port = files_to_port
+        self.seen_prompts: list[str] = []
+        self.seen_cwds: list[Path] = []
+
+    def probe_quota(self, driver: Any, account: Any, timeout_s: float) -> ProbeResult:
+        return ProbeResult(
+            account_id=account.account_id,
+            driver=self.driver_id,
+            account_subject=f"{account.account_id}@example.com",
+            cred_fingerprint=compute_cred_fingerprint([]),
+            snapshots_by_bucket={
+                "gemini": QuotaSnapshot(
+                    "",
+                    self.driver_id,
+                    "gemini",
+                    {"5h": WindowUsage("5h", 5.0), "7d": WindowUsage("7d", 5.0)},
+                    True,
+                    0,
+                    time.time(),
+                    time.time(),
+                )
+            },
+        )
+
+    def prepare_pinned_execution(
+        self,
+        driver: Any,
+        account: Any,
+        worker: Any,
+        role_mode: Any,
+        workdir: Path,
+        prompt: str,
+        attempt_id: str,
+        pin_dir: Path,
+        *,
+        session_id: str | None = None,
+        repo_root: Path | None = None,
+    ) -> LaunchPlan:
+        self.seen_prompts.append(prompt)
+        self.seen_cwds.append(workdir)
+        pin_dir.mkdir(parents=True, exist_ok=True)
+        # Build a shell script that copies files strictly from old_worktree into this new worktree (workdir).
+        copy_cmds = []
+        for rel in self.files_to_port:
+            src = self.old_worktree / rel
+            dst = workdir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            copy_cmds.append(f"cp {json.dumps(str(src))} {json.dumps(str(dst))}")
+        script = " && ".join(copy_cmds + ["printf 'ported ok\\n'"])
+        return LaunchPlan(
+            cmd=["/bin/sh", "-c", script],
+            cwd=str(workdir),
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
+            },
+            cred_paths=[],
+            expected_cred_fingerprint=compute_cred_fingerprint([]),
+            pinned_dir=str(pin_dir),
+        )
+
+    def parse_turn_output(
+        self,
+        stdout_text: str,
+        stderr_text: str,
+        exit_code: int,
+        expected_model: str,
+        extra_forbidden: tuple[str, ...] = (),
+        *,
+        is_code_review: bool = False,
+        allow_fable: bool = False,
+    ) -> ParsedTurnResult:
+        return ParsedTurnResult(
+            ok=exit_code == 0,
+            summary_text="Ported files from old worktree cleanly.",
+            session_id="sess-port-1",
+            resolved_model=expected_model,
+            final_reply_text="Ported files from old worktree cleanly.",
+        )
+
+
+def test_real_git_same_repo_plan_hits_baseline_checks_then_new_implement_task_ports_and_applies(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path / "repo", with_dict=True)
+    svc, _, _ = _make_service(tmp_path, require_plan_review_on_apply=True)
+
+    # 1. Complete original code task t1 without plan -> rejected by plan gate
+    tid1, sha1, wt1 = _create_completed_write_task(svc, repo, {"src/app.py": "print('ported-v2')\n"})
+    with pytest.raises(BrokerDBError) as ei0:
+        svc.worktree_action(tid1, "apply", expected_patch_sha256=sha1, require_review_match=False)
+    assert ei0.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert wt1.exists()
+    rej_count_after_plan_gate = len(svc.get_result(tid1)["plan_apply_rejections"])
+    assert rej_count_after_plan_gate == 1
+
+    # 2. Write same-repo plan and converge Part 2 review (uncommitted)
+    same_plan = _write_plan(repo / "wip/same/plan.md", body="# Same-repo plan\n", with_marker=True)
+    _record_plan_review_round(svc, plan_path=same_plan, base_repo_root=repo, plan_part=2, converged=True)
+
+    # 3. Uncommitted plan makes target working tree dirty -> hits existing dirty-tree check BEFORE plan check!
+    with pytest.raises(BrokerDBError) as ei_dirty:
+        svc.worktree_action(
+            tid1, "apply", expected_patch_sha256=sha1, require_review_match=False, plan_paths=["wip/same/plan.md"]
+        )
+    assert ei_dirty.value.code == ErrorCode.CONFLICT_MANUAL
+    assert "not clean" in ei_dirty.value.message.lower()
+    assert wt1.exists()
+    # Must NOT add a plan_apply_rejections row because existing baseline check fired first
+    assert len(svc.get_result(tid1)["plan_apply_rejections"]) == rej_count_after_plan_gate
+
+    # 4. Commit the plan in repo -> HEAD moves -> hits existing baseline-moved check BEFORE plan check!
+    subprocess.run(["git", "add", "wip/same/plan.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add same-repo plan"], cwd=repo, check=True)
+    with pytest.raises(BrokerDBError) as ei_head:
+        svc.worktree_action(
+            tid1, "apply", expected_patch_sha256=sha1, require_review_match=False, plan_paths=["wip/same/plan.md"]
+        )
+    assert ei_head.value.code == ErrorCode.CONFLICT_MANUAL
+    assert "baseline moved" in ei_head.value.message.lower()
+    # Original worktree and artifact still preserved!
+    assert wt1.exists()
+    _, t1_turn = svc.db.get_task_and_turn(tid1)
+    assert (Path(t1_turn["artifact_dir"]) / "patch.diff").is_file()
+
+    # 5. From the new clean baseline, create a NEW implement task t2 via BrokerService.create_task
+    port_adapter = _PortingStubAdapter(old_worktree=wt1, files_to_port=["src/app.py"])
+    svc.registry._adapters["agy"] = port_adapter
+    brief = (
+        f"按已收敛计划 `wip/same/plan.md` 搬运旧任务 `{tid1}` 的改动。\n"
+        f"旧隔离工作区绝对路径：`{wt1.resolve()}`\n"
+        f"搬运文件范围：`src/app.py`"
+    )
+    created2 = svc.create_task(role="implement", prompt=brief, workdir=str(repo))
+    tid2 = created2["task_id"]
+    assert created2["base_oid"] == _git_head(repo)
+    run_res2 = svc.run_turn(tid2, 1, worker="neo_acc01")
+    assert run_res2["status"] == "completed"
+    res2_info = svc.get_result(tid2, 1)
+    sha2 = res2_info["patch_sha256"]
+    assert sha2 is not None
+    diff2 = svc.worktree_action(tid2, "diff")
+    assert "ported-v2" in diff2["diff"]
+    # Fixture worker only wrote inside its own new worktree, NOT repo directly
+    assert len(port_adapter.seen_cwds) == 1
+    assert port_adapter.seen_cwds[0].resolve() != repo.resolve()
+    assert port_adapter.seen_cwds[0].resolve() != wt1.resolve()
+    assert (repo / "src/app.py").read_text(encoding="utf-8") == "print('v1')\n"
+
+    # 6. Apply t2 with plan path -> succeeds! Verify final file and new patch SHA!
+    res2 = svc.worktree_action(
+        tid2, "apply", expected_patch_sha256=sha2, require_review_match=False, plan_paths=["wip/same/plan.md"]
+    )
+    assert res2["status"] == "applied"
+    assert res2["patch_sha256"] == sha2
+    assert (repo / "src/app.py").read_text(encoding="utf-8") == "print('ported-v2')\n"
+
+
+# ---------------------------------------------------------------------------
+# 3. Recording, plan-body-edit attribution, exemptions, recovery, switch-off, display
+# ---------------------------------------------------------------------------
+
+
+def test_mixed_apply_modifying_plan_body_is_blamed_on_next_code_apply(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo", with_dict=True)
+    plan = _write_plan(repo / "wip/mix/plan.md", body="# Plan V1\n", with_marker=True)
+    subprocess.run(["git", "add", "wip/mix/plan.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add plan"], cwd=repo, check=True)
+
+    svc, _, _ = _make_service(tmp_path, require_plan_review_on_apply=True)
+    _record_plan_review_round(svc, plan_path="wip/mix/plan.md", base_repo_root=repo, plan_part=2, converged=True)
+
+    # First apply modifies BOTH src/app.py AND wip/mix/plan.md body
+    edited_plan = f"# Plan V2 modified in mixed apply\n{PLAN_BODY_END_MARKER}\n## 评审记录\n"
+    tid1, sha1, _ = _create_completed_write_task(
+        svc, repo, {"src/app.py": "print('mix1')\n", "wip/mix/plan.md": edited_plan}
+    )
+    res1 = svc.worktree_action(
+        tid1, "apply", expected_patch_sha256=sha1, require_review_match=False, plan_paths=["wip/mix/plan.md"]
+    )
+    assert res1["status"] == "applied"
+    j1 = res1["journal_id"]
+
+    # Commit so next task can start from a clean baseline
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "commit mixed apply"], cwd=repo, check=True)
+
+    # Second code task applying with the same plan MUST be rejected and point to tid1 / j1!
+    tid2, sha2, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('mix2')\n"})
+    with pytest.raises(BrokerDBError) as ei:
+        svc.worktree_action(
+            tid2, "apply", expected_patch_sha256=sha2, require_review_match=False, plan_paths=["wip/mix/plan.md"]
+        )
+    assert ei.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert tid1 in ei.value.message or j1 in ei.value.message
+    rejs = svc.get_result(tid2)["plan_apply_rejections"]
+    assert rejs[-1]["reason_code"] == "body_changed_by_apply"
+
+
+def test_doc_only_apply_modifying_reviewed_plan_body_is_blamed_without_plan_arg(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo", with_dict=True)
+    _write_plan(repo / "wip/docedit/plan.md", body="# Doc Plan V1\n", with_marker=True)
+    subprocess.run(["git", "add", "wip/docedit/plan.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add plan"], cwd=repo, check=True)
+
+    svc, _, _ = _make_service(tmp_path, require_plan_review_on_apply=True)
+    _record_plan_review_round(svc, plan_path="wip/docedit/plan.md", base_repo_root=repo, plan_part=2, converged=True)
+
+    # Pure doc task edits plan body WITHOUT passing plan_paths -> applies directly
+    new_plan_text = f"# Doc Plan V2 changed body\n{PLAN_BODY_END_MARKER}\n## 评审记录\n"
+    tid_doc, sha_doc, _ = _create_completed_write_task(svc, repo, {"wip/docedit/plan.md": new_plan_text})
+    res_doc = svc.worktree_action(tid_doc, "apply", expected_patch_sha256=sha_doc, require_review_match=False)
+    assert res_doc["status"] == "applied"
+    j_doc = res_doc["journal_id"]
+
+    # Clean baseline for next code task
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "commit doc edit"], cwd=repo, check=True)
+
+    # Next code task applying with that plan -> rejected, naming tid_doc / j_doc!
+    tid_code, sha_code, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('after-doc')\n"})
+    with pytest.raises(BrokerDBError) as ei:
+        svc.worktree_action(
+            tid_code, "apply", expected_patch_sha256=sha_code, require_review_match=False, plan_paths=["wip/docedit/plan.md"]
+        )
+    assert ei.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert tid_doc in ei.value.message or j_doc in ei.value.message
+    assert svc.get_result(tid_code)["plan_apply_rejections"][-1]["reason_code"] == "body_changed_by_apply"
+
+    # If the plan is edited AGAIN manually so current body != recorded after_body_sha256,
+    # the earlier journal must NOT be falsely blamed!
+    _write_plan(repo / "wip/docedit/plan.md", body="# Doc Plan V3 manual edit\n", with_marker=True)
+    subprocess.run(["git", "add", "wip/docedit/plan.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "manual plan edit"], cwd=repo, check=True)
+    tid_code2, sha_code2, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('after-manual')\n"})
+    with pytest.raises(BrokerDBError) as ei2:
+        svc.worktree_action(
+            tid_code2, "apply", expected_patch_sha256=sha_code2, require_review_match=False, plan_paths=["wip/docedit/plan.md"]
+        )
+    assert ei2.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert tid_doc not in ei2.value.message and j_doc not in ei2.value.message
+    assert svc.get_result(tid_code2)["plan_apply_rejections"][-1]["reason_code"] == "body_changed_after_review"
+
+
+def test_doc_only_apply_editing_only_post_marker_keeps_plan_valid(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo", with_dict=True)
+    _write_plan(repo / "wip/tail/plan.md", body="# Stable Body\n", with_marker=True, tail="## 评审记录\nR1\n")
+    subprocess.run(["git", "add", "wip/tail/plan.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add plan"], cwd=repo, check=True)
+
+    svc, _, _ = _make_service(tmp_path, require_plan_review_on_apply=True)
+    _record_plan_review_round(svc, plan_path="wip/tail/plan.md", base_repo_root=repo, plan_part=2, converged=True)
+
+    # Pure doc task updates ONLY post-marker review log
+    updated_tail = f"# Stable Body\n{PLAN_BODY_END_MARKER}\n## 评审记录\nR1\nR2 converged.\n"
+    tid_doc, sha_doc, _ = _create_completed_write_task(svc, repo, {"wip/tail/plan.md": updated_tail})
+    res_doc = svc.worktree_action(tid_doc, "apply", expected_patch_sha256=sha_doc, require_review_match=False)
+    assert res_doc["status"] == "applied"
+    with svc.db.readonly() as conn:
+        jrow = conn.execute("SELECT plan_body_edits_json FROM apply_journals WHERE journal_id=?", (res_doc["journal_id"],)).fetchone()
+    assert jrow["plan_body_edits_json"] is None
+
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "commit tail"], cwd=repo, check=True)
+
+    tid_code, sha_code, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('ok')\n"})
+    res_code = svc.worktree_action(
+        tid_code, "apply", expected_patch_sha256=sha_code, require_review_match=False, plan_paths=["wip/tail/plan.md"]
+    )
+    assert res_code["status"] == "applied"
+
+
+def test_mechanical_batch_exemption_crash_recovery_counts_once_and_switch_off_uses_old_path(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path / "repo", with_dict=True)
+    svc, _, _ = _make_service(tmp_path, require_plan_review_on_apply=True)
+
+    # 1. Without category -> rejected
+    tid1, sha1, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('mech')\n"})
+    with pytest.raises(BrokerDBError) as ei:
+        svc.worktree_action(tid1, "apply", expected_patch_sha256=sha1, require_review_match=False)
+    assert ei.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+
+    # 2. Invalid category -> CONFIG_ERROR
+    with pytest.raises(BrokerDBError) as ei_cat:
+        svc.worktree_action(
+            tid1, "apply", expected_patch_sha256=sha1, require_review_match=False, apply_category="urgent_hotfix"
+        )
+    assert ei_cat.value.code == ErrorCode.CONFIG_ERROR
+
+    # 3. mechanical_batch with simulated crash after write -> recovery reuses SAME journal, never duplicates!
+    def _boom() -> None:
+        raise RuntimeError("CRASH_AFTER_WRITE")
+
+    with pytest.raises(RuntimeError, match="CRASH_AFTER_WRITE"):
+        apply_task(
+            svc.db,
+            svc.state_dir,
+            tid1,
+            expected_patch_sha256=sha1,
+            require_review_match=False,
+            require_plan_review=True,
+            apply_category="mechanical_batch",
+            crash_after_write_hook=_boom,
+        )
+
+    rec = apply_task(
+        svc.db,
+        svc.state_dir,
+        tid1,
+        expected_patch_sha256=sha1,
+        require_review_match=False,
+        require_plan_review=True,
+        apply_category="mechanical_batch",
+    )
+    assert rec["status"] == "applied"
+    assert rec["recovered"] == "post_image_reconciled"
+
+    # Idempotent retry does not duplicate journal either
+    idem = svc.worktree_action(tid1, "apply", expected_patch_sha256=sha1, require_review_match=False)
+    assert idem["idempotent"] is True
+
+    with svc.db.readonly() as conn:
+        jrows = conn.execute("SELECT * FROM apply_journals WHERE task_id=?", (tid1,)).fetchall()
+    assert len(jrows) == 1
+    assert jrows[0]["apply_category"] == "mechanical_batch"
+    assert svc.get_result(tid1)["apply_exemption"]["apply_category"] == "mechanical_batch"
+
+    # 4. Switch OFF -> old path works even with no dictionary and no plan_paths!
+    repo_off = _init_repo(tmp_path / "repo_off", with_dict=False)
+    svc_off, _, _ = _make_service(tmp_path / "svc_off", require_plan_review_on_apply=False)
+    tid_off, sha_off, _ = _create_completed_write_task(svc_off, repo_off, {"src/app.py": "print('off')\n"})
+    res_off = svc_off.worktree_action(tid_off, "apply", expected_patch_sha256=sha_off, require_review_match=False)
+    assert res_off["status"] == "applied"
+
+
+def test_get_result_and_dashboard_show_four_single_lane_reasons_and_mechanical_batch_once(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path / "repo", with_dict=True)
+    svc, _, _ = _make_service(tmp_path, require_plan_review_on_apply=True)
+    plan = _write_plan(repo / "wip/disp/plan.md", body="# Display Plan\n", with_marker=True)
+    subprocess.run(["git", "add", "wip/disp/plan.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add display plan"], cwd=repo, check=True)
+
+    now = time.time()
+    four_reasons = (
+        SINGLE_LANE_POOL_DEGRADED,
+        SINGLE_LANE_STICKY_RESUME,
+        SINGLE_LANE_EXPLICIT_WORKER,
+        SINGLE_LANE_CONFIG_SINGLE,
+    )
+    created_reviews: list[tuple[str, str]] = []
+    for idx, reason in enumerate(four_reasons):
+        rtid, _ = _record_plan_review_round(
+            svc,
+            plan_path="wip/disp/plan.md",
+            base_repo_root=repo,
+            plan_part=2,
+            converged=True,
+            review_mode="single",
+            single_lane_reason=reason,
+            now=now - 100 + idx,
+        )
+        created_reviews.append((rtid, reason))
+        # Assert get_result shows exact single_lane_reason
+        gr = svc.get_result(rtid, 1)
+        assert gr["plan_review"]["review_mode"] == "single"
+        assert gr["plan_review"]["single_lane_reason"] == reason
+        assert gr["plan_review"]["converged"] is True
+
+    # Also add 1 dual review round (must NOT be counted as single-lane)
+    _record_plan_review_round(
+        svc,
+        plan_path="wip/disp/plan.md",
+        base_repo_root=repo,
+        plan_part=2,
+        converged=True,
+        review_mode="dual",
+        single_lane_reason=None,
+        now=now - 50,
+    )
+
+    # Also add 1 mechanical_batch apply
+    tid_m, sha_m, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('mech-disp')\n"})
+    res_m = svc.worktree_action(
+        tid_m, "apply", expected_patch_sha256=sha_m, require_review_match=False, apply_category="mechanical_batch"
+    )
+    assert res_m["status"] == "applied"
+
+    rep = build_report(
+        svc.state_dir / "state.db",
+        window="7d",
+        tier_schedule_path=tmp_path / "none.yaml",
+    )
+    pg = rep["plan_gates"]
+    assert pg["plan_reviews_available"] is True
+    assert pg["apply_exemptions_available"] is True
+    assert pg["plan_reviews"]["total_rounds"] == 5
+    assert pg["plan_reviews"]["dual_rounds"] == 1
+    assert pg["plan_reviews"]["single_lane_rounds"] == 4
+    for reason in four_reasons:
+        assert pg["plan_reviews"]["single_lane_by_reason"][reason] == 1
+    assert len(pg["plan_reviews"]["single_lane_rows"]) == 4
+
+    assert pg["mechanical_batch_applies"]["total"] == 1
+    assert len(pg["mechanical_batch_applies"]["rows"]) == 1
+    assert pg["mechanical_batch_applies"]["rows"][0]["task_id"] == tid_m
+    assert pg["mechanical_batch_applies"]["rows"][0]["apply_category"] == "mechanical_batch"
+
+    # JSON, Terminal, and Offline HTML all show all 4 reasons + mechanical_batch!
+    json_text = report_to_json(rep)
+    term_text = render_terminal(rep)
+    html_text = render_html(rep)
+
+    assert not FORBIDDEN_HTML_URL_RE.search(html_text)
+    for reason in four_reasons:
+        assert reason in json_text
+        assert reason in term_text
+        assert reason in html_text
+    for out in (json_text, term_text, html_text):
+        assert "mechanical_batch" in out
+        assert tid_m in out
+
+
+def test_dashboard_legacy_db_without_plan_tables_stays_readonly(tmp_path: Path) -> None:
+    legacy_db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(legacy_db)
+    conn.executescript(
+        """
+        CREATE TABLE tasks (task_id TEXT PRIMARY KEY, role TEXT, created_at REAL);
+        CREATE TABLE turns (task_id TEXT, turn_id INTEGER, status TEXT, created_at REAL, ended_at REAL);
+        CREATE TABLE attempts (attempt_id TEXT PRIMARY KEY, task_id TEXT, turn_id INTEGER, status TEXT,
+                               worker_id TEXT, model_id TEXT, started_at REAL, ended_at REAL);
+        CREATE TABLE apply_journals (
+            journal_id TEXT PRIMARY KEY, task_id TEXT, turn_id INTEGER, repo_root TEXT,
+            status TEXT, created_at REAL, updated_at REAL
+        );
+        INSERT INTO tasks VALUES ('t-old', 'implement', 1796169600.0);
+        INSERT INTO turns VALUES ('t-old', 1, 'completed', 1796169600.0, 1796169660.0);
+        INSERT INTO attempts VALUES ('a-old', 't-old', 1, 'completed', 'w1', 'm1', 1796169600.0, 1796169660.0);
+        INSERT INTO apply_journals VALUES ('j-old', 't-old', 1, '/repo', 'applied', 1796169660.0, 1796169660.0);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    sha_before = _sha256_file(legacy_db)
+    rep = build_report(legacy_db, window="all", tier_schedule_path=tmp_path / "none.yaml")
+    assert _sha256_file(legacy_db) == sha_before
+    assert not (tmp_path / "legacy.db-wal").exists()
+    assert rep["plan_gates"]["plan_reviews_available"] is False
+    assert rep["plan_gates"]["apply_exemptions_available"] is False
+    assert rep["plan_gates"]["plan_reviews"]["single_lane_rounds"] == 0
+    assert rep["plan_gates"]["mechanical_batch_applies"]["total"] == 0
+
+    term = render_terminal(rep)
+    page = render_html(rep)
+    assert not FORBIDDEN_HTML_URL_RE.search(page)
+    assert [s["question"] for s in rep["sections"]] == [1, 2, 3, 4, 5, 6, 7]
+    assert "Q1" in term

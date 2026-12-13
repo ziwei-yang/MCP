@@ -3847,6 +3847,223 @@ def compute_q7(ctx: "_Ctx") -> Section:
 
 Q2_Q7 = (compute_q2, compute_q3, compute_q4, compute_q5, compute_q6, compute_q7)
 
+SINGLE_LANE_REASON_LABELS: Mapping[str, str] = {
+    "pool_degraded": "审核池自动降级",
+    "sticky_single_resume": "单路会话续审",
+    "explicit_worker": "指定模型",
+    "config_single": "配置为单路",
+}
+
+
+def compute_plan_gates(
+    conn: sqlite3.Connection | None,
+    schema: SchemaInfo | None,
+    *,
+    since: float,
+    until: float,
+) -> dict[str, Any]:
+    """Read-only summary of top-level single-lane plan reviews, mechanical_batch applies, and rejections."""
+    result: dict[str, Any] = {
+        "window": {"since": since, "until": until},
+        "plan_reviews_available": False,
+        "apply_exemptions_available": False,
+        "rejections_available": False,
+        "plan_reviews": {
+            "total_rounds": 0,
+            "dual_rounds": 0,
+            "single_lane_rounds": 0,
+            "single_lane_by_reason": {},
+            "single_lane_rows": [],
+        },
+        "mechanical_batch_applies": {
+            "total": 0,
+            "rows": [],
+        },
+        "plan_apply_rejections": {
+            "total": 0,
+            "by_reason_code": {},
+            "rows": [],
+        },
+    }
+    if conn is None or schema is None:
+        return result
+
+    # 1. Plan reviews (strictly one row per top-level review round)
+    if schema.has("plan_reviews", "review_task_id", "review_turn_id", "created_at"):
+        result["plan_reviews_available"] = True
+        pr_cols = schema.cols("plan_reviews")
+        time_expr = (
+            "COALESCE(p.completed_at, p.created_at)" if "completed_at" in pr_cols else "p.created_at"
+        )
+        parent_join = ""
+        parent_where = "1=1"
+        if schema.has("tasks", "task_id", "parent_task_id"):
+            parent_join = "LEFT JOIN tasks t ON t.task_id = p.review_task_id"
+            parent_where = "(t.parent_task_id IS NULL OR t.task_id IS NULL)"
+        sel_cols = ", ".join(
+            _col(schema, "plan_reviews", c, "p")
+            for c in (
+                "review_task_id",
+                "review_turn_id",
+                "plan_repo_root",
+                "plan_rel_path",
+                "plan_part",
+                "review_mode",
+                "single_lane_reason",
+                "status",
+                "converged",
+                "created_at",
+                "completed_at",
+            )
+        )
+        pr_rows = _cursor(conn).execute(
+            f"SELECT {sel_cols} FROM plan_reviews p {parent_join} "
+            f"WHERE {parent_where} AND {time_expr} >= ? AND {time_expr} <= ? "
+            f"ORDER BY {time_expr} DESC, p.review_task_id ASC, p.review_turn_id ASC",
+            (since, until),
+        ).fetchall()
+
+        seen_rounds: set[tuple[str, int]] = set()
+        reason_counts: Counter[str] = Counter()
+        single_rows: list[dict[str, Any]] = []
+        total_rounds = 0
+        dual_rounds = 0
+        single_rounds = 0
+        for r in pr_rows:
+            key = (str(r["review_task_id"]), int(r["review_turn_id"]))
+            if key in seen_rounds:
+                continue
+            seen_rounds.add(key)
+            total_rounds += 1
+            mode = str(r["review_mode"] or "")
+            if mode == "dual":
+                dual_rounds += 1
+            elif mode == "single":
+                single_rounds += 1
+                reason_key = str(r["single_lane_reason"] or "unspecified")
+                reason_counts[reason_key] += 1
+                single_rows.append(
+                    {
+                        "review_task_id": key[0],
+                        "review_turn_id": key[1],
+                        "plan_repo_root": str(r["plan_repo_root"] or ""),
+                        "plan_rel_path": str(r["plan_rel_path"] or ""),
+                        "plan_part": int(r["plan_part"]) if r["plan_part"] is not None else None,
+                        "review_mode": "single",
+                        "single_lane_reason": reason_key,
+                        "single_lane_reason_label": SINGLE_LANE_REASON_LABELS.get(reason_key, reason_key),
+                        "status": str(r["status"] or ""),
+                        "converged": bool(r["converged"]),
+                        "created_at": r["created_at"],
+                        "completed_at": r["completed_at"],
+                    }
+                )
+        result["plan_reviews"] = {
+            "total_rounds": total_rounds,
+            "dual_rounds": dual_rounds,
+            "single_lane_rounds": single_rounds,
+            "single_lane_by_reason": dict(sorted(reason_counts.items())),
+            "single_lane_rows": single_rows,
+        }
+
+    # 2. Mechanical batch applies (strictly one row per applied journal)
+    if schema.has("apply_journals", "journal_id", "task_id", "turn_id", "apply_category", "status"):
+        result["apply_exemptions_available"] = True
+        aj_cols = schema.cols("apply_journals")
+        if "updated_at" in aj_cols and "created_at" in aj_cols:
+            aj_time = "COALESCE(updated_at, created_at)"
+        elif "updated_at" in aj_cols:
+            aj_time = "updated_at"
+        elif "created_at" in aj_cols:
+            aj_time = "created_at"
+        else:
+            aj_time = None
+        aj_sel = ", ".join(
+            _col(schema, "apply_journals", c)
+            for c in (
+                "journal_id",
+                "task_id",
+                "turn_id",
+                "repo_root",
+                "apply_category",
+                "status",
+                "patch_sha256",
+                "created_at",
+                "updated_at",
+            )
+        )
+        if aj_time is not None:
+            aj_rows = _cursor(conn).execute(
+                f"SELECT {aj_sel} FROM apply_journals "
+                f"WHERE apply_category = 'mechanical_batch' "
+                f"AND status IN ('applied', 'resolved_applied') "
+                f"AND {aj_time} >= ? AND {aj_time} <= ? "
+                f"ORDER BY {aj_time} DESC, journal_id ASC",
+                (since, until),
+            ).fetchall()
+        else:
+            aj_rows = _cursor(conn).execute(
+                f"SELECT {aj_sel} FROM apply_journals "
+                f"WHERE apply_category = 'mechanical_batch' "
+                f"AND status IN ('applied', 'resolved_applied') "
+                f"ORDER BY journal_id ASC"
+            ).fetchall()
+        mech_rows = [
+            {
+                "journal_id": str(r["journal_id"]),
+                "task_id": str(r["task_id"]),
+                "turn_id": int(r["turn_id"]),
+                "repo_root": str(r["repo_root"] or ""),
+                "apply_category": str(r["apply_category"]),
+                "status": str(r["status"]),
+                "patch_sha256": str(r["patch_sha256"] or ""),
+                "created_at": r["created_at"],
+                "updated_at": r["updated_at"],
+            }
+            for r in aj_rows
+        ]
+        result["mechanical_batch_applies"] = {
+            "total": len(mech_rows),
+            "rows": mech_rows,
+        }
+
+    # 3. Plan apply rejections
+    if schema.has("plan_apply_rejections", "id", "task_id", "turn_id", "reason_code", "created_at"):
+        result["rejections_available"] = True
+        rej_sel = ", ".join(
+            _col(schema, "plan_apply_rejections", c)
+            for c in ("id", "task_id", "turn_id", "repo_root", "patch_sha256", "reason_code", "created_at")
+        )
+        rej_rows_raw = _cursor(conn).execute(
+            f"SELECT {rej_sel} FROM plan_apply_rejections "
+            f"WHERE created_at >= ? AND created_at <= ? "
+            f"ORDER BY created_at DESC, id DESC",
+            (since, until),
+        ).fetchall()
+        rej_counts: Counter[str] = Counter()
+        rej_rows: list[dict[str, Any]] = []
+        for r in rej_rows_raw:
+            rc = str(r["reason_code"] or "unknown")
+            rej_counts[rc] += 1
+            rej_rows.append(
+                {
+                    "id": int(r["id"]),
+                    "task_id": str(r["task_id"]),
+                    "turn_id": int(r["turn_id"]),
+                    "repo_root": str(r["repo_root"] or ""),
+                    "patch_sha256": str(r["patch_sha256"] or ""),
+                    "reason_code": rc,
+                    "created_at": r["created_at"],
+                }
+            )
+        result["plan_apply_rejections"] = {
+            "total": len(rej_rows),
+            "by_reason_code": dict(sorted(rej_counts.items())),
+            "rows": rej_rows,
+        }
+
+    return result
+
 
 # ---------------------------------------------------------------------------
 # report entry point
@@ -3883,6 +4100,7 @@ def build_report(
     p = Path(db_path).expanduser()
 
     sections: list[Section] = []
+    plan_gates = compute_plan_gates(None, None, since=w_since, until=w_until)
     conn = open_ro(p)
     if conn is None:
         warnings.append(f"db_missing:{p}")
@@ -3895,6 +4113,7 @@ def build_report(
             sections.append(compute_q1(conn, schema, since=w_since, until=w_until, subs=subs, peak=peak, th=th))
             ctx = _Ctx(conn, schema, w_since, w_until, subs, peak, th, config)
             sections.extend(fn(ctx) for fn in Q2_Q7)
+            plan_gates = compute_plan_gates(conn, schema, since=w_since, until=w_until)
         finally:
             conn.close()
 
@@ -3908,4 +4127,5 @@ def build_report(
         "subscriptions_loaded": bool(subs.loaded),
         "warnings": warnings,
         "sections": [section_to_dict(s) for s in sections],
+        "plan_gates": plan_gates,
     }

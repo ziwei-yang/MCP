@@ -412,6 +412,20 @@ def main(argv: list[str] | None = None) -> int:
     p_apply.add_argument("task_id", type=str)
     p_apply.add_argument("--expected-patch-sha256", dest="patch_sha", default=None)
     p_apply.add_argument("--no-review-check", action="store_true")
+    p_apply.add_argument(
+        "--plan-path",
+        dest="plan_paths",
+        action="append",
+        default=None,
+        help="Plan file path whose converged Part 2 review authorizes code apply (repeatable)",
+    )
+    p_apply.add_argument(
+        "--apply-category",
+        dest="apply_category",
+        choices=("mechanical_batch",),
+        default=None,
+        help="Exempt apply category ('mechanical_batch'; mutually exclusive with --plan-path)",
+    )
 
     p_rc = sub.add_parser("resolve-conflict", help="Manually unlock a conflict_manual task")
     p_rc.add_argument("task_id", type=str)
@@ -618,6 +632,8 @@ def main(argv: list[str] | None = None) -> int:
                 "apply",
                 expected_patch_sha256=ns.patch_sha,
                 require_review_match=not ns.no_review_check,
+                plan_paths=ns.plan_paths,
+                apply_category=ns.apply_category,
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0

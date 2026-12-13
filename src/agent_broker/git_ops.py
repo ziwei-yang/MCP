@@ -13,11 +13,18 @@ import shutil
 import stat
 import subprocess
 import time
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 import uuid
 
 from agent_broker.db import BrokerDB, BrokerDBError
 from agent_broker.models import ApplyStatus, BLOCKED_TASK_APPLY_STATUSES, ErrorCode, ReviewVerdict
+from agent_broker.plan_review import (
+    APPLY_CATEGORY_MECHANICAL_BATCH,
+    compute_plan_body_edits_for_apply,
+    evaluate_plans_for_apply,
+    validate_apply_plan_args,
+)
+from agent_broker.rule_dict import classify_rel_path, load_dictionary_for_apply
 
 
 @dataclass(frozen=True)
@@ -319,9 +326,14 @@ def apply_task(
     *,
     expected_patch_sha256: str | None = None,
     require_review_match: bool = True,
+    require_plan_review: bool = False,
+    shared_rule_dictionary_path: str | Path | None = None,
+    plan_paths: Sequence[str] | None = None,
+    apply_category: str | None = None,
     crash_after_write_hook: Any | None = None,  # test hook for fault injection
 ) -> dict[str, Any]:
-    """Full 7-step crash-recoverable, review-gated, repo-locked apply (§4.2)."""
+    """Full 7-step crash-recoverable, review- & plan-gated, repo-locked apply (§4.2)."""
+    norm_plan_paths, norm_category = validate_apply_plan_args(plan_paths, apply_category)
     task, latest_turn = db.get_task_and_turn(task_id)
     repo_root = Path(task["repo_root"]).resolve()
 
@@ -399,6 +411,8 @@ def apply_task(
         # Step 4: Atomically re-verify & create apply_journal (status='applying')
         ts = time.time()
         journal_id = f"j-{uuid.uuid4().hex[:10]}"
+        plan_rejection_error: BrokerDBError | None = None
+        recorded_category: str | None = None
         with db.immediate() as conn:
             trow = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
             if ApplyStatus(trow["apply_status"]) in BLOCKED_TASK_APPLY_STATUSES:
@@ -453,29 +467,111 @@ def apply_task(
                             f"No latest approved review for ({task_id}, turn {turn_id}, {target_sha[:10]})",
                         )
 
-            conn.execute(
-                "INSERT INTO apply_journals("
-                "journal_id, task_id, turn_id, repo_root, target_branch, base_oid, pre_index_tree, "
-                "patch_sha256, per_path_hashes_json, status, created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'applying', ?, ?)",
-                (
-                    journal_id,
-                    task_id,
-                    turn_id,
-                    str(repo_root),
-                    trow["target_branch"],
-                    trow["base_oid"],
-                    pre_index_tree,
-                    target_sha,
-                    json.dumps(manifest),
-                    ts,
-                    ts,
-                ),
-            )
-            conn.execute(
-                "UPDATE tasks SET apply_status='applying', updated_at=? WHERE task_id=?",
-                (ts, task_id),
-            )
+            validated_plans: list[dict[str, Any]] | None = None
+            if require_plan_review and manifest:
+                rule_dict, _dict_src, dict_err = load_dictionary_for_apply(
+                    repo_root, shared_rule_dictionary_path
+                )
+                if rule_dict is None:
+                    reason = (
+                        f"Cannot classify modified files for apply plan check: {dict_err}. "
+                        "Configure defaults.safety.shared_rule_dictionary_path or add a repo rule dictionary "
+                        "(or disable defaults.safety.require_plan_review_on_apply)."
+                    )
+                    conn.execute(
+                        "INSERT INTO plan_apply_rejections("
+                        "task_id, turn_id, repo_root, patch_sha256, reason_code, reason, "
+                        "plans_json, code_files_json, created_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            task_id,
+                            turn_id,
+                            str(repo_root),
+                            target_sha,
+                            "dictionary_unavailable",
+                            reason,
+                            json.dumps([], ensure_ascii=False),
+                            json.dumps([str(e.get("path") or "") for e in manifest], ensure_ascii=False),
+                            ts,
+                        ),
+                    )
+                    plan_rejection_error = BrokerDBError(ErrorCode.PLAN_REVIEW_REQUIRED, reason)
+                else:
+                    code_files = [
+                        str(e["path"]) for e in manifest if classify_rel_path(rule_dict, str(e.get("path") or ""))
+                    ]
+                    if code_files:
+                        if norm_category == APPLY_CATEGORY_MECHANICAL_BATCH:
+                            recorded_category = APPLY_CATEGORY_MECHANICAL_BATCH
+                        else:
+                            vplans, rejection = evaluate_plans_for_apply(
+                                conn,
+                                repo_root=repo_root,
+                                plan_paths=norm_plan_paths,
+                                code_files=code_files,
+                            )
+                            if rejection is not None:
+                                rcode, rmsg, involved = rejection
+                                conn.execute(
+                                    "INSERT INTO plan_apply_rejections("
+                                    "task_id, turn_id, repo_root, patch_sha256, reason_code, reason, "
+                                    "plans_json, code_files_json, created_at"
+                                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                    (
+                                        task_id,
+                                        turn_id,
+                                        str(repo_root),
+                                        target_sha,
+                                        rcode,
+                                        rmsg,
+                                        json.dumps(involved, ensure_ascii=False),
+                                        json.dumps(code_files, ensure_ascii=False),
+                                        ts,
+                                    ),
+                                )
+                                plan_rejection_error = BrokerDBError(ErrorCode.PLAN_REVIEW_REQUIRED, rmsg)
+                            else:
+                                validated_plans = vplans
+            elif norm_category == APPLY_CATEGORY_MECHANICAL_BATCH:
+                recorded_category = APPLY_CATEGORY_MECHANICAL_BATCH
+
+            if plan_rejection_error is None:
+                plan_body_edits = compute_plan_body_edits_for_apply(
+                    conn,
+                    repo_root=repo_root,
+                    artifact_dir=artifact_dir,
+                    manifest=manifest,
+                )
+                conn.execute(
+                    "INSERT INTO apply_journals("
+                    "journal_id, task_id, turn_id, repo_root, target_branch, base_oid, pre_index_tree, "
+                    "patch_sha256, per_path_hashes_json, status, created_at, updated_at, "
+                    "apply_category, plan_paths_json, plan_body_edits_json"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'applying', ?, ?, ?, ?, ?)",
+                    (
+                        journal_id,
+                        task_id,
+                        turn_id,
+                        str(repo_root),
+                        trow["target_branch"],
+                        trow["base_oid"],
+                        pre_index_tree,
+                        target_sha,
+                        json.dumps(manifest),
+                        ts,
+                        ts,
+                        recorded_category,
+                        json.dumps(validated_plans, ensure_ascii=False) if validated_plans else None,
+                        json.dumps(plan_body_edits, ensure_ascii=False) if plan_body_edits else None,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE tasks SET apply_status='applying', updated_at=? WHERE task_id=?",
+                    (ts, task_id),
+                )
+
+        if plan_rejection_error is not None:
+            raise plan_rejection_error
 
         # Step 5: Write to main working tree & atomically commit applied
         _write_manifest_to_working_tree(repo_root, artifact_dir, manifest)

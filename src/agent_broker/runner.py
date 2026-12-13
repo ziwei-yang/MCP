@@ -15,7 +15,7 @@ import socket
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Sequence
 
 from agent_broker.adapters import AdapterRegistry, build_default_registry
 from agent_broker.config import (
@@ -909,9 +909,11 @@ class BrokerService:
         task, turn = self.db.get_task_and_turn(task_id, turn_id)
         summary = json.loads(turn["summary_json"]) if turn["summary_json"] else None
         sdict = summary if isinstance(summary, dict) else {}
-        return {
-            "task_id": task["task_id"],
-            "turn_id": turn["turn_id"],
+        tid_str = str(task["task_id"])
+        tnum = int(turn["turn_id"])
+        out: dict[str, Any] = {
+            "task_id": tid_str,
+            "turn_id": tnum,
             "role": task["role"],
             "status": turn["status"],
             "apply_status": task["apply_status"],
@@ -923,6 +925,83 @@ class BrokerService:
             "error_code": turn["error_code"],
             "summary": summary,
         }
+        pr = self.db.get_plan_review(tid_str, tnum)
+        if pr is not None:
+            lanes_parsed: list[Any] = []
+            if pr.get("lanes_json"):
+                try:
+                    raw_lanes = json.loads(str(pr["lanes_json"]))
+                    if isinstance(raw_lanes, list):
+                        lanes_parsed = raw_lanes
+                except Exception:
+                    lanes_parsed = []
+            out["plan_review"] = {
+                "plan_repo_root": pr["plan_repo_root"],
+                "plan_rel_path": pr["plan_rel_path"],
+                "plan_part": int(pr["plan_part"]),
+                "submitted_path": pr["submitted_path"],
+                "submitted_body_sha256": pr["submitted_body_sha256"],
+                "submitted_has_marker": bool(pr["submitted_has_marker"]),
+                "completed_body_sha256": pr["completed_body_sha256"],
+                "completed_has_marker": (
+                    bool(pr["completed_has_marker"]) if pr["completed_has_marker"] is not None else None
+                ),
+                "review_mode": pr["review_mode"],
+                "single_lane_reason": pr["single_lane_reason"],
+                "status": pr["status"],
+                "converged": bool(pr["converged"]),
+                "reason": pr["reason"],
+                "lanes": lanes_parsed,
+                "created_at": pr["created_at"],
+                "completed_at": pr["completed_at"],
+            }
+        rejs = self.db.list_plan_apply_rejections(tid_str, tnum)
+        if rejs:
+            formatted_rejs: list[dict[str, Any]] = []
+            for r in rejs:
+                plans_val: list[Any] = []
+                code_files_val: list[Any] = []
+                if r.get("plans_json"):
+                    try:
+                        pv = json.loads(str(r["plans_json"]))
+                        if isinstance(pv, list):
+                            plans_val = pv
+                    except Exception:
+                        pass
+                if r.get("code_files_json"):
+                    try:
+                        cv = json.loads(str(r["code_files_json"]))
+                        if isinstance(cv, list):
+                            code_files_val = cv
+                    except Exception:
+                        pass
+                formatted_rejs.append(
+                    {
+                        "id": int(r["id"]),
+                        "task_id": r["task_id"],
+                        "turn_id": int(r["turn_id"]),
+                        "patch_sha256": r["patch_sha256"],
+                        "reason_code": r["reason_code"],
+                        "reason": r["reason"],
+                        "plans": plans_val,
+                        "code_files": code_files_val,
+                        "created_at": r["created_at"],
+                    }
+                )
+            out["plan_apply_rejections"] = formatted_rejs
+        journal = self.db.get_latest_apply_journal_for_turn(tid_str, tnum)
+        if journal is not None and journal.get("apply_category"):
+            out["apply_exemption"] = {
+                "journal_id": journal["journal_id"],
+                "task_id": journal["task_id"],
+                "turn_id": int(journal["turn_id"]),
+                "apply_category": journal["apply_category"],
+                "status": journal["status"],
+                "patch_sha256": journal["patch_sha256"],
+                "created_at": journal["created_at"],
+                "updated_at": journal["updated_at"],
+            }
+        return out
 
     def worktree_action(
         self,
@@ -931,6 +1010,8 @@ class BrokerService:
         *,
         expected_patch_sha256: str | None = None,
         require_review_match: bool = True,
+        plan_paths: Sequence[str] | None = None,
+        apply_category: str | None = None,
         resolution: str | None = None,
         note: str = "",
     ) -> dict[str, Any]:
@@ -948,12 +1029,18 @@ class BrokerService:
                 "truncated": len(diff_text) > 32000,
             }
         if action == "apply":
+            config, _ = self.load_config()
+            safety = config.safety_defaults
             return apply_task(
                 self.db,
                 self.state_dir,
                 task_id,
                 expected_patch_sha256=expected_patch_sha256,
                 require_review_match=require_review_match,
+                require_plan_review=safety.require_plan_review_on_apply,
+                shared_rule_dictionary_path=safety.shared_rule_dictionary_path,
+                plan_paths=plan_paths,
+                apply_category=apply_category,
             )
         if action == "discard":
             return discard_task(self.db, self.state_dir, task_id)

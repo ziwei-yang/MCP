@@ -356,11 +356,30 @@ def parse_and_validate_config(
     )
 
     s_raw = _require_dict(defs.get("safety", {}), "defaults.safety")
-    _reject_unknown_keys(s_raw, {"extra_forbidden_models"}, "defaults.safety")
+    _reject_unknown_keys(
+        s_raw,
+        {"extra_forbidden_models", "require_plan_review_on_apply", "shared_rule_dictionary_path"},
+        "defaults.safety",
+    )
     extra_forb = s_raw.get("extra_forbidden_models", [])
     if not isinstance(extra_forb, list) or not all(isinstance(x, str) for x in extra_forb):
         raise ConfigValidationError("defaults.safety.extra_forbidden_models must be a list of strings")
-    sd = SafetyDefaults(extra_forbidden_models=tuple(extra_forb))
+    req_plan = s_raw.get("require_plan_review_on_apply", False)
+    if not isinstance(req_plan, bool):
+        raise ConfigValidationError("defaults.safety.require_plan_review_on_apply must be boolean")
+    shared_dict_raw = s_raw.get("shared_rule_dictionary_path")
+    shared_dict: str | None = None
+    if shared_dict_raw is not None:
+        if not isinstance(shared_dict_raw, str) or not shared_dict_raw.strip():
+            raise ConfigValidationError(
+                "defaults.safety.shared_rule_dictionary_path must be a non-empty string or null"
+            )
+        shared_dict = shared_dict_raw.strip()
+    sd = SafetyDefaults(
+        extra_forbidden_models=tuple(extra_forb),
+        require_plan_review_on_apply=req_plan,
+        shared_rule_dictionary_path=shared_dict,
+    )
 
     # --- drivers ---
     drivers_raw = _require_dict(root.get("drivers"), "drivers")

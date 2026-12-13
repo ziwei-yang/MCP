@@ -484,6 +484,83 @@ def _resolve_loose(p: Path) -> Path:
     return base.resolve() / tail
 
 
+def has_usable_code_classifier(d: RuleDict | None) -> bool:
+    """Return True when ``d`` has a parsed config with at least one code/config classification rule."""
+    if d is None or d.config is None:
+        return False
+    cfg = d.config
+    return bool(cfg.code_exts or cfg.code_names or cfg.config_exts)
+
+
+def load_dictionary_for_apply(
+    repo_root: Path,
+    shared_dict_path: str | Path | None = None,
+) -> tuple[RuleDict | None, str | None, str]:
+    """Load the code-classification dictionary for an apply target repo.
+
+    Resolution order:
+    1. Target repo's own rule dictionary via ``load_dictionary_for(repo_root, repo_root=repo_root)``.
+    2. Fallback to ``shared_dict_path`` via ``load_dictionary_file(..., workspace_root=repo_root)``.
+    Returns ``(rule_dict, source, error_detail)`` where ``source`` is ``"target_repo"`` or ``"shared_config"``.
+    """
+    resolved_root = Path(repo_root).resolve()
+    local_dict = load_dictionary_for(resolved_root, repo_root=resolved_root)
+    if has_usable_code_classifier(local_dict):
+        return local_dict, "target_repo", ""
+
+    if local_dict is None:
+        local_note = f"target repo {resolved_root} has no rule dictionary"
+    else:
+        local_note = f"target repo dictionary at {local_dict.path} has no usable edit_code classification config"
+
+    if shared_dict_path is None or not str(shared_dict_path).strip():
+        return (
+            None,
+            None,
+            f"{local_note}, and defaults.safety.shared_rule_dictionary_path is not configured",
+        )
+
+    sp = Path(str(shared_dict_path).strip()).expanduser()
+    shared_dict = load_dictionary_file(sp, workspace_root=resolved_root)
+    if has_usable_code_classifier(shared_dict):
+        return shared_dict, "shared_config", ""
+
+    return (
+        None,
+        None,
+        f"{local_note}, and shared dictionary at {sp} is unreadable or has no usable edit_code classification config",
+    )
+
+
+def _classify_rel_parts(cfg: Config, rel: Path) -> bool:
+    if not rel.parts:
+        return False
+    name = rel.name
+    ext = Path(name).suffix.lower()
+    if name in cfg.code_names or (ext and ext in cfg.code_exts):
+        return True
+    if ext and ext in cfg.config_exts:
+        return not (len(rel.parts) > 1 and rel.parts[0] in cfg.draft_dirs)
+    return False
+
+
+def classify_rel_path(d: RuleDict, rel_path: str | Path) -> bool:
+    """Return ``True`` when repo-relative ``rel_path`` counts as code/non-draft config (covers adds & deletes)."""
+    try:
+        cfg = d.config
+        if cfg is None:
+            return False
+        raw = str(rel_path).strip()
+        if not raw or os.path.isabs(raw):
+            return False
+        rel = Path(os.path.normpath(raw))
+        if not rel.parts or rel.parts == (".",) or ".." in rel.parts:
+            return False
+        return _classify_rel_parts(cfg, rel)
+    except Exception:
+        return False
+
+
 def classify_edit_path(d: RuleDict, abs_path: Path | str) -> bool:
     """Return ``True`` when editing ``abs_path`` counts as editing code or scripts."""
     try:
@@ -498,15 +575,7 @@ def classify_edit_path(d: RuleDict, abs_path: Path | str) -> bool:
             rel = rp.relative_to(d.workspace_root)
         except ValueError:
             return False
-        if not rel.parts:
-            return False
-        name = rel.name
-        ext = Path(name).suffix.lower()
-        if name in cfg.code_names or (ext and ext in cfg.code_exts):
-            return True
-        if ext and ext in cfg.config_exts:
-            return not (len(rel.parts) > 1 and rel.parts[0] in cfg.draft_dirs)
-        return False
+        return _classify_rel_parts(cfg, rel)
     except Exception:
         return False
 
