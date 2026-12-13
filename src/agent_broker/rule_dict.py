@@ -47,8 +47,8 @@ from agent_broker.principles import (
 )
 
 
-BLOCKABLE_TRIGGERS = frozenset({"edit_code", "dispatch_subagent", "git_commit_push"})
-BUILTIN_TRIGGERS = frozenset({"edit_code", "dispatch_subagent", "stop_after_edit", "compact_resume"})
+BLOCKABLE_TRIGGERS = frozenset({"edit_code", "dispatch_subagent", "git_commit_push", "ask_user"})
+BUILTIN_TRIGGERS = frozenset({"edit_code", "dispatch_subagent", "stop_after_edit", "compact_resume", "ask_user"})
 MAX_DICT_BYTES = MAX_SCAN_FILE_BYTES
 MAX_REMINDER_BYTES = 4096
 MAX_ENTRY_BYTES = 2048

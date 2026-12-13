@@ -848,3 +848,262 @@ def test_dispatch_create_task_falls_back_to_session_cwd_when_workdir_has_no_dict
     # Case 3: Neither workdir nor session cwd has dict -> stays silent
     assert handle_hook("agy-pre-tool", agy_pre("call_mcp_tool", ct_agy, conv="fb-none", cwd=nodict_cwd), cache_dir=cache) == AGY_PRE_ALLOW
 
+
+# ---------------------------------------------------------------------------
+# ask_user (AskUserQuestion / ask_question)
+# ---------------------------------------------------------------------------
+
+
+def _make_ask_user_repo(root: Path, *, fresh_calls: int = 50) -> Path:
+    from _rule_dict_fixture import ENTRY_SPECS
+
+    specs = list(ENTRY_SPECS) + [
+        (
+            "ask_user",
+            "ask_user",
+            "planner",
+            True,
+            False,
+            "### Ask user for decision\n- **ASK_USER_ENTRY_SENTINEL** check 3 items before asking",
+        )
+    ]
+    cfg = dict(FIXTURE_CONFIG, fresh_calls=fresh_calls)
+    return make_dict_repo(root, dict_text=build_dict_text(config=cfg, specs=specs))
+
+
+def _agy_ask_args(question: str = "Which option?") -> dict:
+    return {
+        "questions": [
+            {
+                "question": question,
+                "options": ["(Recommended) Option A", "Option B"],
+                "is_multi_select": False,
+            }
+        ]
+    }
+
+
+def _cl_ask_input(question: str = "Which option?") -> dict:
+    return {
+        "questions": [
+            {
+                "question": question,
+                "header": "Choice",
+                "options": [{"label": "Option A", "description": "A"}, {"label": "Option B", "description": "B"}],
+                "multiSelect": False,
+            }
+        ]
+    }
+
+
+def test_ask_user_block_first_retry_pass_and_50_call_refire(
+    tmp_path: Path, cache: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enforce(monkeypatch)
+    ask_repo = _make_ask_user_repo(tmp_path / "ask_repo", fresh_calls=50)
+
+    # --- AGY: ask_question ---
+    agy_call = agy_pre("ask_question", _agy_ask_args(), conv="ask-agy-1", cwd=ask_repo)
+    first_agy = handle_hook("agy-pre-tool", agy_call, cache_dir=cache)
+    reason_agy = _agy_deny_reason(first_agy)
+    assert reason_agy.startswith("NOTE_BLOCK_SENTINEL")
+    assert "ASK_USER_ENTRY_SENTINEL" in reason_agy
+    assert "rules/rule_dictionary.md#ask_user" in reason_agy
+    assert len(reason_agy.encode("utf-8")) <= 4096
+
+    # 2nd call in the same session passes immediately
+    assert handle_hook("agy-pre-tool", agy_call, cache_dir=cache) == AGY_PRE_ALLOW
+    sess_agy = _state(cache)["sessions"][f"rd:agy:{_sha16('ask-agy-1')}"]
+    assert sess_agy["count"] == 2
+    assert "edited" not in sess_agy
+
+    # Exact 50-call freshness boundary (shown at count 1):
+    # Counts 3..49 via delivered hook calls (AGY counts only calls routed to the hook),
+    # count 50 is another ask_question -> 50 - 1 = 49 < 50 -> still passes.
+    delivered_agy = agy_pre("run_command", {"CommandLine": "git status"}, conv="ask-agy-1", cwd=ask_repo)
+    for _ in range(47):
+        assert handle_hook("agy-pre-tool", delivered_agy, cache_dir=cache) == AGY_PRE_ALLOW
+    assert handle_hook("agy-pre-tool", agy_call, cache_dir=cache) == AGY_PRE_ALLOW
+    assert _state(cache)["sessions"][f"rd:agy:{_sha16('ask-agy-1')}"]["count"] == 50
+
+    # Count 51 -> 51 - 1 = 50 >= 50 -> blocks again!
+    refire_agy = handle_hook("agy-pre-tool", agy_call, cache_dir=cache)
+    assert "ASK_USER_ENTRY_SENTINEL" in _agy_deny_reason(refire_agy)
+    assert handle_hook("agy-pre-tool", agy_call, cache_dir=cache) == AGY_PRE_ALLOW
+
+    # --- Claude Code: AskUserQuestion ---
+    cl_call = cl_pre("AskUserQuestion", _cl_ask_input(), sid="ask-cl-1", cwd=ask_repo)
+    first_cl = handle_hook("claude-pre-tool", cl_call, cache_dir=cache)
+    reason_cl = _cl_deny_reason(first_cl)
+    assert reason_cl.startswith("NOTE_BLOCK_SENTINEL")
+    assert "ASK_USER_ENTRY_SENTINEL" in reason_cl
+    assert "rules/rule_dictionary.md#ask_user" in reason_cl
+    assert len(reason_cl.encode("utf-8")) <= 4096
+
+    # 2nd call in the same session passes immediately
+    assert handle_hook("claude-pre-tool", cl_call, cache_dir=cache) == ""
+    sess_cl = _state(cache)["sessions"][f"rd:claude:{_sha16('ask-cl-1')}"]
+    assert sess_cl["count"] == 2
+    assert "edited" not in sess_cl
+
+    # Exact 50-call freshness boundary (shown at count 1):
+    # Counts 3..49 via ordinary Read tool calls, count 50 via AskUserQuestion -> still passes.
+    cl_read = cl_pre("Read", {"file_path": str(ask_repo / "README.md")}, sid="ask-cl-1", cwd=ask_repo)
+    for _ in range(47):
+        assert handle_hook("claude-pre-tool", cl_read, cache_dir=cache) == ""
+    assert handle_hook("claude-pre-tool", cl_call, cache_dir=cache) == ""
+    assert _state(cache)["sessions"][f"rd:claude:{_sha16('ask-cl-1')}"]["count"] == 50
+
+    # Count 51 -> 51 - 1 = 50 >= 50 -> blocks again!
+    refire_cl = handle_hook("claude-pre-tool", cl_call, cache_dir=cache)
+    assert "ASK_USER_ENTRY_SENTINEL" in _cl_deny_reason(refire_cl)
+    assert handle_hook("claude-pre-tool", cl_call, cache_dir=cache) == ""
+
+
+def test_ask_user_separate_sessions_and_engines(
+    tmp_path: Path, cache: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enforce(monkeypatch)
+    ask_repo = _make_ask_user_repo(tmp_path / "ask_repo")
+
+    # AGY session A blocks then passes; session B still blocks on first call
+    a_agy = agy_pre("ask_question", _agy_ask_args(), conv="shared-id", cwd=ask_repo)
+    assert "ASK_USER_ENTRY_SENTINEL" in _agy_deny_reason(handle_hook("agy-pre-tool", a_agy, cache_dir=cache))
+    assert handle_hook("agy-pre-tool", a_agy, cache_dir=cache) == AGY_PRE_ALLOW
+
+    b_agy = agy_pre("ask_question", _agy_ask_args(), conv="other-agy", cwd=ask_repo)
+    assert "ASK_USER_ENTRY_SENTINEL" in _agy_deny_reason(handle_hook("agy-pre-tool", b_agy, cache_dir=cache))
+    assert handle_hook("agy-pre-tool", b_agy, cache_dir=cache) == AGY_PRE_ALLOW
+
+    # Claude with the SAME session id as AGY session A still blocks independently, and session B is independent
+    a_cl = cl_pre("AskUserQuestion", _cl_ask_input(), sid="shared-id", cwd=ask_repo)
+    assert "ASK_USER_ENTRY_SENTINEL" in _cl_deny_reason(handle_hook("claude-pre-tool", a_cl, cache_dir=cache))
+    assert handle_hook("claude-pre-tool", a_cl, cache_dir=cache) == ""
+
+    b_cl = cl_pre("AskUserQuestion", _cl_ask_input(), sid="other-cl", cwd=ask_repo)
+    assert "ASK_USER_ENTRY_SENTINEL" in _cl_deny_reason(handle_hook("claude-pre-tool", b_cl, cache_dir=cache))
+    assert handle_hook("claude-pre-tool", b_cl, cache_dir=cache) == ""
+
+
+def test_ask_user_no_dict_and_dict_without_ask_user_entry(
+    repo: Path, tmp_path: Path, cache: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enforce(monkeypatch)
+    # 1. Repository with NO rule dictionary -> both clients allow quietly
+    plain = make_dict_repo(tmp_path / "plain", with_marker=False, with_dict=False)
+    assert handle_hook("agy-pre-tool", agy_pre("ask_question", _agy_ask_args(), conv="nd-1", cwd=plain), cache_dir=cache) == AGY_PRE_ALLOW
+    assert handle_hook("claude-pre-tool", cl_pre("AskUserQuestion", _cl_ask_input(), sid="nd-1", cwd=plain), cache_dir=cache) == ""
+    assert "edited" not in _state(cache)["sessions"][f"rd:agy:{_sha16('nd-1')}"]
+    assert "edited" not in _state(cache)["sessions"][f"rd:claude:{_sha16('nd-1')}"]
+
+    # 2. Repository WITH a rule dictionary that has NO ask_user entry yet (pre-T5 / other repos):
+    # ask_question / AskUserQuestion allow quietly, and other triggers (edit_code) still enforce normally.
+    assert handle_hook("agy-pre-tool", agy_pre("ask_question", _agy_ask_args(), conv="pre-t5", cwd=repo), cache_dir=cache) == AGY_PRE_ALLOW
+    assert handle_hook("claude-pre-tool", cl_pre("AskUserQuestion", _cl_ask_input(), sid="pre-t5", cwd=repo), cache_dir=cache) == ""
+    assert "EDIT_ENTRY_SENTINEL" in _agy_deny_reason(
+        handle_hook("agy-pre-tool", agy_pre("edit_file", _edit(repo), conv="pre-t5", cwd=repo), cache_dir=cache)
+    )
+    assert "EDIT_ENTRY_SENTINEL" in _cl_deny_reason(
+        handle_hook("claude-pre-tool", cl_pre("Write", {"file_path": str(repo / "src/a.py")}, sid="pre-t5", cwd=repo), cache_dir=cache)
+    )
+
+
+def test_ask_user_legacy_disabled_and_observe_modes(
+    tmp_path: Path, cache: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ask_repo = _make_ask_user_repo(tmp_path / "ask_repo")
+    secret_q = "PRIVATE_QUESTION_SECRET_999"
+    agy_call = agy_pre("ask_question", _agy_ask_args(secret_q), conv="mode-agy", cwd=ask_repo)
+    cl_call = cl_pre("AskUserQuestion", _cl_ask_input(secret_q), sid="mode-cl", cwd=ask_repo)
+
+    # 1. Default legacy mode -> silent, does not create state.json
+    assert handle_hook("agy-pre-tool", agy_call, cache_dir=cache) == AGY_PRE_ALLOW
+    assert handle_hook("claude-pre-tool", cl_call, cache_dir=cache) == ""
+    assert not (Path(cache) / "state.json").exists()
+
+    # 2. RULE_DICT_DISABLED=1 overrides enforce -> silent
+    _enforce(monkeypatch)
+    monkeypatch.setenv("RULE_DICT_DISABLED", "1")
+    assert handle_hook("agy-pre-tool", agy_call, cache_dir=cache) == AGY_PRE_ALLOW
+    assert handle_hook("claude-pre-tool", cl_call, cache_dir=cache) == ""
+    assert not (Path(cache) / "state.json").exists()
+    monkeypatch.delenv("RULE_DICT_DISABLED")
+
+    # 3. Observe mode -> never blocks, logs redacted records, keeps rd: state clean
+    monkeypatch.setenv("PRINCIPLE_REMINDER_MODE", "observe")
+    assert handle_hook("agy-pre-tool", agy_call, cache_dir=cache) == AGY_PRE_ALLOW
+    assert handle_hook("agy-pre-tool", agy_call, cache_dir=cache) == AGY_PRE_ALLOW
+    assert handle_hook("claude-pre-tool", cl_call, cache_dir=cache) == ""
+    assert handle_hook("claude-pre-tool", cl_call, cache_dir=cache) == ""
+
+    sessions = _state(cache)["sessions"]
+    assert f"rdobs:agy:{_sha16('mode-agy')}" in sessions
+    assert f"rdobs:claude:{_sha16('mode-cl')}" in sessions
+    assert not any(k.startswith("rd:") for k in sessions)
+
+    raw_log = (Path(cache) / "observe.jsonl").read_text(encoding="utf-8")
+    assert secret_q not in raw_log
+    assert "Option A" not in raw_log
+    lines = _observe_lines(cache)
+    summary = [(ln["engine"], ln["tool"], ln["trigger"], ln["would"], ln["entries"]) for ln in lines]
+    assert summary == [
+        ("agy", "ask_question", "ask_user", "deny_first", ["ask_user"]),
+        ("agy", "ask_question", "ask_user", "pass_fresh", ["ask_user"]),
+        ("claude", "AskUserQuestion", "ask_user", "deny_first", ["ask_user"]),
+        ("claude", "AskUserQuestion", "ask_user", "pass_fresh", ["ask_user"]),
+    ]
+
+
+def test_ask_user_ordinary_tools_stop_behavior_and_payload_variants(
+    tmp_path: Path, cache: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enforce(monkeypatch)
+    ask_repo = _make_ask_user_repo(tmp_path / "ask_repo")
+
+    # 1. Ordinary tools stay quiet and never fire ask_user
+    assert handle_hook("agy-pre-tool", agy_pre("view_file", {"AbsolutePath": str(ask_repo / "src/a.py")}, conv="ord", cwd=ask_repo), cache_dir=cache) == AGY_PRE_ALLOW
+    assert handle_hook("claude-pre-tool", cl_pre("Read", {"file_path": str(ask_repo / "src/a.py")}, sid="ord", cwd=ask_repo), cache_dir=cache) == ""
+    assert handle_hook("claude-pre-tool", cl_pre("Grep", {"pattern": "ask"}, sid="ord", cwd=ask_repo), cache_dir=cache) == ""
+
+    # 2. Asking a question (block + retry pass) NEVER sets edited -> Stop stays quiet
+    agy_ask = agy_pre("ask_question", _agy_ask_args(), conv="stop-agy", cwd=ask_repo)
+    assert "ASK_USER_ENTRY_SENTINEL" in _agy_deny_reason(handle_hook("agy-pre-tool", agy_ask, cache_dir=cache))
+    assert handle_hook("agy-pre-tool", agy_ask, cache_dir=cache) == AGY_PRE_ALLOW
+    assert "edited" not in _state(cache)["sessions"][f"rd:agy:{_sha16('stop-agy')}"]
+    assert handle_hook("agy-stop", agy_stop(conv="stop-agy", cwd=ask_repo), cache_dir=cache) == AGY_STOP_ALLOW
+
+    cl_ask = cl_pre("AskUserQuestion", _cl_ask_input(), sid="stop-cl", cwd=ask_repo)
+    assert "ASK_USER_ENTRY_SENTINEL" in _cl_deny_reason(handle_hook("claude-pre-tool", cl_ask, cache_dir=cache))
+    assert handle_hook("claude-pre-tool", cl_ask, cache_dir=cache) == ""
+    assert "edited" not in _state(cache)["sessions"][f"rd:claude:{_sha16('stop-cl')}"]
+    assert handle_hook("claude-stop", cl_stop(sid="stop-cl", cwd=ask_repo), cache_dir=cache) == ""
+
+    # 3. Asking AFTER a code edit preserves `edited` so Stop still triggers self-check
+    _edit_and_pass(cache, ask_repo, conv="ed-ask-agy")
+    agy_ask_ed = agy_pre("ask_question", _agy_ask_args(), conv="ed-ask-agy", cwd=ask_repo)
+    assert "ASK_USER_ENTRY_SENTINEL" in _agy_deny_reason(handle_hook("agy-pre-tool", agy_ask_ed, cache_dir=cache))
+    assert handle_hook("agy-pre-tool", agy_ask_ed, cache_dir=cache) == AGY_PRE_ALLOW
+    stop_agy = json.loads(handle_hook("agy-stop", agy_stop(conv="ed-ask-agy", cwd=ask_repo), cache_dir=cache))
+    assert stop_agy["decision"] == "continue"
+
+    cl_w = cl_pre("Write", {"file_path": str(ask_repo / "src/a.py")}, sid="ed-ask-cl", cwd=ask_repo)
+    assert _cl_deny_reason(handle_hook("claude-pre-tool", cl_w, cache_dir=cache))
+    assert handle_hook("claude-pre-tool", cl_w, cache_dir=cache) == ""
+    cl_ask_ed = cl_pre("AskUserQuestion", _cl_ask_input(), sid="ed-ask-cl", cwd=ask_repo)
+    assert "ASK_USER_ENTRY_SENTINEL" in _cl_deny_reason(handle_hook("claude-pre-tool", cl_ask_ed, cache_dir=cache))
+    assert handle_hook("claude-pre-tool", cl_ask_ed, cache_dir=cache) == ""
+    stop_cl = json.loads(handle_hook("claude-stop", cl_stop(sid="ed-ask-cl", cwd=ask_repo), cache_dir=cache))
+    assert stop_cl["decision"] == "block"
+
+    # 4. AGY workspacePaths-only (no cwd) + stringified args still recognized
+    ws_only = json.dumps(
+        {
+            "toolCall": {"id": "tc-ws", "name": "ask_question", "args": json.dumps(_agy_ask_args())},
+            "conversationId": "ws-only-agy",
+            "workspacePaths": [str(ask_repo)],
+        }
+    )
+    assert "ASK_USER_ENTRY_SENTINEL" in _agy_deny_reason(handle_hook("agy-pre-tool", ws_only, cache_dir=cache))
+    assert handle_hook("agy-pre-tool", ws_only, cache_dir=cache) == AGY_PRE_ALLOW
+
+

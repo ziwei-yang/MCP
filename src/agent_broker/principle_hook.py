@@ -332,6 +332,8 @@ def _classify_agy(payload: dict[str, Any]) -> tuple[str, tuple[Any, ...]] | None
     if not isinstance(tc, dict):
         return None
     name = tc.get("name")
+    if name == "ask_question":
+        return "ask_user", (name,)
     if name not in (*_AGY_EDIT_TOOLS, "run_command", "call_mcp_tool"):
         return None
     args = _coerce_args(tc.get("args"))
@@ -363,6 +365,8 @@ def _classify_claude(payload: dict[str, Any]) -> tuple[str, tuple[Any, ...]] | N
     name = payload.get("tool_name")
     if not isinstance(name, str):
         return None
+    if name == "AskUserQuestion":
+        return "ask_user", (name,)
     ti = payload.get("tool_input")
     if not isinstance(ti, dict):
         ti = {}
@@ -527,6 +531,12 @@ def _pre_tool(
         if d is not None:
             trigger = "verify_subagent"
             verify = True
+    elif kind == "ask_user":
+        d = _load_dict_lazy(cwd, repo_root)
+        target = tool_name
+        if d is not None:
+            trigger = "ask_user"
+            entries = d.entries_for_trigger("ask_user")
 
     # ---- Single short critical section: count, freshness, shown/edited, observe log ----
     def _decide(sess: dict[str, Any]) -> tuple[str, list[Any]]:

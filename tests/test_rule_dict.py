@@ -81,6 +81,19 @@ def test_entries_for_trigger_and_role_preserve_document_order(tmp_path: Path) ->
     assert d.entry("git_commit") is not None and d.entry("missing") is None
 
 
+def test_ask_user_trigger_is_builtin_and_blockable(tmp_path: Path) -> None:
+    assert "ask_user" in rd.BUILTIN_TRIGGERS
+    assert "ask_user" in rd.BLOCKABLE_TRIGGERS
+    specs = [("ask_user", "ask_user", "planner", True, False, "### Ask user\n- **ASK_USER_ENTRY_SENTINEL**")]
+    repo = make_dict_repo(tmp_path / "ask_repo", dict_text=build_dict_text(specs=specs))
+    d = rd.load_dictionary_for(repo)
+    assert d is not None
+    entries = d.entries_for_trigger("ask_user")
+    assert [e.id for e in entries] == ["ask_user"]
+    assert entries[0].block_first is True
+    assert "ASK_USER_ENTRY_SENTINEL" in entries[0].body
+
+
 @pytest.mark.parametrize(
     "raw",
     [
