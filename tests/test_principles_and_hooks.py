@@ -273,11 +273,11 @@ def test_rules_dedup_only_actually_inlined_entries(tmp_path: Path) -> None:
     pre_small = build_rules_preamble(r_small, driver="agy")
     assert pre_small.count("SMALL_SELF_TLDR") == 1
 
-    # 2. Oversized (> 12288B) AGENTS.md with its own ## TL;DR -> IS extracted into Project Principles (TL;DR)!
+    # 2. Oversized (> 16384B) AGENTS.md with its own ## TL;DR -> IS extracted into Project Principles (TL;DR)!
     big_repo = tmp_path / "big"
     (big_repo / ".git").mkdir(parents=True)
     (big_repo / "AGENTS.md").write_text(
-        "# Big\n\n## TL;DR\n- BIG_SELF_TLDR_MUST_SURVIVE\n\n## Body\n" + ("B" * 14000) + "\n",
+        "# Big\n\n## TL;DR\n- BIG_SELF_TLDR_MUST_SURVIVE\n\n## Body\n" + ("B" * 17000) + "\n",
         encoding="utf-8",
     )
     r_big = discover_repo_rules(big_repo, big_repo)

@@ -15,7 +15,7 @@ from agent_broker.principles import (
 from agent_broker.rule_dict import load_dictionary_for
 
 
-INLINE_MAX_BYTES = 12288
+INLINE_MAX_BYTES = 16384
 PREAMBLE_TLDR_MAX_BYTES = 1600
 ROLE_ENTRY_MAX_BYTES = 2048
 ROLE_ENTRIES_TOTAL_MAX_BYTES = 8192

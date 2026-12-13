@@ -200,8 +200,8 @@ def test_rules_discovery_precedence_and_large_file_outline(tmp_path: Path) -> No
     rules_dir = repo / "rules"
     rules_dir.mkdir(parents=True)
     (rules_dir / "01_collab.md").write_text("# Collab\nRules here\n", encoding="utf-8")
-    # Root has large CLAUDE.md (> 12KB)
-    big_md = "# Architecture\n\n" + ("x" * 13000) + "\n## Testing\nDetails\n"
+    # Root has large CLAUDE.md (> 16384B)
+    big_md = "# Architecture\n\n" + ("x" * 17000) + "\n## Testing\nDetails\n"
     (repo / "CLAUDE.md").write_text(big_md, encoding="utf-8")
     # Subdir has BOTH AGENTS.md and CLAUDE.md -> AGENTS.md wins and is INLINED for ALL drivers
     (sub / "AGENTS.md").write_text("Use agents rules strictly", encoding="utf-8")
@@ -223,6 +223,26 @@ def test_rules_discovery_precedence_and_large_file_outline(tmp_path: Path) -> No
         assert "Should be skipped" not in pre
         assert "01_collab.md" in pre
         assert "MUST strictly obey AGENTS.md" in pre
+
+
+def test_rules_discovery_inlines_14000_byte_entry_file(tmp_path: Path) -> None:
+    repo = tmp_path / "repo_14k"
+    repo.mkdir(parents=True)
+    header = "# Repository Rules\n\n"
+    content = header + ("a" * (14000 - len(header.encode("utf-8"))))
+    assert len(content.encode("utf-8")) == 14000
+    (repo / "AGENTS.md").write_text(content, encoding="utf-8")
+
+    found = discover_repo_rules(repo, repo)
+    assert len(found) == 1
+    assert found[0].kind == "AGENTS.md"
+    assert found[0].size_bytes == 14000
+    assert found[0].inline_content is not None
+    assert found[0].inline_content == content
+
+    pre = build_rules_preamble(found, driver="claude")
+    assert "Large Repository Instructions" not in pre
+    assert "### Mandatory Repository Rules" in pre
 
 
 def test_worker_recursion_guard_blocks_cli_and_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
