@@ -47,6 +47,10 @@ DEFAULT_INTERVALS: dict[str, int] = {
 }
 STATE_TTL_SECONDS = 7 * 86400
 GC_INTERVAL_SECONDS = 86400
+CLIENT_PIDS_TTL_SECONDS = 86400
+_CLIENT_PIDS_MAX_DEPTH = 6
+_CLIENT_PIDS_TIMEOUT_S = 0.3
+_HOOK_TOTAL_BUDGET_S = 3.5
 
 LEGACY_MODES = ("agy", "agy-worker", "claude-compact", "claude-post-tool")
 RULE_DICT_MODES = ("agy-pre-tool", "agy-stop", "claude-pre-tool", "claude-stop")
@@ -70,6 +74,13 @@ def _default_cache_dir() -> str:
     if env_dir:
         return os.path.expanduser(env_dir)
     return os.path.join(os.path.expanduser("~"), ".cache", "agent-broker-hooks")
+
+
+def _default_state_dir() -> str:
+    env_dir = os.environ.get("AGENT_BROKER_STATE_DIR", "").strip()
+    if env_dir:
+        return os.path.abspath(os.path.expanduser(env_dir))
+    return os.path.abspath(os.path.join(os.path.expanduser("~"), ".local", "state", "agent-broker"))
 
 
 def _parse_interval(mode: str) -> int:
@@ -322,6 +333,478 @@ def _str_or_none(v: Any) -> str | None:
     return v.strip() if isinstance(v, str) and v.strip() else None
 
 
+def _format_deny(engine: str, reason: str) -> str:
+    if engine == "agy":
+        return _dump({"decision": "deny", "reason": reason})
+    return _dump(
+        {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }
+        }
+    )
+
+
+def _decode_agy_wa_value(v: Any, *, key_lower: str) -> Any:
+    """Decode AGY-stringified scalar/list/null values for ``worktree_action`` arguments."""
+    cur = v
+    for _ in range(2):
+        if not isinstance(cur, str):
+            return cur
+        s = cur.strip()
+        if s == "null":
+            return None
+        if key_lower == "note":
+            if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+                try:
+                    out = json.loads(s)
+                    if isinstance(out, str):
+                        cur = out
+                        continue
+                except ValueError:
+                    pass
+            return cur
+        if s == "true":
+            return True
+        if s == "false":
+            return False
+        if len(s) >= 2 and s[0] == "[" and s[-1] == "]":
+            try:
+                out = json.loads(s)
+                if isinstance(out, list):
+                    return out
+            except ValueError:
+                return cur
+        if len(s) >= 2 and s[0] == "{" and s[-1] == "}":
+            try:
+                out = json.loads(s)
+                if isinstance(out, dict):
+                    return out
+            except ValueError:
+                return cur
+        if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+            try:
+                out = json.loads(s)
+                if isinstance(out, str):
+                    cur = out
+                    continue
+            except ValueError:
+                return cur
+        return cur
+    return cur
+
+
+def _coerce_worktree_action_args(raw: Any) -> dict[str, Any] | None:
+    obj = raw
+    for _ in range(2):
+        if not isinstance(obj, str):
+            break
+        try:
+            obj = json.loads(obj)
+        except ValueError:
+            return None
+    if not isinstance(obj, dict):
+        return None
+    return {
+        k: _decode_agy_wa_value(v, key_lower=k.lower() if isinstance(k, str) else "")
+        for k, v in obj.items()
+    }
+
+
+def _decode_bool_default_false(v: Any) -> bool:
+    if isinstance(v, bool):
+        return v
+    if v is None:
+        return False
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s == "true":
+            return True
+        if s in ("false", "null", ""):
+            return False
+    return bool(v)
+
+
+def _extract_apply_call(engine: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Pure-stdlib fast-path detector for MCP ``worktree_action(action='apply')``."""
+    if engine == "claude":
+        name = payload.get("tool_name")
+        if not isinstance(name, str) or not _CLAUDE_WORKTREE_ACTION_RE.match(name):
+            return None
+        ti = payload.get("tool_input")
+        if not isinstance(ti, dict) or ti.get("action") != "apply":
+            return None
+        raw_sha = ti.get("expected_patch_sha256")
+        exp_sha = raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else None
+        raw_note = ti.get("note")
+        return {
+            "task_id": ti.get("task_id"),
+            "expected_patch_sha256": exp_sha,
+            "require_review_match": _decode_bool_default_false(ti.get("require_review_match")),
+            "plan_paths": ti.get("plan_paths"),
+            "apply_category": ti.get("apply_category"),
+            "note": raw_note if isinstance(raw_note, str) else None,
+        }
+
+    tc = payload.get("toolCall")
+    if not isinstance(tc, dict):
+        return None
+    name = tc.get("name")
+    raw_inner: Any
+    if name == "call_mcp_tool":
+        args = _coerce_args(tc.get("args"))
+        if (
+            args is None
+            or _arg(args, "ServerName") != _BROKER_SERVER
+            or _arg(args, "ToolName") != "worktree_action"
+        ):
+            return None
+        raw_inner = _arg(args, "Arguments")
+    elif name == "worktree_action":
+        raw_inner = tc.get("args")
+    else:
+        return None
+
+    inner = _coerce_worktree_action_args(raw_inner)
+    if inner is None or _arg(inner, "action") != "apply":
+        return None
+    raw_sha = _arg(inner, "expected_patch_sha256")
+    exp_sha = raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else None
+    raw_note = _arg(inner, "note")
+    return {
+        "task_id": _arg(inner, "task_id"),
+        "expected_patch_sha256": exp_sha,
+        "require_review_match": _decode_bool_default_false(_arg(inner, "require_review_match")),
+        "plan_paths": _arg(inner, "plan_paths"),
+        "apply_category": _arg(inner, "apply_category"),
+        "note": raw_note if isinstance(raw_note, str) else None,
+    }
+
+
+def _write_hook_rejection(
+    db_path: str,
+    *,
+    task_id: str,
+    turn_id: int,
+    repo_root: str,
+    patch_sha256: str,
+    reason_code: str,
+    reason: str,
+    involved_plans: list[dict[str, Any]],
+    code_files: list[str],
+    timeout_s: float,
+) -> None:
+    import sqlite3
+
+    t_s = max(0.05, float(timeout_s))
+    conn = sqlite3.connect(db_path, timeout=t_s, isolation_level=None)
+    try:
+        conn.execute(f"PRAGMA busy_timeout={int(max(1, t_s * 1000))};")
+        conn.execute("BEGIN IMMEDIATE;")
+        conn.execute(
+            "INSERT INTO plan_apply_rejections("
+            "task_id, turn_id, repo_root, patch_sha256, reason_code, reason, "
+            "plans_json, code_files_json, created_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                task_id,
+                int(turn_id),
+                repo_root,
+                patch_sha256,
+                reason_code,
+                reason,
+                json.dumps(involved_plans, ensure_ascii=False),
+                json.dumps(code_files, ensure_ascii=False),
+                time.time(),
+            ),
+        )
+        conn.execute("COMMIT;")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK;")
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def _write_hook_check(
+    db_path: str,
+    *,
+    task_id: str,
+    turn_id: int,
+    repo_root: str,
+    patch_sha256: str,
+    apply_category: str | None,
+    validated_plans: list[dict[str, Any]] | None,
+    plan_body_edits: list[dict[str, Any]],
+    timeout_s: float,
+) -> None:
+    import sqlite3
+
+    t_s = max(0.05, float(timeout_s))
+    conn = sqlite3.connect(db_path, timeout=t_s, isolation_level=None)
+    try:
+        conn.execute(f"PRAGMA busy_timeout={int(max(1, t_s * 1000))};")
+        conn.execute("BEGIN IMMEDIATE;")
+        conn.execute(
+            "INSERT INTO plan_apply_hook_checks("
+            "task_id, turn_id, repo_root, patch_sha256, apply_category, "
+            "plan_paths_json, plan_body_edits_json, created_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                task_id,
+                int(turn_id),
+                repo_root,
+                patch_sha256,
+                apply_category,
+                json.dumps(validated_plans, ensure_ascii=False) if validated_plans else None,
+                json.dumps(plan_body_edits, ensure_ascii=False) if plan_body_edits else None,
+                time.time(),
+            ),
+        )
+        conn.execute("COMMIT;")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK;")
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def _check_apply_plan_gate(
+    *,
+    apply_call: dict[str, Any],
+    state_dir: str | None,
+    deadline: float,
+) -> str | None:
+    """Run read-only precheck + plan gate for ``worktree_action(action='apply')``.
+
+    Returns a denial reason string if blocked, or ``None`` if allowed / fail-open.
+    """
+    raw_tid = apply_call.get("task_id")
+    if not isinstance(raw_tid, str) or not raw_tid.strip():
+        return None
+    task_id = raw_tid.strip()
+
+    sdir = os.path.abspath(os.path.expanduser(state_dir)) if state_dir else _default_state_dir()
+    db_path = os.path.join(sdir, "state.db")
+    if not os.path.isfile(db_path):
+        return None
+
+    def _rem() -> float:
+        return deadline - time.monotonic()
+
+    r0 = _rem()
+    if r0 <= 0.1:
+        return None
+
+    try:
+        from pathlib import Path
+        import sqlite3
+        from agent_broker.db import read_plan_gate_settings_readonly
+        from agent_broker.plan_review import (
+            compute_plan_body_edits_for_apply,
+            evaluate_apply_plan_gate,
+            precheck_apply_for_hook,
+        )
+
+        read_s = min(0.8, r0)
+        enabled, shared_dict_path = read_plan_gate_settings_readonly(
+            db_path, busy_timeout_ms=int(max(1, read_s * 1000))
+        )
+        if not enabled:
+            return None
+
+        r1 = _rem()
+        if r1 <= 0.1:
+            return None
+
+        read_s2 = min(0.8, r1)
+        ro_conn = sqlite3.connect(
+            f"{Path(db_path).resolve().as_uri()}?mode=ro",
+            uri=True,
+            timeout=read_s2,
+        )
+        try:
+            ro_conn.row_factory = sqlite3.Row
+            ro_conn.execute(f"PRAGMA busy_timeout={int(max(1, read_s2 * 1000))};")
+            precheck = precheck_apply_for_hook(
+                ro_conn,
+                task_id=task_id,
+                expected_patch_sha256=apply_call.get("expected_patch_sha256"),
+                require_review_match=bool(apply_call.get("require_review_match", False)),
+                remaining_s_fn=_rem,
+            )
+            if not precheck.ready or precheck.repo_root is None or precheck.artifact_dir is None:
+                return None
+
+            gate = evaluate_apply_plan_gate(
+                ro_conn,
+                repo_root=precheck.repo_root,
+                manifest=precheck.manifest,
+                shared_rule_dictionary_path=shared_dict_path,
+                plan_paths=apply_call.get("plan_paths"),
+                apply_category=apply_call.get("apply_category"),
+                note=apply_call.get("note"),
+                turn_prompts=precheck.turn_prompts,
+            )
+            plan_body_edits: list[dict[str, Any]] = []
+            if gate.allowed:
+                plan_body_edits = compute_plan_body_edits_for_apply(
+                    ro_conn,
+                    repo_root=precheck.repo_root,
+                    artifact_dir=precheck.artifact_dir,
+                    manifest=precheck.manifest,
+                )
+        finally:
+            ro_conn.close()
+    except Exception:
+        # Any unexpected error BEFORE a deny verdict is reached fails open.
+        return None
+
+    # Verdict is final: record-writing errors or low remaining budget MUST NOT reverse a deny.
+    if not gate.allowed:
+        r_w = _rem()
+        if r_w > 0.15:
+            try:
+                _write_hook_rejection(
+                    db_path,
+                    task_id=precheck.task_id,
+                    turn_id=precheck.turn_id,
+                    repo_root=str(precheck.repo_root),
+                    patch_sha256=precheck.patch_sha256,
+                    reason_code=gate.reason_code or "plan_review_required",
+                    reason=gate.reason,
+                    involved_plans=gate.involved_plans,
+                    code_files=gate.code_files,
+                    timeout_s=min(0.4, r_w - 0.1),
+                )
+            except Exception:
+                pass
+        return gate.reason
+
+    r_w = _rem()
+    if r_w > 0.15:
+        try:
+            _write_hook_check(
+                db_path,
+                task_id=precheck.task_id,
+                turn_id=precheck.turn_id,
+                repo_root=str(precheck.repo_root),
+                patch_sha256=precheck.patch_sha256,
+                apply_category=gate.apply_category,
+                validated_plans=gate.validated_plans,
+                plan_body_edits=plan_body_edits,
+                timeout_s=min(0.4, r_w - 0.1),
+            )
+        except Exception:
+            pass
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Client ancestor PID recording (PreToolUse rd:/rdobs: entries only)
+# ---------------------------------------------------------------------------
+
+
+def _run_ps_table(*, timeout_s: float) -> str | None:
+    import subprocess
+
+    try:
+        env = dict(os.environ)
+        env["LC_ALL"] = "C"
+        res = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,lstart="],
+            capture_output=True,
+            text=True,
+            timeout=max(0.05, float(timeout_s)),
+            env=env,
+        )
+        return res.stdout if res.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def _parse_ancestor_pids(
+    ps_output: str,
+    *,
+    self_pid: int,
+    fallback_ppid: int,
+    max_depth: int = _CLIENT_PIDS_MAX_DEPTH,
+) -> list[dict[str, Any]]:
+    table: dict[int, tuple[int, str]] = {}
+    for line in ps_output.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+        except ValueError:
+            continue
+        lstart = parts[2].strip()
+        if lstart:
+            table[pid] = (ppid, lstart)
+
+    cur = table[self_pid][0] if self_pid in table else fallback_ppid
+    ancestors: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for _ in range(max_depth):
+        if cur <= 0 or cur in seen or cur not in table:
+            break
+        seen.add(cur)
+        ppid, lstart = table[cur]
+        ancestors.append({"pid": cur, "lstart": lstart})
+        cur = ppid
+    return ancestors
+
+
+def _needs_client_pids(sess: dict[str, Any] | None, ts: int) -> bool:
+    if not isinstance(sess, dict):
+        return True
+    recorded_at = sess.get("client_pids_at")
+    if isinstance(recorded_at, bool) or not isinstance(recorded_at, int):
+        return True
+    return recorded_at > ts or (ts - recorded_at) >= CLIENT_PIDS_TTL_SECONDS
+
+
+def _record_client_pids(cdir: str, key: str, ts: int, deadline: float) -> None:
+    try:
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
+            return
+        ps_timeout = min(_CLIENT_PIDS_TIMEOUT_S, rem - 0.02)
+        if ps_timeout <= 0.0:
+            return
+        ps_out = _run_ps_table(timeout_s=ps_timeout)
+        ancestors = (
+            _parse_ancestor_pids(
+                ps_out,
+                self_pid=os.getpid(),
+                fallback_ppid=os.getppid(),
+                max_depth=_CLIENT_PIDS_MAX_DEPTH,
+            )
+            if ps_out
+            else []
+        )
+
+        def _set_pids(sess: dict[str, Any]) -> None:
+            if not _needs_client_pids(sess, ts):
+                return
+            sess["client_pids"] = ancestors
+            sess["client_pids_at"] = ts
+
+        update_session(cdir, key, _set_pids, now=ts)
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------------------
 # Tool classification (stdlib only; protocol constants of the two clients)
 # ---------------------------------------------------------------------------
@@ -450,20 +933,27 @@ def _pre_tool(
     repo_root: str | None,
     now: int | None,
     rd_mode: str,
+    *,
+    deadline: float | None = None,
 ) -> str:
     quiet = _silent_output(mode)
     sid = _str_or_none(payload.get("conversationId" if engine == "agy" else "session_id"))
     if not sid:
         return quiet
+    ts = int(time.time()) if now is None else int(now)
+    dl = (time.monotonic() + _HOOK_TOTAL_BUDGET_S) if deadline is None else deadline
     observe = rd_mode == "observe"
     key = _rd_key(observe, engine, sid)
     action = _classify_agy(payload) if engine == "agy" else _classify_claude(payload)
 
     if action is None:
-        def _count_only(sess: dict[str, Any]) -> None:
+        def _count_only(sess: dict[str, Any]) -> bool:
             sess["count"] = _int(sess.get("count", 0)) + 1
+            return _needs_client_pids(sess, ts)
 
-        update_session(cdir, key, _count_only, now)
+        need_pids = update_session(cdir, key, _count_only, now)
+        if need_pids:
+            _record_client_pids(cdir, key, ts, dl)
         return quiet
 
     # ---- Outside the lock: dictionary lookup and pure classification ----
@@ -539,7 +1029,7 @@ def _pre_tool(
             entries = d.entries_for_trigger("ask_user")
 
     # ---- Single short critical section: count, freshness, shown/edited, observe log ----
-    def _decide(sess: dict[str, Any]) -> tuple[str, list[Any]]:
+    def _decide(sess: dict[str, Any]) -> tuple[str, list[Any], bool]:
         count = _int(sess.get("count", 0)) + 1
         sess["count"] = count
         decision, shown_entries, would = "pass", [], "none"
@@ -576,29 +1066,22 @@ def _pre_tool(
                     rule=danger_rule.id if danger_rule is not None else None,
                 ),
             )
-        return decision, shown_entries
+        return decision, shown_entries, _needs_client_pids(sess, ts)
 
-    decision, shown_entries = update_session(cdir, key, _decide, now)
+    decision, shown_entries, need_pids = update_session(cdir, key, _decide, now)
     if observe or decision == "pass" or d is None:
-        return quiet
-
-    if decision == "danger":
-        note = d.note("danger")
-        head = f"{note}\n(rule: `{danger_rule.id}`)" if note else f"(rule: `{danger_rule.id}`)"
-        reason = rdm.render_reminder(d, head, shown_entries)
+        out = quiet
     else:
-        reason = rdm.render_reminder(d, d.note("block"), shown_entries)
-    if engine == "agy":
-        return _dump({"decision": "deny", "reason": reason})
-    return _dump(
-        {
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": reason,
-            }
-        }
-    )
+        if decision == "danger":
+            note = d.note("danger")
+            head = f"{note}\n(rule: `{danger_rule.id}`)" if note else f"(rule: `{danger_rule.id}`)"
+            reason = rdm.render_reminder(d, head, shown_entries)
+        else:
+            reason = rdm.render_reminder(d, d.note("block"), shown_entries)
+        out = _format_deny(engine, reason)
+    if need_pids:
+        _record_client_pids(cdir, key, ts, dl)
+    return out
 
 
 def _stop(engine: str, mode: str, payload: dict[str, Any], cdir: str, now: int | None, rd_mode: str) -> str:
@@ -703,11 +1186,14 @@ def handle_hook(
     *,
     repo_root: str | None = None,
     cache_dir: str | None = None,
+    state_dir: str | None = None,
     now: int | None = None,
 ) -> str:
     """Process one hook invocation and return exact stdout string (fail-open)."""
     if mode not in LEGACY_MODES and mode not in RULE_DICT_MODES:
         return ""
+
+    deadline = time.monotonic() + _HOOK_TOTAL_BUDGET_S
 
     try:
         payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
@@ -721,12 +1207,32 @@ def handle_hook(
     if mode in RULE_DICT_MODES:
         try:
             rd_mode = _resolve_rd_mode(cdir)
+            if mode in ("agy-pre-tool", "claude-pre-tool"):
+                engine = "agy" if mode == "agy-pre-tool" else "claude"
+                apply_call = _extract_apply_call(engine, payload)
+                if apply_call is not None:
+                    deny_reason = _check_apply_plan_gate(
+                        apply_call=apply_call,
+                        state_dir=state_dir,
+                        deadline=deadline,
+                    )
+                    if deny_reason is not None:
+                        if rd_mode != "legacy":
+                            sid = _str_or_none(
+                                payload.get("conversationId" if engine == "agy" else "session_id")
+                            )
+                            if sid:
+                                ts = int(time.time()) if now is None else int(now)
+                                key = _rd_key(rd_mode == "observe", engine, sid)
+                                if _needs_client_pids(_peek_session(cdir, key), ts):
+                                    _record_client_pids(cdir, key, ts, deadline)
+                        return _format_deny(engine, deny_reason)
             if rd_mode == "legacy":
                 return _silent_output(mode)
             if mode == "agy-pre-tool":
-                return _pre_tool("agy", mode, payload, cdir, repo_root, now, rd_mode)
+                return _pre_tool("agy", mode, payload, cdir, repo_root, now, rd_mode, deadline=deadline)
             if mode == "claude-pre-tool":
-                return _pre_tool("claude", mode, payload, cdir, repo_root, now, rd_mode)
+                return _pre_tool("claude", mode, payload, cdir, repo_root, now, rd_mode, deadline=deadline)
             if mode == "agy-stop":
                 return _stop("agy", mode, payload, cdir, now, rd_mode)
             return _stop("claude", mode, payload, cdir, now, rd_mode)
@@ -842,12 +1348,13 @@ def handle_hook(
     return _silent_output(mode)
 
 
-def _parse_argv(argv: list[str]) -> tuple[str, str | None, str | None]:
+def _parse_argv(argv: list[str]) -> tuple[str, str | None, str | None, str | None]:
     if not argv:
-        return "", None, None
+        return "", None, None, None
     mode = argv[0]
     repo_root: str | None = None
     cache_dir: str | None = None
+    state_dir: str | None = None
     i = 1
     while i < len(argv):
         arg = argv[i]
@@ -857,19 +1364,22 @@ def _parse_argv(argv: list[str]) -> tuple[str, str | None, str | None]:
         elif arg == "--cache-dir" and i + 1 < len(argv):
             cache_dir = argv[i + 1]
             i += 2
+        elif arg == "--state-dir" and i + 1 < len(argv):
+            state_dir = argv[i + 1]
+            i += 2
         else:
             i += 1
-    return mode, repo_root, cache_dir
+    return mode, repo_root, cache_dir, state_dir
 
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    mode, repo_root, cache_dir = _parse_argv(args)
+    mode, repo_root, cache_dir, state_dir = _parse_argv(args)
     try:
         raw = sys.stdin.read()
     except Exception:
         raw = ""
-    out = handle_hook(mode, raw, repo_root=repo_root, cache_dir=cache_dir)
+    out = handle_hook(mode, raw, repo_root=repo_root, cache_dir=cache_dir, state_dir=state_dir)
     if out:
         sys.stdout.write(out)
     return 0

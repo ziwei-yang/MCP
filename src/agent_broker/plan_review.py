@@ -2,23 +2,31 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
-from typing import Any, Sequence
+import subprocess
+from typing import Any, Callable, Sequence
 
 from agent_broker.db import BrokerDBError, query_latest_plan_review_for_plan
-from agent_broker.models import AttemptStatus, ErrorCode
+from agent_broker.models import (
+    ApplyStatus,
+    AttemptStatus,
+    BLOCKED_TASK_APPLY_STATUSES,
+    ErrorCode,
+    ReviewVerdict,
+)
 from agent_broker.principles import (
     _is_linked_worktree_gitdir,
     _read_gitfile_gitdir,
     _resolve_common_git_dir,
     _resolve_git_main_checkout,
 )
+from agent_broker.rule_dict import classify_rel_path, load_dictionary_for_apply
 
 # Standalone marker line separating the reviewed plan body from post-body review records/status.
 PLAN_BODY_END_MARKER = "<!-- plan-body-end：这一行之前是送审的正文，之后的内容不算正文 -->"
@@ -1445,4 +1453,297 @@ def parse_review_prompt_declaration(
         plan_path=plan_path,
         plan_part=plan_part,
         identity=ident,
+    )
+
+
+# ---------------------------------------------------------------------------
+# T12: Shared apply plan-gate evaluation & read-only hook pre-checks
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ApplyPlanGateResult:
+    """Outcome of evaluating the apply plan gate across formal/note/prompt declarations."""
+
+    allowed: bool
+    reason_code: str | None = None
+    reason: str = ""
+    declaration: ApplyPlanDeclaration | None = None
+    apply_category: str | None = None
+    validated_plans: list[dict[str, Any]] | None = None
+    involved_plans: list[dict[str, Any]] = field(default_factory=list)
+    code_files: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class HookApplyPrecheck:
+    """Result of read-only hook pre-checks mirroring ``git_ops.apply_task`` Steps 1-4."""
+
+    ready: bool
+    skip_reason: str | None = None
+    task_id: str = ""
+    turn_id: int = 0
+    repo_root: Path | None = None
+    artifact_dir: Path | None = None
+    patch_sha256: str = ""
+    manifest: list[dict[str, Any]] = field(default_factory=list)
+    turn_prompts: tuple[tuple[int, str | None], ...] = ()
+
+
+def evaluate_apply_plan_gate(
+    conn: sqlite3.Connection,
+    *,
+    repo_root: Path,
+    manifest: list[dict[str, Any]],
+    shared_rule_dictionary_path: str | Path | None = None,
+    plan_paths: Any = None,
+    apply_category: Any = None,
+    note: str | None = None,
+    turn_prompts: Sequence[tuple[int, str | None]] | None = None,
+) -> ApplyPlanGateResult:
+    """Evaluate apply-time plan gate using unified 3-source declaration resolution.
+
+    - Empty manifests and docs-only changes always pass (even if a declaration is malformed).
+    - Code/non-draft-config changes require either a valid ``mechanical_batch`` category or
+      converged Part 2 reviews for every declared plan (malformed declarations reject without
+      falling back to lower-priority sources).
+    """
+    decl = resolve_apply_plan_declaration(
+        plan_paths=plan_paths,
+        apply_category=apply_category,
+        note=note,
+        turn_prompts=turn_prompts,
+    )
+    if not manifest:
+        rec_cat = (
+            APPLY_CATEGORY_MECHANICAL_BATCH
+            if (decl.valid and decl.apply_category == APPLY_CATEGORY_MECHANICAL_BATCH)
+            else None
+        )
+        return ApplyPlanGateResult(allowed=True, declaration=decl, apply_category=rec_cat)
+
+    rule_dict, _dict_src, dict_err = load_dictionary_for_apply(repo_root, shared_rule_dictionary_path)
+    if rule_dict is None:
+        reason = (
+            f"Cannot classify modified files for apply plan check: {dict_err}. "
+            "Configure a shared rule dictionary via `agent-broker plan-gate enable --shared-dict <path>` "
+            "or add a repo rule dictionary (or disable via `agent-broker plan-gate disable`)."
+        )
+        return ApplyPlanGateResult(
+            allowed=False,
+            reason_code="dictionary_unavailable",
+            reason=reason,
+            declaration=decl,
+            involved_plans=[],
+            code_files=[str(e.get("path") or "") for e in manifest],
+        )
+
+    code_files = [
+        str(e["path"]) for e in manifest if classify_rel_path(rule_dict, str(e.get("path") or ""))
+    ]
+    if not code_files:
+        return ApplyPlanGateResult(
+            allowed=True,
+            declaration=decl,
+            apply_category=None,
+            validated_plans=None,
+            code_files=[],
+        )
+
+    if not decl.valid:
+        return ApplyPlanGateResult(
+            allowed=False,
+            reason_code=decl.error_code or MALFORMED_PLAN_DECLARATION_CODE,
+            reason=decl.reason,
+            declaration=decl,
+            involved_plans=[],
+            code_files=code_files,
+        )
+
+    if decl.apply_category == APPLY_CATEGORY_MECHANICAL_BATCH:
+        return ApplyPlanGateResult(
+            allowed=True,
+            declaration=decl,
+            apply_category=APPLY_CATEGORY_MECHANICAL_BATCH,
+            validated_plans=None,
+            code_files=code_files,
+        )
+
+    validated_plans, rejection = evaluate_plans_for_apply(
+        conn,
+        repo_root=repo_root,
+        plan_paths=decl.plan_paths,
+        code_files=code_files,
+    )
+    if rejection is not None:
+        rcode, rmsg, involved = rejection
+        return ApplyPlanGateResult(
+            allowed=False,
+            reason_code=rcode,
+            reason=rmsg,
+            declaration=decl,
+            involved_plans=involved,
+            code_files=code_files,
+        )
+
+    return ApplyPlanGateResult(
+        allowed=True,
+        declaration=decl,
+        apply_category=None,
+        validated_plans=validated_plans,
+        code_files=code_files,
+    )
+
+
+def precheck_apply_for_hook(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    expected_patch_sha256: str | None = None,
+    require_review_match: bool = False,
+    remaining_s_fn: Callable[[], float] | None = None,
+) -> HookApplyPrecheck:
+    """Strictly read-only pre-checks mirroring ``git_ops.apply_task`` Steps 1-4 in exact order.
+
+    Returns ``HookApplyPrecheck(ready=False, ...)`` whenever ``apply_task`` would exit early
+    (recovery, idempotent replay, baseline drift, dirty tree, blocked status, patch mismatch,
+    or failed code-review gate) so the hook never masks original broker errors or writes rows.
+    """
+    if not isinstance(task_id, str) or not task_id.strip():
+        return HookApplyPrecheck(ready=False, skip_reason="empty_task_id")
+    tid = task_id.strip()
+    rem = remaining_s_fn if remaining_s_fn is not None else (lambda: 0.8)
+
+    # Task & latest turn exist
+    task_row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (tid,)).fetchone()
+    if task_row is None:
+        return HookApplyPrecheck(ready=False, skip_reason="task_not_found")
+    turn_id = int(task_row["latest_turn_id"])
+    turn_row = conn.execute(
+        "SELECT * FROM turns WHERE task_id=? AND turn_id=?",
+        (tid, turn_id),
+    ).fetchone()
+    if turn_row is None:
+        return HookApplyPrecheck(ready=False, skip_reason="turn_not_found")
+    repo_root_raw = task_row["repo_root"]
+    if not repo_root_raw:
+        return HookApplyPrecheck(ready=False, skip_reason="no_repo_root")
+    repo_root = Path(str(repo_root_raw)).resolve()
+    if not repo_root.is_dir():
+        return HookApplyPrecheck(ready=False, skip_reason="repo_root_missing")
+
+    # Step 1: Repo-wide unresolved applying | conflict_manual check FIRST
+    unresolved = conn.execute(
+        "SELECT task_id, status FROM apply_journals "
+        "WHERE repo_root=? AND status IN ('applying','conflict_manual') "
+        "ORDER BY created_at ASC LIMIT 1",
+        (str(repo_root),),
+    ).fetchone()
+    if unresolved is not None:
+        return HookApplyPrecheck(ready=False, skip_reason="unresolved_journal")
+
+    # Step 2: Idempotent applied / resolved_applied check
+    if task_row["apply_status"] in (ApplyStatus.APPLIED.value, ApplyStatus.RESOLVED_APPLIED.value):
+        return HookApplyPrecheck(ready=False, skip_reason="already_applied")
+
+    # Step 3: Baseline HEAD & branch (NOTE: HEAD MUST precede --abbrev-ref HEAD!) + clean tree
+    r_git1 = rem()
+    if r_git1 <= 0.1:
+        return HookApplyPrecheck(ready=False, skip_reason="deadline_exceeded")
+    try:
+        proc_rev = subprocess.run(
+            ["git", "rev-parse", "HEAD", "--abbrev-ref", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            check=True,
+            timeout=min(0.8, r_git1),
+        )
+    except (subprocess.SubprocessError, OSError):
+        return HookApplyPrecheck(ready=False, skip_reason="git_rev_parse_failed")
+    rev_lines = proc_rev.stdout.decode("utf-8", errors="replace").splitlines()
+    if len(rev_lines) < 2:
+        return HookApplyPrecheck(ready=False, skip_reason="git_rev_parse_malformed")
+    cur_head = rev_lines[0].strip()
+    cur_branch = rev_lines[1].strip()
+    if cur_branch != task_row["target_branch"] or cur_head != task_row["base_oid"]:
+        return HookApplyPrecheck(ready=False, skip_reason="baseline_moved")
+
+    r_git2 = rem()
+    if r_git2 <= 0.1:
+        return HookApplyPrecheck(ready=False, skip_reason="deadline_exceeded")
+    try:
+        proc_st = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=normal"],
+            cwd=str(repo_root),
+            capture_output=True,
+            check=True,
+            timeout=min(0.8, r_git2),
+        )
+    except (subprocess.SubprocessError, OSError):
+        return HookApplyPrecheck(ready=False, skip_reason="git_status_failed")
+    if proc_st.stdout.decode("utf-8", errors="replace").strip() != "":
+        return HookApplyPrecheck(ready=False, skip_reason="working_tree_dirty")
+
+    artifact_dir = Path(turn_row["artifact_dir"]) if turn_row["artifact_dir"] else None
+    if artifact_dir is None or not (artifact_dir / "manifest.json").is_file():
+        return HookApplyPrecheck(ready=False, skip_reason="manifest_missing")
+    try:
+        manifest = json.loads((artifact_dir / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return HookApplyPrecheck(ready=False, skip_reason="manifest_unreadable")
+    if not isinstance(manifest, list):
+        return HookApplyPrecheck(ready=False, skip_reason="manifest_invalid")
+
+    actual_sha = turn_row["patch_sha256"]
+    target_sha = expected_patch_sha256 or actual_sha
+
+    # Step 4: apply_status, latest turn completed, patch_sha256, optional code-review match
+    try:
+        cur_apply_status = ApplyStatus(task_row["apply_status"])
+    except ValueError:
+        return HookApplyPrecheck(ready=False, skip_reason="unknown_apply_status")
+    if cur_apply_status in BLOCKED_TASK_APPLY_STATUSES:
+        return HookApplyPrecheck(ready=False, skip_reason="blocked_apply_status")
+    if turn_row["status"] != "completed":
+        return HookApplyPrecheck(ready=False, skip_reason="turn_not_completed")
+    if turn_row["patch_sha256"] != target_sha:
+        return HookApplyPrecheck(ready=False, skip_reason="patch_mismatch")
+
+    if require_review_match:
+        any_rev = conn.execute(
+            "SELECT 1 FROM reviews WHERE source_task_id=? LIMIT 1",
+            (tid,),
+        ).fetchone()
+        if any_rev is not None:
+            pend = conn.execute(
+                "SELECT 1 FROM reviews WHERE source_task_id=? AND source_turn_id=? "
+                "AND patch_sha256=? AND verdict='pending' LIMIT 1",
+                (tid, turn_id, target_sha),
+            ).fetchone()
+            if pend is not None:
+                return HookApplyPrecheck(ready=False, skip_reason="review_pending")
+            latest_rev = conn.execute(
+                "SELECT verdict, review_seq FROM reviews "
+                "WHERE source_task_id=? AND source_turn_id=? AND patch_sha256=? AND review_seq IS NOT NULL "
+                "ORDER BY review_seq DESC LIMIT 1",
+                (tid, turn_id, target_sha),
+            ).fetchone()
+            if latest_rev is None or latest_rev["verdict"] != ReviewVerdict.APPROVED.value:
+                return HookApplyPrecheck(ready=False, skip_reason="review_not_approved")
+
+    prompt_rows = conn.execute(
+        "SELECT turn_id, prompt FROM turns WHERE task_id=? AND turn_id <= ? ORDER BY turn_id DESC",
+        (tid, turn_id),
+    ).fetchall()
+    turn_prompts = tuple((int(r["turn_id"]), r["prompt"]) for r in prompt_rows)
+
+    return HookApplyPrecheck(
+        ready=True,
+        task_id=tid,
+        turn_id=turn_id,
+        repo_root=repo_root,
+        artifact_dir=artifact_dir,
+        patch_sha256=str(target_sha or ""),
+        manifest=manifest,
+        turn_prompts=turn_prompts,
     )
