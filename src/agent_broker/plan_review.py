@@ -730,16 +730,50 @@ def find_matching_plan_body_edit_journal(
     current_body_sha256: str | None,
     deleted: bool,
 ) -> dict[str, Any] | None:
-    """Return the most recent applied journal whose recorded post-write state matches the plan's current state."""
-    rows = conn.execute(
-        "SELECT journal_id, task_id, turn_id, status, plan_body_edits_json, updated_at "
-        "FROM apply_journals "
-        "WHERE status IN ('applied', 'resolved_applied') AND plan_body_edits_json IS NOT NULL "
-        "ORDER BY updated_at DESC"
-    ).fetchall()
+    """Return the most recent applied journal whose recorded post-write state matches the plan's current state.
+
+    When ``apply_journals.plan_body_edits_json`` is NULL (e.g. written by an older broker process)
+    and ``plan_apply_hook_checks`` exists, supplements from the latest matching hook check row
+    by ``(task_id, turn_id, patch_sha256)``.
+    """
+    has_hook_checks = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='plan_apply_hook_checks'"
+        ).fetchone()
+        is not None
+    )
+    if has_hook_checks:
+        rows = conn.execute(
+            "SELECT aj.journal_id, aj.task_id, aj.turn_id, aj.status, aj.updated_at, "
+            "COALESCE("
+            "  aj.plan_body_edits_json, "
+            "  ("
+            "    SELECT hc.plan_body_edits_json "
+            "    FROM plan_apply_hook_checks hc "
+            "    WHERE hc.task_id = aj.task_id "
+            "      AND hc.turn_id = aj.turn_id "
+            "      AND hc.patch_sha256 = aj.patch_sha256 "
+            "    ORDER BY hc.id DESC LIMIT 1"
+            "  )"
+            ") AS effective_plan_body_edits_json "
+            "FROM apply_journals aj "
+            "WHERE aj.status IN ('applied', 'resolved_applied') "
+            "ORDER BY aj.updated_at DESC"
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT journal_id, task_id, turn_id, status, updated_at, "
+            "plan_body_edits_json AS effective_plan_body_edits_json "
+            "FROM apply_journals "
+            "WHERE status IN ('applied', 'resolved_applied') AND plan_body_edits_json IS NOT NULL "
+            "ORDER BY updated_at DESC"
+        ).fetchall()
     for r in rows:
+        raw_edits = r["effective_plan_body_edits_json"]
+        if not raw_edits:
+            continue
         try:
-            edits = json.loads(r["plan_body_edits_json"])
+            edits = json.loads(raw_edits)
         except Exception:
             continue
         if not isinstance(edits, list):

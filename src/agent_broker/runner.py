@@ -963,18 +963,24 @@ class BrokerService:
                     }
                 )
             out["plan_apply_rejections"] = formatted_rejs
-        journal = self.db.get_latest_apply_journal_for_turn(tid_str, tnum)
-        if journal is not None and journal.get("apply_category"):
-            out["apply_exemption"] = {
-                "journal_id": journal["journal_id"],
-                "task_id": journal["task_id"],
-                "turn_id": int(journal["turn_id"]),
-                "apply_category": journal["apply_category"],
-                "status": journal["status"],
-                "patch_sha256": journal["patch_sha256"],
-                "created_at": journal["created_at"],
-                "updated_at": journal["updated_at"],
-            }
+        journal = self.db.get_latest_apply_journal_for_turn(tid_str, tnum, applied_only=True)
+        if journal is not None:
+            effective_category = journal.get("apply_category")
+            if effective_category is None and journal.get("patch_sha256"):
+                hc = self.db.get_latest_apply_hook_check(tid_str, tnum, str(journal["patch_sha256"]))
+                if hc is not None:
+                    effective_category = hc.get("apply_category")
+            if effective_category:
+                out["apply_exemption"] = {
+                    "journal_id": journal["journal_id"],
+                    "task_id": journal["task_id"],
+                    "turn_id": int(journal["turn_id"]),
+                    "apply_category": effective_category,
+                    "status": journal["status"],
+                    "patch_sha256": journal["patch_sha256"],
+                    "created_at": journal["created_at"],
+                    "updated_at": journal["updated_at"],
+                }
         return out
 
     def worktree_action(
@@ -1014,6 +1020,7 @@ class BrokerService:
                 shared_rule_dictionary_path=shared_rule_dictionary_path,
                 plan_paths=plan_paths,
                 apply_category=apply_category,
+                note=note,
             )
         if action == "discard":
             return discard_task(self.db, self.state_dir, task_id)

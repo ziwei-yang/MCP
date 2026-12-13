@@ -916,3 +916,104 @@ def test_dashboard_plan_gates_window_filtering_and_html_invariants(tmp_path: Pat
     assert "pool_degraded" in page
     assert "t-pr-old" not in page
     assert not FORBIDDEN.search(page)
+
+
+def test_dashboard_mechanical_batch_hook_fallback_dedup_and_no_phantom_count(tmp_path: Path) -> None:
+    db_path = tmp_path / "state.db"
+    BrokerDB(db_path)
+    now = 1_797_000_000.0
+    conn = sqlite3.connect(db_path)
+    try:
+        # 1. Old-process applied journal (apply_category NULL) + matching hook check -> count 1
+        conn.execute(
+            "INSERT INTO apply_journals("
+            "journal_id, task_id, turn_id, repo_root, target_branch, base_oid, pre_index_tree, "
+            "patch_sha256, per_path_hashes_json, status, created_at, updated_at, "
+            "apply_category, plan_paths_json, plan_body_edits_json"
+            ") VALUES ('j-old-mb','t-old-mb',1,'/r','main','a','t','sha-old','[]','applied',?,?,NULL,NULL,NULL)",
+            (now - 50.0, now - 40.0),
+        )
+        conn.execute(
+            "INSERT INTO plan_apply_hook_checks("
+            "task_id, turn_id, repo_root, patch_sha256, apply_category, plan_paths_json, plan_body_edits_json, created_at"
+            ") VALUES ('t-old-mb',1,'/r','sha-old','mechanical_batch',NULL,NULL,?)",
+            (now - 51.0,),
+        )
+        # 2. New-session applied journal (apply_category set) + matching hook check -> count 1 (not 2!)
+        conn.execute(
+            "INSERT INTO apply_journals("
+            "journal_id, task_id, turn_id, repo_root, target_branch, base_oid, pre_index_tree, "
+            "patch_sha256, per_path_hashes_json, status, created_at, updated_at, "
+            "apply_category, plan_paths_json, plan_body_edits_json"
+            ") VALUES ('j-new-mb','t-new-mb',1,'/r','main','a','t','sha-new','[]','applied',?,?,'mechanical_batch',NULL,NULL)",
+            (now - 30.0, now - 20.0),
+        )
+        conn.execute(
+            "INSERT INTO plan_apply_hook_checks("
+            "task_id, turn_id, repo_root, patch_sha256, apply_category, plan_paths_json, plan_body_edits_json, created_at"
+            ") VALUES ('t-new-mb',1,'/r','sha-new','mechanical_batch',NULL,NULL,?)",
+            (now - 31.0,),
+        )
+        # 3a. Hook check with NO apply_journals row -> count 0
+        conn.execute(
+            "INSERT INTO plan_apply_hook_checks("
+            "task_id, turn_id, repo_root, patch_sha256, apply_category, plan_paths_json, plan_body_edits_json, created_at"
+            ") VALUES ('t-hook-only',1,'/r','sha-only','mechanical_batch',NULL,NULL,?)",
+            (now - 15.0,),
+        )
+        # 3b. Hook check paired with non-applied (resolved_aborted) journal -> count 0
+        conn.execute(
+            "INSERT INTO apply_journals("
+            "journal_id, task_id, turn_id, repo_root, target_branch, base_oid, pre_index_tree, "
+            "patch_sha256, per_path_hashes_json, status, created_at, updated_at, "
+            "apply_category, plan_paths_json, plan_body_edits_json"
+            ") VALUES ('j-aborted','t-aborted',1,'/r','main','a','t','sha-ab','[]','resolved_aborted',?,?,NULL,NULL,NULL)",
+            (now - 12.0, now - 10.0),
+        )
+        conn.execute(
+            "INSERT INTO plan_apply_hook_checks("
+            "task_id, turn_id, repo_root, patch_sha256, apply_category, plan_paths_json, plan_body_edits_json, created_at"
+            ") VALUES ('t-aborted',1,'/r','sha-ab','mechanical_batch',NULL,NULL,?)",
+            (now - 13.0,),
+        )
+        # 4. Old-process applied journal with MISMATCHED patch_sha256 vs hook check -> count 0
+        conn.execute(
+            "INSERT INTO apply_journals("
+            "journal_id, task_id, turn_id, repo_root, target_branch, base_oid, pre_index_tree, "
+            "patch_sha256, per_path_hashes_json, status, created_at, updated_at, "
+            "apply_category, plan_paths_json, plan_body_edits_json"
+            ") VALUES ('j-sha-diff','t-sha-diff',1,'/r','main','a','t','sha-actual','[]','applied',?,?,NULL,NULL,NULL)",
+            (now - 8.0, now - 7.0),
+        )
+        conn.execute(
+            "INSERT INTO plan_apply_hook_checks("
+            "task_id, turn_id, repo_root, patch_sha256, apply_category, plan_paths_json, plan_body_edits_json, created_at"
+            ") VALUES ('t-sha-diff',1,'/r','sha-other','mechanical_batch',NULL,NULL,?)",
+            (now - 9.0,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    rep = build_report(
+        db_path,
+        since=now - 3600.0,
+        until=now + 60.0,
+        tier_schedule_path=tmp_path / "none.yaml",
+    )
+    mb = rep["plan_gates"]["mechanical_batch_applies"]
+    assert mb["total"] == 2
+    assert {r["task_id"] for r in mb["rows"]} == {"t-old-mb", "t-new-mb"}
+
+    term = render_terminal(rep)
+    page = render_html(rep)
+    apx = _appendix_body(page)
+    for out in (term, page):
+        assert "t-old-mb" in out
+        assert "t-new-mb" in out
+        assert "t-hook-only" not in out
+        assert "t-aborted" not in out
+        assert "t-sha-diff" not in out
+    assert page.count('<section class="q') == 7
+    assert page.count("<table") == apx.count("<table")
+    assert not FORBIDDEN.search(page)

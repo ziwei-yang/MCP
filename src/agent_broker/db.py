@@ -1444,11 +1444,38 @@ class BrokerDB:
                 ).fetchall()
             return [dict(r) for r in rows]
 
-    def get_latest_apply_journal_for_turn(self, task_id: str, turn_id: int) -> dict[str, Any] | None:
+    def get_latest_apply_journal_for_turn(
+        self, task_id: str, turn_id: int, *, applied_only: bool = False
+    ) -> dict[str, Any] | None:
         with self.readonly() as conn:
+            if applied_only:
+                row = conn.execute(
+                    "SELECT * FROM apply_journals "
+                    "WHERE task_id=? AND turn_id=? AND status IN ('applied','resolved_applied') "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (task_id, int(turn_id)),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM apply_journals WHERE task_id=? AND turn_id=? ORDER BY updated_at DESC LIMIT 1",
+                    (task_id, int(turn_id)),
+                ).fetchone()
+            return dict(row) if row is not None else None
+
+    def get_latest_apply_hook_check(
+        self, task_id: str, turn_id: int, patch_sha256: str
+    ) -> dict[str, Any] | None:
+        with self.readonly() as conn:
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='plan_apply_hook_checks'"
+            ).fetchone()
+            if has_table is None:
+                return None
             row = conn.execute(
-                "SELECT * FROM apply_journals WHERE task_id=? AND turn_id=? ORDER BY updated_at DESC LIMIT 1",
-                (task_id, int(turn_id)),
+                "SELECT * FROM plan_apply_hook_checks "
+                "WHERE task_id=? AND turn_id=? AND patch_sha256=? "
+                "ORDER BY id DESC LIMIT 1",
+                (task_id, int(turn_id), patch_sha256),
             ).fetchone()
             return dict(row) if row is not None else None
 

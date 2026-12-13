@@ -3966,26 +3966,43 @@ def compute_plan_gates(
             "single_lane_rows": single_rows,
         }
 
-    # 2. Mechanical batch applies (strictly one row per applied journal)
-    if schema.has("apply_journals", "journal_id", "task_id", "turn_id", "apply_category", "status"):
+    # 2. Mechanical batch applies (strictly one row per applied journal; hook check supplements NULL apply_category)
+    has_aj_base = schema.has("apply_journals", "journal_id", "task_id", "turn_id", "status")
+    aj_cols = schema.cols("apply_journals") if has_aj_base else set()
+    has_aj_cat = has_aj_base and ("apply_category" in aj_cols)
+    has_hook_checks = schema.has(
+        "plan_apply_hook_checks", "id", "task_id", "turn_id", "patch_sha256", "apply_category"
+    )
+    if has_aj_cat or (has_aj_base and has_hook_checks and "patch_sha256" in aj_cols):
         result["apply_exemptions_available"] = True
-        aj_cols = schema.cols("apply_journals")
         if "updated_at" in aj_cols and "created_at" in aj_cols:
-            aj_time = "COALESCE(updated_at, created_at)"
+            aj_time = "COALESCE(aj.updated_at, aj.created_at)"
         elif "updated_at" in aj_cols:
-            aj_time = "updated_at"
+            aj_time = "aj.updated_at"
         elif "created_at" in aj_cols:
-            aj_time = "created_at"
+            aj_time = "aj.created_at"
         else:
             aj_time = None
+        aj_cat_expr = "aj.apply_category" if has_aj_cat else "NULL"
+        if has_hook_checks and "patch_sha256" in aj_cols:
+            eff_cat_expr = (
+                f"COALESCE({aj_cat_expr}, ("
+                "SELECT hc.apply_category FROM plan_apply_hook_checks hc "
+                "WHERE hc.task_id = aj.task_id "
+                "AND hc.turn_id = aj.turn_id "
+                "AND hc.patch_sha256 = aj.patch_sha256 "
+                "ORDER BY hc.id DESC LIMIT 1"
+                "))"
+            )
+        else:
+            eff_cat_expr = aj_cat_expr
         aj_sel = ", ".join(
-            _col(schema, "apply_journals", c)
+            _col(schema, "apply_journals", c, "aj")
             for c in (
                 "journal_id",
                 "task_id",
                 "turn_id",
                 "repo_root",
-                "apply_category",
                 "status",
                 "patch_sha256",
                 "created_at",
@@ -3994,19 +4011,21 @@ def compute_plan_gates(
         )
         if aj_time is not None:
             aj_rows = _cursor(conn).execute(
-                f"SELECT {aj_sel} FROM apply_journals "
-                f"WHERE apply_category = 'mechanical_batch' "
-                f"AND status IN ('applied', 'resolved_applied') "
+                f"SELECT {aj_sel}, {eff_cat_expr} AS effective_apply_category "
+                f"FROM apply_journals aj "
+                f"WHERE {eff_cat_expr} = 'mechanical_batch' "
+                f"AND aj.status IN ('applied', 'resolved_applied') "
                 f"AND {aj_time} >= ? AND {aj_time} <= ? "
-                f"ORDER BY {aj_time} DESC, journal_id ASC",
+                f"ORDER BY {aj_time} DESC, aj.journal_id ASC",
                 (since, until),
             ).fetchall()
         else:
             aj_rows = _cursor(conn).execute(
-                f"SELECT {aj_sel} FROM apply_journals "
-                f"WHERE apply_category = 'mechanical_batch' "
-                f"AND status IN ('applied', 'resolved_applied') "
-                f"ORDER BY journal_id ASC"
+                f"SELECT {aj_sel}, {eff_cat_expr} AS effective_apply_category "
+                f"FROM apply_journals aj "
+                f"WHERE {eff_cat_expr} = 'mechanical_batch' "
+                f"AND aj.status IN ('applied', 'resolved_applied') "
+                f"ORDER BY aj.journal_id ASC"
             ).fetchall()
         mech_rows = [
             {
@@ -4014,7 +4033,7 @@ def compute_plan_gates(
                 "task_id": str(r["task_id"]),
                 "turn_id": int(r["turn_id"]),
                 "repo_root": str(r["repo_root"] or ""),
-                "apply_category": str(r["apply_category"]),
+                "apply_category": str(r["effective_apply_category"]),
                 "status": str(r["status"]),
                 "patch_sha256": str(r["patch_sha256"] or ""),
                 "created_at": r["created_at"],

@@ -518,6 +518,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Exempt apply category ('mechanical_batch'; mutually exclusive with --plan-path)",
     )
+    p_apply.add_argument(
+        "--note",
+        default="",
+        help="Optional apply note (supports plan=<path> and category=mechanical_batch)",
+    )
 
     p_rc = sub.add_parser("resolve-conflict", help="Manually unlock a conflict_manual task")
     p_rc.add_argument("task_id", type=str)
@@ -741,6 +746,7 @@ def main(argv: list[str] | None = None) -> int:
                 require_review_match=not ns.no_review_check,
                 plan_paths=ns.plan_paths,
                 apply_category=ns.apply_category,
+                note=ns.note,
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0

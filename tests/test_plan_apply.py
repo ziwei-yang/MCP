@@ -691,7 +691,10 @@ def test_mcp_and_cli_apply_plumbing_and_mutual_exclusion(
             "apply_category": "mechanical_batch",
         },
     )
-    assert err_both["error_code"] == ErrorCode.CONFIG_ERROR.value
+    assert err_both["error_code"] == ErrorCode.PLAN_REVIEW_REQUIRED.value
+    rejs_both = svc.db.list_plan_apply_rejections(tid1, 1)
+    assert len(rejs_both) == 1
+    assert rejs_both[0]["reason_code"] == "malformed_plan_declaration"
 
     ok_mcp = _call_mcp_tool(
         mcp,
@@ -1058,12 +1061,14 @@ def test_mechanical_batch_exemption_crash_recovery_counts_once_and_switch_off_us
         svc.worktree_action(tid1, "apply", expected_patch_sha256=sha1, require_review_match=False)
     assert ei.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
 
-    # 2. Invalid category -> CONFIG_ERROR
+    # 2. Invalid category on code apply -> PLAN_REVIEW_REQUIRED + rejection logged
     with pytest.raises(BrokerDBError) as ei_cat:
         svc.worktree_action(
             tid1, "apply", expected_patch_sha256=sha1, require_review_match=False, apply_category="urgent_hotfix"
         )
-    assert ei_cat.value.code == ErrorCode.CONFIG_ERROR
+    assert ei_cat.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    rejs_cat = svc.db.list_plan_apply_rejections(tid1, 1)
+    assert rejs_cat[-1]["reason_code"] == "malformed_plan_declaration"
 
     # 3. mechanical_batch with simulated crash after write -> recovery reuses SAME journal, never duplicates!
     def _boom() -> None:
@@ -1236,3 +1241,470 @@ def test_dashboard_legacy_db_without_plan_tables_stays_readonly(tmp_path: Path) 
     assert not FORBIDDEN_HTML_URL_RE.search(page)
     assert [s["question"] for s in rep["sections"]] == [1, 2, 3, 4, 5, 6, 7]
     assert "Q1" in term
+
+
+# ---------------------------------------------------------------------------
+# T13: New apply process 3-source declarations, ordering, and hook-check sync
+# ---------------------------------------------------------------------------
+
+
+def test_new_apply_three_sources_priority_and_malformed_declaration_rules(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("AGENT_BROKER_WORKER", raising=False)
+    repo = _init_repo(tmp_path / "repo", with_dict=True)
+    plan_repo = _init_repo(tmp_path / "plan_repo")
+    p1 = _write_plan(plan_repo / "wip/t13_p1/plan.md", body="# P1\nBody 1.\n", with_marker=True)
+    p2 = _write_plan(plan_repo / "wip/t13_p2/plan.md", body="# P2\nBody 2.\n", with_marker=True)
+    p_unrev = _write_plan(plan_repo / "wip/t13_unrev/plan.md", body="# Unrev\nBody.\n", with_marker=True)
+    svc, cfg_path, state_dir = _make_service(tmp_path, require_plan_review_on_apply=True)
+    _record_plan_review_round(svc, plan_path=p1, base_repo_root=plan_repo, plan_part=2, converged=True)
+    _record_plan_review_round(svc, plan_path=p2, base_repo_root=plan_repo, plan_part=2, converged=True)
+
+    # 1. Source 3 (prompt fixed line) allows apply even with free-text note
+    tid_p, sha_p, _ = _create_completed_write_task(
+        svc,
+        repo,
+        {"src/app.py": "print('prompt-decl')\n"},
+        prompt=f"请按计划实现。\n计划路径：{p1}\n",
+    )
+    res_p = svc.worktree_action(
+        tid_p, "apply", expected_patch_sha256=sha_p, require_review_match=False, note="looks good"
+    )
+    assert res_p["status"] == "applied"
+    subprocess.run(["git", "add", "src/app.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "apply prompt decl"], cwd=repo, check=True)
+
+    # 2. Priority: malformed note MUST reject and NOT fall back to valid prompt fixed line
+    tid_mn, sha_mn, _ = _create_completed_write_task(
+        svc,
+        repo,
+        {"src/app.py": "print('note-prio')\n"},
+        prompt=f"实现。\n计划路径：{p1}\n",
+    )
+    with pytest.raises(BrokerDBError) as ei_mn:
+        svc.worktree_action(
+            tid_mn,
+            "apply",
+            expected_patch_sha256=sha_mn,
+            require_review_match=False,
+            note=f"plan={p1} plan=",
+        )
+    assert ei_mn.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    rejs_mn = svc.db.list_plan_apply_rejections(tid_mn, 1)
+    assert len(rejs_mn) == 1
+    assert rejs_mn[0]["reason_code"] == "malformed_plan_declaration"
+
+    # Multi-plan: one converged + one unreviewed/invalid rejects whole apply (never skips)
+    with pytest.raises(BrokerDBError) as ei_mp:
+        svc.worktree_action(
+            tid_mn,
+            "apply",
+            expected_patch_sha256=sha_mn,
+            require_review_match=False,
+            note=f"plan={p1} plan={p_unrev}",
+        )
+    assert ei_mp.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    rejs_mp = svc.db.list_plan_apply_rejections(tid_mn, 1)
+    assert rejs_mp[-1]["reason_code"] == "part2_not_reviewed"
+
+    # Priority: malformed formal MUST reject and NOT fall back to valid note or prompt
+    with pytest.raises(BrokerDBError) as ei_mf:
+        svc.worktree_action(
+            tid_mn,
+            "apply",
+            expected_patch_sha256=sha_mn,
+            require_review_match=False,
+            plan_paths=[str(p1)],
+            apply_category="mechanical_batch",
+            note=f"plan={p1}",
+        )
+    assert ei_mf.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    rejs_mf = svc.db.list_plan_apply_rejections(tid_mn, 1)
+    assert rejs_mf[-1]["reason_code"] == "malformed_plan_declaration"
+
+    # Valid note overrides prompt (and CLI --note passes through)
+    monkeypatch.setenv("AGENT_BROKER_CONFIG", str(cfg_path))
+    monkeypatch.setenv("AGENT_BROKER_STATE_DIR", str(state_dir))
+    rc_note = cli_mod.main(
+        ["apply", tid_mn, "--expected-patch-sha256", sha_mn, "--no-review-check", "--note", f"plan={p2}"]
+    )
+    assert rc_note == 0
+    out_note = json.loads(capsys.readouterr().out)
+    assert out_note["status"] == "applied"
+    with svc.db.readonly() as conn:
+        j_mn = conn.execute("SELECT plan_paths_json FROM apply_journals WHERE task_id=?", (tid_mn,)).fetchone()
+    assert j_mn is not None and "t13_p2" in str(j_mn["plan_paths_json"])
+    subprocess.run(["git", "add", "src/app.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "apply cli note plan"], cwd=repo, check=True)
+
+    # 3. CLI --note "category=mechanical_batch" records mechanical_batch on apply_journals
+    tid_mc, sha_mc, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('cli-note-mech')\n"})
+    rc_mc = cli_mod.main(
+        [
+            "apply",
+            tid_mc,
+            "--expected-patch-sha256",
+            sha_mc,
+            "--no-review-check",
+            "--note",
+            "category=mechanical_batch",
+        ]
+    )
+    assert rc_mc == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "applied"
+    assert svc.get_result(tid_mc, 1)["apply_exemption"]["apply_category"] == "mechanical_batch"
+    subprocess.run(["git", "add", "src/app.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "apply cli note mech"], cwd=repo, check=True)
+
+    # 4. Multi-turn implement task: turn 2 malformed prompt rejects without falling back to turn 1
+    tid_mt, _, wt_mt = _create_completed_write_task(
+        svc,
+        repo,
+        {"src/app.py": "print('mt-t1')\n"},
+        prompt=f"第 1 轮。\n计划路径：{p1}\n",
+    )
+    turn2 = svc.db.reply_task(tid_mt, 1, "第 2 轮改写声明。\n计划路径：\n")
+    (wt_mt / "src/app.py").write_text("print('mt-t2')\n", encoding="utf-8")
+    base_mt = inspect_repo_baseline(repo, require_clean=True)
+    art2 = capture_immutable_artifact(wt_mt, base_mt.base_oid, svc.state_dir / "artifacts" / f"{tid_mt}_t2")
+    cfg = svc.db.get_published_config()
+    assert cfg is not None
+    claim2 = svc.db.claim_attempt(cfg, tid_mt, turn2, 102, "s2")
+    assert claim2.claimed and claim2.attempt_id
+    svc.db.cas_start_running(claim2.attempt_id, 103, "w2", 900)
+    svc.db.cas_complete_attempt(
+        claim2.attempt_id,
+        status=AttemptStatus.COMPLETED,
+        summary={"ok": True},
+        session_id=f"sess-{tid_mt}",
+        patch_sha256=art2.patch_sha256,
+        artifact_dir=str(art2.artifact_dir),
+        worktree_path=str(wt_mt),
+    )
+    with pytest.raises(BrokerDBError) as ei_mt:
+        svc.worktree_action(tid_mt, "apply", expected_patch_sha256=art2.patch_sha256, require_review_match=False)
+    assert ei_mt.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    rejs_mt = svc.db.list_plan_apply_rejections(tid_mt, turn2)
+    assert len(rejs_mt) == 1
+    assert rejs_mt[0]["reason_code"] == "malformed_plan_declaration"
+
+
+def test_apply_declaration_validation_runs_after_prechecks_and_docs_only_bypass(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo", with_dict=True)
+    svc, _, _ = _make_service(tmp_path, require_plan_review_on_apply=True)
+
+    # 1. Docs-only with malformed formal, malformed note, or malformed prompt -> ALL allowed, 0 rejections
+    tid_doc1, sha_doc1, _ = _create_completed_write_task(
+        svc,
+        repo,
+        {"README.md": "doc update 1\n"},
+        prompt="更新文档。\n计划路径：\n",
+    )
+    res_doc1 = svc.worktree_action(
+        tid_doc1,
+        "apply",
+        expected_patch_sha256=sha_doc1,
+        require_review_match=False,
+        plan_paths=["wip/fake.md"],
+        apply_category="bogus_cat",
+        note="plan=",
+    )
+    assert res_doc1["status"] == "applied"
+    assert svc.db.list_plan_apply_rejections(tid_doc1, 1) == []
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "doc1"], cwd=repo, check=True)
+
+    # 2. Preconditions MUST NOT be masked by malformed declarations (0 plan_apply_rejections)
+    tid_code, sha_code, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('precheck')\n"})
+
+    # 2a. Dirty working tree -> CONFLICT_MANUAL (not PLAN_REVIEW_REQUIRED / CONFIG_ERROR)
+    (repo / "scratch.txt").write_text("dirty\n", encoding="utf-8")
+    try:
+        with pytest.raises(BrokerDBError) as ei_dirty:
+            svc.worktree_action(
+                tid_code,
+                "apply",
+                expected_patch_sha256=sha_code,
+                require_review_match=False,
+                apply_category="not_valid",
+            )
+        assert ei_dirty.value.code == ErrorCode.CONFLICT_MANUAL
+    finally:
+        (repo / "scratch.txt").unlink()
+    assert svc.db.list_plan_apply_rejections(tid_code, 1) == []
+
+    # 2b. Patch mismatch -> PATCH_MISMATCH
+    with pytest.raises(BrokerDBError) as ei_sha:
+        svc.worktree_action(
+            tid_code,
+            "apply",
+            expected_patch_sha256="0" * 64,
+            require_review_match=False,
+            plan_paths=["wip/p.md"],
+            apply_category="mechanical_batch",
+        )
+    assert ei_sha.value.code == ErrorCode.PATCH_MISMATCH
+    assert svc.db.list_plan_apply_rejections(tid_code, 1) == []
+
+    # 2c. Code review required & unapproved -> REVIEW_NOT_APPROVED
+    base = inspect_repo_baseline(repo, require_clean=True)
+    rtid, _ = svc.db.create_task(
+        role="code_review",
+        mode="read_only",
+        prompt="review code",
+        repo_root=str(base.repo_root),
+        workdir=str(repo),
+        target_branch=base.target_branch,
+        base_oid=base.base_oid,
+        source_task_id=tid_code,
+        source_turn_id=1,
+        source_patch_sha256=sha_code,
+    )
+    cfg_rev = svc.db.get_published_config()
+    assert cfg_rev is not None
+    c_rev = svc.db.claim_attempt(cfg_rev, rtid, 1, 300, "cr0")
+    assert c_rev.claimed and c_rev.attempt_id
+    svc.db.cas_start_running(c_rev.attempt_id, 301, "crw0", 900)
+    svc.db.cas_complete_attempt(
+        c_rev.attempt_id,
+        status=AttemptStatus.COMPLETED,
+        summary={"v": "changes"},
+        session_id="crs1",
+        review_verdict=ReviewVerdict.CHANGES_REQUESTED,
+    )
+    with pytest.raises(BrokerDBError) as ei_rev:
+        svc.worktree_action(
+            tid_code,
+            "apply",
+            expected_patch_sha256=sha_code,
+            require_review_match=True,
+            apply_category="bogus",
+        )
+    assert ei_rev.value.code == ErrorCode.REVIEW_NOT_APPROVED
+    assert svc.db.list_plan_apply_rejections(tid_code, 1) == []
+
+    # 2d. Apply cleanly, then idempotent replay with malformed declaration still returns idempotent=True
+    ok = svc.worktree_action(
+        tid_code,
+        "apply",
+        expected_patch_sha256=sha_code,
+        require_review_match=False,
+        apply_category="mechanical_batch",
+    )
+    assert ok["status"] == "applied"
+    idem = svc.worktree_action(
+        tid_code,
+        "apply",
+        expected_patch_sha256=sha_code,
+        require_review_match=False,
+        apply_category="bogus",
+    )
+    assert idem["idempotent"] is True
+    assert svc.db.list_plan_apply_rejections(tid_code, 1) == []
+
+    # 3. Switch OFF: code apply succeeds even with malformed declaration / no plan
+    repo_off = _init_repo(tmp_path / "repo_off_t13", with_dict=False)
+    svc_off, _, _ = _make_service(tmp_path / "svc_off_t13", require_plan_review_on_apply=False)
+    tid_off, sha_off, _ = _create_completed_write_task(svc_off, repo_off, {"src/app.py": "print('off-t13')\n"})
+    res_off = svc_off.worktree_action(
+        tid_off,
+        "apply",
+        expected_patch_sha256=sha_off,
+        require_review_match=False,
+        apply_category="bogus",
+        note="plan=",
+    )
+    assert res_off["status"] == "applied"
+    assert svc_off.db.list_plan_apply_rejections(tid_off, 1) == []
+
+
+def test_hook_check_fallback_for_legacy_apply_exemption_and_plan_body_attribution(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo", with_dict=True)
+    plan_path = _write_plan(repo / "wip/t13_attr/plan.md", body="# Plan v1\nOriginal.\n", with_marker=True)
+    subprocess.run(["git", "add", "wip/t13_attr/plan.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "commit plan v1"], cwd=repo, check=True)
+
+    svc, _, state_dir = _make_service(tmp_path, require_plan_review_on_apply=True)
+    _record_plan_review_round(svc, plan_path="wip/t13_attr/plan.md", base_repo_root=repo, plan_part=2, converged=True)
+
+    # 1. Legacy process applied mechanical_batch: apply_journals has apply_category=NULL, hook recorded it
+    tid_legacy_mb, sha_legacy_mb, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('legacy-mb')\n"})
+    res_legacy_mb = svc.worktree_action(
+        tid_legacy_mb,
+        "apply",
+        expected_patch_sha256=sha_legacy_mb,
+        require_review_match=False,
+        apply_category="mechanical_batch",
+    )
+    assert res_legacy_mb["status"] == "applied"
+    now = time.time()
+    # Simulate old-version process leaving the 3 new columns NULL while hook wrote plan_apply_hook_checks
+    with svc.db.immediate() as conn:
+        conn.execute(
+            "UPDATE apply_journals SET apply_category=NULL, plan_paths_json=NULL, plan_body_edits_json=NULL "
+            "WHERE task_id=?",
+            (tid_legacy_mb,),
+        )
+        conn.execute(
+            "INSERT INTO plan_apply_hook_checks("
+            "task_id, turn_id, repo_root, patch_sha256, apply_category, plan_paths_json, plan_body_edits_json, created_at"
+            ") VALUES (?, 1, ?, ?, 'mechanical_batch', NULL, NULL, ?)",
+            (tid_legacy_mb, str(repo.resolve()), sha_legacy_mb, now),
+        )
+
+    gr_legacy = svc.get_result(tid_legacy_mb, 1)
+    assert gr_legacy["apply_exemption"]["apply_category"] == "mechanical_batch"
+    assert gr_legacy["apply_exemption"]["journal_id"] == res_legacy_mb["journal_id"]
+    subprocess.run(["git", "add", "src/app.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "legacy mb"], cwd=repo, check=True)
+
+    # 2. New session: hook + new process BOTH write rows -> MUST still count ONCE (not twice!)
+    tid_new_mb, sha_new_mb, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('new-mb')\n"})
+    with svc.db.immediate() as conn:
+        conn.execute(
+            "INSERT INTO plan_apply_hook_checks("
+            "task_id, turn_id, repo_root, patch_sha256, apply_category, plan_paths_json, plan_body_edits_json, created_at"
+            ") VALUES (?, 1, ?, ?, 'mechanical_batch', NULL, NULL, ?)",
+            (tid_new_mb, str(repo.resolve()), sha_new_mb, now + 1),
+        )
+    res_new_mb = svc.worktree_action(
+        tid_new_mb,
+        "apply",
+        expected_patch_sha256=sha_new_mb,
+        require_review_match=False,
+        apply_category="mechanical_batch",
+    )
+    assert res_new_mb["status"] == "applied"
+    assert svc.get_result(tid_new_mb, 1)["apply_exemption"]["apply_category"] == "mechanical_batch"
+    subprocess.run(["git", "add", "src/app.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "new mb"], cwd=repo, check=True)
+
+    # 3. Hook allowed, then old process failed -> NO applied journal -> 0 count, no get_result exemption, no misattribution
+    tid_ghost, sha_ghost, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('ghost')\n"})
+    fake_edit_sha = hashlib.sha256(b"# Plan v2\nGhost.\n").hexdigest()
+    ghost_edits = [
+        {
+            "plan_repo_root": str(repo.resolve()),
+            "plan_rel_path": "wip/t13_attr/plan.md",
+            "before_body_sha256": compute_plan_body_fingerprint(plan_path).sha256,
+            "before_has_marker": True,
+            "after_body_sha256": fake_edit_sha,
+            "after_has_marker": True,
+            "deleted": False,
+        }
+    ]
+    with svc.db.immediate() as conn:
+        conn.execute(
+            "INSERT INTO plan_apply_hook_checks("
+            "task_id, turn_id, repo_root, patch_sha256, apply_category, plan_paths_json, plan_body_edits_json, created_at"
+            ") VALUES (?, 1, ?, ?, 'mechanical_batch', NULL, ?, ?)",
+            (tid_ghost, str(repo.resolve()), sha_ghost, json.dumps(ghost_edits), now + 2),
+        )
+    assert "apply_exemption" not in svc.get_result(tid_ghost, 1)
+
+    # 4. Old process applied with apply_category=NULL; earlier hook had mechanical_batch, LATEST hook had plan (NULL cat)
+    tid_latest_wins, sha_lw, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('latest-wins')\n"})
+    res_lw = svc.worktree_action(
+        tid_latest_wins,
+        "apply",
+        expected_patch_sha256=sha_lw,
+        require_review_match=False,
+        plan_paths=["wip/t13_attr/plan.md"],
+    )
+    assert res_lw["status"] == "applied"
+    with svc.db.immediate() as conn:
+        conn.execute(
+            "UPDATE apply_journals SET apply_category=NULL, plan_paths_json=NULL, plan_body_edits_json=NULL "
+            "WHERE task_id=?",
+            (tid_latest_wins,),
+        )
+        conn.execute(
+            "INSERT INTO plan_apply_hook_checks("
+            "task_id, turn_id, repo_root, patch_sha256, apply_category, plan_paths_json, plan_body_edits_json, created_at"
+            ") VALUES (?, 1, ?, ?, 'mechanical_batch', NULL, NULL, ?)",
+            (tid_latest_wins, str(repo.resolve()), sha_lw, now + 3),
+        )
+        conn.execute(
+            "INSERT INTO plan_apply_hook_checks("
+            "task_id, turn_id, repo_root, patch_sha256, apply_category, plan_paths_json, plan_body_edits_json, created_at"
+            ") VALUES (?, 1, ?, ?, NULL, '[]', NULL, ?)",
+            (tid_latest_wins, str(repo.resolve()), sha_lw, now + 4),
+        )
+    assert "apply_exemption" not in svc.get_result(tid_latest_wins, 1)
+    subprocess.run(["git", "add", "src/app.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "latest wins"], cwd=repo, check=True)
+
+    # Verify analytics + dashboard count: ONLY tid_legacy_mb and tid_new_mb (exactly 2 total, 1 each)
+    rep = build_report(state_dir / "state.db", window="7d", tier_schedule_path=tmp_path / "none.yaml")
+    mb = rep["plan_gates"]["mechanical_batch_applies"]
+    assert mb["total"] == 2
+    mb_tids = {r["task_id"] for r in mb["rows"]}
+    assert mb_tids == {tid_legacy_mb, tid_new_mb}
+    assert tid_ghost not in mb_tids
+    assert tid_latest_wins not in mb_tids
+
+    # 5. Legacy docs-only apply edits reviewed plan body (journal plan_body_edits_json=NULL, hook recorded edits)
+    #    Next code apply MUST attribute body change to that legacy applied task/journal!
+    new_plan_text = f"# Plan v2\nEdited by legacy doc apply.\n{PLAN_BODY_END_MARKER}\n## 评审记录\n初始。\n"
+    tid_doc_edit, sha_doc_edit, _ = _create_completed_write_task(
+        svc, repo, {"wip/t13_attr/plan.md": new_plan_text}
+    )
+    res_doc_edit = svc.worktree_action(
+        tid_doc_edit, "apply", expected_patch_sha256=sha_doc_edit, require_review_match=False
+    )
+    assert res_doc_edit["status"] == "applied"
+    with svc.db.immediate() as conn:
+        j_doc = conn.execute(
+            "SELECT plan_body_edits_json FROM apply_journals WHERE task_id=?", (tid_doc_edit,)
+        ).fetchone()
+        assert j_doc is not None and j_doc["plan_body_edits_json"]
+        recorded_edits_json = str(j_doc["plan_body_edits_json"])
+        # Clear apply_journals.plan_body_edits_json to simulate old-version process, place it in hook check table
+        conn.execute(
+            "UPDATE apply_journals SET plan_body_edits_json=NULL WHERE task_id=?",
+            (tid_doc_edit,),
+        )
+        conn.execute(
+            "INSERT INTO plan_apply_hook_checks("
+            "task_id, turn_id, repo_root, patch_sha256, apply_category, plan_paths_json, plan_body_edits_json, created_at"
+            ") VALUES (?, 1, ?, ?, NULL, NULL, ?, ?)",
+            (tid_doc_edit, str(repo.resolve()), sha_doc_edit, recorded_edits_json, now + 5),
+        )
+    subprocess.run(["git", "add", "wip/t13_attr/plan.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "legacy doc edit plan"], cwd=repo, check=True)
+
+    tid_after, sha_after, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('after-doc-edit')\n"})
+    with pytest.raises(BrokerDBError) as ei_attr:
+        svc.worktree_action(
+            tid_after,
+            "apply",
+            expected_patch_sha256=sha_after,
+            require_review_match=False,
+            plan_paths=["wip/t13_attr/plan.md"],
+        )
+    assert ei_attr.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert tid_doc_edit in ei_attr.value.message
+    assert res_doc_edit["journal_id"] in ei_attr.value.message
+    rejs_after = svc.db.list_plan_apply_rejections(tid_after, 1)
+    assert rejs_after[-1]["reason_code"] == "body_changed_by_apply"
+
+    # 6. Verify ghost hook_check (no applied journal) does NOT misattribute when plan body matches ghost's sha
+    _write_plan(plan_path, body="# Plan v2\nGhost.\n", with_marker=True)
+    subprocess.run(["git", "add", "wip/t13_attr/plan.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "manual edit matching ghost sha"], cwd=repo, check=True)
+    tid_after2, sha_after2, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('after-ghost')\n"})
+    with pytest.raises(BrokerDBError) as ei_ghost:
+        svc.worktree_action(
+            tid_after2,
+            "apply",
+            expected_patch_sha256=sha_after2,
+            require_review_match=False,
+            plan_paths=["wip/t13_attr/plan.md"],
+        )
+    assert ei_ghost.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
+    assert tid_ghost not in ei_ghost.value.message
+    rejs_ghost = svc.db.list_plan_apply_rejections(tid_after2, 1)
+    assert rejs_ghost[-1]["reason_code"] == "body_changed_after_review"

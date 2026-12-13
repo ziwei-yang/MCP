@@ -21,10 +21,9 @@ from agent_broker.models import ApplyStatus, BLOCKED_TASK_APPLY_STATUSES, ErrorC
 from agent_broker.plan_review import (
     APPLY_CATEGORY_MECHANICAL_BATCH,
     compute_plan_body_edits_for_apply,
-    evaluate_plans_for_apply,
-    validate_apply_plan_args,
+    evaluate_apply_plan_gate,
+    resolve_apply_plan_declaration,
 )
-from agent_broker.rule_dict import classify_rel_path, load_dictionary_for_apply
 
 
 @dataclass(frozen=True)
@@ -330,10 +329,10 @@ def apply_task(
     shared_rule_dictionary_path: str | Path | None = None,
     plan_paths: Sequence[str] | None = None,
     apply_category: str | None = None,
+    note: str = "",
     crash_after_write_hook: Any | None = None,  # test hook for fault injection
 ) -> dict[str, Any]:
     """Full 7-step crash-recoverable, review- & plan-gated, repo-locked apply (§4.2)."""
-    norm_plan_paths, norm_category = validate_apply_plan_args(plan_paths, apply_category)
     task, latest_turn = db.get_task_and_turn(task_id)
     repo_root = Path(task["repo_root"]).resolve()
 
@@ -468,16 +467,23 @@ def apply_task(
                         )
 
             validated_plans: list[dict[str, Any]] | None = None
-            if require_plan_review and manifest:
-                rule_dict, _dict_src, dict_err = load_dictionary_for_apply(
-                    repo_root, shared_rule_dictionary_path
+            if require_plan_review:
+                prompt_rows = conn.execute(
+                    "SELECT turn_id, prompt FROM turns WHERE task_id=? AND turn_id <= ? ORDER BY turn_id DESC",
+                    (task_id, turn_id),
+                ).fetchall()
+                turn_prompts = tuple((int(r["turn_id"]), r["prompt"]) for r in prompt_rows)
+                gate = evaluate_apply_plan_gate(
+                    conn,
+                    repo_root=repo_root,
+                    manifest=manifest,
+                    shared_rule_dictionary_path=shared_rule_dictionary_path,
+                    plan_paths=plan_paths,
+                    apply_category=apply_category,
+                    note=note,
+                    turn_prompts=turn_prompts,
                 )
-                if rule_dict is None:
-                    reason = (
-                        f"Cannot classify modified files for apply plan check: {dict_err}. "
-                        "Configure a shared rule dictionary via `agent-broker plan-gate enable --shared-dict <path>` "
-                        "or add a repo rule dictionary (or disable via `agent-broker plan-gate disable`)."
-                    )
+                if not gate.allowed:
                     conn.execute(
                         "INSERT INTO plan_apply_rejections("
                         "task_id, turn_id, repo_root, patch_sha256, reason_code, reason, "
@@ -488,52 +494,25 @@ def apply_task(
                             turn_id,
                             str(repo_root),
                             target_sha,
-                            "dictionary_unavailable",
-                            reason,
-                            json.dumps([], ensure_ascii=False),
-                            json.dumps([str(e.get("path") or "") for e in manifest], ensure_ascii=False),
+                            gate.reason_code or "plan_review_required",
+                            gate.reason,
+                            json.dumps(gate.involved_plans, ensure_ascii=False),
+                            json.dumps(gate.code_files, ensure_ascii=False),
                             ts,
                         ),
                     )
-                    plan_rejection_error = BrokerDBError(ErrorCode.PLAN_REVIEW_REQUIRED, reason)
+                    plan_rejection_error = BrokerDBError(ErrorCode.PLAN_REVIEW_REQUIRED, gate.reason)
                 else:
-                    code_files = [
-                        str(e["path"]) for e in manifest if classify_rel_path(rule_dict, str(e.get("path") or ""))
-                    ]
-                    if code_files:
-                        if norm_category == APPLY_CATEGORY_MECHANICAL_BATCH:
-                            recorded_category = APPLY_CATEGORY_MECHANICAL_BATCH
-                        else:
-                            vplans, rejection = evaluate_plans_for_apply(
-                                conn,
-                                repo_root=repo_root,
-                                plan_paths=norm_plan_paths,
-                                code_files=code_files,
-                            )
-                            if rejection is not None:
-                                rcode, rmsg, involved = rejection
-                                conn.execute(
-                                    "INSERT INTO plan_apply_rejections("
-                                    "task_id, turn_id, repo_root, patch_sha256, reason_code, reason, "
-                                    "plans_json, code_files_json, created_at"
-                                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                                    (
-                                        task_id,
-                                        turn_id,
-                                        str(repo_root),
-                                        target_sha,
-                                        rcode,
-                                        rmsg,
-                                        json.dumps(involved, ensure_ascii=False),
-                                        json.dumps(code_files, ensure_ascii=False),
-                                        ts,
-                                    ),
-                                )
-                                plan_rejection_error = BrokerDBError(ErrorCode.PLAN_REVIEW_REQUIRED, rmsg)
-                            else:
-                                validated_plans = vplans
-            elif norm_category == APPLY_CATEGORY_MECHANICAL_BATCH:
-                recorded_category = APPLY_CATEGORY_MECHANICAL_BATCH
+                    recorded_category = gate.apply_category
+                    validated_plans = gate.validated_plans
+            else:
+                decl_off = resolve_apply_plan_declaration(
+                    plan_paths=plan_paths,
+                    apply_category=apply_category,
+                    note=note,
+                )
+                if decl_off.valid and decl_off.apply_category == APPLY_CATEGORY_MECHANICAL_BATCH:
+                    recorded_category = APPLY_CATEGORY_MECHANICAL_BATCH
 
             if plan_rejection_error is None:
                 plan_body_edits = compute_plan_body_edits_for_apply(
