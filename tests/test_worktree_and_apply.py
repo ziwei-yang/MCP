@@ -244,7 +244,7 @@ def test_apply_switch_off_cleanup_and_discard_worktree(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     svc = BrokerService(config_path=cfg_path, state_dir=state_dir)
     cfg, _ = svc.load_config()
-    assert cfg.safety_defaults.require_plan_review_on_apply is False
+    assert svc.db.get_plan_gate_settings() == (False, None)
 
     seq = svc.db.acquire_probe_lease("agy_acc01", 10.0)
     assert seq is not None

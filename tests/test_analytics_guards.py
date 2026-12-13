@@ -54,8 +54,6 @@ _ALLOWED_KEYS_SNAPSHOT: dict[str, tuple[str, ...]] = {
     ),
     "defaults.safety": (
         "extra_forbidden_models",
-        "require_plan_review_on_apply",
-        "shared_rule_dictionary_path",
     ),
 }
 
@@ -90,6 +88,8 @@ _APPROVED_NEW_TABLES = frozenset(
         "benchmark_runs",
         "plan_reviews",
         "plan_apply_rejections",
+        "runtime_flags",
+        "plan_apply_hook_checks",
     }
 )
 

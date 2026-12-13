@@ -475,8 +475,8 @@ def apply_task(
                 if rule_dict is None:
                     reason = (
                         f"Cannot classify modified files for apply plan check: {dict_err}. "
-                        "Configure defaults.safety.shared_rule_dictionary_path or add a repo rule dictionary "
-                        "(or disable defaults.safety.require_plan_review_on_apply)."
+                        "Configure a shared rule dictionary via `agent-broker plan-gate enable --shared-dict <path>` "
+                        "or add a repo rule dictionary (or disable via `agent-broker plan-gate disable`)."
                     )
                     conn.execute(
                         "INSERT INTO plan_apply_rejections("

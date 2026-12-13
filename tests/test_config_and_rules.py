@@ -237,32 +237,18 @@ def test_worker_recursion_guard_blocks_cli_and_mcp(monkeypatch: pytest.MonkeyPat
     assert tools == []
 
 
-def test_plan_apply_safety_config_defaults_and_strict_validation() -> None:
+def test_plan_apply_safety_config_rejects_removed_keys() -> None:
     cfg = parse_and_validate_config(DEFAULT_CONFIG_YAML)
-    assert cfg.safety_defaults.require_plan_review_on_apply is False
-    assert cfg.safety_defaults.shared_rule_dictionary_path is None
+    assert not hasattr(cfg.safety_defaults, "require_plan_review_on_apply")
+    assert not hasattr(cfg.safety_defaults, "shared_rule_dictionary_path")
 
-    d = _load_default_dict()
-    d["defaults"]["safety"]["require_plan_review_on_apply"] = True
-    d["defaults"]["safety"]["shared_rule_dictionary_path"] = "/tmp/shared/rule_dictionary.md"
-    cfg_on = parse_and_validate_config(yaml.safe_dump(d))
-    assert cfg_on.safety_defaults.require_plan_review_on_apply is True
-    assert cfg_on.safety_defaults.shared_rule_dictionary_path == "/tmp/shared/rule_dictionary.md"
-
-    # Strict boolean validation: string/int rejected
-    for bad_bool in ("true", 1, 0, None):
-        d_bad = _load_default_dict()
-        d_bad["defaults"]["safety"]["require_plan_review_on_apply"] = bad_bool
-        with pytest.raises(ConfigValidationError, match="require_plan_review_on_apply"):
-            parse_and_validate_config(yaml.safe_dump(d_bad))
-
-    # shared_rule_dictionary_path accepts null, rejects blank string / non-string
-    d_null = _load_default_dict()
-    d_null["defaults"]["safety"]["shared_rule_dictionary_path"] = None
-    assert parse_and_validate_config(yaml.safe_dump(d_null)).safety_defaults.shared_rule_dictionary_path is None
-
-    for bad_path in ("", "   ", 123, ["a"]):
-        d_bp = _load_default_dict()
-        d_bp["defaults"]["safety"]["shared_rule_dictionary_path"] = bad_path
-        with pytest.raises(ConfigValidationError, match="shared_rule_dictionary_path"):
-            parse_and_validate_config(yaml.safe_dump(d_bp))
+    for removed_key, val in (
+        ("require_plan_review_on_apply", True),
+        ("require_plan_review_on_apply", False),
+        ("shared_rule_dictionary_path", "/tmp/shared/rule_dictionary.md"),
+        ("shared_rule_dictionary_path", None),
+    ):
+        d = _load_default_dict()
+        d["defaults"]["safety"][removed_key] = val
+        with pytest.raises(ConfigValidationError, match=f"Unknown key\\(s\\) in defaults\\.safety.*{removed_key}"):
+            parse_and_validate_config(yaml.safe_dump(d))

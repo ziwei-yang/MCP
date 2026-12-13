@@ -517,7 +517,8 @@ def load_dictionary_for_apply(
         return (
             None,
             None,
-            f"{local_note}, and defaults.safety.shared_rule_dictionary_path is not configured",
+            f"{local_note}, and shared rule dictionary path is not configured "
+            "(set via `agent-broker plan-gate enable --shared-dict <path>`)",
         )
 
     sp = Path(str(shared_dict_path).strip()).expanduser()

@@ -151,16 +151,8 @@ def _write_plan(
     return path
 
 
-def _make_config_yaml(
-    *,
-    require_plan_review_on_apply: bool | None = True,
-    shared_rule_dictionary_path: str | None = None,
-) -> str:
+def _make_config_yaml() -> str:
     d = yaml.safe_load(DEFAULT_CONFIG_YAML)
-    if require_plan_review_on_apply is not None:
-        d["defaults"]["safety"]["require_plan_review_on_apply"] = require_plan_review_on_apply
-    if shared_rule_dictionary_path is not None:
-        d["defaults"]["safety"]["shared_rule_dictionary_path"] = shared_rule_dictionary_path
     return yaml.safe_dump(d, sort_keys=False)
 
 
@@ -173,16 +165,15 @@ def _make_service(
 ) -> tuple[BrokerService, Path, Path]:
     cfg_path = tmp_path / "config.yaml"
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    cfg_path.write_text(
-        _make_config_yaml(
-            require_plan_review_on_apply=require_plan_review_on_apply,
-            shared_rule_dictionary_path=shared_rule_dictionary_path,
-        ),
-        encoding="utf-8",
-    )
+    cfg_path.write_text(_make_config_yaml(), encoding="utf-8")
     os.chmod(cfg_path, 0o600)
     state_dir = tmp_path / "state"
     svc = BrokerService(config_path=cfg_path, state_dir=state_dir, registry=registry)
+    if require_plan_review_on_apply is not None or shared_rule_dictionary_path is not None:
+        svc.db.set_plan_gate_settings(
+            enabled=require_plan_review_on_apply,
+            shared_rule_dictionary_path=shared_rule_dictionary_path,
+        )
     cfg, _ = svc.load_config()
     # Seed fresh quota snapshots so claims/runs work cleanly without external CLI probes.
     for acc_id, drv, bucket in (
@@ -571,7 +562,7 @@ def test_apply_dictionary_precedence_shared_fallback_and_both_unavailable(tmp_pa
     with pytest.raises(BrokerDBError) as ei_c:
         svc_c.worktree_action(tid_c, "apply", expected_patch_sha256=sha_c, require_review_match=False)
     assert ei_c.value.code == ErrorCode.PLAN_REVIEW_REQUIRED
-    assert "shared_rule_dictionary_path" in ei_c.value.message
+    assert "plan-gate enable --shared-dict" in ei_c.value.message
     rejs_c = svc_c.get_result(tid_c)["plan_apply_rejections"]
     assert len(rejs_c) == 1 and rejs_c[0]["reason_code"] == "dictionary_unavailable"
 

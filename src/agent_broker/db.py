@@ -292,7 +292,89 @@ CREATE TABLE IF NOT EXISTS apply_journals (
 
 CREATE INDEX IF NOT EXISTS idx_apply_journals_repo_status ON apply_journals(repo_root, status);
 CREATE INDEX IF NOT EXISTS idx_apply_journals_task ON apply_journals(task_id, status);
+
+CREATE TABLE IF NOT EXISTS runtime_flags (
+    key TEXT PRIMARY KEY,
+    value TEXT,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plan_apply_hook_checks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    turn_id INTEGER NOT NULL,
+    repo_root TEXT NOT NULL,
+    patch_sha256 TEXT NOT NULL,
+    apply_category TEXT,
+    plan_paths_json TEXT,
+    plan_body_edits_json TEXT,
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_apply_hook_checks_lookup
+    ON plan_apply_hook_checks(task_id, turn_id, patch_sha256, id DESC);
 """
+
+PLAN_GATE_ENABLED_FLAG_KEY = "plan_gate.enabled"
+PLAN_GATE_SHARED_DICT_FLAG_KEY = "plan_gate.shared_rule_dictionary_path"
+PLAN_GATE_REQUIRED_TABLES = (
+    "plan_reviews",
+    "plan_apply_rejections",
+    "runtime_flags",
+    "plan_apply_hook_checks",
+)
+PLAN_GATE_REQUIRED_APPLY_JOURNAL_COLUMNS = (
+    "apply_category",
+    "plan_paths_json",
+    "plan_body_edits_json",
+)
+_UNSET = object()
+
+
+def _read_plan_gate_settings_from_conn(conn: sqlite3.Connection) -> tuple[bool, str | None]:
+    rows = conn.execute(
+        "SELECT key, value FROM runtime_flags WHERE key IN (?, ?)",
+        (PLAN_GATE_ENABLED_FLAG_KEY, PLAN_GATE_SHARED_DICT_FLAG_KEY),
+    ).fetchall()
+    by_key = {str(r[0]): r[1] for r in rows}
+    enabled_raw = by_key.get(PLAN_GATE_ENABLED_FLAG_KEY)
+    enabled = (str(enabled_raw).strip() == "1") if enabled_raw is not None else False
+    dict_raw = by_key.get(PLAN_GATE_SHARED_DICT_FLAG_KEY)
+    shared_dict = str(dict_raw).strip() if dict_raw is not None and str(dict_raw).strip() else None
+    return enabled, shared_dict
+
+
+def read_plan_gate_settings_readonly(
+    db_path: Path | str,
+    busy_timeout_ms: int = 800,
+) -> tuple[bool, str | None]:
+    """Strictly read-only read of DB-backed plan-gate flags.
+
+    Returns ``(False, None)`` when the database file or ``runtime_flags`` table does not exist.
+    """
+    p = Path(db_path)
+    if not p.is_file():
+        return False, None
+    timeout_s = max(0.05, float(busy_timeout_ms) / 1000.0)
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(
+            f"{p.resolve().as_uri()}?mode=ro",
+            uri=True,
+            timeout=timeout_s,
+        )
+        conn.execute(f"PRAGMA busy_timeout={int(max(0, busy_timeout_ms))};")
+        return _read_plan_gate_settings_from_conn(conn)
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if "no such table" in msg:
+            return False, None
+        if "unable to open" in msg and not p.is_file():
+            return False, None
+        raise
+    finally:
+        if conn is not None:
+            conn.close()
 
 # Usage analytics tables (plan §2.2). Executed AFTER the additive ALTER migration block because
 # idx_tasks_origin depends on the tasks.origin column. Only numeric aggregates / IDs, never bodies.
@@ -2288,3 +2370,51 @@ class BrokerDB:
                 c1 = conn.execute("DELETE FROM cooldowns").rowcount
                 c2 = conn.execute("DELETE FROM sticky_blocks").rowcount
             return {"cleared_cooldowns": int(c1), "cleared_sticky_blocks": int(c2)}
+
+    def verify_plan_gate_schema(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Return ``(missing_tables, missing_apply_journal_columns)`` for plan-gate schema readiness."""
+        with self.readonly() as conn:
+            tables = {
+                str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            aj_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(apply_journals)").fetchall()
+            }
+        missing_tables = tuple(t for t in PLAN_GATE_REQUIRED_TABLES if t not in tables)
+        missing_cols = tuple(c for c in PLAN_GATE_REQUIRED_APPLY_JOURNAL_COLUMNS if c not in aj_cols)
+        return missing_tables, missing_cols
+
+    def get_plan_gate_settings(self) -> tuple[bool, str | None]:
+        """Read ``(enabled, shared_rule_dictionary_path)`` from ``runtime_flags``."""
+        with self.readonly() as conn:
+            return _read_plan_gate_settings_from_conn(conn)
+
+    def set_plan_gate_settings(
+        self,
+        *,
+        enabled: bool | None = None,
+        shared_rule_dictionary_path: str | None | object = _UNSET,
+        now: float | None = None,
+    ) -> tuple[bool, str | None]:
+        """Atomically update plan-gate ``runtime_flags`` entries and return the resulting settings."""
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            if enabled is not None:
+                conn.execute(
+                    "INSERT INTO runtime_flags(key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    (PLAN_GATE_ENABLED_FLAG_KEY, "1" if enabled else "0", ts),
+                )
+            if shared_rule_dictionary_path is not _UNSET:
+                if shared_rule_dictionary_path is None:
+                    val: str | None = None
+                else:
+                    val = str(shared_rule_dictionary_path).strip()
+                    if not val:
+                        raise ValueError("shared_rule_dictionary_path must be a non-empty string or None")
+                conn.execute(
+                    "INSERT INTO runtime_flags(key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    (PLAN_GATE_SHARED_DICT_FLAG_KEY, val, ts),
+                )
+            return _read_plan_gate_settings_from_conn(conn)

@@ -1,9 +1,11 @@
-"""T6 / R6 full rollback verification across upgraded state.db between new and old agent_broker src.
+"""Dual-version compatibility and rollback verification across upgraded state.db.
 
-Runs each version in an isolated Python subprocess with ``PYTHONPATH`` explicitly pinned to
-either this workspace's ``src/`` (new version) or ``/Users/hft/Proj/mcp/src`` (old master
-baseline). Calls Python APIs directly rather than CLI/MCP entrypoints so the worker
-anti-recursion guard (``AGENT_BROKER_WORKER=1``) is preserved untouched.
+Verifies the T9 DB-backed plan-gate contract (old-format YAML with zero new config keys,
+switch stored in ``runtime_flags`` via ``_cmd_plan_gate``) between this workspace's
+``src/`` (new version) and ``/Users/hft/Proj/mcp/src`` (old master baseline).
+
+Calls Python APIs and ``_cmd_plan_gate`` directly rather than CLI/MCP entrypoints so the
+worker anti-recursion guard (``AGENT_BROKER_WORKER=1``) is preserved untouched.
 """
 
 from __future__ import annotations
@@ -60,17 +62,17 @@ def _require_expected_old_src() -> Path:
         import json, sys
         from pathlib import Path
         import agent_broker
-        from agent_broker.models import SafetyDefaults
+        from agent_broker import db as db_mod
 
         expected_src = Path(json.loads(sys.argv[1])["expected_src"]).resolve()
         loaded_file = Path(agent_broker.__file__).resolve()
         has_plan_review_module = (expected_src / "agent_broker" / "plan_review.py").exists()
-        has_new_safety_field = hasattr(SafetyDefaults(), "require_plan_review_on_apply")
+        has_runtime_flags = "runtime_flags" in getattr(db_mod, "SCHEMA_SQL", "")
         print(json.dumps({
             "loaded_file": str(loaded_file),
             "under_expected_src": loaded_file.is_relative_to(expected_src),
             "has_plan_review_module": has_plan_review_module,
-            "has_new_safety_field": has_new_safety_field,
+            "has_runtime_flags": has_runtime_flags,
         }))
         """
     )
@@ -82,11 +84,11 @@ def _require_expected_old_src() -> Path:
         pytest.skip(
             f"PYTHONPATH={OLD_SRC} resolved agent_broker to {probe['loaded_file']} instead of {OLD_SRC}"
         )
-    if probe["has_plan_review_module"] or probe["has_new_safety_field"]:
+    if probe["has_plan_review_module"] or probe["has_runtime_flags"]:
         pytest.skip(
             f"Source at {OLD_SRC} already contains principle-gates changes "
             f"(plan_review.py={probe['has_plan_review_module']}, "
-            f"require_plan_review_on_apply={probe['has_new_safety_field']}); "
+            f"runtime_flags={probe['has_runtime_flags']}); "
             "not the pre-principle-gates baseline"
         )
     return OLD_SRC
@@ -133,8 +135,8 @@ def _write_shared_rule_dict(path: Path) -> Path:
     return path
 
 
-def test_full_rollback_on_upgraded_db_matches_r6_procedure(tmp_path: Path) -> None:
-    """Verify R6 rollback steps (a)-(e) end-to-end on the same isolated upgraded state.db."""
+def test_full_rollback_on_upgraded_db_with_db_plan_gate_switch(tmp_path: Path) -> None:
+    """Verify old-format YAML + DB-backed switch enable/disable + old-version coexistence and rollback."""
     old_src = _require_expected_old_src()
 
     state_dir = tmp_path / "state"
@@ -157,15 +159,18 @@ def test_full_rollback_on_upgraded_db_matches_r6_procedure(tmp_path: Path) -> No
     plan_file = plan_repo / "wip" / "roll" / "plan.md"
 
     # ------------------------------------------------------------------
-    # (a) New version: init DB, publish config with both new keys,
-    #     produce >=1 plan_review, >=1 plan_apply_rejection, >=1 apply_journal.
+    # (a) New version: publish old-format YAML (zero new config keys),
+    #     enable plan-gate in DB via _cmd_plan_gate, produce plan_review,
+    #     plan_apply_rejection, apply_journal, and plan_apply_hook_checks row.
     # ------------------------------------------------------------------
     step_a_code = textwrap.dedent(
         """
-        import json, os, subprocess, sys
+        import argparse, io, json, os, subprocess, sys, time
+        from contextlib import redirect_stderr, redirect_stdout
         from pathlib import Path
         import yaml
         import agent_broker
+        from agent_broker.cli import _cmd_plan_gate
         from agent_broker.config import DEFAULT_CONFIG_YAML
         from agent_broker.db import BrokerDBError
         from agent_broker.git_ops import capture_immutable_artifact, create_worktree, inspect_repo_baseline
@@ -185,17 +190,25 @@ def test_full_rollback_on_upgraded_db_matches_r6_procedure(tmp_path: Path) -> No
         plan_file = Path(args["plan_file"])
         shared_dict = str(args["shared_dict"])
 
-        d = yaml.safe_load(DEFAULT_CONFIG_YAML)
-        d["defaults"]["safety"]["require_plan_review_on_apply"] = True
-        d["defaults"]["safety"]["shared_rule_dictionary_path"] = shared_dict
-        cfg_path.write_text(yaml.safe_dump(d, sort_keys=False), encoding="utf-8")
+        # Old-format YAML only (defaults.safety has ONLY extra_forbidden_models)
+        cfg_path.write_text(DEFAULT_CONFIG_YAML, encoding="utf-8")
         os.chmod(cfg_path, 0o600)
+
+        # Enable DB switch via _cmd_plan_gate (upgrades schema + stores shared dict)
+        out_en, err_en = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_en), redirect_stderr(err_en):
+            rc_en = _cmd_plan_gate(
+                argparse.Namespace(action="enable", shared_dict=shared_dict, state_dir=str(state_dir))
+            )
+        assert rc_en == 0, err_en.getvalue()
+        en_payload = json.loads(out_en.getvalue())
+        assert en_payload["enabled"] is True
+        assert en_payload["shared_rule_dictionary_path"] == str(Path(shared_dict).resolve())
 
         svc = BrokerService(config_path=cfg_path, state_dir=state_dir)
         cfg, warns = svc.load_config()
         assert warns == [], warns
-        assert cfg.safety_defaults.require_plan_review_on_apply is True
-        assert cfg.safety_defaults.shared_rule_dictionary_path == shared_dict
+        assert svc.db.get_plan_gate_settings() == (True, str(Path(shared_dict).resolve()))
 
         for acc_id, drv, bucket in (("agy_acc01", "agy", "gemini"), ("codex_acc01", "codex", "default")):
             seq = svc.db.acquire_probe_lease(acc_id, 10.0)
@@ -268,9 +281,18 @@ def test_full_rollback_on_upgraded_db_matches_r6_procedure(tmp_path: Path) -> No
         )
         assert apply_res["status"] == "applied"
         assert (target_repo / "src/app.py").read_text(encoding="utf-8") == "print('v2-new-version')\\n"
-        # Commit so target_repo returns to a clean baseline for step (d)
         subprocess.run(["git", "add", "src/app.py"], cwd=target_repo, check=True)
         subprocess.run(["git", "commit", "-q", "-m", "commit v2"], cwd=target_repo, check=True)
+
+        # Seed a plan_apply_hook_checks record to confirm retention across old-version ops and disable
+        with svc.db.immediate() as conn:
+            cur = conn.execute(
+                "INSERT INTO plan_apply_hook_checks("
+                "task_id, turn_id, repo_root, patch_sha256, apply_category, plan_paths_json, plan_body_edits_json, created_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (code_tid, 1, str(tbase.repo_root), art.patch_sha256, None, json.dumps([str(plan_file)]), "[]", time.time()),
+            )
+            hook_check_id = int(cur.lastrowid)
 
         rejs = svc.db.list_plan_apply_rejections(code_tid, 1)
         assert len(rejs) == 1
@@ -282,6 +304,7 @@ def test_full_rollback_on_upgraded_db_matches_r6_procedure(tmp_path: Path) -> No
             "apply_journal_id": apply_res["journal_id"],
             "rejection_id": int(rejs[0]["id"]),
             "rejection_reason_code": rejs[0]["reason_code"],
+            "hook_check_id": hook_check_id,
         }))
         """
     )
@@ -301,36 +324,89 @@ def test_full_rollback_on_upgraded_db_matches_r6_procedure(tmp_path: Path) -> No
     assert res_a["rejection_reason_code"] == "missing_plan_path"
 
     # ------------------------------------------------------------------
-    # (b) Direct switch to old version while new keys remain MUST fail!
+    # (b) Old version running on the SAME upgraded DB WHILE DB switch is ON:
+    #     load_config, list_tasks, get_result, engine_status, create_task,
+    #     cancel_task, and worktree_action("apply") ALL succeed with ZERO errors!
     # ------------------------------------------------------------------
     step_b_code = textwrap.dedent(
         """
-        import json, sys
+        import json, subprocess, sys
         from pathlib import Path
         import agent_broker
-        from agent_broker.config import ConfigValidationError
+        from agent_broker.git_ops import capture_immutable_artifact, create_worktree
+        from agent_broker.models import AttemptStatus
         from agent_broker.runner import BrokerService
 
         args = json.loads(sys.argv[1])
         expected_src = Path(args["expected_src"]).resolve()
         assert Path(agent_broker.__file__).resolve().is_relative_to(expected_src), agent_broker.__file__
 
-        svc = BrokerService(config_path=Path(args["cfg_path"]), state_dir=Path(args["state_dir"]))
-        disk_err = None
-        db_err = None
-        try:
-            svc.load_config()
-        except ConfigValidationError as exc:
-            disk_err = f"{type(exc).__name__}: {exc}"
-        try:
-            svc.db.get_published_config(driver_buckets=svc.registry.driver_buckets())
-        except ConfigValidationError as exc:
-            db_err = f"{type(exc).__name__}: {exc}"
+        cfg_path = Path(args["cfg_path"])
+        state_dir = Path(args["state_dir"])
+        target_repo = Path(args["target_repo"])
+        new_code_tid = str(args["new_code_tid"])
+
+        svc = BrokerService(config_path=cfg_path, state_dir=state_dir)
+        cfg, warns = svc.load_config()
+        assert warns == [], warns
+        pub = svc.db.get_published_config(driver_buckets=svc.registry.driver_buckets())
+        assert pub is not None and pub.config_generation == cfg.config_generation
+
+        # Old version read/status/list/cancel tools work with zero errors
+        tasks = svc.db.list_tasks(limit=20)
+        assert any(t["task_id"] == new_code_tid for t in tasks)
+        got = svc.get_result(new_code_tid)
+        assert got["task_id"] == new_code_tid
+        st = svc.engine_status(refresh=False)
+        assert isinstance(st, dict)
+
+        to_cancel = svc.create_task(role="explore", prompt="old cancel check", workdir=str(target_repo))
+        cancel_res = svc.cancel_task(to_cancel["task_id"])
+        assert cancel_res["state"] == "cancelled", cancel_res
+
+        # Old version create_task + apply succeeds cleanly while DB switch is ON
+        created = svc.create_task(
+            role="implement",
+            prompt="old version implement while switch enabled",
+            workdir=str(target_repo),
+        )
+        old_tid = created["task_id"]
+        old_task, _ = svc.db.get_task_and_turn(old_tid)
+        wt = state_dir / "worktrees" / old_tid
+        create_worktree(Path(old_task["repo_root"]), old_task["base_oid"], wt)
+        (wt / "src/app.py").write_text("print('v3-old-while-enabled')\\n", encoding="utf-8")
+        art = capture_immutable_artifact(wt, old_task["base_oid"], state_dir / "artifacts" / f"{old_tid}_t1")
+
+        claim = svc.db.claim_attempt(cfg, old_tid, 1, 300, "old-s0")
+        assert claim.claimed and claim.attempt_id
+        svc.db.cas_start_running(claim.attempt_id, 301, "old-w0", 900)
+        svc.db.cas_complete_attempt(
+            claim.attempt_id,
+            status=AttemptStatus.COMPLETED,
+            summary={"ok": True},
+            session_id="sess-old-enabled",
+            patch_sha256=art.patch_sha256,
+            artifact_dir=str(art.artifact_dir),
+            worktree_path=str(wt),
+        )
+
+        res = svc.worktree_action(
+            old_tid,
+            "apply",
+            expected_patch_sha256=art.patch_sha256,
+            require_review_match=False,
+        )
+        assert res["status"] == "applied"
+        assert not wt.exists()
+        assert (target_repo / "src/app.py").read_text(encoding="utf-8") == "print('v3-old-while-enabled')\\n"
+        subprocess.run(["git", "add", "src/app.py"], cwd=target_repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "commit v3 old"], cwd=target_repo, check=True)
 
         print(json.dumps({
             "loaded_file": agent_broker.__file__,
-            "load_config_error": disk_err,
-            "db_published_config_error": db_err,
+            "config_generation": cfg.config_generation,
+            "old_task_id": old_tid,
+            "old_journal_id": res["journal_id"],
         }))
         """
     )
@@ -341,26 +417,25 @@ def test_full_rollback_on_upgraded_db_matches_r6_procedure(tmp_path: Path) -> No
             "expected_src": str(old_src),
             "cfg_path": str(cfg_path),
             "state_dir": str(state_dir),
+            "target_repo": str(target_repo),
+            "new_code_tid": res_a["code_task_id"],
         },
     )
-    assert res_b["load_config_error"] is not None
-    assert "Unknown key(s) in defaults.safety" in res_b["load_config_error"]
-    assert "require_plan_review_on_apply" in res_b["load_config_error"]
-    assert "shared_rule_dictionary_path" in res_b["load_config_error"]
-    assert res_b["db_published_config_error"] is not None
-    assert "Unknown key(s) in defaults.safety" in res_b["db_published_config_error"]
+    assert res_b["config_generation"] == res_a["config_generation"]
 
     # ------------------------------------------------------------------
-    # (c) New version publishes old-format YAML with BOTH new keys removed;
-    #     verify both disk config.yaml and DB config_meta.raw_yaml are old format.
+    # (c) New version disables DB switch via _cmd_plan_gate("disable"):
+    #     zero YAML edits needed; new version code apply immediately works without plan_paths.
     # ------------------------------------------------------------------
     step_c_code = textwrap.dedent(
         """
-        import json, os, sys
+        import argparse, io, json, subprocess, sys
+        from contextlib import redirect_stderr, redirect_stdout
         from pathlib import Path
-        import yaml
         import agent_broker
-        from agent_broker.config import DEFAULT_CONFIG_YAML
+        from agent_broker.cli import _cmd_plan_gate
+        from agent_broker.git_ops import capture_immutable_artifact, create_worktree, inspect_repo_baseline
+        from agent_broker.models import AttemptStatus
         from agent_broker.runner import BrokerService
 
         args = json.loads(sys.argv[1])
@@ -369,21 +444,51 @@ def test_full_rollback_on_upgraded_db_matches_r6_procedure(tmp_path: Path) -> No
 
         cfg_path = Path(args["cfg_path"])
         state_dir = Path(args["state_dir"])
-        d_old = yaml.safe_load(DEFAULT_CONFIG_YAML)
-        d_old["defaults"]["safety"].pop("require_plan_review_on_apply", None)
-        d_old["defaults"]["safety"].pop("shared_rule_dictionary_path", None)
-        old_yaml = yaml.safe_dump(d_old, sort_keys=False)
-        cfg_path.write_text(old_yaml, encoding="utf-8")
-        os.chmod(cfg_path, 0o600)
+        target_repo = Path(args["target_repo"])
+        shared_dict = str(Path(args["shared_dict"]).resolve())
+
+        out_dis, err_dis = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_dis), redirect_stderr(err_dis):
+            rc_dis = _cmd_plan_gate(
+                argparse.Namespace(action="disable", shared_dict=None, state_dir=str(state_dir))
+            )
+        assert rc_dis == 0, err_dis.getvalue()
+        dis_payload = json.loads(out_dis.getvalue())
+        assert dis_payload["enabled"] is False
+        assert dis_payload["shared_rule_dictionary_path"] == shared_dict
 
         svc = BrokerService(config_path=cfg_path, state_dir=state_dir)
         cfg, warns = svc.load_config()
         assert warns == [], warns
-        assert cfg.safety_defaults.require_plan_review_on_apply is False
-        assert cfg.safety_defaults.shared_rule_dictionary_path is None
+
+        tbase = inspect_repo_baseline(target_repo, require_clean=True)
+        tid, _ = svc.db.create_task(
+            role="implement", mode="write", prompt="new version after disable",
+            repo_root=str(tbase.repo_root), workdir=str(target_repo),
+            target_branch=tbase.target_branch, base_oid=tbase.base_oid,
+        )
+        wt = state_dir / "worktrees" / tid
+        create_worktree(tbase.repo_root, tbase.base_oid, wt)
+        (wt / "src/app.py").write_text("print('v4-new-after-disable')\\n", encoding="utf-8")
+        art = capture_immutable_artifact(wt, tbase.base_oid, state_dir / "artifacts" / f"{tid}_t1")
+        claim = svc.db.claim_attempt(cfg, tid, 1, 400, "s4")
+        assert claim.claimed and claim.attempt_id
+        svc.db.cas_start_running(claim.attempt_id, 401, "w4", 900)
+        svc.db.cas_complete_attempt(
+            claim.attempt_id, status=AttemptStatus.COMPLETED, summary={"ok": True},
+            session_id="sess-new-disabled", patch_sha256=art.patch_sha256,
+            artifact_dir=str(art.artifact_dir), worktree_path=str(wt),
+        )
+        res = svc.worktree_action(
+            tid, "apply", expected_patch_sha256=art.patch_sha256, require_review_match=False,
+        )
+        assert res["status"] == "applied"
+        subprocess.run(["git", "add", "src/app.py"], cwd=target_repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "commit v4 new"], cwd=target_repo, check=True)
         print(json.dumps({
             "loaded_file": agent_broker.__file__,
             "config_generation": cfg.config_generation,
+            "new_disabled_journal_id": res["journal_id"],
         }))
         """
     )
@@ -394,26 +499,14 @@ def test_full_rollback_on_upgraded_db_matches_r6_procedure(tmp_path: Path) -> No
             "expected_src": str(NEW_SRC),
             "cfg_path": str(cfg_path),
             "state_dir": str(state_dir),
+            "target_repo": str(target_repo),
+            "shared_dict": str(shared_dict),
         },
     )
-    assert res_c["config_generation"] > res_a["config_generation"]
-
-    disk_text = cfg_path.read_text(encoding="utf-8")
-    assert "require_plan_review_on_apply" not in disk_text
-    assert "shared_rule_dictionary_path" not in disk_text
-    disk_parsed = yaml.safe_load(disk_text)
-    assert set(disk_parsed["defaults"]["safety"].keys()) == {"extra_forbidden_models"}
-
-    with sqlite3.connect(state_dir / "state.db") as conn:
-        raw_db_yaml = conn.execute("SELECT raw_yaml FROM config_meta WHERE id=1").fetchone()[0]
-    assert "require_plan_review_on_apply" not in raw_db_yaml
-    assert "shared_rule_dictionary_path" not in raw_db_yaml
-    db_parsed = yaml.safe_load(raw_db_yaml)
-    assert set(db_parsed["defaults"]["safety"].keys()) == {"extra_forbidden_models"}
+    assert res_c["config_generation"] == res_a["config_generation"]
 
     # ------------------------------------------------------------------
-    # (d) Old version on the SAME upgraded DB: create task, capture artifact,
-    #     and apply once -> must succeed cleanly!
+    # (d) Old version on the SAME upgraded DB after disable: apply succeeds cleanly!
     # ------------------------------------------------------------------
     step_d_code = textwrap.dedent(
         """
@@ -445,12 +538,12 @@ def test_full_rollback_on_upgraded_db_matches_r6_procedure(tmp_path: Path) -> No
         old_task, _ = svc.db.get_task_and_turn(old_tid)
         wt = state_dir / "worktrees" / old_tid
         create_worktree(Path(old_task["repo_root"]), old_task["base_oid"], wt)
-        (wt / "src/app.py").write_text("print('v3-old-version-after-rollback')\\n", encoding="utf-8")
+        (wt / "src/app.py").write_text("print('v5-old-after-rollback')\\n", encoding="utf-8")
         art = capture_immutable_artifact(wt, old_task["base_oid"], state_dir / "artifacts" / f"{old_tid}_t1")
 
-        claim = svc.db.claim_attempt(cfg, old_tid, 1, 300, "old-s0")
+        claim = svc.db.claim_attempt(cfg, old_tid, 1, 500, "old-s5")
         assert claim.claimed and claim.attempt_id
-        svc.db.cas_start_running(claim.attempt_id, 301, "old-w0", 900)
+        svc.db.cas_start_running(claim.attempt_id, 501, "old-w5", 900)
         svc.db.cas_complete_attempt(
             claim.attempt_id,
             status=AttemptStatus.COMPLETED,
@@ -469,13 +562,12 @@ def test_full_rollback_on_upgraded_db_matches_r6_procedure(tmp_path: Path) -> No
         )
         assert res["status"] == "applied"
         assert not wt.exists()
-        assert (target_repo / "src/app.py").read_text(encoding="utf-8") == "print('v3-old-version-after-rollback')\\n"
+        assert (target_repo / "src/app.py").read_text(encoding="utf-8") == "print('v5-old-after-rollback')\\n"
         print(json.dumps({
             "loaded_file": agent_broker.__file__,
             "config_generation": cfg.config_generation,
             "old_task_id": old_tid,
             "old_journal_id": res["journal_id"],
-            "old_patch_sha256": art.patch_sha256,
         }))
         """
     )
@@ -489,54 +581,57 @@ def test_full_rollback_on_upgraded_db_matches_r6_procedure(tmp_path: Path) -> No
             "target_repo": str(target_repo),
         },
     )
-    assert res_d["config_generation"] == res_c["config_generation"]
-    assert (target_repo / "src/app.py").read_text(encoding="utf-8") == "print('v3-old-version-after-rollback')\n"
+    assert res_d["config_generation"] == res_a["config_generation"]
+    assert (target_repo / "src/app.py").read_text(encoding="utf-8") == "print('v5-old-after-rollback')\n"
 
     # ------------------------------------------------------------------
-    # (e) Verify newly added tables, columns, and step (a) records remain intact.
+    # (e) Verify YAML remained old-format throughout and all tables/records/flags remain intact.
     # ------------------------------------------------------------------
+    disk_text = cfg_path.read_text(encoding="utf-8")
+    assert "require_plan_review_on_apply" not in disk_text
+    assert "shared_rule_dictionary_path" not in disk_text
+    assert set(yaml.safe_load(disk_text)["defaults"]["safety"].keys()) == {"extra_forbidden_models"}
+
     with sqlite3.connect(state_dir / "state.db") as conn:
         conn.row_factory = sqlite3.Row
-        tables = {
-            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        }
-        assert "plan_reviews" in tables
-        assert "plan_apply_rejections" in tables
+        raw_db_yaml = conn.execute("SELECT raw_yaml FROM config_meta WHERE id=1").fetchone()[0]
+        assert "require_plan_review_on_apply" not in raw_db_yaml
+        assert "shared_rule_dictionary_path" not in raw_db_yaml
+        assert set(yaml.safe_load(raw_db_yaml)["defaults"]["safety"].keys()) == {"extra_forbidden_models"}
+
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert {"plan_reviews", "plan_apply_rejections", "runtime_flags", "plan_apply_hook_checks"}.issubset(tables)
 
         aj_cols = {r["name"] for r in conn.execute("PRAGMA table_info(apply_journals)").fetchall()}
         assert {"apply_category", "plan_paths_json", "plan_body_edits_json"}.issubset(aj_cols)
+
+        flags = dict(conn.execute("SELECT key, value FROM runtime_flags").fetchall())
+        assert flags["plan_gate.enabled"] == "0"
+        assert flags["plan_gate.shared_rule_dictionary_path"] == str(shared_dict.resolve())
 
         pr_row = conn.execute(
             "SELECT * FROM plan_reviews WHERE review_task_id=? AND review_turn_id=1",
             (res_a["plan_review_task_id"],),
         ).fetchone()
-        assert pr_row is not None
-        assert int(pr_row["plan_part"]) == 2
-        assert int(pr_row["converged"]) == 1
+        assert pr_row is not None and int(pr_row["plan_part"]) == 2 and int(pr_row["converged"]) == 1
 
         rej_row = conn.execute(
             "SELECT * FROM plan_apply_rejections WHERE id=?",
             (res_a["rejection_id"],),
         ).fetchone()
-        assert rej_row is not None
-        assert rej_row["task_id"] == res_a["code_task_id"]
-        assert rej_row["reason_code"] == "missing_plan_path"
+        assert rej_row is not None and rej_row["reason_code"] == "missing_plan_path"
 
-        j_new = conn.execute(
-            "SELECT * FROM apply_journals WHERE journal_id=?",
-            (res_a["apply_journal_id"],),
+        hk_row = conn.execute(
+            "SELECT * FROM plan_apply_hook_checks WHERE id=?",
+            (res_a["hook_check_id"],),
         ).fetchone()
-        assert j_new is not None
-        assert j_new["status"] == "applied"
-        assert j_new["plan_paths_json"] is not None
+        assert hk_row is not None and hk_row["task_id"] == res_a["code_task_id"]
 
         j_old = conn.execute(
             "SELECT * FROM apply_journals WHERE journal_id=?",
             (res_d["old_journal_id"],),
         ).fetchone()
-        assert j_old is not None
-        assert j_old["task_id"] == res_d["old_task_id"]
-        assert j_old["status"] == "applied"
+        assert j_old is not None and j_old["status"] == "applied"
         assert j_old["apply_category"] is None
         assert j_old["plan_paths_json"] is None
         assert j_old["plan_body_edits_json"] is None

@@ -277,6 +277,98 @@ def _cmd_mainchat_scan(ns: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_plan_gate(ns: argparse.Namespace) -> int:
+    """`agent-broker plan-gate {status,enable,disable}`: manage DB-backed apply plan gate without load_config()."""
+    from agent_broker.db import BrokerDB, read_plan_gate_settings_readonly
+    from agent_broker.rule_dict import has_usable_code_classifier, load_dictionary_file
+
+    action = getattr(ns, "action", None)
+    shared_dict_arg = getattr(ns, "shared_dict", None)
+    sdir = _state_dir_arg(ns)
+    db_path = sdir / "state.db"
+
+    if action not in ("status", "enable", "disable"):
+        return _err(f"unknown plan-gate action {action!r}; expected status, enable, or disable")
+    if action != "enable" and shared_dict_arg is not None:
+        return _err("--shared-dict is only valid with 'plan-gate enable'")
+
+    if action == "status":
+        enabled, shared_dict = read_plan_gate_settings_readonly(db_path)
+        print(
+            json.dumps(
+                {
+                    "action": "status",
+                    "enabled": enabled,
+                    "shared_rule_dictionary_path": shared_dict,
+                    "db_path": str(db_path),
+                    "db_exists": db_path.is_file(),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if action == "enable":
+        db = BrokerDB(db_path)
+        missing_tables, missing_cols = db.verify_plan_gate_schema()
+        if missing_tables or missing_cols:
+            return _err(
+                f"state.db schema incomplete after upgrade: "
+                f"missing_tables={list(missing_tables)}, missing_apply_journals_columns={list(missing_cols)}"
+            )
+        resolved_shared_dict: str | None = None
+        if shared_dict_arg is not None:
+            raw = str(shared_dict_arg).strip()
+            if not raw:
+                return _err("--shared-dict must be a non-empty file path")
+            sp = Path(raw).expanduser().resolve()
+            if not sp.is_file():
+                return _err(f"--shared-dict file does not exist or is not a file: {sp}")
+            rd = load_dictionary_file(sp, workspace_root=sp.parent)
+            if not has_usable_code_classifier(rd):
+                return _err(
+                    f"--shared-dict at {sp} is unreadable or has no usable edit_code classification config"
+                )
+            resolved_shared_dict = str(sp)
+        if resolved_shared_dict is not None:
+            enabled, shared_dict = db.set_plan_gate_settings(
+                enabled=True,
+                shared_rule_dictionary_path=resolved_shared_dict,
+            )
+        else:
+            enabled, shared_dict = db.set_plan_gate_settings(enabled=True)
+        print(
+            json.dumps(
+                {
+                    "action": "enable",
+                    "enabled": enabled,
+                    "shared_rule_dictionary_path": shared_dict,
+                    "db_path": str(db_path),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    db = BrokerDB(db_path)
+    enabled, shared_dict = db.set_plan_gate_settings(enabled=False)
+    print(
+        json.dumps(
+            {
+                "action": "disable",
+                "enabled": enabled,
+                "shared_rule_dictionary_path": shared_dict,
+                "db_path": str(db_path),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
 def _cmd_benchmark_list(ns: argparse.Namespace) -> int:
     from agent_broker.benchmark import BENCHMARK_QUESTIONS
 
@@ -533,11 +625,26 @@ def main(argv: list[str] | None = None) -> int:
     p_dash.add_argument("--out", default=None, help="Snapshot output directory")
     p_dash.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
 
+    p_pg = sub.add_parser(
+        "plan-gate",
+        help="Inspect, enable, or disable the DB-backed apply plan-review gate",
+    )
+    p_pg.add_argument("action", choices=("status", "enable", "disable"))
+    p_pg.add_argument(
+        "--shared-dict",
+        dest="shared_dict",
+        default=None,
+        help="Path to shared rule_dictionary.md used when target repo has none (only for enable)",
+    )
+    p_pg.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
+
     ns = parser.parse_args(args_list)
 
     # Read-only analytics: no BrokerService, no BrokerDB (no locks, no publish, no migration).
     if ns.cmd == "dashboard":
         return _cmd_dashboard(ns)
+    if ns.cmd == "plan-gate":
+        return _cmd_plan_gate(ns)
     if ns.cmd == "benchmark" and ns.bm_cmd == "list":
         return _cmd_benchmark_list(ns)
     # Write commands that only need the DB (BrokerDB.immediate()), not the scheduler service.

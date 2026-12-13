@@ -1029,16 +1029,15 @@ class BrokerService:
                 "truncated": len(diff_text) > 32000,
             }
         if action == "apply":
-            config, _ = self.load_config()
-            safety = config.safety_defaults
+            require_plan_review, shared_rule_dictionary_path = self.db.get_plan_gate_settings()
             return apply_task(
                 self.db,
                 self.state_dir,
                 task_id,
                 expected_patch_sha256=expected_patch_sha256,
                 require_review_match=require_review_match,
-                require_plan_review=safety.require_plan_review_on_apply,
-                shared_rule_dictionary_path=safety.shared_rule_dictionary_path,
+                require_plan_review=require_plan_review,
+                shared_rule_dictionary_path=shared_rule_dictionary_path,
                 plan_paths=plan_paths,
                 apply_category=apply_category,
             )
