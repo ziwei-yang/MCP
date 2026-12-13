@@ -38,6 +38,29 @@ SINGLE_LANE_CONFIG_SINGLE = "config_single"
 VALID_MANDATORY_ANSWERS: frozenset[str] = frozenset({"有", "没有", "不适用"})
 PLAN_REVIEW_RESULT_PREFIX = "PLAN_REVIEW_RESULT"
 
+MALFORMED_PLAN_DECLARATION_CODE = "malformed_plan_declaration"
+
+_DECL_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_DECL_BLOCKQUOTE_RE = re.compile(r"^\s*>")
+_PROMPT_PLAN_PATH_RE = re.compile(r"^ {0,3}计划路径[：:](.*)$")
+_PROMPT_PLAN_PART_RE = re.compile(r"^ {0,3}审核部分[：:](.*)$")
+
+_FORMAL_DECL_USAGE = (
+    "正确写法：传 plan_paths=[\"<计划路径>\", ...] 或 apply_category=\"mechanical_batch\"（二选一）。"
+)
+_NOTE_DECL_USAGE = (
+    "正确写法：在 note 中写独立 token plan=<路径>（含空格用 plan=\"<路径>\"，多份计划重复写）"
+    "或 category=mechanical_batch（二选一）。"
+)
+_PROMPT_APPLY_DECL_USAGE = (
+    "正确写法：在任务书中独占一行写 `计划路径：<路径>`（兼容半角冒号，多份计划写多行，"
+    "行首最多 3 空格，不要放在代码块或 `>` 引用中）。"
+)
+_PROMPT_REVIEW_DECL_USAGE = (
+    "正确写法：在审计划任务书中各独占一行写 `计划路径：<主仓内单份计划路径>` 与 `审核部分：1` 或 `审核部分：2`"
+    "（兼容半角冒号，行首最多 3 空格，不要放在代码块或 `>` 引用中）。"
+)
+
 _RESULT_LINE_RE = re.compile(
     r"^PLAN_REVIEW_RESULT\s+"
     r"P0=(?P<p0>\S+)\s+"
@@ -976,3 +999,450 @@ def evaluate_plans_for_apply(
         validated.append(plan_entry)
 
     return validated, None
+
+
+# ---------------------------------------------------------------------------
+# T10: Plan declaration parsing (prompt fixed lines, note key-values, 3-source priority)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PromptPlanDeclaration:
+    """Parsed fixed-line declarations (``计划路径：`` / ``审核部分：``) from a single prompt."""
+
+    has_plan_path: bool
+    has_plan_part: bool
+    plan_paths: tuple[str, ...] = ()
+    plan_parts: tuple[int, ...] = ()
+    plan_path_errors: tuple[str, ...] = ()
+    plan_part_errors: tuple[str, ...] = ()
+
+    @property
+    def present(self) -> bool:
+        return self.has_plan_path or self.has_plan_part
+
+    @property
+    def apply_valid(self) -> bool:
+        return self.has_plan_path and not self.plan_path_errors and bool(self.plan_paths)
+
+
+@dataclass(frozen=True)
+class NotePlanDeclaration:
+    """Parsed standalone ``plan=<path>`` / ``category=<val>`` tokens from a ``worktree_action`` note."""
+
+    present: bool
+    valid: bool
+    plan_paths: tuple[str, ...] = ()
+    apply_category: str | None = None
+    error_code: str | None = None
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class ApplyPlanDeclaration:
+    """Resolved apply-time declaration across ``formal`` > ``note`` > ``prompt`` priority."""
+
+    present: bool
+    valid: bool
+    source: str | None = None  # "formal" | "note" | "prompt" | None
+    source_turn_id: int | None = None  # populated when source == "prompt"
+    plan_paths: tuple[str, ...] = ()
+    apply_category: str | None = None
+    error_code: str | None = None
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class ReviewPromptDeclaration:
+    """Validated fixed-line plan-review declaration from a review turn's prompt."""
+
+    present: bool
+    valid: bool
+    plan_path: str | None = None
+    plan_part: int | None = None
+    identity: CanonicalPlanIdentity | None = None
+    error_code: str | None = None
+    reason: str = ""
+
+
+def _extract_active_lines(text: str) -> list[tuple[int, str]]:
+    """Return ``(line_no, line)`` outside fenced code blocks and ``>`` blockquote lines.
+
+    Fenced code block rules match ``rule_dict_check.py:79-94`` (``^ {0,3}(`{3,}|~{3,})``).
+    """
+    active: list[tuple[int, str]] = []
+    fence: str | None = None
+    for line_no, raw in enumerate(text.splitlines(), start=1):
+        if fence is None:
+            if _DECL_BLOCKQUOTE_RE.match(raw):
+                continue
+            m = _DECL_FENCE_RE.match(raw)
+            if m:
+                marker, info = m.group(1), m.group(2)
+                if not (marker[0] == "`" and "`" in info):
+                    fence = marker
+                    continue
+            active.append((line_no, raw))
+        else:
+            m = _DECL_FENCE_RE.match(raw)
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not m.group(2).strip():
+                fence = None
+    return active
+
+
+def _parse_prompt_plan_path_value(raw_value: str, line_no: int) -> tuple[str | None, str | None]:
+    val = raw_value.strip()
+    if not val:
+        return None, f"第 {line_no} 行 `计划路径：` 后路径为空"
+    if val[0] in ('"', "'"):
+        quote = val[0]
+        close = val.find(quote, 1)
+        if close == -1:
+            return None, f"第 {line_no} 行 `计划路径：` 存在未闭合引号 ({val!r})"
+        if val[close + 1 :].strip():
+            return None, f"第 {line_no} 行 `计划路径：` 闭合引号后存在多余内容 ({val!r})；多份计划请分多行书写"
+        inner = val[1:close].strip()
+        if not inner:
+            return None, f"第 {line_no} 行 `计划路径：` 引号内路径为空"
+        return inner, None
+    if '"' in val:
+        return None, f"第 {line_no} 行 `计划路径：` 存在多余或未闭合引号 ({val!r})"
+    return val, None
+
+
+def parse_prompt_plan_declarations(text: str | None) -> PromptPlanDeclaration:
+    """Parse standalone ``计划路径：``/``计划路径:`` and ``审核部分：``/``审核部分:`` lines from prompt text.
+
+    Excludes fenced code blocks and ``>`` blockquote lines; requires at most 3 leading ASCII spaces.
+    """
+    if not isinstance(text, str) or not text:
+        return PromptPlanDeclaration(has_plan_path=False, has_plan_part=False)
+
+    has_plan_path = False
+    has_plan_part = False
+    plan_paths: list[str] = []
+    plan_parts: list[int] = []
+    plan_path_errors: list[str] = []
+    plan_part_errors: list[str] = []
+
+    for line_no, line in _extract_active_lines(text):
+        m_path = _PROMPT_PLAN_PATH_RE.match(line)
+        if m_path is not None:
+            has_plan_path = True
+            val, err = _parse_prompt_plan_path_value(m_path.group(1), line_no)
+            if err is not None:
+                plan_path_errors.append(err)
+            elif val is not None:
+                plan_paths.append(val)
+            continue
+
+        m_part = _PROMPT_PLAN_PART_RE.match(line)
+        if m_part is not None:
+            has_plan_part = True
+            raw_part = m_part.group(1).strip()
+            if raw_part in ("1", "2"):
+                plan_parts.append(int(raw_part))
+            elif not raw_part:
+                plan_part_errors.append(f"第 {line_no} 行 `审核部分：` 为空（必须为 1 或 2）")
+            else:
+                plan_part_errors.append(f"第 {line_no} 行 `审核部分：` 值 {raw_part!r} 非法（必须为 1 或 2）")
+
+    return PromptPlanDeclaration(
+        has_plan_path=has_plan_path,
+        has_plan_part=has_plan_part,
+        plan_paths=tuple(plan_paths),
+        plan_parts=tuple(plan_parts),
+        plan_path_errors=tuple(plan_path_errors),
+        plan_part_errors=tuple(plan_part_errors),
+    )
+
+
+def _scan_note_kv_value(line: str, val_start: int, key: str) -> tuple[str | None, str | None, int]:
+    """Scan the value immediately following ``plan=`` or ``category=`` in a note line."""
+    n = len(line)
+    if val_start >= n or line[val_start].isspace():
+        return None, f"`{key}=` 缺少值", val_start
+    ch = line[val_start]
+    if ch == '"':
+        close = line.find('"', val_start + 1)
+        if close == -1:
+            return None, f"`{key}=` 存在未闭合引号", n
+        after = close + 1
+        if after < n and not line[after].isspace():
+            end = after
+            while end < n and not line[end].isspace():
+                end += 1
+            return None, f"`{key}=` 闭合引号后存在非法尾随字符 ({line[val_start:end]!r})", end
+        inner = line[val_start + 1 : close]
+        if not inner.strip():
+            return None, f"`{key}=` 引号内值为空", after
+        return inner, None, after
+    if ch == "'":
+        close = line.find("'", val_start + 1)
+        if close == -1:
+            return None, f"`{key}=` 存在未闭合单引号（请使用双引号 {key}=\"<值>\"）", n
+        end = close + 1
+        while end < n and not line[end].isspace():
+            end += 1
+        return None, f"`{key}=` 不支持单引号（含空格请使用双引号 {key}=\"<值>\"）", end
+
+    end = val_start
+    while end < n and not line[end].isspace():
+        end += 1
+    val = line[val_start:end]
+    if '"' in val:
+        return None, f"`{key}=` 存在未闭合或位置错误的引号 ({val!r})", end
+    return val, None, end
+
+
+def parse_note_plan_declarations(note: str | None) -> NotePlanDeclaration:
+    """Parse standalone ``plan=<path>`` / ``plan="<path>"`` and ``category=<val>`` tokens from ``note``.
+
+    Excludes fenced code blocks and ``>`` blockquote lines; free text without those prefixes is ignored.
+    """
+    if not isinstance(note, str) or not note:
+        return NotePlanDeclaration(present=False, valid=True)
+
+    saw_plan = False
+    saw_category = False
+    plan_paths: list[str] = []
+    categories: list[str] = []
+    errors: list[str] = []
+
+    for _, line in _extract_active_lines(note):
+        i = 0
+        n = len(line)
+        while i < n:
+            while i < n and line[i].isspace():
+                i += 1
+            if i >= n:
+                break
+            if line.startswith("plan=", i):
+                saw_plan = True
+                val, err, i = _scan_note_kv_value(line, i + 5, "plan")
+                if err is not None:
+                    errors.append(err)
+                elif val is not None:
+                    plan_paths.append(val)
+            elif line.startswith("category=", i):
+                saw_category = True
+                val, err, i = _scan_note_kv_value(line, i + 9, "category")
+                if err is not None:
+                    errors.append(err)
+                elif val is not None:
+                    if val not in VALID_APPLY_CATEGORIES:
+                        errors.append(
+                            f"未知 category 值 {val!r}（仅允许 {APPLY_CATEGORY_MECHANICAL_BATCH}）"
+                        )
+                    else:
+                        categories.append(val)
+            else:
+                while i < n and not line[i].isspace():
+                    i += 1
+
+    if not saw_plan and not saw_category:
+        return NotePlanDeclaration(present=False, valid=True)
+
+    if saw_plan and saw_category:
+        errors.append("plan= 与 category= 不能混写（二选一）")
+    if len(categories) > 1:
+        errors.append(f"category= 只能声明一次（当前出现 {len(categories)} 次）")
+
+    if errors:
+        reason = f"备注 (note) 计划声明写错：{'；'.join(errors)}。{_NOTE_DECL_USAGE}"
+        return NotePlanDeclaration(
+            present=True,
+            valid=False,
+            error_code=MALFORMED_PLAN_DECLARATION_CODE,
+            reason=reason,
+        )
+
+    if categories:
+        return NotePlanDeclaration(
+            present=True,
+            valid=True,
+            apply_category=categories[0],
+        )
+    return NotePlanDeclaration(
+        present=True,
+        valid=True,
+        plan_paths=tuple(plan_paths),
+    )
+
+
+def resolve_apply_plan_declaration(
+    *,
+    plan_paths: Any = None,
+    apply_category: Any = None,
+    note: str | None = None,
+    turn_prompts: Sequence[tuple[int, str | None]] | None = None,
+) -> ApplyPlanDeclaration:
+    """Resolve apply-time plan/category declaration with strict priority ``formal > note > prompt``.
+
+    - Never merges across sources or across turns.
+    - If the highest-priority matched source is malformed, returns ``valid=False`` with
+      ``error_code='malformed_plan_declaration'`` and never falls back to lower-priority sources
+      or earlier turns.
+    - Pure function: does not read DB, config, or filesystem.
+    """
+    has_formal_plans = False
+    if plan_paths is not None:
+        if isinstance(plan_paths, (str, bytes)) or not isinstance(plan_paths, Sequence):
+            has_formal_plans = True
+        else:
+            has_formal_plans = len(plan_paths) > 0
+    has_formal_category = apply_category is not None
+
+    if has_formal_plans or has_formal_category:
+        formal_errors: list[str] = []
+        cleaned_plans: list[str] = []
+        cleaned_category: str | None = None
+
+        if has_formal_plans:
+            if isinstance(plan_paths, (str, bytes)) or not isinstance(plan_paths, Sequence):
+                formal_errors.append("plan_paths 必须是路径列表，不能是单个字符串或非列表类型")
+            else:
+                for idx, item in enumerate(plan_paths, start=1):
+                    if not isinstance(item, str) or not item.strip():
+                        formal_errors.append(f"plan_paths 第 {idx} 项为空或非字符串 ({item!r})")
+                    else:
+                        cleaned_plans.append(item.strip())
+
+        if has_formal_category:
+            if not isinstance(apply_category, str) or not apply_category.strip():
+                formal_errors.append(f"apply_category 为空或非字符串 ({apply_category!r})")
+            elif apply_category.strip() not in VALID_APPLY_CATEGORIES:
+                formal_errors.append(
+                    f"未知 apply_category 值 {apply_category!r}（仅允许 {APPLY_CATEGORY_MECHANICAL_BATCH}）"
+                )
+            else:
+                cleaned_category = apply_category.strip()
+
+        if has_formal_plans and has_formal_category:
+            formal_errors.append("plan_paths 与 apply_category 不能混写（二选一）")
+
+        if formal_errors:
+            reason = f"正式参数 (plan_paths / apply_category) 计划声明写错：{'；'.join(formal_errors)}。{_FORMAL_DECL_USAGE}"
+            return ApplyPlanDeclaration(
+                present=True,
+                valid=False,
+                source="formal",
+                error_code=MALFORMED_PLAN_DECLARATION_CODE,
+                reason=reason,
+            )
+        return ApplyPlanDeclaration(
+            present=True,
+            valid=True,
+            source="formal",
+            plan_paths=tuple(cleaned_plans),
+            apply_category=cleaned_category,
+        )
+
+    note_decl = parse_note_plan_declarations(note)
+    if note_decl.present:
+        return ApplyPlanDeclaration(
+            present=True,
+            valid=note_decl.valid,
+            source="note",
+            plan_paths=note_decl.plan_paths,
+            apply_category=note_decl.apply_category,
+            error_code=note_decl.error_code,
+            reason=note_decl.reason,
+        )
+
+    if turn_prompts:
+        ordered_turns = sorted(turn_prompts, key=lambda pair: int(pair[0]), reverse=True)
+        for turn_id, prompt_text in ordered_turns:
+            p_decl = parse_prompt_plan_declarations(prompt_text)
+            if p_decl.has_plan_path:
+                tid = int(turn_id)
+                if p_decl.apply_valid:
+                    return ApplyPlanDeclaration(
+                        present=True,
+                        valid=True,
+                        source="prompt",
+                        source_turn_id=tid,
+                        plan_paths=p_decl.plan_paths,
+                    )
+                reason = (
+                    f"任务书固定行 (第 {tid} 轮) 计划声明写错："
+                    f"{'；'.join(p_decl.plan_path_errors)}。{_PROMPT_APPLY_DECL_USAGE}"
+                )
+                return ApplyPlanDeclaration(
+                    present=True,
+                    valid=False,
+                    source="prompt",
+                    source_turn_id=tid,
+                    error_code=MALFORMED_PLAN_DECLARATION_CODE,
+                    reason=reason,
+                )
+
+    return ApplyPlanDeclaration(present=False, valid=True, source=None)
+
+
+def parse_review_prompt_declaration(
+    prompt: str | None,
+    *,
+    base_repo_root: Path | None = None,
+) -> ReviewPromptDeclaration:
+    """Parse and validate a plan-review prompt's fixed-line declaration (``计划路径：`` + ``审核部分：``).
+
+    When ``base_repo_root`` is provided, also canonicalizes the path via ``resolve_plan_identity``
+    and treats unresolvable paths as ``malformed_plan_declaration``.
+    """
+    parsed = parse_prompt_plan_declarations(prompt)
+    if not parsed.present:
+        return ReviewPromptDeclaration(present=False, valid=True)
+
+    errors: list[str] = []
+    errors.extend(parsed.plan_path_errors)
+    errors.extend(parsed.plan_part_errors)
+
+    if not parsed.has_plan_path:
+        errors.append("写了 `审核部分：` 但缺少 `计划路径：` 行")
+    elif len(parsed.plan_paths) > 1:
+        errors.append(
+            f"审计划任务书只能声明 1 份计划，当前声明了 {len(parsed.plan_paths)} 份（不可写多份）"
+        )
+
+    if not parsed.has_plan_part:
+        errors.append("缺少 `审核部分：` 行（必须为 1 或 2）")
+    elif len(parsed.plan_parts) > 1:
+        errors.append(f"`审核部分：` 只能写一行，当前出现 {len(parsed.plan_parts)} 行")
+
+    if errors:
+        reason = f"审计划任务书固定行写错：{'；'.join(errors)}。{_PROMPT_REVIEW_DECL_USAGE}"
+        return ReviewPromptDeclaration(
+            present=True,
+            valid=False,
+            error_code=MALFORMED_PLAN_DECLARATION_CODE,
+            reason=reason,
+        )
+
+    plan_path = parsed.plan_paths[0]
+    plan_part = parsed.plan_parts[0]
+    ident: CanonicalPlanIdentity | None = None
+    if base_repo_root is not None:
+        try:
+            ident = resolve_plan_identity(plan_path, base_repo_root=base_repo_root)
+        except BrokerDBError as exc:
+            reason = (
+                f"审计划任务书固定行写错：计划路径 {plan_path!r} 无法换算：{exc.message}。"
+                f"{_PROMPT_REVIEW_DECL_USAGE}"
+            )
+            return ReviewPromptDeclaration(
+                present=True,
+                valid=False,
+                plan_path=plan_path,
+                plan_part=plan_part,
+                error_code=MALFORMED_PLAN_DECLARATION_CODE,
+                reason=reason,
+            )
+
+    return ReviewPromptDeclaration(
+        present=True,
+        valid=True,
+        plan_path=plan_path,
+        plan_part=plan_part,
+        identity=ident,
+    )
