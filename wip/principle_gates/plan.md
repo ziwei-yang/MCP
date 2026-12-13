@@ -227,6 +227,13 @@
 - 在 `01_shared_headers/rules/rule_dict_check.py` 的两处名单加入 `ask_user`。在 `rules/rule_dictionary.md` 把现有 `ask_user` 条目接到这个触发点，设 `block_first="true"`，保留原角色配置。退回时显示原原则里的三项确认：同类问题能否一起处理、能否从根源解决且限制条件是否可动、现有原则是否已给出答案。
 - **先写 failing tests。** 在 `rules/tests/test_rule_dict_check.py` 测 `ask_user` 可以作为内建触发点和首次退回触发点，无关触发点仍会被拒。先跑 `python3 -I -B -m unittest discover -s rules/tests -q`，再由主会话在同步后运行 `bash /Users/hft/Proj/01_shared_headers/rules/sync_rules.sh --check`。
 
+#### 实现中发现的两处情况（2026-12-13 写回，只改第 2 部分）
+
+- **正在使用的命令直接读 `mcp` 主工作区的源码。** `agent-broker` 命令入口用的是 `/Users/hft/Proj/mcp/.venv`，装的是可编辑安装，`import agent_broker` 读的就是 `/Users/hft/Proj/mcp/src`。所以改动一进 `mcp` 主工作区，之后每一次新起的命令（`agent-broker run`、`create-task`、`apply`）当场就是新版；已经开着的会话里的 MCP 服务进程仍是旧版，直到换会话。T6 里「先更新 CLI 入口」实际就是「把改动并入 `master`」这一个动作，没有另外的安装步骤。
+- **因此 T1–T5 都在功能分支上做，不逐步合入主分支。** 两个仓各开分支 `feat/principle-gates`，工作副本在 `/Users/hft/Proj/mcp_principle_gates` 和 `/Users/hft/Proj/01_shared_headers_principle_gates`。子代理的改动合入这两个工作副本并提交在分支上；功能分支上的改动在 T6 的正式切换之前不进两个仓的主分支。`01_shared_headers` 的 `main` 没有动过；`mcp` 的 `master` 在开分支之后由别的工作前进了一个提交（`6a82d57`，只改 `ro_sandbox.py`，和本计划改的文件不重叠），所以并入前先把 `master` 合进功能分支，在合并后的代码上重跑一次全套测试，T6 的验收也在合并后的代码上做。T6 的验收（关开关复测旧行为、整版回退）也在功能分支的工作副本上做，测试一律用临时目录和临时库。
+- **正式切换的先后**（补充下面 T6 第 4 条，不改它的顺序）：使用者批准后，先暂停发起合入；把 `mcp` 的功能分支并入 `master`（这一刻新命令生效；新开关默认关闭，合入检查不生效；审计划任务必须带计划路径这一条不受开关管，当场生效）；换掉仍开着的旧会话；再把 `01_shared_headers` 的功能分支并入 `main` 并运行同步（旧版 hook 不认识提问动作，字典先上也只是不触发、不会出错；先并 `mcp` 是为了让新 hook 先就位，这个先后不是硬约束）；改 AGY 的 hook 配置；最后发布配置打开开关。回退不是简单倒过来做，按「回退」一节的 R6：先暂停合入；用**仍在运行的新版**发布去掉 `require_plan_review_on_apply` 和 `shared_rule_dictionary_path` 两个键的旧格式配置，核对磁盘上的配置文件和数据库里存的那一份都已是旧格式（旧版读到这两个键会报配置错误，之后每条命令都会失败）；恢复 AGY 的 hook 配置；`01_shared_headers` 退回并同步（`hft_zwy` 走 NUC 流程）；`mcp` 的 `master` 退回；最后才换掉会话（先换会话的话，新起的 MCP 服务进程加载的还是新版）。
+- **`tests/test_analytics_guards.py` 的白名单。** 这个测试文件是本计划起草之后别的工作加进来的，它要求数据库的新表、新列和 `defaults.safety` 的新配置键都登记在白名单里，否则全套测试不过。T1、T3 实现时已在隔离工作区里补了名字（见文件清单），只加名字，没有改检查逻辑。
+
 #### T6 接收、回退验收和启用
 
 - 子代理的代码交付每步限一个仓。两仓代码验收后，主会话在本机运行现有的 `bash /Users/hft/Proj/01_shared_headers/rules/sync_rules.sh`，另跑 `--check`。写模式会更新两个兄弟仓的同步文件，并渲染三个工作区的动作目录，包含本机 `hft_zwy` 镜像。`hft_zwy` 的这批文件由使用者或主会话按现有 `nucsync` 流程传到 NUC 正本，经批准在 NUC 提交，再由使用者或主会话在本机执行 `git align`。子代理不调用 `nucsync`，也不在本机 `hft_zwy` 执行会改文件的 Git 命令。正向和回退都走同一路径。AGY 的 matcher 只加 `ask_question`，Claude Code 用现有 matcher。 [同步脚本](/Users/hft/Proj/01_shared_headers/rules/sync_rules.sh:56) · [镜像红线](/Users/hft/Proj/hft_zwy/AGENTS.md:12) · [子代理限制](/Users/hft/Proj/hft_zwy/wip/HANDOFF.md:1326)
@@ -279,7 +286,7 @@
 | 类别 | 文件 |
 |---|---|
 | 新增 | `mcp/src/agent_broker/plan_review.py`、`mcp/tests/test_plan_reviews.py`、`mcp/tests/test_plan_apply.py`。 |
-| 修改 | `mcp/src/agent_broker/{mcp_server,cli,runner,db,git_ops,config,models,analytics,dashboard,rule_dict,principle_hook}.py` 及 `adapters/{base,codex,minimax,claude,agy}.py`。在对应现有测试文件中加用例，补 adapter、续审、配置和显示回归。`tests/test_planner_role.py` 里无路径 `plan_review` 的那一处改成带有效计划路径。 |
+| 修改 | `mcp/src/agent_broker/{mcp_server,cli,runner,db,git_ops,config,models,analytics,dashboard,rule_dict,principle_hook}.py` 及 `adapters/{base,codex,minimax,claude,agy}.py`。在对应现有测试文件中加用例，补 adapter、续审、配置和显示回归。`tests/test_planner_role.py` 里无路径 `plan_review` 的那一处改成带有效计划路径。`tests/test_analytics_guards.py` 的三份白名单里补入本计划新增的表（`plan_reviews`、`plan_apply_rejections`）、`apply_journals` 的三个新列（`apply_category`、`plan_paths_json`、`plan_body_edits_json`）和 `defaults.safety` 的两个新配置键（`require_plan_review_on_apply`、`shared_rule_dictionary_path`），只加名字，不改那个文件的检查逻辑。 |
 | 修改 | `01_shared_headers/rules/rule_dict_check.py`、`rules/rule_dictionary.md`、`rules/tests/test_rule_dict_check.py`。两兄弟仓的 `rules/rule_dictionary.md` 由同步产生，三个工作区的 `AGENTS.md` 动作目录由脚本按现有方式渲染。 |
 | 主会话处理 | `mcp/wip/principle_gates/plan.md`、实际使用的 `agent-broker` 配置、`~/.gemini/config/hooks.json`。 |
 | 明确不动 | 分流与额度算法、规则开场生成 `rules.py`、现有 patch 审核的数据及判定、三个仓的原则正文、`sync_rules.sh`、Claude Code hook 配置、独立的 `usage-report` 命令。 |
@@ -375,3 +382,11 @@
 | 计划在目标仓时，原任务再合入看到的是「工作区不干净」，看不到「审后改过」 | P2 | 接受 | 步骤 2 写明这个先后顺序是预期的 |
 | 送审的是工作副本里那一份、和主仓不一样时，会被判成「审后改过」，拒绝信息会误导 | P2 | 接受 | 步骤 1 写明拒绝信息要写出指纹取自哪一份，送审前先统一 |
 | 事实表里五处行号偏了（内容无误） | P2 | 接受 | 不逐个改：T0 本来就要按当时的代码重新核一遍行号，以 T0 实测为准 |
+
+实现中补写第 2 部分一节后的审核（双路：MiniMax-M4 0/0/3，Neon 0/1/1；合并去重后 1 个 P1、3 个 P2）。两路都核实：命令入口直接读主工作区源码；新开关默认关闭；审计划任务必须带路径不受开关管；从并入 `master` 到打开开关之间，新旧版本混用不会当场出错（增量升级只加表和可空列，旧版按列名读写）；白名单只加了名字且与实现一一对应；改动都在文件清单内、没有碰「明确不动」的东西、没有新增锁；合入检查排在现有基线和干净检查之后，被拒时不建 journal、不写目标工作区、不清理隔离工作区；建 `implement`、`test` 任务没有计划检查。
+
+| 问题 | 来源 | 分级 | 接受或拒绝 | 应对或理由 |
+|---|---|---|---|---|
+| 「回退按相反顺序」照字面做会出错：配置里留着新键时旧版每条命令都报配置错误；先换会话再退代码会让新会话仍加载新版 | 两路 | P1 | 接受 | 改成按 R6 的明确顺序 |
+| 「必须先并 `mcp`」的理由不成立，旧版遇到新触发点只是不触发 | 两路 | P2 | 接受 | 改措辞，写明不是硬约束 |
+| `mcp` 的 `master` 已前进一个提交，「主分支不变」不成立；合并后的组合没一起跑过全套 | MiniMax | P2 | 接受 | 改成现状；并入前先把 `master` 合进功能分支并重跑全套 |
