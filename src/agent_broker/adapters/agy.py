@@ -434,6 +434,7 @@ class AgyAdapter:
         raw_usage: dict[str, Any] = {}
         last_step_usage: dict[str, Any] = {}
         step_response_chunks: dict[int, list[str]] = {}
+        single_json_response: str | None = None
         session_num_turns: int | None = None
         session_duration_s: int | None = None
 
@@ -472,6 +473,7 @@ class AgyAdapter:
                 conv_id = ev.get("conversation_id") or conv_id
                 status_str = str(ev.get("status", ""))
                 response_text = str(ev.get("response", ""))
+                single_json_response = response_text
                 error_text = str(ev.get("error", "") or "")
                 u = ev.get("usage")
                 raw_usage = u if isinstance(u, dict) else {}
@@ -479,10 +481,15 @@ class AgyAdapter:
         # Prefer the final agent_response step text over result.response, which concatenates
         # all intermediate progress/waiting lines and can push opening handoff advice past truncation.
         raw_full_response = response_text
+        final_reply_text: str | None = None
         if step_response_chunks:
-            last_step_text = "".join(step_response_chunks[max(step_response_chunks)]).strip()
+            last_step_raw = "".join(step_response_chunks[max(step_response_chunks)])
+            last_step_text = last_step_raw.strip()
             if last_step_text:
                 response_text = last_step_text
+                final_reply_text = last_step_raw
+        elif single_json_response is not None and single_json_response.strip():
+            final_reply_text = single_json_response
 
         context_stats: dict[str, Any] = {}
         if last_step_usage:
@@ -586,4 +593,5 @@ class AgyAdapter:
             review_verdict=verdict,
             raw_usage=raw_usage,
             context_stats=context_stats,
+            final_reply_text=final_reply_text,
         )

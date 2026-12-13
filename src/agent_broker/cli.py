@@ -362,6 +362,20 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Required for role=planner: 'part1_logic' or 'part2_tech'",
     )
+    p_create.add_argument(
+        "--plan-path",
+        dest="plan_path",
+        default=None,
+        help="Plan file path to bind for plan reviews (required for role=plan_review; pair with --plan-part)",
+    )
+    p_create.add_argument(
+        "--plan-part",
+        dest="plan_part",
+        type=int,
+        choices=(1, 2),
+        default=None,
+        help="Plan part being reviewed (1 or 2; required when --plan-path is provided)",
+    )
     p_create.add_argument("--title", default=None, help="Concise human-readable task title")
     p_create.add_argument("--caller", default=None, help="Parent conversation topic for tmux bar")
     p_create.add_argument("--step", default=None, help="Plan step progress (e.g. 'T4 4/6')")
@@ -569,6 +583,8 @@ def main(argv: list[str] | None = None) -> int:
                 step=ns.step,
                 worker=ns.worker,
                 plan_stage=ns.plan_stage,
+                plan_path=ns.plan_path,
+                plan_part=ns.plan_part,
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0

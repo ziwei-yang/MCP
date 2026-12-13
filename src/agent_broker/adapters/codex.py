@@ -410,6 +410,7 @@ class CodexAdapter:
                 context_stats=context_stats,
             )
 
+        last_nonempty_msg = next((m for m in reversed(messages) if m.strip()), None)
         return ParsedTurnResult(
             ok=True,
             summary_text=final_text[:4000],
@@ -418,4 +419,5 @@ class CodexAdapter:
             review_verdict=verdict,
             raw_usage=raw_usage,
             context_stats=context_stats,
+            final_reply_text=last_nonempty_msg,
         )

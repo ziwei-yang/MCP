@@ -397,6 +397,7 @@ def _parse_mcode_output(
             context_stats=context_stats,
         )
 
+    raw_final_reply = output_text if output_text.strip() else (last_agent_msg if last_agent_msg.strip() else None)
     return ParsedTurnResult(
         ok=True,
         summary_text=final_text[:4000],
@@ -405,6 +406,7 @@ def _parse_mcode_output(
         review_verdict=verdict,
         raw_usage=raw_usage,
         context_stats=context_stats,
+        final_reply_text=raw_final_reply,
     )
 
 

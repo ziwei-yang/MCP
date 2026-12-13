@@ -616,4 +616,5 @@ class ClaudeAdapter:
             review_verdict=verdict,
             raw_usage=raw_usage,
             context_stats=context_stats,
+            final_reply_text=result_text if result_text.strip() else None,
         )

@@ -688,3 +688,77 @@ def test_minimax_mcode_launch_and_parse(tmp_path: Path) -> None:
     assert _format_claude_or_codex_event(json.loads(lines[0])) == "mcode exec started"
     assert _format_claude_or_codex_event(json.loads(lines[1])) == "tool: read b/foo.py"
     assert _format_claude_or_codex_event(json.loads(lines[2])).startswith("agent: Looks good.")
+
+
+def test_minimax_mcode_and_legacy_expose_untruncated_final_reply_text() -> None:
+    from agent_broker.adapters.minimax import MiniMaxAdapter
+    from agent_broker.plan_review import parse_plan_review_result_line
+
+    adapter = MiniMaxAdapter()
+    result_line = "PLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=有"
+    long_pad = "M" * 4500
+
+    # mcode path with untruncated exec.completed.result.output
+    mcode_lines = "\n".join(
+        [
+            json.dumps({"schemaVersion": 1, "runId": "r1", "sessionId": "mvs_1", "type": "exec.started"}),
+            json.dumps({
+                "schemaVersion": 1, "runId": "r1", "sessionId": "mvs_1", "type": "item.completed",
+                "item": {"type": "agent_message", "content": "Intermediate draft."},
+            }),
+            json.dumps({
+                "schemaVersion": 1, "runId": "r1", "sessionId": "mvs_1", "type": "exec.completed",
+                "result": {
+                    "sessionId": "mvs_1",
+                    "status": "succeeded",
+                    "output": f"{long_pad}\n{result_line}\nEnd.",
+                    "model": {"providerId": "minimax", "modelId": "MiniMax-M4"},
+                },
+            }),
+        ]
+    )
+    res_out = adapter.parse_turn_output(mcode_lines, "", 0, "MiniMax-M4")
+    assert res_out.ok is True
+    assert len(res_out.summary_text) <= 4000
+    assert res_out.final_reply_text is not None and result_line in res_out.final_reply_text
+    assert parse_plan_review_result_line(res_out.final_reply_text).valid is True
+
+    # mcode path with empty result.output -> falls back to last non-empty agent_message (untruncated)
+    mcode_fallback = "\n".join(
+        [
+            json.dumps({"schemaVersion": 1, "runId": "r2", "sessionId": "mvs_2", "type": "exec.started"}),
+            json.dumps({
+                "schemaVersion": 1, "runId": "r2", "sessionId": "mvs_2", "type": "item.completed",
+                "item": {"type": "agent_message", "content": f"Intermediate\n{result_line}"},
+            }),
+            json.dumps({
+                "schemaVersion": 1, "runId": "r2", "sessionId": "mvs_2", "type": "item.completed",
+                "item": {"type": "agent_message", "content": f"{long_pad}\n{result_line}"},
+            }),
+            json.dumps({
+                "schemaVersion": 1, "runId": "r2", "sessionId": "mvs_2", "type": "exec.completed",
+                "result": {
+                    "sessionId": "mvs_2",
+                    "status": "succeeded",
+                    "output": "",
+                    "model": {"providerId": "minimax", "modelId": "MiniMax-M4"},
+                },
+            }),
+        ]
+    )
+    res_fb = adapter.parse_turn_output(mcode_fallback, "", 0, "MiniMax-M4")
+    assert res_fb.ok is True
+    assert res_fb.final_reply_text is not None and result_line in res_fb.final_reply_text
+    assert parse_plan_review_result_line(res_fb.final_reply_text).valid is True
+
+    # Legacy claude-harness path inherits Claude parser's untruncated final_reply_text
+    legacy_stdout = "\n".join(
+        [
+            json.dumps({"type": "system", "subtype": "init", "session_id": "leg-1", "model": "MiniMax-M4"}),
+            json.dumps({"type": "result", "session_id": "leg-1", "is_error": False, "result": f"{long_pad}\n{result_line}"}),
+        ]
+    )
+    res_leg = adapter.parse_turn_output(legacy_stdout, "", 0, "MiniMax-M4")
+    assert res_leg.ok is True
+    assert res_leg.final_reply_text is not None and result_line in res_leg.final_reply_text
+    assert parse_plan_review_result_line(res_leg.final_reply_text).valid is True

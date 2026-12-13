@@ -311,3 +311,23 @@ def test_tmux_renders_kimi_pill_remaining_pct() -> None:
     assert "#[bg=colour151]" in wide
     assert strip_tmux_tags(wide) == " Kimi 3H85% 5D75% "
     assert strip_tmux_tags(narrow) == " KM 3H85% 5D75% "
+
+
+def test_kimi_adapter_exposes_untruncated_final_reply_text() -> None:
+    from agent_broker.adapters.kimi import KimiAdapter
+    from agent_broker.plan_review import parse_plan_review_result_line
+
+    result_line = "PLAN_REVIEW_RESULT P0=0 P1=0 P2=2 同类问题=不适用 根源消灭=不适用"
+    long_body = "K" * 4500 + "\n" + result_line
+    stdout = "\n".join(
+        [
+            json.dumps({"type": "system", "subtype": "init", "session_id": "km-1", "model": "kimi-k2.5"}),
+            json.dumps({"type": "result", "session_id": "km-1", "is_error": False, "result": long_body}),
+        ]
+    )
+    res = KimiAdapter().parse_turn_output(stdout, "", 0, "kimi-k2.5")
+    assert res.ok is True
+    assert len(res.summary_text) <= 4000
+    assert res.final_reply_text == long_body
+    parsed = parse_plan_review_result_line(res.final_reply_text)
+    assert parsed.valid is True and parsed.p2 == 2 and parsed.same_class == "不适用"

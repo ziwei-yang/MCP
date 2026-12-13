@@ -728,3 +728,117 @@ def test_review_prompt_injection_only_for_review_roles(tmp_path: Path) -> None:
         )
         assert "### Review Evidence Standard" not in p_other
         assert "### Review Session Hygiene" not in p_other
+
+
+def test_adapters_expose_untruncated_final_reply_text_for_plan_reviews() -> None:
+    from agent_broker.adapters.agy import AgyAdapter
+    from agent_broker.adapters.claude import ClaudeAdapter
+    from agent_broker.adapters.codex import CodexAdapter
+    from agent_broker.plan_review import parse_plan_review_result_line
+
+    result_line = "PLAN_REVIEW_RESULT P0=0 P1=0 P2=1 同类问题=有 根源消灭=不适用"
+    long_pad = "A" * 4500
+
+    # 1. Codex: intermediate message with result line MUST NOT count; final message past 4000-char summary truncation DOES count
+    codex_intermediate_only = "\n".join(
+        [
+            json.dumps({"type": "thread.started", "thread_id": "th-1"}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": f"Draft\n{result_line}"}}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Final summary without result line."}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}),
+        ]
+    )
+    cx_mid = CodexAdapter().parse_turn_output(codex_intermediate_only, "", 0, "gpt-6.2-sol")
+    assert cx_mid.ok is True
+    assert cx_mid.final_reply_text == "Final summary without result line."
+    assert parse_plan_review_result_line(cx_mid.final_reply_text).valid is False
+
+    codex_long_final = "\n".join(
+        [
+            json.dumps({"type": "thread.started", "thread_id": "th-2"}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Checking files..."}}),
+            json.dumps({
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": f"{long_pad}\n{result_line}\nClosing remarks."},
+            }),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}),
+        ]
+    )
+    cx_long = CodexAdapter().parse_turn_output(codex_long_final, "", 0, "gpt-6.2-sol")
+    assert cx_long.ok is True
+    assert len(cx_long.summary_text) <= 4000
+    assert result_line not in cx_long.summary_text
+    assert cx_long.final_reply_text is not None and result_line in cx_long.final_reply_text
+    parsed_cx = parse_plan_review_result_line(cx_long.final_reply_text)
+    assert parsed_cx.valid is True and parsed_cx.p0 == 0 and parsed_cx.p1 == 0 and parsed_cx.p2 == 1
+
+    # 2. Claude: untruncated result.result past 4000 chars
+    claude_long = "\n".join(
+        [
+            json.dumps({"type": "system", "subtype": "init", "session_id": "cl-1", "model": "claude-opus-5-5"}),
+            json.dumps({
+                "type": "result",
+                "session_id": "cl-1",
+                "is_error": False,
+                "result": f"{long_pad}\n{result_line}\nTail.",
+                "usage": {"input_tokens": 10, "output_tokens": 20},
+            }),
+        ]
+    )
+    cl_res = ClaudeAdapter().parse_turn_output(claude_long, "", 0, "claude-opus-5-5")
+    assert cl_res.ok is True
+    assert len(cl_res.summary_text) <= 4000
+    assert cl_res.final_reply_text is not None and result_line in cl_res.final_reply_text
+    assert parse_plan_review_result_line(cl_res.final_reply_text).valid is True
+
+    # 3. AGY: multi-step agent_response — ONLY last step counts (untruncated); intermediate-only fails as missing line
+    agy_multi_long = "\n".join(
+        [
+            json.dumps({"event": "init", "conversation_id": "ag-1", "init": {"model": "gemini-4-neon-high"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_index": 1, "step_type": "agent_response", "text_delta": "Working..."}}),
+            json.dumps({"event": "step_update", "step_update": {"step_index": 2, "step_type": "agent_response", "text_delta": f"{long_pad}\n"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_index": 2, "step_type": "agent_response", "text_delta": f"{result_line}\nDone."}}),
+            json.dumps({"event": "result", "result": {"conversation_id": "ag-1", "status": "SUCCESS", "response": f"Working...\n{long_pad}\n{result_line}\nDone."}}),
+        ]
+    )
+    ag_ok = AgyAdapter().parse_turn_output(agy_multi_long, "", 0, "gemini-4-neon-high")
+    assert ag_ok.ok is True
+    assert len(ag_ok.summary_text) <= 4000
+    assert ag_ok.final_reply_text is not None and result_line in ag_ok.final_reply_text
+    assert parse_plan_review_result_line(ag_ok.final_reply_text).valid is True
+
+    # AGY multi-step where ONLY intermediate step had result_line and result.response concatenated both steps
+    agy_mid_only = "\n".join(
+        [
+            json.dumps({"event": "init", "conversation_id": "ag-2", "init": {"model": "gemini-4-neon-high"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_index": 1, "step_type": "agent_response", "text_delta": f"Intermediate\n{result_line}"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_index": 2, "step_type": "agent_response", "text_delta": "Final step without result line."}}),
+            json.dumps({"event": "result", "result": {"conversation_id": "ag-2", "status": "SUCCESS", "response": f"Intermediate\n{result_line}\nFinal step without result line."}}),
+        ]
+    )
+    ag_mid = AgyAdapter().parse_turn_output(agy_mid_only, "", 0, "gemini-4-neon-high")
+    assert ag_mid.ok is True
+    assert ag_mid.final_reply_text == "Final step without result line."
+    assert parse_plan_review_result_line(ag_mid.final_reply_text).error_code == "missing_result_line"
+
+    # AGY event="result" ONLY (no agent_response step_update) -> result.response stays display-only; final_reply_text is None
+    agy_result_only = "\n".join(
+        [
+            json.dumps({"event": "init", "conversation_id": "ag-3", "init": {"model": "gemini-4-neon-high"}}),
+            json.dumps({"event": "result", "result": {"conversation_id": "ag-3", "status": "SUCCESS", "response": f"Combined\n{result_line}"}}),
+        ]
+    )
+    ag_res_only = AgyAdapter().parse_turn_output(agy_result_only, "", 0, "gemini-4-neon-high")
+    assert ag_res_only.ok is True
+    assert result_line in ag_res_only.summary_text
+    assert ag_res_only.final_reply_text is None
+    assert parse_plan_review_result_line(ag_res_only.final_reply_text).error_code == "missing_result_line"
+
+    # AGY single-JSON envelope fallback -> standalone response IS final_reply_text (untruncated)
+    agy_single_json = json.dumps(
+        {"conversation_id": "ag-4", "status": "SUCCESS", "response": f"{long_pad}\n{result_line}"}
+    )
+    ag_single = AgyAdapter().parse_turn_output(agy_single_json, "", 0, "gemini-4-neon-high")
+    assert ag_single.ok is True
+    assert ag_single.final_reply_text is not None and result_line in ag_single.final_reply_text
+    assert parse_plan_review_result_line(ag_single.final_reply_text).valid is True

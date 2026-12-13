@@ -9,8 +9,11 @@ import json
 from pathlib import Path
 import sqlite3
 import time
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 import uuid
+
+if TYPE_CHECKING:
+    from agent_broker.plan_review import PlanReviewBinding, PlanReviewSettlement
 
 from agent_broker.config import ConfigValidationError, parse_and_validate_config
 from agent_broker.models import (
@@ -220,6 +223,35 @@ CREATE TABLE IF NOT EXISTS reviews (
 
 CREATE INDEX IF NOT EXISTS idx_reviews_source ON reviews(source_task_id, source_turn_id, patch_sha256);
 
+CREATE TABLE IF NOT EXISTS plan_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    review_task_id TEXT NOT NULL,
+    review_turn_id INTEGER NOT NULL,
+    plan_repo_root TEXT NOT NULL,
+    plan_rel_path TEXT NOT NULL,
+    plan_part INTEGER NOT NULL CHECK (plan_part IN (1, 2)),
+    submitted_path TEXT NOT NULL,
+    submitted_body_sha256 TEXT NOT NULL,
+    submitted_has_marker INTEGER NOT NULL CHECK (submitted_has_marker IN (0, 1)),
+    completed_body_sha256 TEXT,
+    completed_has_marker INTEGER CHECK (completed_has_marker IN (0, 1)),
+    review_mode TEXT,
+    single_lane_reason TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    converged INTEGER NOT NULL DEFAULT 0 CHECK (converged IN (0, 1)),
+    reason TEXT,
+    lanes_json TEXT,
+    created_at REAL NOT NULL,
+    completed_at REAL,
+    UNIQUE (review_task_id, review_turn_id),
+    FOREIGN KEY (review_task_id, review_turn_id) REFERENCES turns(task_id, turn_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_reviews_plan_latest
+    ON plan_reviews(plan_repo_root, plan_rel_path, plan_part, id DESC);
+CREATE INDEX IF NOT EXISTS idx_plan_reviews_created
+    ON plan_reviews(created_at);
+
 CREATE TABLE IF NOT EXISTS apply_journals (
     journal_id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL,
@@ -365,6 +397,20 @@ class BrokerDB:
                         conn.execute(f"ALTER TABLE attempts ADD COLUMN {col} TEXT")
                 if "origin" not in task_cols:
                     conn.execute("ALTER TABLE tasks ADD COLUMN origin TEXT")
+                pr_cols = {row["name"] for row in conn.execute("PRAGMA table_info(plan_reviews)").fetchall()}
+                for pr_col, pr_type in (
+                    ("completed_body_sha256", "TEXT"),
+                    ("completed_has_marker", "INTEGER"),
+                    ("review_mode", "TEXT"),
+                    ("single_lane_reason", "TEXT"),
+                    ("status", "TEXT NOT NULL DEFAULT 'pending'"),
+                    ("converged", "INTEGER NOT NULL DEFAULT 0"),
+                    ("reason", "TEXT"),
+                    ("lanes_json", "TEXT"),
+                    ("completed_at", "REAL"),
+                ):
+                    if pr_col not in pr_cols:
+                        conn.execute(f"ALTER TABLE plan_reviews ADD COLUMN {pr_col} {pr_type}")
                 conn.execute("INSERT OR IGNORE INTO sequences(name, val) VALUES ('quota_seq', 0)")
                 conn.execute("INSERT OR IGNORE INTO sequences(name, val) VALUES ('review_seq', 0)")
             # After the ALTER block: idx_tasks_origin depends on tasks.origin existing.
@@ -439,6 +485,49 @@ class BrokerDB:
             (verdict.value, rseq, now, task_id, turn_id),
         )
         return rseq
+
+    def _settle_pending_plan_review(
+        self,
+        conn: sqlite3.Connection,
+        task_id: str,
+        turn_id: int,
+        *,
+        now: float,
+        settlement: PlanReviewSettlement | None = None,
+        status: str | None = None,
+        reason: str | None = None,
+    ) -> bool:
+        if settlement is not None:
+            cur = conn.execute(
+                "UPDATE plan_reviews SET "
+                "completed_body_sha256=?, completed_has_marker=?, "
+                "review_mode=?, single_lane_reason=?, "
+                "status=?, converged=?, reason=?, lanes_json=?, completed_at=? "
+                "WHERE review_task_id=? AND review_turn_id=? AND status='pending'",
+                (
+                    settlement.completed_body_sha256,
+                    (1 if settlement.completed_has_marker else 0)
+                    if settlement.completed_has_marker is not None
+                    else None,
+                    settlement.review_mode,
+                    settlement.single_lane_reason,
+                    settlement.status,
+                    1 if settlement.converged else 0,
+                    settlement.reason,
+                    settlement.lanes_json,
+                    now,
+                    task_id,
+                    turn_id,
+                ),
+            )
+            return cur.rowcount == 1
+        final_status = status or "failed"
+        cur = conn.execute(
+            "UPDATE plan_reviews SET status=?, converged=0, reason=?, completed_at=? "
+            "WHERE review_task_id=? AND review_turn_id=? AND status='pending'",
+            (final_status, reason, now, task_id, turn_id),
+        )
+        return cur.rowcount == 1
 
     # --- Config generation publishing (§4.5.3) ---
 
@@ -847,6 +936,7 @@ class BrokerDB:
         requested_worker: str | None = None,
         parent_task_id: str | None = None,
         plan_stage: str | None = None,
+        plan_review: PlanReviewBinding | None = None,
         origin: str | None = None,
         now: float | None = None,
     ) -> tuple[str, int]:
@@ -907,6 +997,25 @@ class BrokerDB:
                     ") VALUES (?, 1, ?, ?, ?, 'pending', NULL)",
                     (tid, source_task_id, source_turn_id, source_patch_sha256),
                 )
+            # Persist pending plan review row in the same transaction for top-level plan-bound reviews.
+            # Child fanout sub-tasks (parent_task_id IS NOT NULL) NEVER create rows in plan_reviews.
+            if parent_val is None and plan_review is not None:
+                conn.execute(
+                    "INSERT INTO plan_reviews("
+                    "review_task_id, review_turn_id, plan_repo_root, plan_rel_path, plan_part, "
+                    "submitted_path, submitted_body_sha256, submitted_has_marker, status, converged, created_at"
+                    ") VALUES (?, 1, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)",
+                    (
+                        tid,
+                        plan_review.plan_repo_root,
+                        plan_review.plan_rel_path,
+                        int(plan_review.plan_part),
+                        plan_review.submitted_path,
+                        plan_review.body_sha256,
+                        1 if plan_review.has_marker else 0,
+                        ts,
+                    ),
+                )
         return tid, 1
 
     def set_requested_worker(self, task_id: str, requested_worker: str, *, now: float | None = None) -> None:
@@ -929,9 +1038,25 @@ class BrokerDB:
         expected_turn_id: int,
         prompt: str,
         *,
+        plan_review: PlanReviewBinding | None = None,
         now: float | None = None,
     ) -> int:
         ts = time.time() if now is None else now
+        resolved_pr = plan_review
+        if resolved_pr is None:
+            existing_pr = self.get_latest_plan_review_for_task(task_id)
+            if existing_pr is not None:
+                from agent_broker.plan_review import PlanReviewBinding, compute_plan_body_fingerprint
+
+                fp = compute_plan_body_fingerprint(Path(str(existing_pr["submitted_path"])))
+                resolved_pr = PlanReviewBinding(
+                    plan_repo_root=str(existing_pr["plan_repo_root"]),
+                    plan_rel_path=str(existing_pr["plan_rel_path"]),
+                    plan_part=int(existing_pr["plan_part"]),
+                    submitted_path=str(existing_pr["submitted_path"]),
+                    body_sha256=fp.sha256,
+                    has_marker=fp.has_marker,
+                )
         with self.immediate() as conn:
             task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
             if task is None:
@@ -1003,7 +1128,68 @@ class BrokerDB:
                         task["source_patch_sha256"],
                     ),
                 )
+            if resolved_pr is not None and task["parent_task_id"] is None:
+                conn.execute(
+                    "INSERT INTO plan_reviews("
+                    "review_task_id, review_turn_id, plan_repo_root, plan_rel_path, plan_part, "
+                    "submitted_path, submitted_body_sha256, submitted_has_marker, status, converged, created_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)",
+                    (
+                        task_id,
+                        next_turn,
+                        resolved_pr.plan_repo_root,
+                        resolved_pr.plan_rel_path,
+                        int(resolved_pr.plan_part),
+                        resolved_pr.submitted_path,
+                        resolved_pr.body_sha256,
+                        1 if resolved_pr.has_marker else 0,
+                        ts,
+                    ),
+                )
             return next_turn
+
+    def get_plan_review(self, task_id: str, turn_id: int) -> dict[str, Any] | None:
+        with self.readonly() as conn:
+            row = conn.execute(
+                "SELECT * FROM plan_reviews WHERE review_task_id=? AND review_turn_id=?",
+                (task_id, turn_id),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def get_latest_plan_review_for_task(self, task_id: str) -> dict[str, Any] | None:
+        with self.readonly() as conn:
+            row = conn.execute(
+                "SELECT * FROM plan_reviews WHERE review_task_id=? ORDER BY id DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def get_latest_plan_review_for_plan(
+        self,
+        plan_repo_root: str,
+        plan_rel_path: str,
+        plan_part: int,
+    ) -> dict[str, Any] | None:
+        with self.readonly() as conn:
+            row = conn.execute(
+                "SELECT * FROM plan_reviews "
+                "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
+                "ORDER BY id DESC LIMIT 1",
+                (plan_repo_root, plan_rel_path, int(plan_part)),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_reviewed_plans(self) -> list[dict[str, Any]]:
+        with self.readonly() as conn:
+            rows = conn.execute(
+                "SELECT p.* FROM plan_reviews p "
+                "INNER JOIN ("
+                "  SELECT plan_repo_root, plan_rel_path, plan_part, MAX(id) AS max_id "
+                "  FROM plan_reviews GROUP BY plan_repo_root, plan_rel_path, plan_part"
+                ") latest ON p.id = latest.max_id "
+                "ORDER BY p.id DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def build_routing_state(self, conn: sqlite3.Connection, config: BrokerConfig, now: float) -> RuntimeRoutingState:
         acct_info: dict[str, AccountRuntimeInfo] = {}
@@ -1179,6 +1365,9 @@ class BrokerDB:
                     (ErrorCode.CONFIG_ERROR.value, ts, task_id, turn_id),
                 )
                 self._settle_pending_review(conn, task_id, turn_id, ReviewVerdict.FAILED, ts)
+                self._settle_pending_plan_review(
+                    conn, task_id, turn_id, now=ts, status="failed", reason=f"role {role_name!r} is not configured"
+                )
                 return ClaimResult(
                     False,
                     None,
@@ -1202,6 +1391,14 @@ class BrokerDB:
                         (ErrorCode.ACCOUNT_DISABLED.value, ts, task_id, turn_id),
                     )
                     self._settle_pending_review(conn, task_id, turn_id, ReviewVerdict.FAILED, ts)
+                    self._settle_pending_plan_review(
+                        conn,
+                        task_id,
+                        turn_id,
+                        now=ts,
+                        status="failed",
+                        reason=f"sticky account/worker disabled: {orig_acct_id}/{orig_worker_id}",
+                    )
                     return ClaimResult(
                         False,
                         None,
@@ -1217,6 +1414,9 @@ class BrokerDB:
                         (ErrorCode.AUTH_IDENTITY_MISMATCH.value, ts, task_id, turn_id),
                     )
                     self._settle_pending_review(conn, task_id, turn_id, ReviewVerdict.FAILED, ts)
+                    self._settle_pending_plan_review(
+                        conn, task_id, turn_id, now=ts, status="failed", reason="sticky account_subject mismatch on resume"
+                    )
                     return ClaimResult(
                         False,
                         None,
@@ -1288,6 +1488,9 @@ class BrokerDB:
                     (err.value, ts, task_id, turn_id),
                 )
                 self._settle_pending_review(conn, task_id, turn_id, ReviewVerdict.FAILED, ts)
+                self._settle_pending_plan_review(
+                    conn, task_id, turn_id, now=ts, status="failed", reason=decision.fallback_reason or err.value
+                )
                 return ClaimResult(
                     claimed=False,
                     attempt_id=None,
@@ -1421,6 +1624,14 @@ class BrokerDB:
                 (final_status, err, ts, row["task_id"], row["turn_id"], attempt_id),
             )
             self._settle_pending_review(conn, row["task_id"], int(row["turn_id"]), verdict, ts)
+            self._settle_pending_plan_review(
+                conn,
+                row["task_id"],
+                int(row["turn_id"]),
+                now=ts,
+                status="cancelled" if final_status == AttemptStatus.CANCELLED.value else "failed",
+                reason=err or final_status,
+            )
             return True
 
     def cas_complete_attempt(
@@ -1436,6 +1647,7 @@ class BrokerDB:
         worktree_path: str | None = None,
         error_code: ErrorCode | None = None,
         review_verdict: ReviewVerdict | None = None,
+        plan_review_settlement: PlanReviewSettlement | None = None,
         usage_tokens: tuple[int | None, int | None, int | None, int | None] | None = None,
         log_path: str | None = None,
         token_status: str | None = None,
@@ -1522,6 +1734,19 @@ class BrokerDB:
                 if final_v is None:
                     final_v = ReviewVerdict.FAILED if status != AttemptStatus.COMPLETED else ReviewVerdict.FAILED
                 self._settle_pending_review(conn, att["task_id"], int(att["turn_id"]), final_v, ts)
+            if plan_review_settlement is not None:
+                self._settle_pending_plan_review(
+                    conn, att["task_id"], int(att["turn_id"]), now=ts, settlement=plan_review_settlement
+                )
+            elif status != AttemptStatus.COMPLETED:
+                self._settle_pending_plan_review(
+                    conn,
+                    att["task_id"],
+                    int(att["turn_id"]),
+                    now=ts,
+                    status="cancelled" if status == AttemptStatus.CANCELLED else "failed",
+                    reason=error_code.value if error_code else status.value,
+                )
             return True
 
     def cas_handle_429(
@@ -1581,6 +1806,14 @@ class BrokerDB:
                         int(att["turn_id"]),
                         ReviewVerdict.CANCELLED if final_s == "cancelled" else ReviewVerdict.FAILED,
                         ts,
+                    )
+                    self._settle_pending_plan_review(
+                        conn,
+                        att["task_id"],
+                        int(att["turn_id"]),
+                        now=ts,
+                        status="cancelled" if final_s == "cancelled" else "failed",
+                        reason=final_s,
                     )
                 return False, None
 
@@ -1679,6 +1912,9 @@ class BrokerDB:
                 (ts, att["task_id"], att["turn_id"], attempt_id),
             )
             self._settle_pending_review(conn, att["task_id"], int(att["turn_id"]), ReviewVerdict.FAILED, ts)
+            self._settle_pending_plan_review(
+                conn, att["task_id"], int(att["turn_id"]), now=ts, status="failed", reason=ErrorCode.QUOTA_EXCEEDED.value
+            )
             return True, None
 
     def request_cancel(self, task_id: str, *, now: float | None = None) -> dict[str, Any]:
@@ -1700,6 +1936,9 @@ class BrokerDB:
                     (ts, task_id, turn_id),
                 )
                 self._settle_pending_review(conn, task_id, turn_id, ReviewVerdict.CANCELLED, ts)
+                self._settle_pending_plan_review(
+                    conn, task_id, turn_id, now=ts, status="cancelled", reason="user_cancel"
+                )
                 return {"state": "cancelled", "attempt_id": None}
 
             att = conn.execute(
@@ -1812,6 +2051,14 @@ class BrokerDB:
                 (final_status, err, ts, att["task_id"], att["turn_id"], attempt_id),
             )
             self._settle_pending_review(conn, att["task_id"], int(att["turn_id"]), verdict, ts)
+            self._settle_pending_plan_review(
+                conn,
+                att["task_id"],
+                int(att["turn_id"]),
+                now=ts,
+                status="cancelled" if final_status == AttemptStatus.CANCELLED.value else "failed",
+                reason=err or final_status,
+            )
             return True
 
     def list_active_attempts(self) -> list[dict[str, Any]]:
@@ -1917,6 +2164,7 @@ class BrokerDB:
         primary_worker_info: dict[str, Any] | None = None,
         error_code: ErrorCode | None = None,
         review_verdict: ReviewVerdict | None = None,
+        plan_review_settlement: PlanReviewSettlement | None = None,
         now: float | None = None,
     ) -> bool:
         """Atomically persist the aggregated dual-review summary, turn status, and review gate verdict."""
@@ -1953,6 +2201,17 @@ class BrokerDB:
             elif status != AttemptStatus.COMPLETED:
                 v = ReviewVerdict.CANCELLED if status == AttemptStatus.CANCELLED else ReviewVerdict.FAILED
                 self._settle_pending_review(conn, task_id, turn_id, v, ts)
+            if plan_review_settlement is not None:
+                self._settle_pending_plan_review(conn, task_id, turn_id, now=ts, settlement=plan_review_settlement)
+            elif status != AttemptStatus.COMPLETED:
+                self._settle_pending_plan_review(
+                    conn,
+                    task_id,
+                    turn_id,
+                    now=ts,
+                    status="cancelled" if status == AttemptStatus.CANCELLED else "failed",
+                    reason=error_code.value if error_code else status.value,
+                )
             return True
 
     def list_tasks(self, limit: int = 50) -> list[dict[str, Any]]:

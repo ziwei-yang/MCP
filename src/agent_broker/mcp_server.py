@@ -44,6 +44,8 @@ def create_mcp_server(service: BrokerService | None = None) -> _MCPServer:
         step: str | None = None,
         worker: str | None = None,
         plan_stage: str | None = None,
+        plan_path: str | None = None,
+        plan_part: int | None = None,
     ) -> str:
         """Create a queued subagent task (returns task_id, turn_id=1, and exact `agent-broker run` command).
 
@@ -73,6 +75,11 @@ def create_mcp_server(service: BrokerService | None = None) -> _MCPServer:
         - ``plan_stage`` is REQUIRED and must be one of ``"part1_logic"`` (complete Part 1 logical
           steps only, given clear goal & direction) or ``"part2_tech"`` (write Part 2 pure technical
           details strictly following Part 1). Never combine both in one call.
+
+        For plan reviews (``role="plan_review"``, or ``review`` / ``code_review`` when reviewing a plan):
+        - Pass both ``plan_path`` (repo-relative or absolute path to the plan file; cross-repo plans
+          must use an absolute path) and ``plan_part`` (``1`` or ``2``).
+        - ``role="plan_review"`` REQUIRES both ``plan_path`` and ``plan_part``.
         """
         return _safe(
             lambda: svc.create_task(
@@ -86,6 +93,8 @@ def create_mcp_server(service: BrokerService | None = None) -> _MCPServer:
                 step=step,
                 worker=worker,
                 plan_stage=plan_stage,
+                plan_path=plan_path,
+                plan_part=plan_part,
             )
         )
 

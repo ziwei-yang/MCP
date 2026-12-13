@@ -78,7 +78,7 @@ _APPROVED_NEW_COLUMNS: dict[str, frozenset[str]] = {
     "tasks": frozenset({"origin"}),
 }
 _APPROVED_NEW_TABLES = frozenset(
-    {"main_chat_usage_hourly", "main_chat_scan_state", "main_chat_seen_ids", "benchmark_runs"}
+    {"main_chat_usage_hourly", "main_chat_scan_state", "main_chat_seen_ids", "benchmark_runs", "plan_reviews"}
 )
 
 

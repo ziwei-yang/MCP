@@ -185,6 +185,7 @@ class ParsedTurnResult:
     needs_input_question: str | None = None
     raw_usage: dict[str, Any] = field(default_factory=dict)
     context_stats: dict[str, Any] = field(default_factory=dict)
+    final_reply_text: str | None = None
 
 
 class CliAdapter(Protocol):

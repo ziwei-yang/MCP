@@ -401,3 +401,296 @@ def test_dual_review_execution_both_ok_partial_failure_and_gate(
         t4["task_id"]: "failed",
         t5["task_id"]: "approved",
     }
+
+
+def test_dual_plan_review_child_prompts_reply_convergence_partial_failure_and_single_reasons(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from agent_broker.adapters.base import LaunchPlan, ParsedTurnResult
+    from agent_broker.proc import compute_cred_fingerprint
+    from agent_broker.plan_review import (
+        PLAN_BODY_END_MARKER,
+        SINGLE_LANE_CONFIG_SINGLE,
+        SINGLE_LANE_EXPLICIT_WORKER,
+        SINGLE_LANE_POOL_DEGRADED,
+        SINGLE_LANE_STICKY_RESUME,
+        is_plan_review_converged,
+    )
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    plan = repo / "wip" / "t2_dual" / "plan.md"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(f"# T2 Dual Plan\n\nBody v1.\n{PLAN_BODY_END_MARKER}\n## 评审记录\n", encoding="utf-8")
+    subprocess.run(["git", "add", "wip/t2_dual/plan.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add plan"], cwd=repo, check=True)
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump(_build_review_cfg(tmp_path)), encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+    policy_path = tmp_path / "review_policy.yaml"
+    policy_path.write_text("fanout: 2\n", encoding="utf-8")
+    monkeypatch.delenv("AGENT_BROKER_REVIEW_POLICY", raising=False)
+
+    svc = BrokerService(config_path=cfg_path, state_dir=tmp_path / "state")
+    cfg_loaded, _ = svc.load_config()
+    now = time.time()
+
+    def _seed_worker(aid: str, drv: str, sub: str, used_7d: float) -> None:
+        sh = compute_subject_hash(sub)
+        sc = make_quota_scope_id(drv, sh, "default")
+        svc.db.commit_probe_snapshot(
+            cfg_loaded,
+            aid,
+            sub,
+            None,
+            probe_seq=int(time.time() * 1000) % 1000000,
+            probe_started_at=now - 2,
+            snapshots=[
+                QuotaSnapshot(
+                    quota_scope_id=sc,
+                    driver=drv,
+                    bucket="default",
+                    windows={"7d": WindowUsage("7d", used_7d, now + 5 * 86400, required=True)},
+                    ordinary_usage_allowed=True,
+                    probe_started_at=now - 2,
+                    observed_at=now - 1,
+                    source="test",
+                )
+            ],
+            now=now,
+        )
+
+    _seed_worker("codex_acc01", "codex", "codex@example.com", 10.0)
+    _seed_worker("minimax_acc01", "minimax", "minimax:abc@api.minimaxi.com", 10.0)
+    monkeypatch.setattr(svc, "refresh_quotas", lambda *a, **kw: {"refreshed": [], "skipped": True})
+
+    captured_prompts: list[tuple[str, str]] = []
+    lane_behavior: dict[str, dict[str, Any]] = {}
+
+    class _MockAdapter:
+        def __init__(self, driver_id: str) -> None:
+            self.driver_id = driver_id
+            self.declared_buckets = frozenset({"default"})
+
+        def probe_quota(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        def prepare_pinned_execution(
+            self,
+            driver: Any,
+            account: Any,
+            worker: Any,
+            role_mode: Any,
+            workdir: Path,
+            prompt: str,
+            attempt_id: str,
+            pin_dir: Path,
+            *,
+            session_id: str | None = None,
+            repo_root: Path | None = None,
+        ) -> LaunchPlan:
+            captured_prompts.append((worker.worker_id, prompt))
+            spec = lane_behavior[worker.worker_id]
+            payload = json.dumps(spec, ensure_ascii=False)
+            env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": os.environ.get("PYTHONPATH", "")}
+            return LaunchPlan(
+                cmd=[sys.executable, "-c", f"import sys; sys.stdout.write({payload!r})"],
+                cwd=str(workdir),
+                env=env,
+                cred_paths=[],
+                expected_cred_fingerprint=compute_cred_fingerprint([]),
+                pinned_dir=str(pin_dir),
+            )
+
+        def parse_turn_output(
+            self,
+            stdout_text: str,
+            stderr_text: str,
+            exit_code: int,
+            expected_model: str,
+            extra_forbidden: tuple[str, ...] = (),
+            *,
+            is_code_review: bool = False,
+            allow_fable: bool = False,
+        ) -> ParsedTurnResult:
+            spec = json.loads(stdout_text)
+            if not spec.get("ok", True):
+                return ParsedTurnResult(
+                    ok=False,
+                    summary_text=spec.get("summary", "lane failed"),
+                    session_id=spec.get("session_id"),
+                    resolved_model=expected_model,
+                    error_code=ErrorCode(spec.get("error_code", "task_failed")),
+                )
+            reply = spec["reply"]
+            return ParsedTurnResult(
+                ok=True,
+                summary_text=reply[:4000],
+                session_id=spec.get("session_id"),
+                resolved_model=expected_model,
+                final_reply_text=reply,
+            )
+
+    svc.registry.register(_MockAdapter("codex"))
+    svc.registry.register(_MockAdapter("minimax"))
+
+    orig_popen = subprocess.Popen
+
+    class _InProcessChildRunner:
+        def __init__(self, cmd: list[str]) -> None:
+            self.pid = os.getpid()
+            child_tid = cmd[cmd.index("run") + 1]
+            wid = cmd[cmd.index("--worker") + 1]
+            svc.run_turn(child_tid, 1, worker=wid)
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def _dispatch_popen(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and "agent_broker.cli" in cmd and "run" in cmd:
+            return _InProcessChildRunner(cmd)
+        return orig_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr("agent_broker.runner.subprocess.Popen", _dispatch_popen)
+
+    # --- Case 1: Dual review turn 1 (one 0/0, one P1=1 -> not converged), then real reply_task turn 2 (both 0/0 -> converged) ---
+    ok_reply = "Looks clean.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用"
+    p1_reply = "Found 1 P1.\nPLAN_REVIEW_RESULT P0=0 P1=1 P2=0 同类问题=有 根源消灭=有"
+    lane_behavior["codex_acc01"] = {"ok": True, "reply": ok_reply, "session_id": "cx-s1"}
+    lane_behavior["minimax_acc01"] = {"ok": True, "reply": p1_reply, "session_id": "mm-s1"}
+
+    t_dual = svc.create_task(
+        role="plan_review",
+        prompt="Review part 2",
+        workdir=str(repo),
+        plan_path="wip/t2_dual/plan.md",
+        plan_part=2,
+    )
+    tid_dual = t_dual["task_id"]
+    res1 = svc.run_turn(tid_dual, 1)
+    assert res1["status"] == "completed"
+
+    # Both dual-lane child tasks MUST have received actual path, part 2, both mandatory questions, and result line format
+    assert len(captured_prompts) == 2
+    for wid, full_p in captured_prompts:
+        assert str(plan.resolve()) in full_p, wid
+        assert "第 2 部分" in full_p, wid
+        assert "同类问题" in full_p and "根源消灭" in full_p and "不适用" in full_p, wid
+        assert "PLAN_REVIEW_RESULT" in full_p, wid
+        assert "### Review Evidence Standard (Mandatory for P0/P1)" in full_p, wid
+
+    # Child tasks NEVER create rows in plan_reviews
+    with svc.db.readonly() as conn:
+        all_pr = conn.execute("SELECT review_task_id, review_turn_id FROM plan_reviews").fetchall()
+    assert [(r["review_task_id"], r["review_turn_id"]) for r in all_pr] == [(tid_dual, 1)]
+
+    pr1 = svc.db.get_plan_review(tid_dual, 1)
+    assert pr1 is not None
+    assert pr1["review_mode"] == "dual"
+    assert pr1["single_lane_reason"] is None
+    assert pr1["status"] == "not_converged"
+    assert pr1["converged"] == 0
+    assert is_plan_review_converged(pr1) is False
+
+    # Reply turn 2 on dual parent -> still runs dual; both 0/0 -> converged!
+    captured_prompts.clear()
+    lane_behavior["codex_acc01"] = {"ok": True, "reply": ok_reply, "session_id": "cx-s2"}
+    lane_behavior["minimax_acc01"] = {"ok": True, "reply": ok_reply, "session_id": "mm-s2"}
+    svc.reply_task(tid_dual, expected_turn_id=1, prompt="Round 2 after fixing P1")
+    res2 = svc.run_turn(tid_dual, 2)
+    assert res2["status"] == "completed"
+    assert len(captured_prompts) == 2
+    pr2 = svc.db.get_plan_review(tid_dual, 2)
+    assert pr2 is not None
+    assert pr2["review_mode"] == "dual"
+    assert pr2["single_lane_reason"] is None
+    assert pr2["status"] == "converged"
+    assert pr2["converged"] == 1
+    assert is_plan_review_converged(pr2) is True
+
+    # Reply turn 3: one lane 0/0, other lane fails -> keeps successful report, round NOT converged
+    lane_behavior["codex_acc01"] = {"ok": True, "reply": ok_reply, "session_id": "cx-s3"}
+    lane_behavior["minimax_acc01"] = {"ok": False, "summary": "timeout", "error_code": "timeout"}
+    svc.reply_task(tid_dual, expected_turn_id=2, prompt="Round 3 partial failure")
+    res3 = svc.run_turn(tid_dual, 3)
+    assert res3["status"] == "completed"
+    assert "Looks clean." in res3["summary"]["conclusion"]
+    pr3 = svc.db.get_plan_review(tid_dual, 3)
+    assert pr3 is not None
+    assert pr3["review_mode"] == "dual"
+    assert pr3["status"] == "not_converged"
+    assert pr3["converged"] == 0
+
+    # --- Case 2: Dual parent turn 1 auto-degrades (only codex left) -> pool_degraded;
+    #             reply_task turn 2 reuses single session -> sticky_single_resume (NEVER explicit_worker!) ---
+    _seed_worker("minimax_acc01", "minimax", "minimax:abc@api.minimaxi.com", 100.0)
+    lane_behavior["codex_acc01"] = {"ok": True, "reply": ok_reply, "session_id": "cx-deg-sess"}
+    t_deg = svc.create_task(
+        role="plan_review", prompt="Degraded dual", workdir=str(repo), plan_path="wip/t2_dual/plan.md", plan_part=2
+    )
+    svc.run_turn(t_deg["task_id"], 1)
+    pr_deg1 = svc.db.get_plan_review(t_deg["task_id"], 1)
+    assert pr_deg1 is not None
+    assert pr_deg1["review_mode"] == "single"
+    assert pr_deg1["single_lane_reason"] == SINGLE_LANE_POOL_DEGRADED
+    assert pr_deg1["status"] == "converged" and pr_deg1["converged"] == 1
+
+    # Verify turn 1 left requested_worker + session_id on the task, yet turn 2 MUST record sticky_single_resume!
+    deg_task, _ = svc.db.get_task_and_turn(t_deg["task_id"], 1)
+    assert deg_task["requested_worker"] == "codex_acc01"
+    assert deg_task["session_id"] == "cx-deg-sess"
+
+    svc.reply_task(t_deg["task_id"], expected_turn_id=1, prompt="Round 2 after degraded turn 1")
+    svc.run_turn(t_deg["task_id"], 2)
+    pr_deg2 = svc.db.get_plan_review(t_deg["task_id"], 2)
+    assert pr_deg2 is not None
+    assert pr_deg2["review_mode"] == "single"
+    assert pr_deg2["single_lane_reason"] == SINGLE_LANE_STICKY_RESUME
+    assert pr_deg2["status"] == "converged" and pr_deg2["converged"] == 1
+
+    # --- Case 3: Explicit worker on turn 1 -> explicit_worker ---
+    _seed_worker("minimax_acc01", "minimax", "minimax:abc@api.minimaxi.com", 10.0)
+    t_exp = svc.create_task(
+        role="plan_review",
+        prompt="Explicit codex",
+        workdir=str(repo),
+        worker="codex_acc01",
+        plan_path="wip/t2_dual/plan.md",
+        plan_part=1,
+    )
+    svc.run_turn(t_exp["task_id"], 1)
+    pr_exp = svc.db.get_plan_review(t_exp["task_id"], 1)
+    assert pr_exp is not None
+    assert pr_exp["review_mode"] == "single"
+    assert pr_exp["single_lane_reason"] == SINGLE_LANE_EXPLICIT_WORKER
+    assert pr_exp["status"] == "converged" and pr_exp["converged"] == 1
+
+    # --- Case 4: Config fanout=1 -> config_single on turn 1, sticky_single_resume on reply turn 2 ---
+    policy_path.write_text("fanout: 1\n", encoding="utf-8")
+    t_cfg1 = svc.create_task(
+        role="plan_review",
+        prompt="Config single",
+        workdir=str(repo),
+        plan_path="wip/t2_dual/plan.md",
+        plan_part=1,
+    )
+    svc.run_turn(t_cfg1["task_id"], 1)
+    pr_cfg1 = svc.db.get_plan_review(t_cfg1["task_id"], 1)
+    assert pr_cfg1 is not None
+    assert pr_cfg1["review_mode"] == "single"
+    assert pr_cfg1["single_lane_reason"] == SINGLE_LANE_CONFIG_SINGLE
+    assert pr_cfg1["status"] == "converged" and pr_cfg1["converged"] == 1
+
+    svc.reply_task(t_cfg1["task_id"], expected_turn_id=1, prompt="Single parent round 2")
+    svc.run_turn(t_cfg1["task_id"], 2)
+    pr_cfg2 = svc.db.get_plan_review(t_cfg1["task_id"], 2)
+    assert pr_cfg2 is not None
+    assert pr_cfg2["review_mode"] == "single"
+    assert pr_cfg2["single_lane_reason"] == SINGLE_LANE_STICKY_RESUME
+    assert pr_cfg2["status"] == "converged" and pr_cfg2["converged"] == 1

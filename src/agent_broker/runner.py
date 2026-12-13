@@ -46,6 +46,21 @@ from agent_broker.models import (
     ReviewVerdict,
     RoleMode,
 )
+from agent_broker.plan_review import (
+    PLAN_REVIEW_ROLES,
+    SINGLE_LANE_CONFIG_SINGLE,
+    SINGLE_LANE_EXPLICIT_WORKER,
+    SINGLE_LANE_POOL_DEGRADED,
+    SINGLE_LANE_STICKY_RESUME,
+    PlanReviewBinding,
+    PlanReviewSettlement,
+    build_plan_review_binding,
+    build_plan_review_prompt_section,
+    compute_plan_body_fingerprint,
+    evaluate_plan_review_round,
+    parse_plan_review_result_line,
+    validate_plan_part,
+)
 from agent_broker.proc import (
     compute_cred_fingerprint,
     drain_owned_pgid,
@@ -601,6 +616,8 @@ class BrokerService:
         step: str | None = None,
         worker: str | None = None,
         plan_stage: str | None = None,
+        plan_path: str | None = None,
+        plan_part: int | None = None,
         origin: str | None = None,
     ) -> dict[str, Any]:
         config, warnings = self.load_config()
@@ -690,11 +707,57 @@ class BrokerService:
                         f"Requested worker/driver {clean_worker!r} does not support mode {rcfg.mode.value!r}",
                     )
 
+        # Plan binding validation runs strictly AFTER worker validation above.
+        if plan_path is not None and (not isinstance(plan_path, str) or not plan_path.strip()):
+            raise BrokerDBError(ErrorCode.CONFIG_ERROR, "plan_path must be a non-empty file path")
+        clean_plan_path = plan_path.strip() if isinstance(plan_path, str) else None
+        validated_plan_part: int | None = None
+        if role not in PLAN_REVIEW_ROLES:
+            if clean_plan_path is not None or plan_part is not None:
+                raise BrokerDBError(
+                    ErrorCode.CONFIG_ERROR,
+                    f"plan_path and plan_part are only valid for review roles {sorted(PLAN_REVIEW_ROLES)} "
+                    f"(not role={role!r})",
+                )
+        elif role == "plan_review":
+            if clean_plan_path is None:
+                raise BrokerDBError(
+                    ErrorCode.CONFIG_ERROR,
+                    "role='plan_review' requires plan_path and plan_part (1 or 2)",
+                )
+            if plan_part is None:
+                raise BrokerDBError(
+                    ErrorCode.CONFIG_ERROR,
+                    "role='plan_review' requires plan_part (1 or 2) together with plan_path",
+                )
+            validated_plan_part = validate_plan_part(plan_part)
+        else:
+            if clean_plan_path is not None and plan_part is None:
+                raise BrokerDBError(
+                    ErrorCode.CONFIG_ERROR,
+                    "plan_part (1 or 2) is required when plan_path is provided",
+                )
+            if clean_plan_path is None and plan_part is not None:
+                raise BrokerDBError(
+                    ErrorCode.CONFIG_ERROR,
+                    "plan_path is required when plan_part is provided",
+                )
+            if clean_plan_path is not None:
+                validated_plan_part = validate_plan_part(plan_part)
+
         wd = Path(os.path.expanduser(workdir)).resolve()
         baseline = inspect_repo_baseline(
             wd,
             require_clean=(rcfg.mode == RoleMode.WRITE and role != "planner"),
         )
+
+        plan_binding: PlanReviewBinding | None = None
+        if clean_plan_path is not None and validated_plan_part is not None:
+            plan_binding = build_plan_review_binding(
+                clean_plan_path,
+                validated_plan_part,
+                base_repo_root=baseline.repo_root,
+            )
 
         src_turn: int | None = None
         src_sha: str | None = None
@@ -728,6 +791,7 @@ class BrokerService:
             step=clean_step,
             requested_worker=clean_worker,
             plan_stage=clean_plan_stage,
+            plan_review=plan_binding,
             origin=origin,
         )
         result: dict[str, Any] = {
@@ -750,15 +814,32 @@ class BrokerService:
         }
         if clean_plan_stage is not None:
             result["plan_stage"] = clean_plan_stage
+        if plan_binding is not None:
+            result["plan_binding"] = plan_binding.to_dict()
         return result
 
     def reply_task(self, task_id: str, expected_turn_id: int, prompt: str) -> dict[str, Any]:
-        next_turn = self.db.reply_task(task_id, expected_turn_id, prompt)
-        return {
+        next_plan_review: PlanReviewBinding | None = None
+        prev_pr = self.db.get_latest_plan_review_for_task(task_id)
+        if prev_pr is not None:
+            fp = compute_plan_body_fingerprint(Path(str(prev_pr["submitted_path"])))
+            next_plan_review = PlanReviewBinding(
+                plan_repo_root=str(prev_pr["plan_repo_root"]),
+                plan_rel_path=str(prev_pr["plan_rel_path"]),
+                plan_part=int(prev_pr["plan_part"]),
+                submitted_path=str(prev_pr["submitted_path"]),
+                body_sha256=fp.sha256,
+                has_marker=fp.has_marker,
+            )
+        next_turn = self.db.reply_task(task_id, expected_turn_id, prompt, plan_review=next_plan_review)
+        res: dict[str, Any] = {
             "task_id": task_id,
             "turn_id": next_turn,
             "run_command": f"agent-broker run {task_id} {next_turn}",
         }
+        if next_plan_review is not None:
+            res["plan_binding"] = next_plan_review.to_dict()
+        return res
 
     def cancel_task(self, task_id: str) -> dict[str, Any]:
         config, _ = self.load_config()
@@ -909,6 +990,18 @@ class BrokerService:
             f'`{{"review_verdict": "approved" | "changes_requested" | "blocked"}}`.'
         )
 
+    def _build_plan_review_section(self, task: dict[str, Any], turn: dict[str, Any]) -> str | None:
+        if task["role"] not in PLAN_REVIEW_ROLES:
+            return None
+        parent_tid = task.get("parent_task_id")
+        if parent_tid:
+            pr = self.db.get_plan_review(str(parent_tid), 1)
+        else:
+            pr = self.db.get_plan_review(str(task["task_id"]), int(turn.get("turn_id", 1)))
+        if pr is None:
+            return None
+        return build_plan_review_prompt_section(str(pr["submitted_path"]), int(pr["plan_part"]))
+
     def _build_full_prompt(self, task: dict[str, Any], turn: dict[str, Any], workdir: Path, driver_id: str) -> str:
         rules = discover_repo_rules(workdir, Path(task["repo_root"]), role=str(task["role"]))
         preamble = build_rules_preamble(rules, driver_id)
@@ -936,6 +1029,9 @@ class BrokerService:
                 f"(continue this session via `reply_task` if only targeted fixes remain) OR `new_reviewer` "
                 f"(open a fresh `review` task if structural changes occurred, multiple rounds dragged on, or a fresh pair of eyes is warranted), with a one-sentence reason."
             )
+            plan_section = self._build_plan_review_section(task, turn)
+            if plan_section:
+                parts.append(plan_section)
         elif task["role"] in ("implement", "test"):
             cur_turn = int(turn.get("turn_id", 1))
             prior_ctx_note = ""
@@ -956,7 +1052,8 @@ class BrokerService:
                 f"If your context feels heavy (large reads, many edits/tool calls, repeated debugging) or the next step crosses into another module/repo, STOP cleanly at the step boundary with verified progress instead of plowing ahead.\n"
                 f"Put a concise 2-line `### Context & Next-Step Advice` section at the **very top** of your final response (before details/tables so it is never truncated):\n"
                 f"1. **Progress & handoff**: what is verified done vs remaining (key file paths/facts for the next step if stopping here).\n"
-                f"2. **Next-step recommendation**: explicitly state `continue_same_task` (still light, safe to continue via `reply_task`) OR `start_new_task` (context is heavy — stop here and open a fresh `create_task` for the next step), with a one-sentence reason."
+                f"2. **Next-step recommendation**: explicitly state `continue_same_task` (still light, safe to continue via `reply_task`) OR `start_new_task` (context is heavy — stop here and open a fresh `create_task` for the next step), with a one-sentence reason.\n\n"
+                f"做了超出任务书的改动，请在回报里单独列出改了什么、为什么。"
             )
         elif task["role"] == "planner":
             stage = str(task.get("plan_stage") or "").strip()
@@ -1161,6 +1258,7 @@ class BrokerService:
                 "session_id": res.get("session_id") or csum.get("session_id"),
                 "session_context": csum.get("session_context"),
                 "log_path": csum.get("log_path"),
+                "plan_review_lane": csum.get("plan_review_lane"),
             }
             reports.append(entry)
             if st == AttemptStatus.COMPLETED.value:
@@ -1263,6 +1361,59 @@ class BrokerService:
             "log_path": primary_entry.get("log_path"),
         }
 
+        plan_settlement: PlanReviewSettlement | None = None
+        parent_pr = self.db.get_plan_review(task_id, turn_id)
+        if parent_pr is not None:
+            lane_entries: list[dict[str, Any]] = []
+            for r in reports:
+                raw_lane = r.get("plan_review_lane")
+                if r["status"] == AttemptStatus.COMPLETED.value and isinstance(raw_lane, dict):
+                    lane_item = dict(raw_lane)
+                    lane_item.setdefault("worker_id", r["worker_id"])
+                    lane_item.setdefault("model_id", r["model_id"])
+                    lane_item["status"] = r["status"]
+                    lane_item["child_task_id"] = r["child_task_id"]
+                    lane_item["route_index"] = r["route_index"]
+                    lane_entries.append(lane_item)
+                elif r["status"] == AttemptStatus.COMPLETED.value:
+                    lane_entries.append(
+                        {
+                            "route_index": r["route_index"],
+                            "child_task_id": r["child_task_id"],
+                            "worker_id": r["worker_id"],
+                            "model_id": r["model_id"],
+                            "status": r["status"],
+                            "valid": False,
+                            "converged": False,
+                            "error_code": "missing_result_line",
+                            "reason": "Missing parsed plan_review_lane from child lane",
+                        }
+                    )
+                else:
+                    lane_entries.append(
+                        {
+                            "route_index": r["route_index"],
+                            "child_task_id": r["child_task_id"],
+                            "worker_id": r["worker_id"],
+                            "model_id": r["model_id"],
+                            "status": r["status"],
+                            "valid": False,
+                            "converged": False,
+                            "error_code": r["error_code"] or r["status"],
+                            "reason": f"Lane {r['status']} ({r['error_code'] or r['status']})",
+                        }
+                    )
+            plan_settlement = evaluate_plan_review_round(
+                review_mode="dual",
+                single_lane_reason=None,
+                lanes=lane_entries,
+                submitted_path=Path(str(parent_pr["submitted_path"])),
+                submitted_body_sha256=str(parent_pr["submitted_body_sha256"]),
+                submitted_has_marker=bool(parent_pr["submitted_has_marker"]),
+                turn_status=final_status,
+            )
+            summary_obj["plan_review"] = plan_settlement.to_summary_dict()
+
         self.db.finalize_dual_review_turn(
             task_id,
             turn_id,
@@ -1271,6 +1422,7 @@ class BrokerService:
             primary_worker_info=primary_entry,
             error_code=final_err,
             review_verdict=merged_verdict,
+            plan_review_settlement=plan_settlement,
         )
         _emit_progress(task_id, title, f"dual review finished status={final_status.value} ({len(succeeded)}/{total})")
         return {
@@ -1368,6 +1520,19 @@ class BrokerService:
                 degraded_dual_notice = (
                     f"当前审核池仅 1 个不同模型可用（{only_model} / {only_wid}），本次已自动降级为单路审核。"
                 )
+
+        # Record actual single-lane reason BEFORE checking requested_worker on sticky resume,
+        # so turn 2 resuming an earlier auto-degraded single-lane session is recorded as sticky_single_resume.
+        single_lane_reason: str | None = None
+        if not task.get("parent_task_id"):
+            if degraded_dual_notice is not None:
+                single_lane_reason = SINGLE_LANE_POOL_DEGRADED
+            elif turn_id > 1 and bool(task.get("session_id")):
+                single_lane_reason = SINGLE_LANE_STICKY_RESUME
+            elif clean_worker is not None or bool(task.get("requested_worker")):
+                single_lane_reason = SINGLE_LANE_EXPLICIT_WORKER
+            else:
+                single_lane_reason = SINGLE_LANE_CONFIG_SINGLE
 
         runner_pid = os.getpid()
         runner_start = get_process_start_time(runner_pid) or str(time.time())
@@ -1743,6 +1908,62 @@ class BrokerService:
                     summary_obj["dual_review"] = dual_meta
                     summary_obj["reports"] = dual_reports
 
+                plan_settlement: PlanReviewSettlement | None = None
+                if task.get("parent_task_id"):
+                    parent_pr = self.db.get_plan_review(str(task["parent_task_id"]), 1)
+                    if parent_pr is not None:
+                        if final_status == AttemptStatus.COMPLETED:
+                            lane_parsed = parse_plan_review_result_line(parsed.final_reply_text)
+                            summary_obj["plan_review_lane"] = lane_parsed.to_lane_dict(
+                                worker_id=str(att["worker_id"]),
+                                model_id=str(resolved_model),
+                                status=final_status.value,
+                            )
+                        else:
+                            err_lbl = final_err.value if final_err else final_status.value
+                            summary_obj["plan_review_lane"] = {
+                                "worker_id": str(att["worker_id"]),
+                                "model_id": str(resolved_model),
+                                "status": final_status.value,
+                                "valid": False,
+                                "converged": False,
+                                "error_code": err_lbl,
+                                "reason": f"Lane {final_status.value} ({err_lbl})",
+                            }
+                else:
+                    cur_pr = self.db.get_plan_review(task_id, turn_id)
+                    if cur_pr is not None:
+                        if final_status == AttemptStatus.COMPLETED:
+                            lane_parsed = parse_plan_review_result_line(parsed.final_reply_text)
+                            single_lane_dict = lane_parsed.to_lane_dict(
+                                worker_id=str(att["worker_id"]),
+                                model_id=str(resolved_model),
+                                status=final_status.value,
+                                route_index=1,
+                            )
+                        else:
+                            err_lbl = final_err.value if final_err else final_status.value
+                            single_lane_dict = {
+                                "route_index": 1,
+                                "worker_id": str(att["worker_id"]),
+                                "model_id": str(resolved_model),
+                                "status": final_status.value,
+                                "valid": False,
+                                "converged": False,
+                                "error_code": err_lbl,
+                                "reason": f"Lane {final_status.value} ({err_lbl})",
+                            }
+                        plan_settlement = evaluate_plan_review_round(
+                            review_mode="single",
+                            single_lane_reason=single_lane_reason,
+                            lanes=[single_lane_dict],
+                            submitted_path=Path(str(cur_pr["submitted_path"])),
+                            submitted_body_sha256=str(cur_pr["submitted_body_sha256"]),
+                            submitted_has_marker=bool(cur_pr["submitted_has_marker"]),
+                            turn_status=final_status,
+                        )
+                        summary_obj["plan_review"] = plan_settlement.to_summary_dict()
+
                 usage_tokens = extract_attempt_tokens(
                     str(att["driver"] or ""),
                     session_context,
@@ -1782,6 +2003,7 @@ class BrokerService:
                     worktree_path=str(wt_path) if wt_path else None,
                     error_code=final_err,
                     review_verdict=gate_verdict,
+                    plan_review_settlement=plan_settlement,
                     **end_usage,
                 )
                 out_status = final_status.value if won else "superseded"

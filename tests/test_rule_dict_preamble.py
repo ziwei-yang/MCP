@@ -170,3 +170,79 @@ def test_runner_passes_role_on_turn1_and_reply_turn2(tmp_path: Path) -> None:
     pp = svc._build_full_prompt(tp, turnp, repo, "agy")
     assert "PLAN_ENTRY_SENTINEL" in pp and "WRITING_ENTRY_SENTINEL" in pp
     assert "EDIT_ENTRY_SENTINEL" not in pp
+
+
+def test_t2_role_fixed_prompt_additions_keep_rules_preamble_byte_identical(tmp_path: Path) -> None:
+    from agent_broker.plan_review import PLAN_BODY_END_MARKER, build_plan_review_binding
+
+    repo = make_dict_repo(tmp_path / "repo")
+    extra_sentence = "做了超出任务书的改动，请在回报里单独列出改了什么、为什么"
+    svc = _make_stub_service(tmp_path)
+
+    # Rules preamble itself stays byte-identical (not modified by T2 role additions)
+    found_impl = discover_repo_rules(repo, repo, role="implement")
+    pre_impl = build_rules_preamble(found_impl, driver="codex")
+    assert extra_sentence not in pre_impl
+
+    # implement & test get the extra sentence on BOTH turn 1 and reply turn 2
+    for role in ("implement", "test"):
+        tid = f"t-{role}-extra"
+        svc.db.create_task(
+            task_id=tid, role=role, mode="write", repo_root=str(repo), workdir=str(repo),
+            target_branch="main", base_oid="0" * 40, prompt="Do step 1",
+        )
+        t1, tr1 = svc.db.get_task_and_turn(tid, 1)
+        p1 = svc._build_full_prompt(t1, tr1, repo, "codex")
+        assert p1.startswith(pre_impl)
+        assert extra_sentence in p1
+        assert "PLAN_REVIEW_RESULT" not in p1
+
+        with svc.db.immediate() as conn:
+            conn.execute("UPDATE turns SET status='completed' WHERE task_id=? AND turn_id=1", (tid,))
+        svc.db.reply_task(tid, 1, "Do step 2")
+        t2, tr2 = svc.db.get_task_and_turn(tid, 2)
+        p2 = svc._build_full_prompt(t2, tr2, repo, "codex")
+        assert extra_sentence in p2
+
+    # explore and planner MUST NOT get the extra-edits sentence
+    svc.db.create_task(
+        task_id="t-exp-no-extra", role="explore", mode="read_only", repo_root=str(repo), workdir=str(repo),
+        target_branch="main", base_oid="0" * 40, prompt="Inspect",
+    )
+    te, tre = svc.db.get_task_and_turn("t-exp-no-extra", 1)
+    assert extra_sentence not in svc._build_full_prompt(te, tre, repo, "codex")
+
+    svc.db.create_task(
+        task_id="t-pln-no-extra", role="planner", mode="write", repo_root=str(repo), workdir=str(repo),
+        target_branch="main", base_oid="0" * 40, prompt="Plan", plan_stage="part1_logic",
+    )
+    tpl, trpl = svc.db.get_task_and_turn("t-pln-no-extra", 1)
+    assert extra_sentence not in svc._build_full_prompt(tpl, trpl, repo, "agy")
+
+    # Unbound review has NO mandatory plan questions / result format; bound review HAS them + P0/P1 evidence
+    svc.db.create_task(
+        task_id="t-rev-unbound", role="review", mode="read_only", repo_root=str(repo), workdir=str(repo),
+        target_branch="main", base_oid="0" * 40, prompt="General review",
+    )
+    tu, tru = svc.db.get_task_and_turn("t-rev-unbound", 1)
+    pu = svc._build_full_prompt(tu, tru, repo, "codex")
+    assert "### Review Evidence Standard (Mandatory for P0/P1)" in pu
+    assert "PLAN_REVIEW_RESULT" not in pu
+    assert "根源消灭" not in pu
+
+    plan_file = repo / "wip" / "p" / "plan.md"
+    plan_file.parent.mkdir(parents=True, exist_ok=True)
+    plan_file.write_text(f"# Plan\n\nBody.\n{PLAN_BODY_END_MARKER}\n", encoding="utf-8")
+    binding = build_plan_review_binding(str(plan_file), 2, base_repo_root=repo)
+    svc.db.create_task(
+        task_id="t-rev-bound", role="plan_review", mode="read_only", repo_root=str(repo), workdir=str(repo),
+        target_branch="main", base_oid="0" * 40, prompt="Review plan", plan_review=binding,
+    )
+    tb, trb = svc.db.get_task_and_turn("t-rev-bound", 1)
+    pb = svc._build_full_prompt(tb, trb, repo, "codex")
+    assert "### Review Evidence Standard (Mandatory for P0/P1)" in pb
+    assert str(plan_file.resolve()) in pb
+    assert "第 2 部分" in pb
+    assert "同类问题" in pb and "根源消灭" in pb and "不适用" in pb
+    assert "PLAN_REVIEW_RESULT" in pb
+    assert extra_sentence not in pb

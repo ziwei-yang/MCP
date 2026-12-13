@@ -742,11 +742,25 @@ def test_explicit_fable_allowed_on_review_explore_test_and_never_auto_routed(tmp
     D = 86400.0
 
     # Allowed roles canonicalize both "fable" and "fable_planner_acc01" -> "fable_planner_acc01"
+    plan_file = repo / "wip" / "fable_test" / "plan.md"
+    plan_file.parent.mkdir(parents=True, exist_ok=True)
+    plan_file.write_text(
+        "# Plan\n\nBody.\n<!-- plan-body-end：这一行之前是送审的正文，之后的内容不算正文 -->\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "wip/fable_test/plan.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add plan"], cwd=repo, check=True)
     for role in ("review", "plan_review", "code_review", "explore", "test"):
+        extra = {"plan_path": str(plan_file), "plan_part": 1} if role == "plan_review" else {}
         for w in ("fable", "FABLE", "fable_planner_acc01"):
-            res = svc.create_task(role=role, prompt=f"run {role}", workdir=str(repo), worker=w)
+            res = svc.create_task(role=role, prompt=f"run {role}", workdir=str(repo), worker=w, **extra)
             assert res["requested_worker"] == "fable_planner_acc01"
             assert res.get("plan_stage") is None
+
+    # plan_review without plan_path is rejected even with valid explicit Fable worker
+    with pytest.raises(BrokerDBError) as exc_pr_no_path:
+        svc.create_task(role="plan_review", prompt="run plan_review", workdir=str(repo), worker="fable")
+    assert exc_pr_no_path.value.code == ErrorCode.CONFIG_ERROR
 
     # Seed every regular worker at 100% exhausted while Fable is at 5% (and even 95% with sticky block)
     _seed_quota(
