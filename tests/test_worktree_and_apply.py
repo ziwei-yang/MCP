@@ -231,3 +231,158 @@ def test_apply_crash_recovery_post_image_pre_image_and_conflict_manual(tmp_path:
         db2.reply_task(tid2, 1, "should fail")
     with pytest.raises(BrokerDBError):
         apply_task(db2, sd2, tid2, expected_patch_sha256=sha2)
+
+
+def test_apply_switch_off_cleanup_and_discard_worktree(tmp_path: Path) -> None:
+    """Verify worktree cleanup on apply and discard with default (switch-off) BrokerService config."""
+    from agent_broker.runner import BrokerService
+
+    repo = _init_repo(tmp_path / "repo")
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(DEFAULT_CONFIG_YAML, encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+    state_dir = tmp_path / "state"
+    svc = BrokerService(config_path=cfg_path, state_dir=state_dir)
+    cfg, _ = svc.load_config()
+    assert cfg.safety_defaults.require_plan_review_on_apply is False
+
+    seq = svc.db.acquire_probe_lease("agy_acc01", 10.0)
+    assert seq is not None
+    svc.db.commit_probe_snapshot(
+        cfg, "agy_acc01", "agy@example.com", "fp1", seq, 1.0,
+        [QuotaSnapshot("", "agy", "gemini", {"5h": WindowUsage("5h", 5.0), "7d": WindowUsage("7d", 5.0)}, True, seq, 1.0, 2.0)],
+    )
+
+    def _make_completed_task(edit_text: str) -> tuple[str, str, Path]:
+        base = inspect_repo_baseline(repo, require_clean=True)
+        tid, _ = svc.db.create_task(
+            role="implement", mode="write", prompt="impl",
+            repo_root=str(base.repo_root), workdir=str(repo),
+            target_branch=base.target_branch, base_oid=base.base_oid,
+        )
+        wt = state_dir / "worktrees" / tid
+        create_worktree(base.repo_root, base.base_oid, wt)
+        (wt / "hello.txt").write_text(edit_text, encoding="utf-8")
+        art = capture_immutable_artifact(wt, base.base_oid, state_dir / "artifacts" / f"{tid}_t1")
+        claim = svc.db.claim_attempt(cfg, tid, 1, 100, "s0")
+        assert claim.claimed and claim.attempt_id
+        svc.db.cas_start_running(claim.attempt_id, 101, "w0", 900)
+        svc.db.cas_complete_attempt(
+            claim.attempt_id,
+            status=AttemptStatus.COMPLETED,
+            summary={"ok": True},
+            session_id=f"s-{tid}",
+            patch_sha256=art.patch_sha256,
+            artifact_dir=str(art.artifact_dir),
+            worktree_path=str(wt),
+        )
+        return tid, art.patch_sha256, wt
+
+    # 1. Unapplied task discard cleans up worktree and sets apply_status='discarded'
+    tid_disc, _, wt_disc = _make_completed_task("to discard\n")
+    assert wt_disc.exists()
+    disc_res = svc.worktree_action(tid_disc, "discard")
+    assert disc_res == {"status": "discarded", "task_id": tid_disc}
+    assert not wt_disc.exists()
+    task_disc, _ = svc.db.get_task_and_turn(tid_disc)
+    assert task_disc["apply_status"] == "discarded"
+
+    # 2. Normal apply with switch OFF cleans up worktree after apply (no dictionary or plan needed)
+    tid_app, sha_app, wt_app = _make_completed_task("applied with cleanup\n")
+    assert wt_app.exists()
+    app_res = svc.worktree_action(tid_app, "apply", expected_patch_sha256=sha_app, require_review_match=False)
+    assert app_res["status"] == "applied"
+    assert not wt_app.exists()
+    assert (repo / "hello.txt").read_text(encoding="utf-8") == "applied with cleanup\n"
+
+    # 3. Discarding an already-applied task is rejected
+    with pytest.raises(BrokerDBError) as ei_disc_applied:
+        svc.worktree_action(tid_app, "discard")
+    assert ei_disc_applied.value.code == ErrorCode.PERMISSION_ERROR
+
+
+def test_apply_switch_off_existing_rejections_pre_image_recovery_and_resolve_applied(tmp_path: Path) -> None:
+    """Cover switch-off dirty/HEAD/hash rejections, pre-image crash replay, and resolve_conflict(applied)."""
+    import json
+    import time
+
+    # 1. Existing rejections on normal apply (switch OFF): wrong sha, dirty tree, moved HEAD
+    repo1 = _init_repo(tmp_path / "repo1")
+    db1, sd1, tid1, sha1 = _setup_write_task_with_artifact(tmp_path / "c1", repo1)
+    wt1 = sd1 / "worktrees" / tid1
+    assert wt1.exists()
+
+    with pytest.raises(BrokerDBError) as ei_sha:
+        apply_task(db1, sd1, tid1, expected_patch_sha256="0" * 64, require_plan_review=False)
+    assert ei_sha.value.code == ErrorCode.PATCH_MISMATCH
+    assert wt1.exists()
+
+    (repo1 / "dirty.txt").write_text("untracked\n", encoding="utf-8")
+    with pytest.raises(BrokerDBError) as ei_dirty:
+        apply_task(db1, sd1, tid1, expected_patch_sha256=sha1, require_plan_review=False)
+    assert ei_dirty.value.code == ErrorCode.CONFLICT_MANUAL
+    assert "not clean" in ei_dirty.value.message.lower()
+    assert wt1.exists()
+    (repo1 / "dirty.txt").unlink()
+
+    (repo1 / "moved.txt").write_text("new commit\n", encoding="utf-8")
+    subprocess.run(["git", "add", "moved.txt"], cwd=repo1, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "move head"], cwd=repo1, check=True)
+    with pytest.raises(BrokerDBError) as ei_head:
+        apply_task(db1, sd1, tid1, expected_patch_sha256=sha1, require_plan_review=False)
+    assert ei_head.value.code == ErrorCode.CONFLICT_MANUAL
+    assert "baseline moved" in ei_head.value.message.lower()
+    assert wt1.exists()
+
+    # 2. Pre-image crash recovery: applying journal exists before any working-tree write -> safe replay + cleanup
+    repo2 = _init_repo(tmp_path / "repo2")
+    db2, sd2, tid2, sha2 = _setup_write_task_with_artifact(tmp_path / "c2", repo2)
+    task2, turn2 = db2.get_task_and_turn(tid2)
+    manifest2 = json.loads((Path(turn2["artifact_dir"]) / "manifest.json").read_text(encoding="utf-8"))
+    pre_index_tree = subprocess.check_output(["git", "write-tree"], cwd=repo2, text=True).strip()
+    now = time.time()
+    with db2.immediate() as conn:
+        conn.execute(
+            "INSERT INTO apply_journals("
+            "journal_id, task_id, turn_id, repo_root, target_branch, base_oid, pre_index_tree, "
+            "patch_sha256, per_path_hashes_json, status, created_at, updated_at"
+            ") VALUES ('j-pre-crash', ?, 1, ?, ?, ?, ?, ?, ?, 'applying', ?, ?)",
+            (
+                tid2,
+                str(repo2.resolve()),
+                task2["target_branch"],
+                task2["base_oid"],
+                pre_index_tree,
+                sha2,
+                json.dumps(manifest2),
+                now,
+                now,
+            ),
+        )
+        conn.execute("UPDATE tasks SET apply_status='applying', updated_at=? WHERE task_id=?", (now, tid2))
+
+    rec_pre = apply_task(db2, sd2, tid2, expected_patch_sha256=sha2, require_plan_review=False)
+    assert rec_pre["status"] == "applied"
+    assert rec_pre["recovered"] == "pre_image_replayed"
+    assert (repo2 / "hello.txt").read_text(encoding="utf-8") == "hello updated\n"
+    assert not (sd2 / "worktrees" / tid2).exists()
+
+    # 3. Manual conflict resolution with resolution='applied' -> cleans worktree & allows idempotent retry
+    repo3 = _init_repo(tmp_path / "repo3")
+    db3, sd3, tid3, sha3 = _setup_write_task_with_artifact(tmp_path / "c3", repo3)
+
+    def _boom() -> None:
+        raise RuntimeError("CRASH_FOR_MANUAL_APPLIED")
+
+    with pytest.raises(RuntimeError, match="CRASH_FOR_MANUAL_APPLIED"):
+        apply_task(db3, sd3, tid3, expected_patch_sha256=sha3, require_plan_review=False, crash_after_write_hook=_boom)
+    (repo3 / "hello.txt").write_text("manually merged\n", encoding="utf-8")
+    with pytest.raises(BrokerDBError) as ei_cm:
+        apply_task(db3, sd3, tid3, expected_patch_sha256=sha3, require_plan_review=False)
+    assert ei_cm.value.code == ErrorCode.CONFLICT_MANUAL
+
+    res_ra = resolve_conflict(db3, sd3, tid3, "applied", note="merged manually")
+    assert res_ra["status"] == "resolved_applied"
+    assert not (sd3 / "worktrees" / tid3).exists()
+    idem = apply_task(db3, sd3, tid3, expected_patch_sha256=sha3, require_plan_review=False)
+    assert idem["status"] == "resolved_applied" and idem["idempotent"] is True
