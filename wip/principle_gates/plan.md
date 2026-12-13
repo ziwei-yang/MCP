@@ -430,7 +430,7 @@
 
 **上线顺序**：
 1. 把 `mcp` `master` 合进 `feat/principle-gates`，重跑 `mcp` 与 `01_shared_headers` 全套测试。
-2. 获使用者批准后，先将 `mcp` 功能分支并入 `master`（库内开关默认关闭，新旧会话合入行为不变）。
+2. 获使用者批准后，先将 `mcp` 功能分支并入 `master`（库内开关默认关闭，新旧会话合入行为不变）。并入后主会话马上单独跑一次 `agent-broker plan-gate disable`（开关本来就是关的），让数据库的升级由这一条命令独自完成，再跑 `agent-broker plan-gate status` 确认；原因见文末「T9–T13 实现记录」里并发初始化那个偶发失败。
 3. 获使用者批准后，将 `01_shared_headers` 功能分支并入 `main`，本机跑 `bash /Users/hft/Proj/01_shared_headers/rules/sync_rules.sh` 与 `--check`（`hft_zwy` 走 `nucsync` → NUC 获准提交 → 本机 `git align`）。
 4. 修改 `~/.gemini/config/hooks.json:86` 的 `rule-dictionary` `PreToolUse` matcher 加入 `ask_question`（先记下修改前时间 `2026-12-11 05:03:39`；Claude Code 无 matcher 不动）。
 5. **核对每个开着会话的 hook 都在起作用**（由主会话做；能逐个对应才算通过，按个数和时间对上不算）：
@@ -660,5 +660,5 @@
 
 实现中抓到两个时过时不过的测试，都不是这份计划的改动带来的，这份计划里不修：
 
-- `tests/test_token_status_migration.py::test_concurrent_init_on_legacy_db_never_duplicates_columns`：报错是 `sqlite3.OperationalError: database is locked`。单独连跑 25 次，主仓旧版（`master` `6a82d57`）失败 1 次，功能分支失败 2 次，两边都有。它测的是多个进程同时初始化一份旧数据库。上线时新版命令行第一次升级正在使用的数据库就是这种情形，所以上线第 2 步之前要先由主会话单独跑一次 `agent-broker plan-gate status` 之外的任何一条新版命令完成升级，再让别的会话用；这条已补进上线步骤的注意事项。根因没有查，另开 issue。
+- `tests/test_token_status_migration.py::test_concurrent_init_on_legacy_db_never_duplicates_columns`：报错是 `sqlite3.OperationalError: database is locked`。单独连跑 25 次，主仓旧版（`master` `6a82d57`）失败 1 次，功能分支失败 2 次，两边都有。它测的是多个进程同时初始化一份旧数据库。上线时新版命令行第一次升级正在使用的数据库就是这种情形，所以上线第 2 步（`mcp` 并入 `master`）之后，主会话要马上单独跑一条会升级数据库的新版命令（`agent-broker plan-gate disable`，开关本来就是关的，不改变行为），确认升级完成，再去做后面的步骤，避免由几个会话同时碰上第一次升级；这句已加在上线第 2 步后面。根因没有查，这份计划里不修，做完后另开 issue 报给使用者。
 - `tests/test_rule_dict_hooks.py::test_quiet_fast_path_latency_and_no_heavy_imports`：全套一起跑、机器忙的时候 hook 耗时的中间值偶尔超过 100 毫秒的门槛（子代理见到 113.8 毫秒），单独跑通过。T12 实测不是合入的工具调用约 53 毫秒。
