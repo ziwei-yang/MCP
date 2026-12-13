@@ -662,3 +662,9 @@
 
 - `tests/test_token_status_migration.py::test_concurrent_init_on_legacy_db_never_duplicates_columns`：报错是 `sqlite3.OperationalError: database is locked`。单独连跑 25 次，主仓旧版（`master` `6a82d57`）失败 1 次，功能分支失败 2 次，两边都有。它测的是多个进程同时初始化一份旧数据库。上线时新版命令行第一次升级正在使用的数据库就是这种情形，所以上线第 2 步（`mcp` 并入 `master`）之后，主会话要马上单独跑一条会升级数据库的新版命令（`agent-broker plan-gate disable`，开关本来就是关的，不改变行为），确认升级完成，再去做后面的步骤，避免由几个会话同时碰上第一次升级；这句已加在上线第 2 步后面。根因没有查，这份计划里不修，做完后另开 issue 报给使用者。
 - `tests/test_rule_dict_hooks.py::test_quiet_fast_path_latency_and_no_heavy_imports`：全套一起跑、机器忙的时候 hook 耗时的中间值偶尔超过 100 毫秒的门槛（子代理见到 113.8 毫秒），单独跑通过。T12 实测不是合入的工具调用约 53 毫秒。
+
+### T14、T15 实现记录（2026-12-13）
+
+- T14：新增 `tests/test_plan_gate_compat.py`（16 个用例）、`tests/test_plan_gate_rollback.py` 加 1 个用例；没有改任何实现代码。第 1 部分动作表 7 行、评审记录里举过的每个出错过程、两种占库情形、回退和没升级的旧库，各有对应测试并通过。占库实测：读阶段等不到 0.886 秒后放行；写记录阶段判拒遇锁仍拒 0.491 秒、判放行遇锁仍放行 0.476 秒。主会话环境全套连跑 2 次：827 通过、1 跳过。整个分支相对 `master` 没有新增锁和数据库触发器。
+- T15：`01_shared_headers` 功能分支 `68682ac`，`rule_dictionary.md` 的 `dispatch` 条目末尾加一行所属计划的写法（改后 1611 字节，上限 2048）；97 个测试通过，字典检查通过。
+- 还没做、要等使用者批准的：两个仓并入主分支、同步规则到三个仓、改 AGY 的 hook 配置、核对每个开着的会话、打开开关、T7 在真实会话里走一遍。

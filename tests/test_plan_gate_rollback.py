@@ -635,3 +635,238 @@ def test_full_rollback_on_upgraded_db_with_db_plan_gate_switch(tmp_path: Path) -
         assert j_old["apply_category"] is None
         assert j_old["plan_paths_json"] is None
         assert j_old["plan_body_edits_json"] is None
+
+
+def test_unupgraded_legacy_db_hook_treats_off_and_disable_restores_hook_for_old_and_new(
+    tmp_path: Path,
+) -> None:
+    """Verify:
+    1. On a legacy DB created by OLD_SRC (no ``runtime_flags`` table), NEW hook treats switch as
+       OFF, allows code apply without plan, and does NOT create new tables.
+    2. After NEW_SRC upgrades DB & enables switch, NEW hook denies unreviewed old-session code
+       apply and records ``plan_apply_rejections``.
+    3. After ``_cmd_plan_gate('disable')``, NEW hook immediately allows unreviewed code apply for
+       both old and new sessions; config stays old-format; tables/columns/history stay intact.
+    """
+    old_src = _require_expected_old_src()
+
+    state_dir = tmp_path / "state"
+    cfg_path = tmp_path / "config.yaml"
+    cache_dir = tmp_path / "hook_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / "rule_dict_mode").write_text("enforce\n", encoding="utf-8")
+    shared_dict = _write_shared_rule_dict(tmp_path / "shared_rules" / "rule_dictionary.md")
+    target_repo = _init_git_repo(
+        tmp_path / "target_repo",
+        {"README.md": "hello\n", "src/app.py": "print('v1')\n"},
+    )
+
+    # 1. Legacy DB created strictly by OLD_SRC (no runtime_flags / plan_reviews / hook_checks tables)
+    legacy_init_code = textwrap.dedent(
+        """
+        import json, os, sys
+        from pathlib import Path
+        import agent_broker
+        from agent_broker.config import DEFAULT_CONFIG_YAML
+        from agent_broker.git_ops import capture_immutable_artifact, create_worktree
+        from agent_broker.models import AttemptStatus, QuotaSnapshot, WindowUsage
+        from agent_broker.proc import compute_cred_fingerprint
+        from agent_broker.runner import BrokerService
+
+        a = json.loads(sys.argv[1])
+        assert Path(agent_broker.__file__).resolve().is_relative_to(Path(a["expected_src"]).resolve())
+        cfg_path = Path(a["cfg_path"])
+        cfg_path.write_text(DEFAULT_CONFIG_YAML, encoding="utf-8")
+        os.chmod(cfg_path, 0o600)
+
+        state_dir = Path(a["state_dir"])
+        repo = Path(a["target_repo"])
+        svc = BrokerService(config_path=cfg_path, state_dir=state_dir)
+        cfg, warns = svc.load_config()
+        assert warns == [], warns
+        for acc_id, drv, bucket in (("agy_acc01", "agy", "gemini"), ("codex_acc01", "codex", "default")):
+            seq = svc.db.acquire_probe_lease(acc_id, 10.0)
+            assert seq is not None
+            svc.db.commit_probe_snapshot(
+                cfg, acc_id, f"{acc_id}@example.com", compute_cred_fingerprint([]), seq, 1.0,
+                [QuotaSnapshot("", drv, bucket, {"5h": WindowUsage("5h", 5.0), "7d": WindowUsage("7d", 5.0)}, True, seq, 1.0, 2.0)],
+            )
+
+        created = svc.create_task(role="implement", prompt="legacy code edit", workdir=str(repo))
+        tid = created["task_id"]
+        task, _ = svc.db.get_task_and_turn(tid)
+        wt = state_dir / "worktrees" / tid
+        create_worktree(Path(task["repo_root"]), task["base_oid"], wt)
+        (wt / "src/app.py").write_text("print('legacy-before-upgrade')\\n", encoding="utf-8")
+        art = capture_immutable_artifact(wt, task["base_oid"], state_dir / "artifacts" / f"{tid}_t1")
+        cl = svc.db.claim_attempt(cfg, tid, 1, 111, "leg-s1")
+        assert cl.claimed and cl.attempt_id
+        svc.db.cas_start_running(cl.attempt_id, 112, "leg-w1", 900)
+        svc.db.cas_complete_attempt(
+            cl.attempt_id, status=AttemptStatus.COMPLETED, summary={"ok": True},
+            session_id="sess-leg", patch_sha256=art.patch_sha256,
+            artifact_dir=str(art.artifact_dir), worktree_path=str(wt),
+        )
+        print(json.dumps({"task_id": tid, "patch_sha256": art.patch_sha256}))
+        """
+    )
+    leg_task = _run_py_with_src(
+        old_src,
+        legacy_init_code,
+        {
+            "expected_src": str(old_src),
+            "cfg_path": str(cfg_path),
+            "state_dir": str(state_dir),
+            "target_repo": str(target_repo),
+        },
+    )
+
+    with sqlite3.connect(state_dir / "state.db") as conn:
+        tables_before = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert "runtime_flags" not in tables_before
+
+    # NEW hook on unupgraded DB: treats missing runtime_flags as switch OFF (allow) and does NOT create tables!
+    hook_probe_code = textwrap.dedent(
+        """
+        import json, sys
+        from pathlib import Path
+        import agent_broker
+        from agent_broker.principle_hook import handle_hook
+
+        a = json.loads(sys.argv[1])
+        assert Path(agent_broker.__file__).resolve().is_relative_to(Path(a["expected_src"]).resolve())
+        payload = json.dumps({
+            "conversationId": "conv-rb-1",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agent-broker",
+                    "ToolName": "worktree_action",
+                    "Arguments": {
+                        "task_id": a["task_id"],
+                        "action": "apply",
+                        "expected_patch_sha256": a["patch_sha256"],
+                    },
+                },
+            },
+        })
+        out = handle_hook("agy-pre-tool", payload, cache_dir=a["cache_dir"], state_dir=a["state_dir"])
+        print(json.dumps({"out": out}))
+        """
+    )
+    hk_unupgraded = _run_py_with_src(
+        NEW_SRC,
+        hook_probe_code,
+        {
+            "expected_src": str(NEW_SRC),
+            "task_id": leg_task["task_id"],
+            "patch_sha256": leg_task["patch_sha256"],
+            "cache_dir": str(cache_dir),
+            "state_dir": str(state_dir),
+        },
+    )
+    assert hk_unupgraded["out"] == '{"decision":"allow"}\n'
+
+    with sqlite3.connect(state_dir / "state.db") as conn:
+        tables_after_hook = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert "runtime_flags" not in tables_after_hook
+
+    # 2. Upgrade DB & enable plan-gate -> NEW hook now DENIES that exact old-session task!
+    toggle_code = textwrap.dedent(
+        """
+        import argparse, io, json, sys
+        from contextlib import redirect_stderr, redirect_stdout
+        from agent_broker.cli import _cmd_plan_gate
+
+        a = json.loads(sys.argv[1])
+        ob, eb = io.StringIO(), io.StringIO()
+        with redirect_stdout(ob), redirect_stderr(eb):
+            rc = _cmd_plan_gate(argparse.Namespace(action=a["action"], shared_dict=a.get("shared_dict"), state_dir=a["state_dir"]))
+        assert rc == 0, eb.getvalue()
+        print(json.dumps(json.loads(ob.getvalue())))
+        """
+    )
+    en_res = _run_py_with_src(
+        NEW_SRC,
+        toggle_code,
+        {"action": "enable", "shared_dict": str(shared_dict), "state_dir": str(state_dir)},
+    )
+    assert en_res["enabled"] is True
+
+    hk_enabled = _run_py_with_src(
+        NEW_SRC,
+        hook_probe_code,
+        {
+            "expected_src": str(NEW_SRC),
+            "task_id": leg_task["task_id"],
+            "patch_sha256": leg_task["patch_sha256"],
+            "cache_dir": str(cache_dir),
+            "state_dir": str(state_dir),
+        },
+    )
+    assert json.loads(hk_enabled["out"])["decision"] == "deny"
+
+    # 3. Disable plan-gate -> NEW hook immediately ALLOWS again, OLD_SRC applies cleanly, history preserved!
+    dis_res = _run_py_with_src(
+        NEW_SRC,
+        toggle_code,
+        {"action": "disable", "shared_dict": None, "state_dir": str(state_dir)},
+    )
+    assert dis_res["enabled"] is False
+
+    hk_disabled = _run_py_with_src(
+        NEW_SRC,
+        hook_probe_code,
+        {
+            "expected_src": str(NEW_SRC),
+            "task_id": leg_task["task_id"],
+            "patch_sha256": leg_task["patch_sha256"],
+            "cache_dir": str(cache_dir),
+            "state_dir": str(state_dir),
+        },
+    )
+    assert hk_disabled["out"] == '{"decision":"allow"}\n'
+
+    old_apply_code = textwrap.dedent(
+        """
+        import json, sys
+        from pathlib import Path
+        import agent_broker
+        from agent_broker.runner import BrokerService
+
+        a = json.loads(sys.argv[1])
+        assert Path(agent_broker.__file__).resolve().is_relative_to(Path(a["expected_src"]).resolve())
+        svc = BrokerService(config_path=Path(a["cfg_path"]), state_dir=Path(a["state_dir"]))
+        res = svc.worktree_action(
+            a["task_id"], "apply", expected_patch_sha256=a["patch_sha256"], require_review_match=False
+        )
+        print(json.dumps(res))
+        """
+    )
+    applied_old = _run_py_with_src(
+        old_src,
+        old_apply_code,
+        {
+            "expected_src": str(old_src),
+            "cfg_path": str(cfg_path),
+            "state_dir": str(state_dir),
+            "task_id": leg_task["task_id"],
+            "patch_sha256": leg_task["patch_sha256"],
+        },
+    )
+    assert applied_old["status"] == "applied"
+    assert (target_repo / "src/app.py").read_text(encoding="utf-8") == "print('legacy-before-upgrade')\n"
+
+    # Verify old-format YAML and historical rejection row + tables/columns remain intact
+    assert set(yaml.safe_load(cfg_path.read_text(encoding="utf-8"))["defaults"]["safety"].keys()) == {
+        "extra_forbidden_models"
+    }
+    with sqlite3.connect(state_dir / "state.db") as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert {"plan_reviews", "plan_apply_rejections", "runtime_flags", "plan_apply_hook_checks"}.issubset(tables)
+        aj_cols = {r[1] for r in conn.execute("PRAGMA table_info(apply_journals)").fetchall()}
+        assert {"apply_category", "plan_paths_json", "plan_body_edits_json"}.issubset(aj_cols)
+        rej_cnt = conn.execute(
+            "SELECT COUNT(*) FROM plan_apply_rejections WHERE task_id=?", (leg_task["task_id"],)
+        ).fetchone()[0]
+        assert rej_cnt == 1
