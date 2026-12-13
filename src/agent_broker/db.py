@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import fcntl
 import json
 from pathlib import Path
+import random
 import sqlite3
 import time
 from typing import TYPE_CHECKING, Any, Iterator
@@ -584,14 +585,37 @@ class BrokerDB:
             isolation_level=None,  # explicit BEGIN IMMEDIATE control
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
 
+    def _ensure_wal_mode(self, conn: sqlite3.Connection, *, max_retries: int = 12) -> None:
+        for attempt in range(max_retries + 1):
+            row = conn.execute("PRAGMA journal_mode;").fetchone()
+            if row is not None and str(row[0]).lower() == "wal":
+                return
+            try:
+                res = conn.execute("PRAGMA journal_mode=WAL;").fetchone()
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", None)
+                if code is not None:
+                    retryable = (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                else:
+                    msg = str(exc).lower()
+                    retryable = "locked" in msg or "busy" in msg
+                if retryable and attempt < max_retries:
+                    time.sleep(min(0.01 * (attempt + 1), 0.08) * random.uniform(0.5, 1.5))
+                    continue
+                raise
+            mode = str(res[0]).lower() if res is not None else ""
+            if mode == "wal":
+                return
+            raise sqlite3.OperationalError(f"failed to enable WAL journal_mode: got {mode!r}")
+
     def _init_schema(self) -> None:
         conn = self._connect()
         try:
+            self._ensure_wal_mode(conn)
             conn.executescript(SCHEMA_SQL)
             with self._immediate_on(conn):
                 task_cols = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
