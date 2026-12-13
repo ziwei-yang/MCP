@@ -376,13 +376,15 @@
 - **单调总截止时间与逐段预算（核对最坏情况 < 5.0s）**：
   - `handle_hook` 入口即记录 `deadline = time.monotonic() + 3.5`（留 1.5s 给进程冷启 ~0.3–0.5s、规则字典与客户端 5.0s 上限余量）；定义 `rem() = deadline - time.monotonic()`。
   - **读库开关与只读预判**：若 `rem() <= 0.1` 直接 fail-open；以只读 URI `file:<db>?mode=ro` 打开，`read_s = min(0.8, rem())`（`timeout=read_s`、`PRAGMA busy_timeout=int(read_s*1000)`）。缺库/缺 `runtime_flags` 表/开关为关则直接走后续规则字典逻辑。
-  - **只读预判（严格照 `git_ops.py` 顺序）**：任务/最新轮存在 → Step 1 同仓无未决 `applying`/`conflict_manual` → Step 2 非 `applied`/`resolved_applied` → Step 3 分支与 `HEAD`（合用 1 次 `git rev-parse --abbrev-ref HEAD HEAD`）和工作区干净（1 次 `git status --porcelain --untracked-files=normal`），每次 `git` 均用 `timeout=min(0.8, rem())`（`rem() <= 0.1` 或超时则 fail-open）→ `manifest.json` 存在 → Step 4 非 `BLOCKED_TASK_APPLY_STATUSES`、最新轮 `completed`、`patch_sha256` 一致、`require_review_match=True` 且 `reviews` 有记录时无 `pending` 且最新为 `approved`。任一条不满足即不插手、零库写入。
+  - **只读预判（严格照 `git_ops.py` 顺序）**：任务/最新轮存在 → Step 1 同仓无未决 `applying`/`conflict_manual` → Step 2 非 `applied`/`resolved_applied` → Step 3 分支与 `HEAD`（合用 1 次 `git rev-parse HEAD --abbrev-ref HEAD`：第 1 行是 40 位的提交号，第 2 行是分支名；参数顺序不能反，反过来两行都是分支名，预判会一直以为 `HEAD` 变了、检查永远不触发）和工作区干净（1 次 `git status --porcelain --untracked-files=normal`），每次 `git` 均用 `timeout=min(0.8, rem())`（`rem() <= 0.1` 或超时则 fail-open）→ `manifest.json` 存在 → Step 4 非 `BLOCKED_TASK_APPLY_STATUSES`、最新轮 `completed`、`patch_sha256` 一致、`require_review_match=True` 且 `reviews` 有记录时无 `pending` 且最新为 `approved`。任一条不满足即不插手、零库写入。
   - **共享检查与写记录**：调 `evaluate_apply_plan_gate`。
     - **判拒绝**：重算 `r = rem()`；**若 `r <= 0.15`，直接跳过写 `plan_apply_rejections` 立刻返回拒绝**；否则在独立 `try/except` 中用 `write_s = min(0.4, r - 0.1)` 写 `plan_apply_rejections`，**写入失败也仍然返回拒绝**（AGY `{"decision":"deny","reason":...}`，Claude `permissionDecision:"deny"`），不标 `edited`。
     - **判放行**：计算 `plan_body_edits`（纯文档也算），若 `rem() > 0.15` 在独立 `try/except` 中用 `write_s = min(0.4, rem() - 0.1)` 写 `plan_apply_hook_checks`，再走既有规则字典流程。
   - **最坏耗时核对**：冷启（≤ 0.5s）+ `handle_hook` 全程受同一 `deadline = t0 + 3.5s` 约束（最后一次写库最多用到 `deadline - 0.1s` 且超时即跳过）≤ **4.0s < 5.0s**（至少留 1.0s 余量，不会被客户端强杀成放行）。得出拒绝结论前的意外异常沿用外层 fail-open；不受 `rule_dict_mode` 影响，目标仓无字典也查。
 - **先写会失败的测试**：`tests/test_plan_gate_hook.py` 覆盖：Claude/AGY payload、AGY 字符串化 `"false"`/`"true"`/`'["wip/p.md"]'` 解码与拒绝 JSON；`rd_mode="legacy"` 与无字典仓仍拦截；开关关/缺表放行；全部前置条件逐条不满足时放行且零拒绝记录（含 `require_review_match=True` 无审核记录继续查、有未过审核放行）；有代码无计划拒且记 `plan_apply_rejections`；**多份计划一份收敛一份写错/路径无效整次拒绝**；备注/任务书固定行/纯文档含改计划正文放行并记 `plan_apply_hook_checks`；已判拒但写记录抛锁错或 `remaining <= 0.15s` 仍立刻返回拒绝；读阶段遇锁在预算内 fail-open；非合入调用零重导入（复跑 `test_rule_dict_hooks.py:682`）。
 - **验收命令**：`.venv/bin/python -B -m pytest -q -p no:cacheprovider tests/test_plan_gate_hook.py tests/test_rule_dict_hooks.py`
+
+- **记下客户端进程，供上线核对用**：hook 每次被调用时，用一次 `ps -axo pid=,ppid=,lstart=` 找出自己往上最多 6 层的祖先进程号和启动时间，写进 `state.json` 里本会话条目的 `client_pids`；条目里已有且不到一天的不重查、不重写。这一步放在所有判断之后、只在还有剩余时间时做，出任何错都忽略，不影响 hook 的放行或拒绝结果，也不计入合入检查的时限预算（单独给 0.3 秒上限）。沿用 `state.json` 现有的写法，不新增锁。测试：假的进程表下能记到父进程和祖父进程；一天内不重记；`ps` 失败时 hook 的输出不变。
 
 #### T13 新版合入进程与统计/归因同步
 
@@ -418,11 +420,11 @@
 | [plan.md:288](file:///Users/hft/Proj/mcp_principle_gates/wip/principle_gates/plan.md#L288)（发现情况） | `defaults.safety` 新配置键进白名单 | 撤两配置键，白名单改为 `runtime_flags` 与 `plan_apply_hook_checks` 两表 |
 | [plan.md:293-295](file:///Users/hft/Proj/mcp_principle_gates/wip/principle_gates/plan.md#L293-L295)（T6） | 关开关配置跑测试、改无路径用例、发新旧 YAML 测回退、换会话再开开关 | 改为按 T9/T14 双版本验收；上线不换会话不改配置，走 `plan-gate enable` |
 | [plan.md:300-303](file:///Users/hft/Proj/mcp_principle_gates/wip/principle_gates/plan.md#L300-L303)（T7） | 仅按新版 `plan_paths` 与 `get_result` 走查 | 补入真实开着的旧会话走查（hook 拒、`note`/任务书固定行放行、固定行审计划与续审） |
-| [plan.md:448](file:///Users/hft/Proj/mcp_principle_gates/wip/principle_gates/plan.md#L448)（R3） | 「把 `require_plan_review_on_apply` 设为 `false`，确认配置已生效」 | 改为执行 `agent-broker plan-gate disable` 并用 `plan-gate status` 确认 |
-| [plan.md:451](file:///Users/hft/Proj/mcp_principle_gates/wip/principle_gates/plan.md#L451)（R6） | 「用新版发布旧格式配置去掉两键……换回旧 CLI、MCP 服务和会话」 | 改为先 `plan-gate disable` 并处理未决 journal；无需改配置或换会话，退代码直接退仓同步 |
-| [plan.md:457](file:///Users/hft/Proj/mcp_principle_gates/wip/principle_gates/plan.md#L457)（不由子代理做） | 「发布配置、切换 CLI 和 MCP 服务或会话」 | 改为「执行 `plan-gate enable/disable`、核对活会话 hook 状态」（无发布配置、无换会话） |
-| [plan.md:463](file:///Users/hft/Proj/mcp_principle_gates/wip/principle_gates/plan.md#L463)（需使用者批准） | 「启用配置」 | 改为「`plan-gate` 开关启用、声明写法及有未挂 hook 会话时的决定」 |
-| [plan.md:466-474](file:///Users/hft/Proj/mcp_principle_gates/wip/principle_gates/plan.md#L466-L474)（文件清单） | 列两配置键、`test_planner_role.py` 改无路径用例、主会话改 broker 配置 | 新增补 5 个测试文件；修改撤两配置键与 `test_planner_role` 改动，白名单改两新表；主会话去掉改 broker 配置、改为跑 `plan-gate enable/disable` |
+| 本部分「R3」 | 「把 `require_plan_review_on_apply` 设为 `false`，确认配置已生效」 | 改为执行 `agent-broker plan-gate disable` 并用 `plan-gate status` 确认 |
+| 本部分「R6」 | 「用新版发布旧格式配置去掉两键……换回旧 CLI、MCP 服务和会话」 | 改为先 `plan-gate disable` 并处理未决 journal；无需改配置或换会话，退代码直接退仓同步 |
+| 本部分「不由子代理做」 | 「发布配置、切换 CLI 和 MCP 服务或会话」 | 改为「执行 `plan-gate enable/disable`、核对活会话 hook 状态」（无发布配置、无换会话） |
+| 本部分「需使用者批准」 | 「启用配置」 | 改为「`plan-gate` 开关启用、声明写法及有未挂 hook 会话时的决定」 |
+| 本部分「文件清单」 | 列两配置键、`test_planner_role.py` 改无路径用例、主会话改 broker 配置 | 新增补 5 个测试文件；修改撤两配置键与 `test_planner_role` 改动，白名单改两新表；主会话去掉改 broker 配置、改为跑 `plan-gate enable/disable` |
 
 #### 上线步骤与回退步骤（主会话清单）
 
@@ -431,11 +433,13 @@
 2. 获使用者批准后，先将 `mcp` 功能分支并入 `master`（库内开关默认关闭，新旧会话合入行为不变）。
 3. 获使用者批准后，将 `01_shared_headers` 功能分支并入 `main`，本机跑 `bash /Users/hft/Proj/01_shared_headers/rules/sync_rules.sh` 与 `--check`（`hft_zwy` 走 `nucsync` → NUC 获准提交 → 本机 `git align`）。
 4. 修改 `~/.gemini/config/hooks.json:86` 的 `rule-dictionary` `PreToolUse` matcher 加入 `ask_question`（先记下修改前时间 `2026-12-11 05:03:39`；Claude Code 无 matcher 不动）。
-5. **核对每个开着会话的 hook 都在起作用**（`ps` 在只读沙箱被拒，必须由主会话执行）：
-   - 先核对 `~/.cache/agent-broker-hooks/rule_dict_mode` 为 `enforce`（或 `observe`）；基准时间为 Claude `2026-12-11 04:49:04`（`~/.claude/settings.json`）、AGY `2026-12-11 05:03:39`（`worktree_action` 进 `hooks.json` 的时间）。
-   - 主会话运行 `ps -eo pid,ppid,lstart,command | grep -E 'agent-broker-mcp|claude|agy' | grep -v grep`，列出全部活着的 `agent-broker-mcp` 进程及其父进程 `PID`、`lstart`。
-   - 逐个映射父会话到 `~/.cache/agent-broker-hooks/state.json`：Claude 父进程读 `~/.claude/sessions/<PID>.json` 取 `sessionId` 和 `procStart`；AGY 父进程用 `lsof -p <PID> 2>/dev/null | grep '/.gemini/antigravity-cli/conversations/.*\.db'`（无结果时对照该会话窗口的 `conversationId`）取 `<conversationId>`；算 `sha256(id)[:16]` 查 `state.json` 是否有 `rd:<engine>:<hash16>`（或 `rdobs:...`）。
-   - 已有 `rd:*` 即确认生效；无 `rd:*` 但父进程 `lstart` 晚于基准时间（如只读聊天 AGY 会话）的，在该会话触发一次无害匹配工具（Claude `Bash` `true` / AGY `run_command` `true`）复查出现 `rd:*`；**若任一活着的 `agent-broker-mcp` 的父进程 `lstart` 早于基准时间且无 `rd:*`，或无法映射到 `rd:*`，立刻停下不开开关，列出 PID、`lstart` 和会话 ID 报给使用者决定**。
+5. **核对每个开着会话的 hook 都在起作用**（由主会话做；能逐个对应才算通过，按个数和时间对上不算）：
+   - 依据是 T12 让 hook 留下的进程记录：hook 每次被调用时，把自己往上的祖先进程号（到客户端进程为止，最多取 6 层）和各自的启动时间记进 `state.json` 里这个会话的条目（字段 `client_pids`，条目已有且不到一天的不重记）。hook 是客户端起的子进程，它的祖先里一定有那个客户端进程；`agent-broker-mcp` 也是同一个客户端进程起的。所以「某个开着的会话的 hook 在起作用」就等于「这个会话的 `agent-broker-mcp` 的父进程号，连同启动时间，出现在某条 hook 记录的 `client_pids` 里，且记录时间在 `mcp` 并入主分支之后」。这样两种客户端都能逐个对应，不需要知道会话号。
+   - 做法：`mcp` 并入主分支后等各会话照常使用一段时间；主会话运行 `ps -axo pid=,ppid=,lstart=,command=` 列出全部活着的 `agent-broker-mcp` 及其父进程，逐个到 `state.json` 的 `client_pids` 里找（进程号和启动时间都要对上，防进程号被重用）。
+   - **通过标准**：每一个活着的 `agent-broker-mcp` 的父进程都找到了并入之后的 hook 记录。
+   - **还没找到的**分两种：并入之后这个会话还没有调用过任何工具（它在闲着，闲着的会话也做不了合入）——等它下一次用工具后再查，或请使用者在那个会话里随便说一句让它动一下；用过工具却仍然没有记录——说明这个会话的 hook 没在起作用。只要还有一个没找到，就不打开开关，把进程号、启动时间和属于哪种客户端报给使用者决定。
+   - `claude bg-spare` 这类不是会话的后台进程：它如果带着 `agent-broker-mcp` 子进程，同样按上面的标准算；确认它不是会话、不会发起合入的依据要写明（例如它没有会话记录文件、没有对应的终端），拿不准就报给使用者。
+   - 先核对 `~/.cache/agent-broker-hooks/rule_dict_mode` 存在且不是关闭状态；合入检查本身不看这个模式，但 hook 脚本要被客户端调用到才行。
 6. 确认无未决 `applying`/`conflict_manual` journal 后执行：`agent-broker plan-gate enable --shared-dict /Users/hft/Proj/01_shared_headers/rules/rule_dictionary.md`，并跑 `agent-broker plan-gate status` 核对开启。
 7. 真实会话验收（不关旧会话）：旧会话走「无计划代码合入被 hook 拒 → 任务书固定行审计划与续审收敛 → 备注 `plan=` 合入放行」「备注 `category=mechanical_batch` 合入并在 `dashboard` 计 1 次」「纯文档直接合入」；新会话走正式参数合入；有字典仓两客户端各测一次提问工具首次退回与第二次放行。
 
@@ -624,3 +628,11 @@
 | 缺「多份计划一份有效一份写错整次拒绝」的用例 | P2 | 接受 | T10、T12、T14 各补一例 |
 | T12 几处细节没写明（AGY 字符串参数、快速判断只用标准库、默认状态目录） | P2 | 接受 | 已写明 |
 | T15 是不是多做；T9 之后回退测试会暂时失败；帮助语 | P2 | 接受 | T15 保留并写明对应第 1 部分第 3、4 条（让会话知道固定行的写法）；回退测试在 T9 里一并改；帮助语在 T11 改 |
+
+第 2 部分 T9–T15 审核第 2 轮（单路 Neon）：0 个 P0 / 2 个 P1 / 1 个 P2。上一轮 3 个 P1 中两个确认已解决；审核方确认 T14 两种占库的测法是对的。
+
+| 问题 | 分级 | 接受或拒绝 | 应对或理由 |
+|---|---|---|---|
+| 修订时把取提交号和分支名合成一条 `git` 命令，参数顺序写反，实际两行都是分支名；照做的话 hook 永远以为 `HEAD` 变了，检查一次都不触发 | P1 | 接受 | 改成正确的参数顺序并写明原因 |
+| 上线核对仍把已经证实行不通的 `lsof` 写成主办法；按个数和时间对上不能算通过 | P1 | 接受 | 换办法：T12 让 hook 记下自己的祖先进程号，上线时拿每个活着的 `agent-broker-mcp` 的父进程号去对，两种客户端都能逐个对应；对不上的不打开开关、报使用者 |
+| 冲突句对照表里的行号又漂了 | P2 | 接受 | 改成只写小节名 |
