@@ -172,6 +172,9 @@ def build_seatbelt_profile(*, writable_dirs: Sequence[str], writable_files: Sequ
     for f in writable_files:
         lines.append(f"(allow file-write* (literal {_sbpl_str(f)}))")
         lines.append(f"(allow file-ioctl (literal {_sbpl_str(f)}))")
+    # 允许分配伪终端从设备（/dev/ttys000 等），避免 agy run_command 与只读 ssh 因 PTY 被拒
+    lines.append('(allow file-write* (regex #"^/dev/ttys[0-9]+$"))')
+    lines.append('(allow file-ioctl (regex #"^/dev/ttys[0-9]+$"))')
     return "\n".join(lines) + "\n"
 
 
@@ -333,7 +336,12 @@ def linux_writable_paths(pin_dir: Path) -> tuple[list[str], list[str]]:
         real = os.path.realpath(cand)
         if os.path.isdir(real) and real not in dirs:
             dirs.append(real)
-    files = [p for p in ("/dev/null", "/dev/tty") if os.path.exists(p)]
+    files = [
+        p
+        for p in ("/dev/null", "/dev/tty", "/dev/ptmx", "/dev/pts",
+                  "/dev/stdout", "/dev/stderr", "/dev/urandom", "/dev/random")
+        if os.path.exists(p)
+    ]
     return dirs, files
 
 

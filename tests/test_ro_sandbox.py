@@ -172,6 +172,19 @@ def test_seatbelt_profile_contains_required_paths_and_denies_default_write(
     assert "/dev/null" in profile
     assert "/dev/tty" in profile or not os.path.exists("/dev/tty")
     assert 'file-ioctl' in profile
+    assert '(allow file-write* (regex #"^/dev/ttys[0-9]+$"))' in profile
+    assert '(allow file-ioctl (regex #"^/dev/ttys[0-9]+$"))' in profile
+
+
+def test_linux_writable_paths_includes_pty_devices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin = tmp_path / "pin"
+    pin.mkdir()
+    monkeypatch.setattr(rs.os.path, "exists", lambda p: True)
+    _dirs, files = rs.linux_writable_paths(pin)
+    for dev in ("/dev/null", "/dev/tty", "/dev/ptmx", "/dev/pts"):
+        assert dev in files, dev
 
 
 def test_seatbelt_path_escaping_and_rejection() -> None:
@@ -544,6 +557,20 @@ def test_landlock_real_subprocess_on_linux(tmp_path: Path) -> None:
     dirs, files = rs.linux_writable_paths(pin)
     assert rs.verify_landlock_ro_rules(dirs, files, canary, pin) is True
     assert not canary.exists()
+    # PTY 分配必须可用（允许只读 ssh / 交互子命令）
+    payload = json.dumps({"dirs": dirs, "files": files})
+    code = (
+        "import json, os, pty, sys\n"
+        "from agent_broker.ro_sandbox import apply_landlock_ro_rules\n"
+        "d = json.loads(sys.argv[1])\n"
+        "apply_landlock_ro_rules(d['dirs'], d['files'])\n"
+        "m, s = pty.openpty()\n"
+        "os.write(s, b'ok')\n"
+        "assert os.read(m, 2) == b'ok'\n"
+        "os.close(m); os.close(s)\n"
+    )
+    p = subprocess.run([sys.executable, "-c", code, payload], capture_output=True, text=True, timeout=5)
+    assert p.returncode == 0, p.stderr
 
 
 # --------------------------------------------------------------------------- #
@@ -639,6 +666,25 @@ def ro_real_env():
                 leftover.rmdir()          # 仅在空目录时成功；其他进程在用则保留
             except OSError:
                 pass
+
+
+@pytest.mark.skipif(not DARWIN, reason="Seatbelt 仅 macOS")
+def test_real_sandbox_allows_pty_allocation_while_denying_writes(ro_real_env) -> None:
+    ctx = ro_real_env
+    code = (
+        "import os, pty\n"
+        "m, s = pty.openpty()\n"
+        "os.write(s, b'ok')\n"
+        "assert os.read(m, 2) == b'ok'\n"
+        "os.close(m); os.close(s)\n"
+        "print('PTY_OK')\n"
+    )
+    r = _run_sandboxed(ctx, [sys.executable, "-c", code])
+    assert r.returncode == 0 and "PTY_OK" in r.stdout, (r.returncode, r.stdout, r.stderr)
+    # 仓库文件依然严格禁止写入
+    r_w = _run_sandboxed(ctx, ["/bin/sh", "-c", f"echo bad >> {ctx.repo / 'file.txt'}"])
+    assert r_w.returncode != 0
+    assert _repo_snapshot(ctx.repo) == ctx.snapshot
 
 
 @pytest.mark.skipif(not DARWIN, reason="Seatbelt 仅 macOS")
