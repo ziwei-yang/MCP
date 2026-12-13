@@ -376,6 +376,124 @@ def read_plan_gate_settings_readonly(
         if conn is not None:
             conn.close()
 
+
+def query_latest_plan_review_for_plan(
+    conn: sqlite3.Connection,
+    plan_repo_root: str,
+    plan_rel_path: str,
+    plan_part: int,
+) -> dict[str, Any] | None:
+    """Return the latest review round for ``(plan_repo_root, plan_rel_path, plan_part)`` by actual turns.
+
+    First fetches the newest ``plan_reviews`` row (``latest_pr``, ordered by ``id DESC``).
+    Then checks whether ANY task previously bound to that ``(plan_repo_root, plan_rel_path, plan_part)``
+    has a newer ``turns`` row (``turn_id > max_bound_turn_id``) with no corresponding ``plan_reviews``
+    row and ``turns.created_at >= latest_pr.created_at`` (e.g. queued, cancelled before run, failed,
+    or running). If such a turn exists, that turn is the latest round and is NOT converged.
+    """
+    part = int(plan_part)
+    latest_pr_row = conn.execute(
+        "SELECT * FROM plan_reviews "
+        "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
+        "ORDER BY id DESC LIMIT 1",
+        (plan_repo_root, plan_rel_path, part),
+    ).fetchone()
+    if latest_pr_row is None:
+        return None
+
+    latest_pr = dict(latest_pr_row)
+    latest_created_at = float(latest_pr["created_at"])
+
+    unbound = conn.execute(
+        "SELECT "
+        "  t.task_id AS review_task_id, "
+        "  t.turn_id AS review_turn_id, "
+        "  t.status AS turn_status, "
+        "  t.error_code AS turn_error_code, "
+        "  t.created_at AS turn_created_at, "
+        "  t.ended_at AS turn_ended_at, "
+        "  b.submitted_path AS submitted_path, "
+        "  b.submitted_body_sha256 AS submitted_body_sha256, "
+        "  b.submitted_has_marker AS submitted_has_marker "
+        "FROM turns t "
+        "INNER JOIN ("
+        "  SELECT "
+        "    p.review_task_id, "
+        "    MAX(p.review_turn_id) AS max_bound_turn_id, "
+        "    ("
+        "      SELECT p2.submitted_path FROM plan_reviews p2 "
+        "      WHERE p2.review_task_id = p.review_task_id "
+        "        AND p2.plan_repo_root = ? AND p2.plan_rel_path = ? AND p2.plan_part = ? "
+        "      ORDER BY p2.id DESC LIMIT 1"
+        "    ) AS submitted_path, "
+        "    ("
+        "      SELECT p2.submitted_body_sha256 FROM plan_reviews p2 "
+        "      WHERE p2.review_task_id = p.review_task_id "
+        "        AND p2.plan_repo_root = ? AND p2.plan_rel_path = ? AND p2.plan_part = ? "
+        "      ORDER BY p2.id DESC LIMIT 1"
+        "    ) AS submitted_body_sha256, "
+        "    ("
+        "      SELECT p2.submitted_has_marker FROM plan_reviews p2 "
+        "      WHERE p2.review_task_id = p.review_task_id "
+        "        AND p2.plan_repo_root = ? AND p2.plan_rel_path = ? AND p2.plan_part = ? "
+        "      ORDER BY p2.id DESC LIMIT 1"
+        "    ) AS submitted_has_marker "
+        "  FROM plan_reviews p "
+        "  WHERE p.plan_repo_root = ? AND p.plan_rel_path = ? AND p.plan_part = ? "
+        "  GROUP BY p.review_task_id"
+        ") b ON t.task_id = b.review_task_id "
+        "WHERE t.turn_id > b.max_bound_turn_id "
+        "  AND t.created_at >= ? "
+        "  AND NOT EXISTS ("
+        "    SELECT 1 FROM plan_reviews pr_any "
+        "    WHERE pr_any.review_task_id = t.task_id AND pr_any.review_turn_id = t.turn_id"
+        "  ) "
+        "ORDER BY t.created_at DESC, t.turn_id DESC "
+        "LIMIT 1",
+        (
+            plan_repo_root,
+            plan_rel_path,
+            part,
+            plan_repo_root,
+            plan_rel_path,
+            part,
+            plan_repo_root,
+            plan_rel_path,
+            part,
+            plan_repo_root,
+            plan_rel_path,
+            part,
+            latest_created_at,
+        ),
+    ).fetchone()
+    if unbound is None:
+        return latest_pr
+
+    t_status = str(unbound["turn_status"] or "unknown")
+    t_err = unbound["turn_error_code"]
+    err_suffix = f" ({t_err})" if t_err else ""
+    return {
+        "id": None,
+        "review_task_id": str(unbound["review_task_id"]),
+        "review_turn_id": int(unbound["review_turn_id"]),
+        "plan_repo_root": plan_repo_root,
+        "plan_rel_path": plan_rel_path,
+        "plan_part": part,
+        "submitted_path": unbound["submitted_path"],
+        "submitted_body_sha256": unbound["submitted_body_sha256"],
+        "submitted_has_marker": unbound["submitted_has_marker"],
+        "completed_body_sha256": None,
+        "completed_has_marker": None,
+        "review_mode": None,
+        "single_lane_reason": None,
+        "status": t_status,
+        "converged": 0,
+        "reason": f"follow-up turn {int(unbound['review_turn_id'])} has status={t_status}{err_suffix} without converged plan review",
+        "lanes_json": None,
+        "created_at": unbound["turn_created_at"],
+        "completed_at": unbound["turn_ended_at"],
+    }
+
 # Usage analytics tables (plan §2.2). Executed AFTER the additive ALTER migration block because
 # idx_tasks_origin depends on the tasks.origin column. Only numeric aggregates / IDs, never bodies.
 EXTRA_SCHEMA_SQL = """
@@ -1150,25 +1268,9 @@ class BrokerDB:
         expected_turn_id: int,
         prompt: str,
         *,
-        plan_review: PlanReviewBinding | None = None,
         now: float | None = None,
     ) -> int:
         ts = time.time() if now is None else now
-        resolved_pr = plan_review
-        if resolved_pr is None:
-            existing_pr = self.get_latest_plan_review_for_task(task_id)
-            if existing_pr is not None:
-                from agent_broker.plan_review import PlanReviewBinding, compute_plan_body_fingerprint
-
-                fp = compute_plan_body_fingerprint(Path(str(existing_pr["submitted_path"])))
-                resolved_pr = PlanReviewBinding(
-                    plan_repo_root=str(existing_pr["plan_repo_root"]),
-                    plan_rel_path=str(existing_pr["plan_rel_path"]),
-                    plan_part=int(existing_pr["plan_part"]),
-                    submitted_path=str(existing_pr["submitted_path"]),
-                    body_sha256=fp.sha256,
-                    has_marker=fp.has_marker,
-                )
         with self.immediate() as conn:
             task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
             if task is None:
@@ -1240,25 +1342,56 @@ class BrokerDB:
                         task["source_patch_sha256"],
                     ),
                 )
-            if resolved_pr is not None and task["parent_task_id"] is None:
-                conn.execute(
-                    "INSERT INTO plan_reviews("
-                    "review_task_id, review_turn_id, plan_repo_root, plan_rel_path, plan_part, "
-                    "submitted_path, submitted_body_sha256, submitted_has_marker, status, converged, created_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)",
-                    (
-                        task_id,
-                        next_turn,
-                        resolved_pr.plan_repo_root,
-                        resolved_pr.plan_rel_path,
-                        int(resolved_pr.plan_part),
-                        resolved_pr.submitted_path,
-                        resolved_pr.body_sha256,
-                        1 if resolved_pr.has_marker else 0,
-                        ts,
-                    ),
-                )
             return next_turn
+
+    def insert_plan_review_if_absent(
+        self,
+        *,
+        task_id: str,
+        turn_id: int,
+        plan_repo_root: str,
+        plan_rel_path: str,
+        plan_part: int,
+        submitted_path: str,
+        submitted_body_sha256: str,
+        submitted_has_marker: bool,
+        status: str = "pending",
+        converged: bool = False,
+        reason: str | None = None,
+        now: float | None = None,
+        completed_at: float | None = None,
+    ) -> dict[str, Any]:
+        """Idempotently insert a ``plan_reviews`` row for ``(task_id, turn_id)`` if absent and return it."""
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO plan_reviews("
+                "review_task_id, review_turn_id, plan_repo_root, plan_rel_path, plan_part, "
+                "submitted_path, submitted_body_sha256, submitted_has_marker, "
+                "status, converged, reason, created_at, completed_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    task_id,
+                    int(turn_id),
+                    plan_repo_root,
+                    plan_rel_path,
+                    int(plan_part),
+                    submitted_path,
+                    submitted_body_sha256,
+                    1 if submitted_has_marker else 0,
+                    status,
+                    1 if converged else 0,
+                    reason,
+                    ts,
+                    completed_at,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM plan_reviews WHERE review_task_id=? AND review_turn_id=?",
+                (task_id, int(turn_id)),
+            ).fetchone()
+            assert row is not None
+            return dict(row)
 
     def get_plan_review(self, task_id: str, turn_id: int) -> dict[str, Any] | None:
         with self.readonly() as conn:
@@ -1283,13 +1416,7 @@ class BrokerDB:
         plan_part: int,
     ) -> dict[str, Any] | None:
         with self.readonly() as conn:
-            row = conn.execute(
-                "SELECT * FROM plan_reviews "
-                "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
-                "ORDER BY id DESC LIMIT 1",
-                (plan_repo_root, plan_rel_path, int(plan_part)),
-            ).fetchone()
-            return dict(row) if row is not None else None
+            return query_latest_plan_review_for_plan(conn, plan_repo_root, plan_rel_path, int(plan_part))
 
     def list_reviewed_plans(self) -> list[dict[str, Any]]:
         with self.readonly() as conn:

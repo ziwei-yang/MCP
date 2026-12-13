@@ -458,7 +458,7 @@ def main(argv: list[str] | None = None) -> int:
         "--plan-path",
         dest="plan_path",
         default=None,
-        help="Plan file path to bind for plan reviews (required for role=plan_review; pair with --plan-part)",
+        help="Optional plan file path to bind for plan reviews (pair with --plan-part)",
     )
     p_create.add_argument(
         "--plan-part",

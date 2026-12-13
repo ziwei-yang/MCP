@@ -185,11 +185,16 @@ def test_role_validation_and_worker_check_precedence(tmp_path: Path) -> None:
     subprocess.run(["git", "commit", "-q", "-m", "add plan"], cwd=repo, check=True)
     svc, _, _ = _make_service(tmp_path)
 
-    # plan_review without plan_path -> rejected
-    with pytest.raises(BrokerDBError) as exc_missing:
-        svc.create_task(role="plan_review", prompt="review", workdir=str(repo))
-    assert exc_missing.value.code == ErrorCode.CONFIG_ERROR
-    assert "plan_path" in exc_missing.value.message
+    # T11: plan_review without plan_path succeeds normally (legacy sessions) with no plan_reviews row
+    res_pr_no_path = svc.create_task(role="plan_review", prompt="review", workdir=str(repo))
+    assert "plan_binding" not in res_pr_no_path
+    assert svc.db.get_plan_review(res_pr_no_path["task_id"], 1) is None
+
+    # plan_review with plan_part but missing plan_path -> still rejected (paired formal args)
+    with pytest.raises(BrokerDBError) as exc_pr_no_path_part:
+        svc.create_task(role="plan_review", prompt="review", workdir=str(repo), plan_part=2)
+    assert exc_pr_no_path_part.value.code == ErrorCode.CONFIG_ERROR
+    assert "plan_path" in exc_pr_no_path_part.value.message
 
     # plan_review with invalid worker AND no plan_path -> worker check fires FIRST
     with pytest.raises(BrokerDBError) as exc_worker_first:
@@ -517,11 +522,33 @@ def test_reply_task_recomputes_fingerprint_and_monotonic_latest_order(tmp_path: 
     assert pr1["submitted_has_marker"] == 0
     sha_v1 = pr1["submitted_body_sha256"]
 
-    # Complete turn 1, edit plan body and add marker, then reply_task -> new row with recomputed fingerprint
+    # Complete turn 1, edit plan body and add marker, then reply_task:
+    # T11: reply_task does NOT read disk or eagerly insert plan_reviews row at queue time.
     _mark_turn_terminal(svc.db, tid, 1, AttemptStatus.COMPLETED)
+    with svc.db.immediate() as conn:
+        conn.execute(
+            "UPDATE plan_reviews SET status='converged', converged=1, completed_at=100.0 WHERE id=?",
+            (pr1["id"],),
+        )
     _write_plan(plan, body="# V2 updated\n", with_marker=True, tail="## 评审记录\n")
     r2 = svc.reply_task(tid, expected_turn_id=1, prompt="round 2")
     assert r2["turn_id"] == 2
+    assert "plan_binding" not in r2
+    assert svc.db.get_plan_review(tid, 2) is None
+
+    # Even before turn 2 runs, queued turn 2 MUST invalidate turn 1's convergence!
+    latest_before_run = svc.db.get_latest_plan_review_for_plan(pr1["plan_repo_root"], pr1["plan_rel_path"], 2)
+    assert latest_before_run is not None
+    assert latest_before_run["review_task_id"] == tid
+    assert latest_before_run["review_turn_id"] == 2
+    assert latest_before_run["status"] == "queued"
+    assert is_plan_review_converged(latest_before_run) is False
+
+    # Running pre-run binding creates row 2 with recomputed fingerprint
+    task_obj, turn2_obj = svc.db.get_task_and_turn(tid, 2)
+    pr2_row, invalid_reason = svc.ensure_plan_review_before_run(task_obj, turn2_obj)
+    assert invalid_reason is None
+    assert pr2_row is not None
 
     pr1_after = svc.db.get_plan_review(tid, 1)
     pr2 = svc.db.get_plan_review(tid, 2)
@@ -558,17 +585,31 @@ def test_reply_task_recomputes_fingerprint_and_monotonic_latest_order(tmp_path: 
         assert latest["status"] == latest_status
         assert is_plan_review_converged(latest) is False
 
-    # If the submitted plan file disappears before reply_task, reply_task rejects without mutating DB
+    # T11: If the submitted plan file disappears before reply_task, reply_task STILL queues turn 3 cleanly
+    # (no disk read at queue time); queued turn 3 invalidates turn 2's convergence; pre-run binding writes plan_file_missing.
+    with svc.db.immediate() as conn:
+        conn.execute(
+            "UPDATE plan_reviews SET status='converged', converged=1, completed_at=2000.0 WHERE id=?",
+            (pr2["id"],),
+        )
     _mark_turn_terminal(svc.db, tid, 2, AttemptStatus.COMPLETED)
     plan.unlink()
-    with pytest.raises(BrokerDBError) as exc_deleted:
-        svc.reply_task(tid, expected_turn_id=2, prompt="round 3 after delete")
-    assert exc_deleted.value.code == ErrorCode.CONFIG_ERROR
-    with svc.db.readonly() as conn:
-        t_row = conn.execute("SELECT latest_turn_id FROM tasks WHERE task_id=?", (tid,)).fetchone()
-        assert t_row["latest_turn_id"] == 2
-        cnt = conn.execute("SELECT COUNT(*) FROM plan_reviews WHERE review_task_id=?", (tid,)).fetchone()[0]
-        assert cnt == 2
+    r3 = svc.reply_task(tid, expected_turn_id=2, prompt="round 3 after delete")
+    assert r3["turn_id"] == 3
+    assert svc.db.get_plan_review(tid, 3) is None
+
+    latest_q3 = svc.db.get_latest_plan_review_for_plan(pr1_after["plan_repo_root"], pr1_after["plan_rel_path"], 2)
+    assert latest_q3 is not None
+    assert latest_q3["review_turn_id"] == 3
+    assert is_plan_review_converged(latest_q3) is False
+
+    task_obj3, turn3_obj = svc.db.get_task_and_turn(tid, 3)
+    pr3_row, inv3 = svc.ensure_plan_review_before_run(task_obj3, turn3_obj)
+    assert inv3 is None
+    assert pr3_row is not None
+    assert pr3_row["status"] == "plan_file_missing"
+    assert pr3_row["converged"] == 0
+    assert pr3_row["reason"]
 
 
 # ---------------------------------------------------------------------------
@@ -903,3 +944,366 @@ def test_mid_review_body_edit_vs_tail_append_and_out_of_order_completion(tmp_pat
     assert latest["review_task_id"] == t_new["task_id"]
     assert latest["status"] == "not_converged"
     assert is_plan_review_converged(latest) is False
+
+
+# ---------------------------------------------------------------------------
+# 8. T11: Pre-run plan binding, legacy session compatibility, invalid declaration /
+#         missing file handling, and actual-turn latest review resolution
+# ---------------------------------------------------------------------------
+
+
+def _setup_single_lane_runner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[BrokerService, Path, list[str], dict[str, Any]]:
+    import sys
+
+    from agent_broker.adapters.base import LaunchPlan, ParsedTurnResult
+    from agent_broker.models import QuotaSnapshot, WindowUsage
+    from agent_broker.proc import compute_cred_fingerprint
+    from agent_broker.router import compute_subject_hash, make_quota_scope_id
+
+    repo = _init_git_repo(tmp_path / "repo")
+    svc, _, _ = _make_service(tmp_path)
+    (tmp_path / "review_policy.yaml").write_text("fanout: 1\n", encoding="utf-8")
+    monkeypatch.delenv("AGENT_BROKER_REVIEW_POLICY", raising=False)
+    cfg_loaded, _ = svc.load_config()
+    now = time.time()
+    sh = compute_subject_hash("codex@example.com")
+    sc = make_quota_scope_id("codex", sh, "default")
+    svc.db.commit_probe_snapshot(
+        cfg_loaded,
+        "codex_acc01",
+        "codex@example.com",
+        None,
+        probe_seq=1,
+        probe_started_at=now - 2,
+        snapshots=[
+            QuotaSnapshot(
+                quota_scope_id=sc,
+                driver="codex",
+                bucket="default",
+                windows={"7d": WindowUsage("7d", 10.0, now + 5 * 86400, required=True)},
+                ordinary_usage_allowed=True,
+                probe_started_at=now - 2,
+                observed_at=now - 1,
+                source="test",
+            )
+        ],
+        now=now,
+    )
+    monkeypatch.setattr(svc, "refresh_quotas", lambda *a, **kw: {"refreshed": [], "skipped": True})
+
+    captured_prompts: list[str] = []
+    mock_spec: dict[str, Any] = {"ok": True, "reply": "Review complete.", "session_id": "sess-1"}
+
+    class _MockCodexAdapter:
+        driver_id = "codex"
+        declared_buckets = frozenset({"default"})
+
+        def probe_quota(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        def prepare_pinned_execution(
+            self,
+            driver: Any,
+            account: Any,
+            worker: Any,
+            role_mode: Any,
+            workdir: Path,
+            prompt: str,
+            attempt_id: str,
+            pin_dir: Path,
+            *,
+            session_id: str | None = None,
+            repo_root: Path | None = None,
+        ) -> LaunchPlan:
+            captured_prompts.append(prompt)
+            payload = json.dumps(mock_spec, ensure_ascii=False)
+            env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": os.environ.get("PYTHONPATH", "")}
+            return LaunchPlan(
+                cmd=[sys.executable, "-c", f"import sys; sys.stdout.write({payload!r})"],
+                cwd=str(workdir),
+                env=env,
+                cred_paths=[],
+                expected_cred_fingerprint=compute_cred_fingerprint([]),
+                pinned_dir=str(pin_dir),
+            )
+
+        def parse_turn_output(
+            self,
+            stdout_text: str,
+            stderr_text: str,
+            exit_code: int,
+            expected_model: str,
+            extra_forbidden: tuple[str, ...] = (),
+            *,
+            is_code_review: bool = False,
+            allow_fable: bool = False,
+        ) -> ParsedTurnResult:
+            spec = json.loads(stdout_text)
+            reply = spec["reply"]
+            return ParsedTurnResult(
+                ok=bool(spec.get("ok", True)),
+                summary_text=reply[:4000],
+                session_id=spec.get("session_id"),
+                resolved_model=expected_model,
+                final_reply_text=reply,
+            )
+
+    svc.registry.register(_MockCodexAdapter())
+    return svc, repo, captured_prompts, mock_spec
+
+
+def test_t11_legacy_plan_review_without_declaration_runs_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Old session creates plan_review without formal params and without fixed lines -> runs cleanly with zero errors."""
+    svc, repo, captured_prompts, mock_spec = _setup_single_lane_runner(tmp_path, monkeypatch)
+    mock_spec["reply"] = "Plain legacy review output with no PLAN_REVIEW_RESULT line."
+
+    created = svc.create_task(
+        role="plan_review",
+        prompt="Please review this design document in free-form style.",
+        workdir=str(repo),
+        worker="codex_acc01",
+    )
+    tid = created["task_id"]
+    assert "plan_binding" not in created
+    assert svc.db.get_plan_review(tid, 1) is None
+
+    res = svc.run_turn(tid, 1)
+    assert res["status"] == "completed"
+    assert len(captured_prompts) == 1
+    assert "Plan Review Target & Mandatory Result Format" not in captured_prompts[0]
+    assert svc.db.get_plan_review(tid, 1) is None
+    assert "plan_review" not in res["summary"]
+    assert "plan_review_notice" not in res["summary"]
+
+    # Follow-up turn without fixed lines also runs cleanly
+    svc.reply_task(tid, expected_turn_id=1, prompt="One more question on section 3.")
+    res2 = svc.run_turn(tid, 2)
+    assert res2["status"] == "completed"
+    assert svc.db.get_plan_review(tid, 2) is None
+    assert "plan_review" not in res2["summary"]
+
+
+def test_t11_fixed_line_binding_before_run_and_turn1_invalid_declaration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Old session fixed lines bind before run and converge; turn 1 malformed declaration runs cleanly but marks invalid_declaration."""
+    svc, repo, captured_prompts, mock_spec = _setup_single_lane_runner(tmp_path, monkeypatch)
+    plan = _write_plan(repo / "wip" / "t11" / "plan.md", body="# T11 Plan\n\nBody.\n", with_marker=True)
+    ok_reply = "Looks good.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用"
+    mock_spec["reply"] = ok_reply
+
+    # 1) Valid fixed-line prompt created without formal params -> no row at create, bound & converged on run
+    c_ok = svc.create_task(
+        role="plan_review",
+        prompt="请审核以下计划：\n计划路径：wip/t11/plan.md\n审核部分：2\n重点看回退。",
+        workdir=str(repo),
+        worker="codex_acc01",
+    )
+    tid_ok = c_ok["task_id"]
+    assert svc.db.get_plan_review(tid_ok, 1) is None
+
+    r_ok = svc.run_turn(tid_ok, 1)
+    assert r_ok["status"] == "completed"
+    assert len(captured_prompts) == 1
+    assert str(plan.resolve()) in captured_prompts[0]
+    assert "第 2 部分" in captured_prompts[0]
+    assert "Plan Review Target & Mandatory Result Format" in captured_prompts[0]
+    pr_ok = svc.db.get_plan_review(tid_ok, 1)
+    assert pr_ok is not None
+    assert pr_ok["status"] == "converged"
+    assert pr_ok["converged"] == 1
+    assert r_ok["summary"]["plan_review"]["converged"] is True
+
+    # 2) Turn 1 malformed declaration (missing 审核部分：) -> runs without error, skips plan prompt section,
+    #    leaves zero plan_reviews rows, and writes summary["plan_review"] converged=False + plan_review_notice
+    captured_prompts.clear()
+    mock_spec["reply"] = ok_reply
+    c_bad = svc.create_task(
+        role="plan_review",
+        prompt="计划路径：wip/t11/plan.md\n忘记写审核部分了",
+        workdir=str(repo),
+        worker="codex_acc01",
+    )
+    tid_bad = c_bad["task_id"]
+    r_bad = svc.run_turn(tid_bad, 1)
+    assert r_bad["status"] == "completed"
+    assert len(captured_prompts) == 1
+    assert "Plan Review Target & Mandatory Result Format" not in captured_prompts[0]
+    assert svc.db.get_plan_review(tid_bad, 1) is None
+    assert r_bad["summary"]["plan_review"]["status"] == "invalid_declaration"
+    assert r_bad["summary"]["plan_review"]["converged"] is False
+    assert "审核部分" in r_bad["summary"]["plan_review"]["reason"]
+    assert r_bad["summary"]["plan_review_notice"] == r_bad["summary"]["plan_review"]["reason"]
+
+
+def test_t11_followup_invalid_declaration_and_missing_file_single_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Follow-up malformed declaration or deleted file invalidates prior convergence and never fakes convergence."""
+    from agent_broker.plan_review import evaluate_plans_for_apply
+
+    svc, repo, captured_prompts, mock_spec = _setup_single_lane_runner(tmp_path, monkeypatch)
+    plan = _write_plan(repo / "wip" / "t11_fu" / "plan.md", body="# Followup Plan\n", with_marker=True)
+    ok_reply = "All clear.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=有"
+    mock_spec["reply"] = ok_reply
+
+    # Turn 1 converges
+    c1 = svc.create_task(
+        role="plan_review",
+        prompt="Round 1",
+        workdir=str(repo),
+        worker="codex_acc01",
+        plan_path="wip/t11_fu/plan.md",
+        plan_part=2,
+    )
+    tid = c1["task_id"]
+    r1 = svc.run_turn(tid, 1)
+    assert r1["summary"]["plan_review"]["converged"] is True
+    assert is_plan_review_converged(svc.db.get_latest_plan_review_for_plan(str(repo.resolve()), "wip/t11_fu/plan.md", 2))
+
+    # Turn 2: follow-up writes malformed declaration (two plan paths), reviewer STILL outputs P0=0 P1=0
+    captured_prompts.clear()
+    svc.reply_task(
+        tid,
+        expected_turn_id=1,
+        prompt="计划路径：wip/t11_fu/plan.md\n计划路径：wip/other/plan.md\n审核部分：2",
+    )
+    r2 = svc.run_turn(tid, 2)
+    assert r2["status"] == "completed"
+    assert len(captured_prompts) == 1
+    assert "Plan Review Target & Mandatory Result Format" not in captured_prompts[0]
+    assert r2["summary"]["plan_review"]["status"] == "invalid_declaration"
+    assert r2["summary"]["plan_review"]["converged"] is False
+    assert r2["summary"]["plan_review"]["reason"]
+    assert r2["summary"]["plan_review_notice"] == r2["summary"]["plan_review"]["reason"]
+
+    pr2 = svc.db.get_plan_review(tid, 2)
+    assert pr2 is not None
+    assert pr2["status"] == "invalid_declaration"
+    assert pr2["converged"] == 0
+    assert pr2["plan_rel_path"] == "wip/t11_fu/plan.md"
+
+    # Turn 1's convergence MUST be invalidated by turn 2!
+    latest_after_bad = svc.db.get_latest_plan_review_for_plan(str(repo.resolve()), "wip/t11_fu/plan.md", 2)
+    assert latest_after_bad is not None
+    assert latest_after_bad["review_turn_id"] == 2
+    assert latest_after_bad["status"] == "invalid_declaration"
+    assert is_plan_review_converged(latest_after_bad) is False
+    with svc.db.readonly() as conn:
+        ok_plans, rej = evaluate_plans_for_apply(
+            conn, repo_root=repo, plan_paths=["wip/t11_fu/plan.md"], code_files=["src/a.py"]
+        )
+    assert ok_plans is None and rej is not None
+    assert rej[0] == "review_not_converged"
+
+    # Turn 3: plan file deleted BEFORE reply_task -> reply_task succeeds, run_turn records plan_file_missing
+    captured_prompts.clear()
+    plan.unlink()
+    rep3 = svc.reply_task(tid, expected_turn_id=2, prompt="请继续复审")
+    assert rep3["turn_id"] == 3
+    r3 = svc.run_turn(tid, 3)
+    assert r3["status"] == "completed"
+    assert len(captured_prompts) == 1
+    assert "Plan Review Target & Mandatory Result Format" not in captured_prompts[0]
+    assert r3["summary"]["plan_review"]["status"] == "plan_file_missing"
+    assert r3["summary"]["plan_review"]["converged"] is False
+    assert r3["summary"]["plan_review"]["reason"]
+    assert r3["summary"]["plan_review_notice"] == r3["summary"]["plan_review"]["reason"]
+
+    pr3 = svc.db.get_plan_review(tid, 3)
+    assert pr3 is not None
+    assert pr3["status"] == "plan_file_missing"
+    assert pr3["converged"] == 0
+
+
+def test_t11_latest_plan_review_tracks_actual_turns_and_newer_converged_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Queued / cancelled-before-run / failed follow-up turns invalidate prior convergence; newer converged task supersedes."""
+    from agent_broker.plan_review import evaluate_plans_for_apply
+
+    svc, repo, _, mock_spec = _setup_single_lane_runner(tmp_path, monkeypatch)
+    _write_plan(repo / "wip" / "t11_turns" / "plan.md", body="# Actual Turns Plan\n", with_marker=True)
+    mock_spec["reply"] = "Converged.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用"
+
+    # Task A turn 1 converges
+    ta = svc.create_task(
+        role="plan_review",
+        prompt="Round 1",
+        workdir=str(repo),
+        worker="codex_acc01",
+        plan_path="wip/t11_turns/plan.md",
+        plan_part=2,
+    )
+    tid_a = ta["task_id"]
+    svc.run_turn(tid_a, 1)
+    with svc.db.readonly() as conn:
+        ok_plans, rej = evaluate_plans_for_apply(
+            conn, repo_root=repo, plan_paths=["wip/t11_turns/plan.md"], code_files=["src/x.py"]
+        )
+    assert ok_plans is not None and rej is None
+
+    # Reply turn 2 (queued, never run) -> MUST invalidate convergence
+    svc.reply_task(tid_a, expected_turn_id=1, prompt="Round 2 queued")
+    assert svc.db.get_plan_review(tid_a, 2) is None
+    latest_q = svc.db.get_latest_plan_review_for_plan(str(repo.resolve()), "wip/t11_turns/plan.md", 2)
+    assert latest_q is not None and latest_q["review_turn_id"] == 2 and latest_q["status"] == "queued"
+    assert is_plan_review_converged(latest_q) is False
+    with svc.db.readonly() as conn:
+        ok_plans, rej = evaluate_plans_for_apply(
+            conn, repo_root=repo, plan_paths=["wip/t11_turns/plan.md"], code_files=["src/x.py"]
+        )
+    assert ok_plans is None and rej is not None and rej[0] == "review_not_converged"
+
+    # Cancel turn 2 BEFORE run -> still has no plan_reviews row, MUST still invalidate convergence!
+    cancel_res = svc.cancel_task(tid_a)
+    assert cancel_res["state"] == "cancelled"
+    assert svc.db.get_plan_review(tid_a, 2) is None
+    latest_c = svc.db.get_latest_plan_review_for_plan(str(repo.resolve()), "wip/t11_turns/plan.md", 2)
+    assert latest_c is not None and latest_c["review_turn_id"] == 2 and latest_c["status"] == "cancelled"
+    assert is_plan_review_converged(latest_c) is False
+    with svc.db.readonly() as conn:
+        ok_plans, rej = evaluate_plans_for_apply(
+            conn, repo_root=repo, plan_paths=["wip/t11_turns/plan.md"], code_files=["src/x.py"]
+        )
+    assert ok_plans is None and rej is not None and rej[0] == "review_not_converged"
+
+    # Turn 3 queued then marked failed without plan_reviews row -> MUST still invalidate convergence!
+    svc.reply_task(tid_a, expected_turn_id=2, prompt="Round 3 fails before bind")
+    _mark_turn_terminal(svc.db, tid_a, 3, AttemptStatus.FAILED)
+    latest_f = svc.db.get_latest_plan_review_for_plan(str(repo.resolve()), "wip/t11_turns/plan.md", 2)
+    assert latest_f is not None and latest_f["review_turn_id"] == 3 and latest_f["status"] == "failed"
+    assert is_plan_review_converged(latest_f) is False
+
+    # Open a NEW review task B later -> converges -> supersedes Task A's cancelled/failed turns and passes apply check!
+    tb = svc.create_task(
+        role="plan_review",
+        prompt="Fresh review\n计划路径：wip/t11_turns/plan.md\n审核部分：2",
+        workdir=str(repo),
+        worker="codex_acc01",
+    )
+    tid_b = tb["task_id"]
+    svc.run_turn(tid_b, 1)
+    latest_b = svc.db.get_latest_plan_review_for_plan(str(repo.resolve()), "wip/t11_turns/plan.md", 2)
+    assert latest_b is not None
+    assert latest_b["review_task_id"] == tid_b
+    assert latest_b["status"] == "converged"
+    assert is_plan_review_converged(latest_b) is True
+    with svc.db.readonly() as conn:
+        ok_plans, rej = evaluate_plans_for_apply(
+            conn, repo_root=repo, plan_paths=["wip/t11_turns/plan.md"], code_files=["src/x.py"]
+        )
+    assert ok_plans is not None and rej is None
+
+
+def test_t11_help_text_drops_required_for_plan_review() -> None:
+    """MCP docstring and CLI help no longer claim plan_path is required for role=plan_review."""
+    mcp_src = Path(cli_mod.__file__).with_name("mcp_server.py").read_text(encoding="utf-8")
+    cli_src = Path(cli_mod.__file__).read_text(encoding="utf-8")
+    assert "REQUIRES both ``plan_path`` and ``plan_part``" not in mcp_src
+    assert "required for role=plan_review" not in cli_src

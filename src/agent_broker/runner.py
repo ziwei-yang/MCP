@@ -59,6 +59,7 @@ from agent_broker.plan_review import (
     compute_plan_body_fingerprint,
     evaluate_plan_review_round,
     parse_plan_review_result_line,
+    parse_review_prompt_declaration,
     validate_plan_part,
 )
 from agent_broker.proc import (
@@ -719,18 +720,6 @@ class BrokerService:
                     f"plan_path and plan_part are only valid for review roles {sorted(PLAN_REVIEW_ROLES)} "
                     f"(not role={role!r})",
                 )
-        elif role == "plan_review":
-            if clean_plan_path is None:
-                raise BrokerDBError(
-                    ErrorCode.CONFIG_ERROR,
-                    "role='plan_review' requires plan_path and plan_part (1 or 2)",
-                )
-            if plan_part is None:
-                raise BrokerDBError(
-                    ErrorCode.CONFIG_ERROR,
-                    "role='plan_review' requires plan_part (1 or 2) together with plan_path",
-                )
-            validated_plan_part = validate_plan_part(plan_part)
         else:
             if clean_plan_path is not None and plan_part is None:
                 raise BrokerDBError(
@@ -819,27 +808,12 @@ class BrokerService:
         return result
 
     def reply_task(self, task_id: str, expected_turn_id: int, prompt: str) -> dict[str, Any]:
-        next_plan_review: PlanReviewBinding | None = None
-        prev_pr = self.db.get_latest_plan_review_for_task(task_id)
-        if prev_pr is not None:
-            fp = compute_plan_body_fingerprint(Path(str(prev_pr["submitted_path"])))
-            next_plan_review = PlanReviewBinding(
-                plan_repo_root=str(prev_pr["plan_repo_root"]),
-                plan_rel_path=str(prev_pr["plan_rel_path"]),
-                plan_part=int(prev_pr["plan_part"]),
-                submitted_path=str(prev_pr["submitted_path"]),
-                body_sha256=fp.sha256,
-                has_marker=fp.has_marker,
-            )
-        next_turn = self.db.reply_task(task_id, expected_turn_id, prompt, plan_review=next_plan_review)
-        res: dict[str, Any] = {
+        next_turn = self.db.reply_task(task_id, expected_turn_id, prompt)
+        return {
             "task_id": task_id,
             "turn_id": next_turn,
             "run_command": f"agent-broker run {task_id} {next_turn}",
         }
-        if next_plan_review is not None:
-            res["plan_binding"] = next_plan_review.to_dict()
-        return res
 
     def cancel_task(self, task_id: str) -> dict[str, Any]:
         config, _ = self.load_config()
@@ -1076,15 +1050,145 @@ class BrokerService:
             f'`{{"review_verdict": "approved" | "changes_requested" | "blocked"}}`.'
         )
 
+    def _get_parent_current_plan_review(self, parent_task_id: str) -> dict[str, Any] | None:
+        parent_task, _ = self.db.get_task_and_turn(parent_task_id)
+        return self.db.get_plan_review(parent_task_id, int(parent_task["latest_turn_id"]))
+
+    def ensure_plan_review_before_run(
+        self,
+        task: dict[str, Any],
+        turn: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Bind or continue a top-level review turn's ``plan_reviews`` record immediately before run.
+
+        Returns ``(plan_review_row, invalid_declaration_reason)``.
+        """
+        if task.get("parent_task_id") or task.get("role") not in PLAN_REVIEW_ROLES:
+            return None, None
+
+        task_id = str(task["task_id"])
+        turn_id = int(turn["turn_id"])
+
+        existing = self.db.get_plan_review(task_id, turn_id)
+        if existing is not None:
+            return existing, None
+
+        if str(turn.get("status") or "") != AttemptStatus.QUEUED.value:
+            return None, None
+
+        decl = parse_review_prompt_declaration(
+            turn.get("prompt"),
+            base_repo_root=Path(str(task["repo_root"])),
+        )
+        now = time.time()
+
+        if decl.present:
+            if decl.valid and decl.identity is not None and decl.plan_part is not None:
+                try:
+                    fp = compute_plan_body_fingerprint(Path(decl.identity.submitted_path))
+                except (BrokerDBError, OSError) as exc:
+                    reason = f"开跑前无法读取计划文件 {decl.identity.submitted_path}：{exc}"
+                    row = self.db.insert_plan_review_if_absent(
+                        task_id=task_id,
+                        turn_id=turn_id,
+                        plan_repo_root=decl.identity.plan_repo_root,
+                        plan_rel_path=decl.identity.plan_rel_path,
+                        plan_part=int(decl.plan_part),
+                        submitted_path=decl.identity.submitted_path,
+                        submitted_body_sha256="",
+                        submitted_has_marker=False,
+                        status="plan_file_missing",
+                        converged=False,
+                        reason=reason,
+                        now=now,
+                        completed_at=now,
+                    )
+                    return row, None
+                row = self.db.insert_plan_review_if_absent(
+                    task_id=task_id,
+                    turn_id=turn_id,
+                    plan_repo_root=decl.identity.plan_repo_root,
+                    plan_rel_path=decl.identity.plan_rel_path,
+                    plan_part=int(decl.plan_part),
+                    submitted_path=decl.identity.submitted_path,
+                    submitted_body_sha256=fp.sha256,
+                    submitted_has_marker=fp.has_marker,
+                    status="pending",
+                    converged=False,
+                    now=now,
+                )
+                return row, None
+
+            prev_pr = self.db.get_latest_plan_review_for_task(task_id) if turn_id > 1 else None
+            if prev_pr is not None:
+                row = self.db.insert_plan_review_if_absent(
+                    task_id=task_id,
+                    turn_id=turn_id,
+                    plan_repo_root=str(prev_pr["plan_repo_root"]),
+                    plan_rel_path=str(prev_pr["plan_rel_path"]),
+                    plan_part=int(prev_pr["plan_part"]),
+                    submitted_path=str(prev_pr["submitted_path"]),
+                    submitted_body_sha256=str(prev_pr["submitted_body_sha256"]),
+                    submitted_has_marker=bool(prev_pr["submitted_has_marker"]),
+                    status="invalid_declaration",
+                    converged=False,
+                    reason=decl.reason,
+                    now=now,
+                    completed_at=now,
+                )
+                return row, None
+            return None, decl.reason
+
+        prev_pr = self.db.get_latest_plan_review_for_task(task_id)
+        if prev_pr is None:
+            return None, None
+
+        sub_path = str(prev_pr["submitted_path"])
+        try:
+            fp = compute_plan_body_fingerprint(Path(sub_path))
+        except (BrokerDBError, OSError) as exc:
+            reason = f"续审开跑前无法读取计划文件 {sub_path}：{exc}"
+            row = self.db.insert_plan_review_if_absent(
+                task_id=task_id,
+                turn_id=turn_id,
+                plan_repo_root=str(prev_pr["plan_repo_root"]),
+                plan_rel_path=str(prev_pr["plan_rel_path"]),
+                plan_part=int(prev_pr["plan_part"]),
+                submitted_path=sub_path,
+                submitted_body_sha256="",
+                submitted_has_marker=False,
+                status="plan_file_missing",
+                converged=False,
+                reason=reason,
+                now=now,
+                completed_at=now,
+            )
+            return row, None
+
+        row = self.db.insert_plan_review_if_absent(
+            task_id=task_id,
+            turn_id=turn_id,
+            plan_repo_root=str(prev_pr["plan_repo_root"]),
+            plan_rel_path=str(prev_pr["plan_rel_path"]),
+            plan_part=int(prev_pr["plan_part"]),
+            submitted_path=sub_path,
+            submitted_body_sha256=fp.sha256,
+            submitted_has_marker=fp.has_marker,
+            status="pending",
+            converged=False,
+            now=now,
+        )
+        return row, None
+
     def _build_plan_review_section(self, task: dict[str, Any], turn: dict[str, Any]) -> str | None:
         if task["role"] not in PLAN_REVIEW_ROLES:
             return None
         parent_tid = task.get("parent_task_id")
         if parent_tid:
-            pr = self.db.get_plan_review(str(parent_tid), 1)
+            pr = self._get_parent_current_plan_review(str(parent_tid))
         else:
             pr = self.db.get_plan_review(str(task["task_id"]), int(turn.get("turn_id", 1)))
-        if pr is None:
+        if pr is None or str(pr.get("status") or "") != "pending":
             return None
         return build_plan_review_prompt_section(str(pr["submitted_path"]), int(pr["plan_part"]))
 
@@ -1232,6 +1336,8 @@ class BrokerService:
         turn: dict[str, Any],
         selected_workers: tuple[str, ...],
         warnings: list[str],
+        *,
+        invalid_declaration_reason: str | None = None,
     ) -> dict[str, Any]:
         task_id = str(task["task_id"])
         turn_id = int(turn["turn_id"])
@@ -1450,55 +1556,80 @@ class BrokerService:
         plan_settlement: PlanReviewSettlement | None = None
         parent_pr = self.db.get_plan_review(task_id, turn_id)
         if parent_pr is not None:
-            lane_entries: list[dict[str, Any]] = []
-            for r in reports:
-                raw_lane = r.get("plan_review_lane")
-                if r["status"] == AttemptStatus.COMPLETED.value and isinstance(raw_lane, dict):
-                    lane_item = dict(raw_lane)
-                    lane_item.setdefault("worker_id", r["worker_id"])
-                    lane_item.setdefault("model_id", r["model_id"])
-                    lane_item["status"] = r["status"]
-                    lane_item["child_task_id"] = r["child_task_id"]
-                    lane_item["route_index"] = r["route_index"]
-                    lane_entries.append(lane_item)
-                elif r["status"] == AttemptStatus.COMPLETED.value:
-                    lane_entries.append(
-                        {
-                            "route_index": r["route_index"],
-                            "child_task_id": r["child_task_id"],
-                            "worker_id": r["worker_id"],
-                            "model_id": r["model_id"],
-                            "status": r["status"],
-                            "valid": False,
-                            "converged": False,
-                            "error_code": "missing_result_line",
-                            "reason": "Missing parsed plan_review_lane from child lane",
-                        }
-                    )
-                else:
-                    lane_entries.append(
-                        {
-                            "route_index": r["route_index"],
-                            "child_task_id": r["child_task_id"],
-                            "worker_id": r["worker_id"],
-                            "model_id": r["model_id"],
-                            "status": r["status"],
-                            "valid": False,
-                            "converged": False,
-                            "error_code": r["error_code"] or r["status"],
-                            "reason": f"Lane {r['status']} ({r['error_code'] or r['status']})",
-                        }
-                    )
-            plan_settlement = evaluate_plan_review_round(
-                review_mode="dual",
-                single_lane_reason=None,
-                lanes=lane_entries,
-                submitted_path=Path(str(parent_pr["submitted_path"])),
-                submitted_body_sha256=str(parent_pr["submitted_body_sha256"]),
-                submitted_has_marker=bool(parent_pr["submitted_has_marker"]),
-                turn_status=final_status,
-            )
-            summary_obj["plan_review"] = plan_settlement.to_summary_dict()
+            pr_status = str(parent_pr.get("status") or "")
+            if pr_status == "pending":
+                lane_entries: list[dict[str, Any]] = []
+                for r in reports:
+                    raw_lane = r.get("plan_review_lane")
+                    if r["status"] == AttemptStatus.COMPLETED.value and isinstance(raw_lane, dict):
+                        lane_item = dict(raw_lane)
+                        lane_item.setdefault("worker_id", r["worker_id"])
+                        lane_item.setdefault("model_id", r["model_id"])
+                        lane_item["status"] = r["status"]
+                        lane_item["child_task_id"] = r["child_task_id"]
+                        lane_item["route_index"] = r["route_index"]
+                        lane_entries.append(lane_item)
+                    elif r["status"] == AttemptStatus.COMPLETED.value:
+                        lane_entries.append(
+                            {
+                                "route_index": r["route_index"],
+                                "child_task_id": r["child_task_id"],
+                                "worker_id": r["worker_id"],
+                                "model_id": r["model_id"],
+                                "status": r["status"],
+                                "valid": False,
+                                "converged": False,
+                                "error_code": "missing_result_line",
+                                "reason": "Missing parsed plan_review_lane from child lane",
+                            }
+                        )
+                    else:
+                        lane_entries.append(
+                            {
+                                "route_index": r["route_index"],
+                                "child_task_id": r["child_task_id"],
+                                "worker_id": r["worker_id"],
+                                "model_id": r["model_id"],
+                                "status": r["status"],
+                                "valid": False,
+                                "converged": False,
+                                "error_code": r["error_code"] or r["status"],
+                                "reason": f"Lane {r['status']} ({r['error_code'] or r['status']})",
+                            }
+                        )
+                plan_settlement = evaluate_plan_review_round(
+                    review_mode="dual",
+                    single_lane_reason=None,
+                    lanes=lane_entries,
+                    submitted_path=Path(str(parent_pr["submitted_path"])),
+                    submitted_body_sha256=str(parent_pr["submitted_body_sha256"]),
+                    submitted_has_marker=bool(parent_pr["submitted_has_marker"]),
+                    turn_status=final_status,
+                )
+                summary_obj["plan_review"] = plan_settlement.to_summary_dict()
+            elif pr_status in ("invalid_declaration", "plan_file_missing"):
+                pr_reason = str(parent_pr.get("reason") or pr_status)
+                summary_obj["plan_review"] = {
+                    "status": pr_status,
+                    "converged": False,
+                    "reason": pr_reason,
+                    "plan_repo_root": parent_pr.get("plan_repo_root"),
+                    "plan_rel_path": parent_pr.get("plan_rel_path"),
+                    "plan_part": int(parent_pr["plan_part"]),
+                    "submitted_path": parent_pr.get("submitted_path"),
+                    "review_mode": "dual",
+                    "single_lane_reason": None,
+                }
+                summary_obj["plan_review_notice"] = pr_reason
+        elif invalid_declaration_reason is not None:
+            summary_obj["plan_review"] = {
+                "status": "invalid_declaration",
+                "converged": False,
+                "reason": invalid_declaration_reason,
+                "review_mode": "dual",
+                "single_lane_reason": None,
+            }
+            summary_obj["plan_review_notice"] = invalid_declaration_reason
 
         self.db.finalize_dual_review_turn(
             task_id,
@@ -1571,6 +1702,8 @@ class BrokerService:
                 self.db.set_requested_worker(task_id, clean_worker)
                 task["requested_worker"] = clean_worker
 
+        _, invalid_declaration_reason = self.ensure_plan_review_before_run(task, turn)
+
         self.refresh_quotas(
             config,
             role_name=task["role"],
@@ -1597,7 +1730,12 @@ class BrokerService:
             fdec = route_turn_fanout(config, rstate, task["role"], fanout=2, subs=load_subscriptions_best_effort())
             if len(fdec.selected_worker_ids) >= 2:
                 return self._run_dual_review_turn(
-                    config, task, turn, fdec.selected_worker_ids, warnings
+                    config,
+                    task,
+                    turn,
+                    fdec.selected_worker_ids,
+                    warnings,
+                    invalid_declaration_reason=invalid_declaration_reason,
                 )
             if len(fdec.selected_worker_ids) == 1:
                 only_wid = fdec.selected_worker_ids[0]
@@ -1996,8 +2134,8 @@ class BrokerService:
 
                 plan_settlement: PlanReviewSettlement | None = None
                 if task.get("parent_task_id"):
-                    parent_pr = self.db.get_plan_review(str(task["parent_task_id"]), 1)
-                    if parent_pr is not None:
+                    parent_pr = self._get_parent_current_plan_review(str(task["parent_task_id"]))
+                    if parent_pr is not None and str(parent_pr.get("status") or "") == "pending":
                         if final_status == AttemptStatus.COMPLETED:
                             lane_parsed = parse_plan_review_result_line(parsed.final_reply_text)
                             summary_obj["plan_review_lane"] = lane_parsed.to_lane_dict(
@@ -2019,36 +2157,61 @@ class BrokerService:
                 else:
                     cur_pr = self.db.get_plan_review(task_id, turn_id)
                     if cur_pr is not None:
-                        if final_status == AttemptStatus.COMPLETED:
-                            lane_parsed = parse_plan_review_result_line(parsed.final_reply_text)
-                            single_lane_dict = lane_parsed.to_lane_dict(
-                                worker_id=str(att["worker_id"]),
-                                model_id=str(resolved_model),
-                                status=final_status.value,
-                                route_index=1,
+                        pr_status = str(cur_pr.get("status") or "")
+                        if pr_status == "pending":
+                            if final_status == AttemptStatus.COMPLETED:
+                                lane_parsed = parse_plan_review_result_line(parsed.final_reply_text)
+                                single_lane_dict = lane_parsed.to_lane_dict(
+                                    worker_id=str(att["worker_id"]),
+                                    model_id=str(resolved_model),
+                                    status=final_status.value,
+                                    route_index=1,
+                                )
+                            else:
+                                err_lbl = final_err.value if final_err else final_status.value
+                                single_lane_dict = {
+                                    "route_index": 1,
+                                    "worker_id": str(att["worker_id"]),
+                                    "model_id": str(resolved_model),
+                                    "status": final_status.value,
+                                    "valid": False,
+                                    "converged": False,
+                                    "error_code": err_lbl,
+                                    "reason": f"Lane {final_status.value} ({err_lbl})",
+                                }
+                            plan_settlement = evaluate_plan_review_round(
+                                review_mode="single",
+                                single_lane_reason=single_lane_reason,
+                                lanes=[single_lane_dict],
+                                submitted_path=Path(str(cur_pr["submitted_path"])),
+                                submitted_body_sha256=str(cur_pr["submitted_body_sha256"]),
+                                submitted_has_marker=bool(cur_pr["submitted_has_marker"]),
+                                turn_status=final_status,
                             )
-                        else:
-                            err_lbl = final_err.value if final_err else final_status.value
-                            single_lane_dict = {
-                                "route_index": 1,
-                                "worker_id": str(att["worker_id"]),
-                                "model_id": str(resolved_model),
-                                "status": final_status.value,
-                                "valid": False,
+                            summary_obj["plan_review"] = plan_settlement.to_summary_dict()
+                        elif pr_status in ("invalid_declaration", "plan_file_missing"):
+                            pr_reason = str(cur_pr.get("reason") or pr_status)
+                            summary_obj["plan_review"] = {
+                                "status": pr_status,
                                 "converged": False,
-                                "error_code": err_lbl,
-                                "reason": f"Lane {final_status.value} ({err_lbl})",
+                                "reason": pr_reason,
+                                "plan_repo_root": cur_pr.get("plan_repo_root"),
+                                "plan_rel_path": cur_pr.get("plan_rel_path"),
+                                "plan_part": int(cur_pr["plan_part"]),
+                                "submitted_path": cur_pr.get("submitted_path"),
+                                "review_mode": "single",
+                                "single_lane_reason": single_lane_reason,
                             }
-                        plan_settlement = evaluate_plan_review_round(
-                            review_mode="single",
-                            single_lane_reason=single_lane_reason,
-                            lanes=[single_lane_dict],
-                            submitted_path=Path(str(cur_pr["submitted_path"])),
-                            submitted_body_sha256=str(cur_pr["submitted_body_sha256"]),
-                            submitted_has_marker=bool(cur_pr["submitted_has_marker"]),
-                            turn_status=final_status,
-                        )
-                        summary_obj["plan_review"] = plan_settlement.to_summary_dict()
+                            summary_obj["plan_review_notice"] = pr_reason
+                    elif invalid_declaration_reason is not None:
+                        summary_obj["plan_review"] = {
+                            "status": "invalid_declaration",
+                            "converged": False,
+                            "reason": invalid_declaration_reason,
+                            "review_mode": "single",
+                            "single_lane_reason": single_lane_reason,
+                        }
+                        summary_obj["plan_review_notice"] = invalid_declaration_reason
 
                 usage_tokens = extract_attempt_tokens(
                     str(att["driver"] or ""),

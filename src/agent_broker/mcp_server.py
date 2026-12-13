@@ -77,9 +77,11 @@ def create_mcp_server(service: BrokerService | None = None) -> _MCPServer:
           details strictly following Part 1). Never combine both in one call.
 
         For plan reviews (``role="plan_review"``, or ``review`` / ``code_review`` when reviewing a plan):
-        - Pass both ``plan_path`` (repo-relative or absolute path to the plan file; cross-repo plans
-          must use an absolute path) and ``plan_part`` (``1`` or ``2``).
-        - ``role="plan_review"`` REQUIRES both ``plan_path`` and ``plan_part``.
+        - Optionally pass both ``plan_path`` (repo-relative or absolute path to the plan file; cross-repo
+          plans must use an absolute path) and ``plan_part`` (``1`` or ``2``) as a pair, or declare
+          ``计划路径：<path>`` and ``审核部分：1|2`` as standalone lines in the prompt.
+        - Without a plan declaration, the review still runs normally but does not count as a plan review
+          for apply gating.
         """
         return _safe(
             lambda: svc.create_task(

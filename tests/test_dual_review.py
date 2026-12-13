@@ -694,3 +694,239 @@ def test_dual_plan_review_child_prompts_reply_convergence_partial_failure_and_si
     assert pr_cfg2["review_mode"] == "single"
     assert pr_cfg2["single_lane_reason"] == SINGLE_LANE_STICKY_RESUME
     assert pr_cfg2["status"] == "converged" and pr_cfg2["converged"] == 1
+
+
+def test_t11_dual_review_turn2_first_declaration_followup_invalid_and_legacy_no_decl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T11 dual review: legacy no-decl, turn 2 first-time fixed-line decl, follow-up malformed decl, deleted file, turn 1 malformed."""
+    import sys
+
+    from agent_broker.adapters.base import LaunchPlan, ParsedTurnResult
+    from agent_broker.plan_review import PLAN_BODY_END_MARKER, is_plan_review_converged
+    from agent_broker.proc import compute_cred_fingerprint
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    plan = repo / "wip" / "t11_dual" / "plan.md"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(f"# T11 Dual Plan\n\nBody.\n{PLAN_BODY_END_MARKER}\n## 评审记录\n", encoding="utf-8")
+    subprocess.run(["git", "add", "wip/t11_dual/plan.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add plan"], cwd=repo, check=True)
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump(_build_review_cfg(tmp_path)), encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+    (tmp_path / "review_policy.yaml").write_text("fanout: 2\n", encoding="utf-8")
+    monkeypatch.delenv("AGENT_BROKER_REVIEW_POLICY", raising=False)
+
+    svc = BrokerService(config_path=cfg_path, state_dir=tmp_path / "state")
+    cfg_loaded, _ = svc.load_config()
+    now = time.time()
+
+    for aid, drv, sub in (
+        ("codex_acc01", "codex", "codex@example.com"),
+        ("minimax_acc01", "minimax", "minimax:abc@api.minimaxi.com"),
+    ):
+        sh = compute_subject_hash(sub)
+        sc = make_quota_scope_id(drv, sh, "default")
+        svc.db.commit_probe_snapshot(
+            cfg_loaded,
+            aid,
+            sub,
+            None,
+            probe_seq=1,
+            probe_started_at=now - 2,
+            snapshots=[
+                QuotaSnapshot(
+                    quota_scope_id=sc,
+                    driver=drv,
+                    bucket="default",
+                    windows={"7d": WindowUsage("7d", 10.0, now + 5 * 86400, required=True)},
+                    ordinary_usage_allowed=True,
+                    probe_started_at=now - 2,
+                    observed_at=now - 1,
+                    source="test",
+                )
+            ],
+            now=now,
+        )
+    monkeypatch.setattr(svc, "refresh_quotas", lambda *a, **kw: {"refreshed": [], "skipped": True})
+
+    captured_prompts: list[tuple[str, str]] = []
+    ok_reply = "Looks clean.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用"
+    lane_reply: dict[str, str] = {"codex_acc01": ok_reply, "minimax_acc01": ok_reply}
+
+    class _MockAdapter:
+        def __init__(self, driver_id: str) -> None:
+            self.driver_id = driver_id
+            self.declared_buckets = frozenset({"default"})
+
+        def probe_quota(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        def prepare_pinned_execution(
+            self,
+            driver: Any,
+            account: Any,
+            worker: Any,
+            role_mode: Any,
+            workdir: Path,
+            prompt: str,
+            attempt_id: str,
+            pin_dir: Path,
+            *,
+            session_id: str | None = None,
+            repo_root: Path | None = None,
+        ) -> LaunchPlan:
+            captured_prompts.append((worker.worker_id, prompt))
+            payload = json.dumps({"reply": lane_reply[worker.worker_id]}, ensure_ascii=False)
+            env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": os.environ.get("PYTHONPATH", "")}
+            return LaunchPlan(
+                cmd=[sys.executable, "-c", f"import sys; sys.stdout.write({payload!r})"],
+                cwd=str(workdir),
+                env=env,
+                cred_paths=[],
+                expected_cred_fingerprint=compute_cred_fingerprint([]),
+                pinned_dir=str(pin_dir),
+            )
+
+        def parse_turn_output(
+            self,
+            stdout_text: str,
+            stderr_text: str,
+            exit_code: int,
+            expected_model: str,
+            extra_forbidden: tuple[str, ...] = (),
+            *,
+            is_code_review: bool = False,
+            allow_fable: bool = False,
+        ) -> ParsedTurnResult:
+            reply = json.loads(stdout_text)["reply"]
+            return ParsedTurnResult(
+                ok=True,
+                summary_text=reply[:4000],
+                session_id=None,
+                resolved_model=expected_model,
+                final_reply_text=reply,
+            )
+
+    svc.registry.register(_MockAdapter("codex"))
+    svc.registry.register(_MockAdapter("minimax"))
+
+    orig_popen = subprocess.Popen
+
+    class _InProcessChildRunner:
+        def __init__(self, cmd: list[str]) -> None:
+            self.pid = os.getpid()
+            child_tid = cmd[cmd.index("run") + 1]
+            wid = cmd[cmd.index("--worker") + 1]
+            svc.run_turn(child_tid, 1, worker=wid)
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def _dispatch_popen(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and "agent_broker.cli" in cmd and "run" in cmd:
+            return _InProcessChildRunner(cmd)
+        return orig_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr("agent_broker.runner.subprocess.Popen", _dispatch_popen)
+
+    # 1) Turn 1: legacy plan_review without formal params and without fixed lines -> runs cleanly, no plan section
+    t = svc.create_task(role="plan_review", prompt="Initial freeform discussion", workdir=str(repo))
+    tid = t["task_id"]
+    res1 = svc.run_turn(tid, 1)
+    assert res1["status"] == "completed"
+    assert len(captured_prompts) == 2
+    for _, full_p in captured_prompts:
+        assert "Plan Review Target & Mandatory Result Format" not in full_p
+    assert svc.db.get_plan_review(tid, 1) is None
+    assert "plan_review" not in res1["summary"]
+
+    # 2) Turn 2: FIRST-TIME fixed-line plan declaration on dual follow-up -> BOTH children get plan prompt & converge!
+    captured_prompts.clear()
+    svc.reply_task(
+        tid,
+        expected_turn_id=1,
+        prompt="现在正式按计划送审：\n计划路径：wip/t11_dual/plan.md\n审核部分：2",
+    )
+    assert svc.db.get_plan_review(tid, 2) is None
+    res2 = svc.run_turn(tid, 2)
+    assert res2["status"] == "completed"
+    assert len(captured_prompts) == 2
+    for wid, full_p in captured_prompts:
+        assert str(plan.resolve()) in full_p, wid
+        assert "第 2 部分" in full_p, wid
+        assert "同类问题" in full_p and "根源消灭" in full_p, wid
+        assert "PLAN_REVIEW_RESULT" in full_p, wid
+    pr2 = svc.db.get_plan_review(tid, 2)
+    assert pr2 is not None
+    assert pr2["review_mode"] == "dual"
+    assert pr2["status"] == "converged"
+    assert pr2["converged"] == 1
+    assert is_plan_review_converged(pr2) is True
+    assert res2["summary"]["plan_review"]["converged"] is True
+
+    # 3) Turn 3: Follow-up writes malformed declaration (two plans), BOTH lanes output P0=0 P1=0 ->
+    #    NEITHER child gets plan prompt, NEITHER child parses plan_review_lane, parent writes invalid_declaration
+    #    converged=False + plan_review_notice, and DB row stays invalid_declaration!
+    captured_prompts.clear()
+    svc.reply_task(
+        tid,
+        expected_turn_id=2,
+        prompt="计划路径：wip/t11_dual/plan.md\n计划路径：wip/second/plan.md\n审核部分：2",
+    )
+    res3 = svc.run_turn(tid, 3)
+    assert res3["status"] == "completed"
+    assert len(captured_prompts) == 2
+    for wid, full_p in captured_prompts:
+        assert "Plan Review Target & Mandatory Result Format" not in full_p, wid
+    for rep in res3["summary"]["reports"]:
+        assert rep.get("plan_review_lane") is None
+    assert res3["summary"]["plan_review"]["status"] == "invalid_declaration"
+    assert res3["summary"]["plan_review"]["converged"] is False
+    assert res3["summary"]["plan_review"]["reason"]
+    assert res3["summary"]["plan_review_notice"] == res3["summary"]["plan_review"]["reason"]
+    pr3 = svc.db.get_plan_review(tid, 3)
+    assert pr3 is not None
+    assert pr3["status"] == "invalid_declaration"
+    assert pr3["converged"] == 0
+    latest_after_3 = svc.db.get_latest_plan_review_for_plan(str(repo.resolve()), "wip/t11_dual/plan.md", 2)
+    assert latest_after_3 is not None
+    assert latest_after_3["review_turn_id"] == 3
+    assert is_plan_review_converged(latest_after_3) is False
+
+    # 4) Turn 4: Plan file deleted before reply_task -> reply_task succeeds, dual run records plan_file_missing
+    captured_prompts.clear()
+    plan.unlink()
+    svc.reply_task(tid, expected_turn_id=3, prompt="再审一轮")
+    res4 = svc.run_turn(tid, 4)
+    assert res4["status"] == "completed"
+    assert len(captured_prompts) == 2
+    for wid, full_p in captured_prompts:
+        assert "Plan Review Target & Mandatory Result Format" not in full_p, wid
+    assert res4["summary"]["plan_review"]["status"] == "plan_file_missing"
+    assert res4["summary"]["plan_review"]["converged"] is False
+    assert res4["summary"]["plan_review_notice"] == res4["summary"]["plan_review"]["reason"]
+    pr4 = svc.db.get_plan_review(tid, 4)
+    assert pr4 is not None
+    assert pr4["status"] == "plan_file_missing"
+    assert pr4["converged"] == 0
+
+    # 5) Turn 1 dual review with malformed declaration (no prior binding) -> runs cleanly, zero DB rows, notice set
+    captured_prompts.clear()
+    t_bad1 = svc.create_task(
+        role="plan_review",
+        prompt="计划路径：wip/nonexistent/plan.md\n审核部分：2",
+        workdir=str(repo),
+    )
+    res_bad1 = svc.run_turn(t_bad1["task_id"], 1)
+    assert res_bad1["status"] == "completed"
+    assert svc.db.get_plan_review(t_bad1["task_id"], 1) is None
+    assert res_bad1["summary"]["plan_review"]["status"] == "invalid_declaration"
+    assert res_bad1["summary"]["plan_review"]["converged"] is False
+    assert res_bad1["summary"]["plan_review_notice"] == res_bad1["summary"]["plan_review"]["reason"]

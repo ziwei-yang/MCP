@@ -757,10 +757,11 @@ def test_explicit_fable_allowed_on_review_explore_test_and_never_auto_routed(tmp
             assert res["requested_worker"] == "fable_planner_acc01"
             assert res.get("plan_stage") is None
 
-    # plan_review without plan_path is rejected even with valid explicit Fable worker
-    with pytest.raises(BrokerDBError) as exc_pr_no_path:
-        svc.create_task(role="plan_review", prompt="run plan_review", workdir=str(repo), worker="fable")
-    assert exc_pr_no_path.value.code == ErrorCode.CONFIG_ERROR
+    # T11: plan_review without plan_path is allowed (for legacy sessions) even with explicit Fable worker
+    res_no_path = svc.create_task(role="plan_review", prompt="run plan_review", workdir=str(repo), worker="fable")
+    assert res_no_path["requested_worker"] == "fable_planner_acc01"
+    assert "plan_binding" not in res_no_path
+    assert svc.db.get_plan_review(res_no_path["task_id"], 1) is None
 
     # Seed every regular worker at 100% exhausted while Fable is at 5% (and even 95% with sticky block)
     _seed_quota(

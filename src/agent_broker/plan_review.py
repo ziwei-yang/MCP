@@ -11,7 +11,7 @@ import re
 import sqlite3
 from typing import Any, Sequence
 
-from agent_broker.db import BrokerDBError
+from agent_broker.db import BrokerDBError, query_latest_plan_review_for_plan
 from agent_broker.models import AttemptStatus, ErrorCode
 from agent_broker.principles import (
     _is_linked_worktree_gitdir,
@@ -913,12 +913,12 @@ def evaluate_plans_for_apply(
             )
             return None, ("missing_body_marker", msg, involved)
 
-        latest_p2 = conn.execute(
-            "SELECT * FROM plan_reviews "
-            "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=2 "
-            "ORDER BY id DESC LIMIT 1",
-            (ident.plan_repo_root, ident.plan_rel_path),
-        ).fetchone()
+        latest_p2 = query_latest_plan_review_for_plan(
+            conn,
+            ident.plan_repo_root,
+            ident.plan_rel_path,
+            2,
+        )
         if latest_p2 is None:
             p1_row = conn.execute(
                 "SELECT status, review_task_id, review_turn_id FROM plan_reviews "
