@@ -133,3 +133,5 @@
    - `account_schedule.yaml` 拼错账号名发出 warning 且不覆盖 `last_good`；
    - 显式 `days: []` 被拒绝触发 fail-closed；
    - `cancel_task` 在无 `last_good` 损坏 `account_schedule.yaml` 时仍可成功取消任务。
+
+<!-- plan-body-end：这一行之前是送审的正文，之后的内容不算正文 -->
