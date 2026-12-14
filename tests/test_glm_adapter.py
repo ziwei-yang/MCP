@@ -517,13 +517,12 @@ accounts:
     fdec = route_turn_fanout(cfg, _routing_state(peak_ts, glm_used_7d=0.0), "review", fanout=2)
     assert set(fdec.selected_worker_ids) == {"codex_acc01", "minimax_acc01"}
 
-    # Explicit worker="glm" during blackout is blocked with DISABLED + blackout detail in fallback_reason
+    # Explicit worker="glm" during blackout is NOT blocked (manual override always allowed)
     dec_exp = route_turn(cfg, _routing_state(peak_ts, glm_used_7d=0.0), "explore", requested_worker="glm")
-    assert dec_exp.selected_worker_id is None
-    assert dec_exp.error_code == ErrorCode.DISABLED
-    assert dec_exp.fallback_reason is not None and "scheduled blackout" in dec_exp.fallback_reason
+    assert dec_exp.selected_worker_id in ("glm_acc01", "glm_work_acc01")
+    assert dec_exp.error_code is None
 
-    # Sticky resume tier during blackout is blocked with DISABLED + blackout detail in fallback_reason
+    # Sticky resume tier for an auto-routed task during blackout is still blocked with DISABLED + blackout detail
     from dataclasses import replace
 
     sticky_pool = cfg.pools["large_context"]
@@ -541,6 +540,25 @@ accounts:
     assert dec_sticky.selected_worker_id is None
     assert dec_sticky.error_code == ErrorCode.DISABLED
     assert dec_sticky.fallback_reason is not None and "scheduled blackout" in dec_sticky.fallback_reason
+
+    # Sticky resume for a manually pinned task (explicit_override=True) is allowed during blackout
+    dec_sticky_exp = route_turn(
+        sticky_cfg, _routing_state(peak_ts, glm_used_7d=0.0), "explore", explicit_override=True
+    )
+    assert dec_sticky_exp.selected_worker_id == "glm_work_acc01"
+
+    # MiniMax daily peak blackout (08:55-23:00 HKT every day, including weekends)
+    mm_acct = AccountConfig(
+        account_id="minimax_acc01",
+        driver="minimax",
+        blackout_windows=(
+            BlackoutWindow(hours="08:55-23:00", tz="Asia/Hong_Kong", reason="MiniMax peak stop"),
+        ),
+    )
+    assert account_in_blackout(mm_acct, _ts_hkt(2026, 12, 19, 8, 54, 59)) is None
+    assert account_in_blackout(mm_acct, _ts_hkt(2026, 12, 19, 8, 55, 0)) is not None
+    assert account_in_blackout(mm_acct, _ts_hkt(2026, 12, 19, 22, 59, 59)) is not None
+    assert account_in_blackout(mm_acct, _ts_hkt(2026, 12, 19, 23, 0, 0)) is None
 
     # Friday 18:00 HKT (off-peak): GLM has higher remaining (0% used vs 30%) -> selected!
     off_ts = _ts_hkt(2026, 12, 18, 18, 0, 0)

@@ -631,17 +631,18 @@ def _evaluate_worker_base(
             detail="driver runtime error",
         )
 
-    bw = account_in_blackout(acct, state.now)
-    if bw is not None:
-        bw_desc = bw.reason or ("fail-closed" if bw.always_blocked else f"{bw.hours} ({bw.tz})")
-        return CandidateEvaluation(
-            worker_id=worker_id,
-            account_id=acct.account_id,
-            quota_scope_id=None,
-            eligible=False,
-            reason=ErrorCode.DISABLED,
-            detail=f"scheduled blackout: {bw_desc}",
-        )
+    if not explicit_override:
+        bw = account_in_blackout(acct, state.now)
+        if bw is not None:
+            bw_desc = bw.reason or ("fail-closed" if bw.always_blocked else f"{bw.hours} ({bw.tz})")
+            return CandidateEvaluation(
+                worker_id=worker_id,
+                account_id=acct.account_id,
+                quota_scope_id=None,
+                eligible=False,
+                reason=ErrorCode.DISABLED,
+                detail=f"scheduled blackout: {bw_desc}",
+            )
 
     acct_info = state.account_info.get(acct.account_id)
     if acct_info is not None and acct_info.auth_error is not None:
