@@ -13,6 +13,7 @@
   <clipPath id="qclip-3"><rect x="442" y="228" width="98" height="24" rx="4"/></clipPath>
   <clipPath id="qclip-4"><rect x="550" y="228" width="148" height="24" rx="4"/></clipPath>
   <clipPath id="qclip-5"><rect x="708" y="228" width="112" height="24" rx="4"/></clipPath>
+  <clipPath id="qclip-6"><rect x="830" y="228" width="102" height="24" rx="4"/></clipPath>
 </defs>
 <rect x="1" y="1" width="978" height="266" rx="10" fill="#181a20" stroke="#303542" stroke-width="1.5"/>
 <path d="M1.5 11 A9.5 9.5 0 0 1 11 1.5 L969 1.5 A9.5 9.5 0 0 1 978.5 11 L978.5 30 L1.5 30 Z" fill="#22252e"/>
@@ -28,15 +29,17 @@
 <text x="18" y="119" class="mono"><tspan fill="#7ee787" font-weight="700">✳</tspan><tspan fill="#e6edf3" font-weight="600"> MCP</tspan><tspan fill="#6e7681"> | </tspan><tspan fill="#8b949e">~/Proj/mcp (master)</tspan><tspan fill="#6e7681"> | </tspan><tspan fill="#a5d6ff">Gemini 4 Neon (High)</tspan><tspan fill="#6e7681"> | </tspan><tspan fill="#7ee787">ctx 6%</tspan></text>
 <line x1="18" y1="136" x2="934" y2="136" stroke="#282c36" stroke-dasharray="4 4" stroke-width="1"/>
 <rect x="18" y="150" width="298" height="24" rx="4" fill="#ffd7af"/>
-<text x="26" y="166" class="mono"><tspan fill="#af5f00" font-weight="700">1/5</tspan><tspan fill="#767676"> 15m</tspan><tspan fill="#87005f" font-weight="700"> Neon:高:调研</tspan><tspan fill="#005f87"> W1:order-api</tspan></text>
+<text x="26" y="166" class="mono"><tspan fill="#af5f00" font-weight="700">1/6</tspan><tspan fill="#767676"> 15m</tspan><tspan fill="#87005f" font-weight="700"> Neon:高:调研</tspan><tspan fill="#005f87"> W1:order-api</tspan></text>
 <rect x="326" y="150" width="298" height="24" rx="4" fill="#ffd7af"/>
-<text x="334" y="166" class="mono"><tspan fill="#af5f00" font-weight="700">2/5</tspan><tspan fill="#767676"> 12m</tspan><tspan fill="#87005f" font-weight="700"> AGY:Opus:高:测试</tspan><tspan fill="#005f87"> W2:feed-parser</tspan></text>
+<text x="334" y="166" class="mono"><tspan fill="#af5f00" font-weight="700">2/6</tspan><tspan fill="#767676"> 12m</tspan><tspan fill="#87005f" font-weight="700"> AGY:Opus:高:测试</tspan><tspan fill="#005f87"> W2:feed-parser</tspan></text>
 <rect x="634" y="150" width="298" height="24" rx="4" fill="#ffd7af"/>
-<text x="642" y="166" class="mono"><tspan fill="#af5f00" font-weight="700">3/5</tspan><tspan fill="#767676">  8m</tspan><tspan fill="#87005f" font-weight="700"> CLD:Opus:高:作业</tspan><tspan fill="#005f5f" font-weight="700"> [T4 4/6]</tspan><tspan fill="#005f87"> W1:risk</tspan></text>
+<text x="642" y="166" class="mono"><tspan fill="#af5f00" font-weight="700">3/6</tspan><tspan fill="#767676">  8m</tspan><tspan fill="#87005f" font-weight="700"> CLD:Opus:高:作业</tspan><tspan fill="#005f5f" font-weight="700"> [T4 4/6]</tspan><tspan fill="#005f87"> W1:risk</tspan></text>
 <rect x="18" y="182" width="298" height="24" rx="4" fill="#ffd7af"/>
-<text x="26" y="198" class="mono"><tspan fill="#af5f00" font-weight="700">4/5</tspan><tspan fill="#767676">  2m</tspan><tspan fill="#87005f" font-weight="700"> GPT:SOL:极高:审核</tspan><tspan fill="#005f87"> W1:order-api</tspan></text>
+<text x="26" y="198" class="mono"><tspan fill="#af5f00" font-weight="700">4/6</tspan><tspan fill="#767676">  2m</tspan><tspan fill="#87005f" font-weight="700"> GPT:ASTRA:高:审核</tspan><tspan fill="#005f87"> W1:order-api</tspan></text>
 <rect x="326" y="182" width="298" height="24" rx="4" fill="#ffd7af"/>
-<text x="334" y="198" class="mono"><tspan fill="#af5f00" font-weight="700">5/5</tspan><tspan fill="#767676">  2m</tspan><tspan fill="#87005f" font-weight="700"> MNMX:M4:高:审核</tspan><tspan fill="#005f87"> W1:order-api</tspan></text>
+<text x="334" y="198" class="mono"><tspan fill="#af5f00" font-weight="700">5/6</tspan><tspan fill="#767676">  2m</tspan><tspan fill="#87005f" font-weight="700"> MNMX:M4:高:审核</tspan><tspan fill="#005f87"> W1:order-api</tspan></text>
+<rect x="634" y="182" width="298" height="24" rx="4" fill="#ffd7af"/>
+<text x="642" y="198" class="mono"><tspan fill="#af5f00" font-weight="700">6/6</tspan><tspan fill="#767676">  3m</tspan><tspan fill="#87005f" font-weight="700"> GLM:5.4:高:作业</tspan><tspan fill="#005f5f" font-weight="700"> [T2 2/4]</tspan><tspan fill="#005f87"> W5:mcp</tspan></text>
 <g clip-path="url(#qclip-0)">
   <rect x="18" y="228" width="141" height="24" fill="#dadada"/>
   <rect x="18" y="228" width="87" height="24" fill="#87d7d7"/>
@@ -70,6 +73,12 @@
   <rect x="708" y="228" width="17" height="24" fill="#ff87af"/>
 </g>
 <text x="717" y="244" class="mono"><tspan fill="#87005f" font-weight="700">MiniMax</tspan><tspan fill="#262626"> 6D</tspan><tspan fill="#af5f00">58%</tspan></text>
+<g clip-path="url(#qclip-6)">
+  <rect x="830" y="228" width="102" height="24" fill="#dadada"/>
+  <rect x="830" y="228" width="90" height="24" fill="#d7afff"/>
+  <rect x="830" y="228" width="15" height="24" fill="#af87ff"/>
+</g>
+<text x="839" y="244" class="mono"><tspan fill="#5f0087" font-weight="700">GLM</tspan><tspan fill="#262626"> 6D</tspan><tspan fill="#005f00">88%</tspan></text>
 <circle cx="956" cy="84" r="10.5" fill="#58a6ff"/>
 <text x="956" y="88" text-anchor="middle" fill="#0d1117" class="badge-txt">1</text>
 <circle cx="956" cy="178" r="10.5" fill="#f0883e"/>

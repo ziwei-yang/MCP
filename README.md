@@ -9,7 +9,7 @@
 ![agent-broker tmux 多引擎并行调度与实时配额示意图](./docs/tmux-preview.svg)
 
 **这是什么？**  
-一个跑在本机的 MCP + CLI 工具，把 **主对话**（Planner）和 **子代理**（Subagent）拆开：你可以同时挂载 **AGY**（Neon / Opus）、**Claude Code**、**Codex**、**MiniMax**（`mcode`）、**Kimi** 等多个订阅和账号。主对话只管拆任务和验收；具体干活全交给 `agent-broker` 自动挑余量最足的账号执行，跑完自动通知主对话。
+一个跑在本机的 MCP + CLI 工具，把 **主对话**（Planner）和 **子代理**（Subagent）拆开：你可以同时挂载 **AGY**（Neon / Opus）、**Claude Code**、**Codex**、**MiniMax**（`mcode`）、**GLM**（智谱 Coding Plan `glm-5.4[1m]`）、**Kimi**，以及开箱即用的**通用 Anthropic 兼容驱动**（内置 **DeepSeek**、**阿里云百炼**、**火山方舟** 预设与通用 `anthropic_compat`）。主对话只管拆任务和验收；具体干活全交给 `agent-broker` 自动挑余量最足的账号执行，跑完自动通知主对话。
 
 **子代理按任务类型分为 4 种常规角色（另有 1 种需人工明确调用的 `planner`）：**
 - `explore`（只读调研）：看代码、查问题、收集信息，不改文件。
@@ -20,11 +20,14 @@
 
 **现在怎么派活？**
 - **自动双路审核**：每次 `review`（审方案 / 审代码）自动并行派给两个不同模型独立把关，同时返回两份带模型标注的审核报告，覆盖单模型容易漏掉的问题；一路失败或只剩一个模型可用时自动降级并提示主对话。
-- **夜间离峰**（HKT `23:00–09:00`）：MiniMax 官方 `mcode` 享 50% 折扣 → 所有角色优先用 **MiniMax**；`review` 双路审核自动用 **MiniMax + 另一家不同模型**（Codex 优先，次选 AGY-Opus / Neon / Opus）。
-- **白天高峰**（HKT `09:00–23:00`）：`explore` / `implement` / `test` 优先走主力池（AGY / Claude），全用完再依次回退 Codex → MiniMax；白天 **MiniMax 专门用来做 `review` 双路审核**（Codex + MiniMax）。
-- **主对话与审核额度保护**：给跑主对话的 **AGY-G**（Neon）和 **Claude**（Opus + Fable）留动态余量；**MiniMax** 留最后 **15%** 专供审核（普通任务到 85% 停派）；**Codex** 专职审核（仅在所有主力池用空时回退）；`AGY-3P` 用到 **100%**。
+- **分时段调度与高峰自动停派**（`account_schedule.yaml`，支持工作日 + 时段，配置损坏自动 fail-closed 保护）：
+  - **MiniMax**（`mcode`）：每天 `23:00–09:00 HKT` 享 50% 折扣 → 夜间优先跑 MiniMax，**每天 `08:55–23:00 HKT` 高峰提前 5 分钟自动停派**；
+  - **GLM**（`glm-5.4[1m]`）：非高峰享 50% 积分折扣 → 非高峰并入主力池与双路审核，**周一～周五 `13:55–18:00 HKT` 高峰提前 5 分钟自动停派**（周六日全天开放）；
+  - **手动指定一律放行**：高峰停派仅拦截自动路由、双路审核与自动路由续轮；当你显式指定 `worker="glm"` / `worker="minimax"` 时随时可用，绝不拦人。
+- **主对话与审核额度保护**：给跑主对话的 **AGY-G**（Neon）和 **Claude**（Opus + Fable）留动态余量；**MiniMax** 和 **GLM** 各留最后 **15%** 专供审核（普通任务到 85% 停派）；**Codex** 专职审核（仅在所有主力池用空时回退）；`AGY-3P` 用到 **100%**。
+- **MCP 无锁热重载薄壳**：`agent-broker-mcp` 外层仅维持 stdio 管道，每次工具调用起独立无锁子进程加载磁盘最新代码（零 Python 锁、不断连）；升级路由/修 bug/加新模型无需重启已打开的旧对话。
 - **避免上下文越滚越大**：写代码的子代理每做完一步会自检要不要换新会话，回合结束时 `agent-broker` 也会给出 `continue_same_task` / `start_new_task` 建议。
-- **tmux 状态栏 + 长期用量记录**：顶部按当前活跃终端宽度自动 1～4 列左对齐展示正在跑的子代理（带 `[T4 4/6]` 步骤高亮），下方用**三色进度条**（左侧同色深一档 = 预留区：主对话预留 / 审核保留、中段同色浅一档 = 普通子代理可用余量、右侧浅灰 = 已用完）展示各家实时配额；每次刷新顺手把各服务的 `%` 变化和 token 记进 SQLite，月底随时核查有没有偷偷缩水。
+- **tmux 状态栏 + 长期用量分析**：顶部按当前活跃终端宽度自动 1～4 列左对齐展示正在跑的子代理（带 `[T4 4/6]` 步骤高亮），下方用**三色进度条**（左侧同色深一档 = 预留区：主对话预留 / 审核保留、中段同色浅一档 = 普通子代理可用余量、右侧浅灰 = 已用完）展示各家实时配额；每次刷新顺手把各服务的 `%` 变化和 token 记进 SQLite，支持一键生成离线 HTML 用量看板（`agent-broker dashboard`）核查各模型真实效率与是否缩水。
 
 **怎么用？**  
 作为 MCP Server 直接集成在 **Claude Code** 和 **Antigravity**（Neon / AGY）里（也支持 Codex）。接好之后平时直接在主对话里正常提需求就行，不用手动敲命令；安装和运维细节全部放在最后的 [给 AI 看的接入与运维手册](#给-ai-看的接入协议安装与运维)。
@@ -36,31 +39,34 @@
 ```mermaid
 flowchart LR
     U["用户"] --> P["主对话 (Claude Code / Antigravity / Codex)"]
-    P -- "1. MCP create_task (含 step/caller)" --> M["agent-broker-mcp (SQLite 任务与用量库)"]
-    P -- "2. 后台跑 agent-broker run" --> R["实时额度与分时段路由器 (HKT 23:00-09:00 离峰优先)"]
+    P -- "1. MCP create_task (含 step/caller)" --> M["agent-broker-mcp (无锁热重载薄壳 + SQLite)"]
+    P -- "2. 后台跑 agent-broker run" --> R["实时额度 / 高峰停派 / 分时段路由器"]
     R --> W1["AGY (gemini / 3p)"]
     R --> W2["Claude Code (多账号)"]
     R --> W3["Codex (多账号)"]
-    R --> W4["MiniMax (mcode) / Kimi"]
+    R --> W4["MiniMax / GLM / Kimi / 通用兼容 (DeepSeek·百炼·火山)"]
     W1 & W2 & W3 & W4 -- "只读调研 / 双路审核 / 独立 worktree 写代码" --> A["结果摘要 + session_context + patch.diff"]
     A -- "3. 自动通知主对话 -> get_result / apply" --> P
 ```
 
 ### 1. 角色、路由池与分时段策略
 
-每个 tier 支持可选的 `active_hours: "HH:MM-HH:MM"` 与 `active_tz`（默认 `Asia/Hong_Kong`，半开区间 `[start, end)`，支持跨午夜如 `23:00-09:00`；建议写在独立的 `~/.config/agent-broker/tier_schedule.yaml` 里按 tier 名叠加，热加载且不影响已打开的旧会话）。
+- **层级时段叠加**（`~/.config/agent-broker/tier_schedule.yaml`）：按 tier 名叠加 `active_hours: "HH:MM-HH:MM"` 与 `active_tz`（默认 `Asia/Hong_Kong`，半开区间 `[start, end)`，支持跨午夜如 `23:00-09:00`）。
+- **账户级高峰停派**（`~/.config/agent-broker/account_schedule.yaml`）：支持按**星期 + 时段**配置 `blackout_windows`（如 GLM 工作日 `13:55–18:00`、MiniMax 每天 `08:55–23:00`），分级 fail-closed（单账号写错仅停派该账号，文件损坏自动回退上次合法快照 `account_schedule.last_good.yaml`）。高峰停派只拦自动路由、双路审核与自动路由任务的 `reply_task` 续轮，**手动显式指定 `worker=` 一律放行**。
 
-| 角色（`role`） | 写入模式 | 路由池 | 离峰 `23:00–09:00 HKT` | 白天 `09:00–23:00 HKT` |
+| 角色（`role`） | 写入模式 | 路由池 | 离峰 `23:00–08:55 HKT` | 白天非高峰 / 高峰时段 |
 | :--- | :--- | :--- | :--- | :--- |
-| `explore` | 只读 | `large_context` | `minimax` → `primary` → `codex` | `primary`（Neon / AGY-Opus / Claude-Opus）→ `codex` → `minimax` |
-| `implement` / `test` | 独立 `git worktree` | `execution` | `minimax` → `primary` → `codex` | `primary`（Neon / AGY-Opus / Claude-Opus / Kimi）→ `codex` → `minimax` |
-| `review`（兼容 `plan_review` / `code_review`） | 只读 | `review` | **双路**：`minimax` + 另一不同模型（`codex` 优先，其次 Opus / Neon） | **双路**：`codex` + `minimax`（缺位回退 Opus / Neon） |
+| `explore` | 只读 | `large_context` | `minimax` → `primary`（Neon / Opus / GLM）→ `codex` | `primary`（Neon / AGY-Opus / Claude-Opus / GLM*）→ `codex`（MiniMax `08:55–23:00` 自动停派） |
+| `implement` / `test` | 独立 `git worktree` | `execution` | `minimax` → `primary`（Neon / Opus / GLM / Kimi）→ `codex` | `primary`（Neon / AGY-Opus / Claude-Opus / GLM* / Kimi）→ `codex` |
+| `review`（兼容 `plan_review` / `code_review`） | 只读 | `review` | **双路**：`minimax` + 另一不同模型（`codex` / `glm` / Opus / Neon） | **双路**：`codex` + `glm`*（缺位自动回退 Opus / Neon） |
 | `planner`（**仅人明确调用，主对话禁自动触发**） | 独立 `git worktree`（允许主工作区有未提交改动） | `planner`（配置在 `~/.config/agent-broker/planner_policy.yaml`） | 必须人工指定 `fable` 或 `neon`（思考档位 `high`，无默认路由） | 同左；无视一切预留线，只到 100% 或 429 才停 |
+
+> `*` GLM 在工作日 `13:55–18:00 HKT` 自动停派跳过，其余时段及周六日全天开放。
 
 - **双路降级**：`review` 只剩 1 个可用模型时自动降级单路并明确提示；1 成 1 败时保留成功报告并提示失败路。
 - **禁用模型与人工指定 Fable**：默认路由和自动双路审核绝不选中 `fable`（`worker="claude"` 也不会选中 `fable`）；除 `planner` 外，`review`（含 `plan_review` / `code_review`）、`explore`（调研）和 `test`（测试）仅在**人明确要求**时允许显式指定 `worker="fable"`（或 `fable_planner_acc01`，主对话绝不自行指定；无视预留线，只到 100% 或 429 停）；`implement`（写代码）继续彻底禁用 `fable`。Claude 的 `Fable` 周用量继续显示在 tmux 状态栏供主对话参考。
 - **两段式计划与单次单一职责**：调用 `planner` 时必须同时传 `worker`（`fable` / `neon`）与 `plan_stage`（`part1_logic` 仅补全第 1 部分逻辑步骤，或 `part2_tech` 仅写第 2 部分纯技术细节；两者不能在同一次调用里混做）；目的或方向不完整时 Planner 必须拒绝执行。旧对话不重启 MCP 也能直接走命令行 `agent-broker create-task --role planner --worker fable|neon --plan-stage part1_logic|part2_tech --workdir <repo> --prompt-file <brief.md>` 创建任务，后续照常 `agent-broker run` 并用 MCP `get_result` 收结果。
-- **临时指定引擎**：`create_task(..., worker="minimax_acc01")` 或 `agent-broker run <id> <turn> --worker codex` 可临时覆盖默认路由（只读、额度与安全限制照常生效；人明确指定时也可在 `review`/`explore`/`test` 上用 `worker="fable"` 或 `--worker fable`）。
+- **临时指定引擎**：`create_task(..., worker="glm")` / `worker="minimax_acc01"` 或 `agent-broker run <id> <turn> --worker codex` 可临时覆盖默认路由并**绕过账户高峰停派**（只读、额度与安全限制照常生效；人明确指定时也可在 `review`/`explore`/`test` 上用 `worker="fable"` 或 `--worker fable`）。
 
 ### 2. 池内负载均衡打分（`%/h`）
 
@@ -79,7 +85,7 @@ score      = base_rate * atten_5h * worker.weight
 
 ### 3. 停派上限与主对话动态预留
 
-除打分扣 `5%` 外，派发前还会按同桶正在跑的并发数做并发预扣 `used_pct + inflight * inflight_hold_pct >= threshold`（`AGY-G`: `5h 2% / 7d 1%`，`AGY-3P`: `5h 10% / 7d 15%`，`Claude`: `7d 1%`，`Codex`: `5h 3% / 7d 1%`），并发越多越临近上限自动收窄；标了 `is_planner_shared: true` 的主对话共享账号若拿不到有效云端快照，宁可暂停派发也不盲派。
+除打分扣 `5%` 外，派发前还会按同桶正在跑的并发数做并发预扣 `used_pct + inflight * inflight_hold_pct >= threshold`（内置基线：`AGY-G` `5h 1% / 7d 0.5%`、`AGY-3P` `5h 10% / 7d 15%`、`Claude` `7d 0.3%`、`Codex` `5h 10% / 7d 1.5%`、`MiniMax` `7d 0.5%`、`GLM` `5h 3% / 7d 0.5%`，并可按 `~/.config/agent-broker/subscriptions.yaml` 中的订阅档位自动按比例缩放），并发越多越临近上限自动收窄；标了 `is_planner_shared: true` 的主对话共享账号若拿不到有效云端快照，宁可暂停派发也不盲派。无云端额度 API 的通用兼容驱动（DeepSeek / 百炼 / 火山 / `anthropic_compat`）通过 `local_window_only` 哨兵快照自动使用本地 5 小时滚动窗口预算（`local_window_budget`，默认 20 次/5h，429 冷却期满自动恢复不死锁）。
 
 | 账号 / 桶 | `weight` | `5h` 停派上限 | `7d` 停派上限 | 说明 |
 | :--- | :---: | :--- | :--- | :--- |
@@ -87,9 +93,10 @@ score      = base_rate * atten_5h * worker.weight
 | **Claude**（`claude_acc01:default`，主对话共享） | `0.5` | 无 `5h` 窗 | `100% - min(50%, max(reserve_fable, min(15%, 1%/时)))` | `reserve_fable = 50% * (1 - used_fable/100)`，保住 Fable 剩余份额 + 主对话 15% 最低余量 |
 | **AGY 3P**（`agy_acc01:3p`） | `1.0` | `>= 100%` | `>= 100%` | 不跑主对话，用到 100% |
 | **Codex**（`codex_acc01:default`） | `1.0` | `>= 100%` | `>= 100%` | 专职审核（非审核仅兜底回退），状态栏整段余量以深蓝标示 |
-| **MiniMax**（`minimax_acc01:default`，`mcode`） | `1.0` | `>= 100%`（无硬锁） | 普通 `>= 85%` / 审核 `>= 100%` | 留最后 15% 专供审核（左侧明快粉标示）；HKT `23:00–09:00` 享 50% 折扣 |
+| **MiniMax**（`minimax_acc01:default`，`mcode`） | `1.0` | `>= 100%`（无硬锁） | 普通 `>= 85%` / 审核 `>= 100%` | 留最后 15% 专供审核（左侧明快粉标示）；每天 `08:55–23:00` 自动停派，仅 `23:00–08:55` 离峰半价自动派单（手动指定放行） |
+| **GLM**（`glm_acc01:default`，`glm-5.4[1m]`） | `1.0` | `>= 90%` | 普通 `>= 85%` / 审核 `>= 100%` | 留最后 15% 专供审核（左侧深紫标示）；工作日 `13:55–18:00` 自动停派，周六日全天开放（手动指定放行） |
 
-- **状态栏三色预留比例**：对每个配额桶，在其所有 worker 与活跃窗口的预留规则（`7d` 分段衰减、`5h` 线性衰减、Claude 的 `Fable` 剩余份额与时间保底、静态审核保留；以及仅在 `review` 与回退 tier 中的专职审核池按 `100%` 标示）中取**最大生效预留比例**，用**各服务同色系深一档**（AGY-G 深青、Claude 深橙、Codex 深蓝、MiniMax 明快粉）标在进度条左侧；一旦剩余额度跌入预留线以内，中段浅色可用区缩为 `0` 列完全消失，一眼看清普通子代理已停派。
+- **状态栏三色预留比例**：对每个配额桶，在其所有 worker 与活跃窗口的预留规则（`7d` 分段衰减、`5h` 线性衰减、Claude 的 `Fable` 剩余份额与时间保底、静态审核保留；以及仅在 `review` 与回退 tier 中的专职审核池按 `100%` 标示）中取**最大生效预留比例**，用**各服务同色系深一档**（AGY-G 深青、Claude 深橙、Codex 深蓝、MiniMax 明快粉、GLM 深紫）标在进度条左侧；一旦剩余额度跌入预留线以内，中段浅色可用区缩为 `0` 列完全消失，一眼看清普通子代理已停派。无云端额度 API 的兼容驱动（DeepSeek / 百炼 / 火山 / Compat）以真实彩色进度条展示本地窗口余量（如 `DeepSeek 20/20`）。
 
 ### 4. Codex 临期帮忙分担（可选 `spillover`）
 
@@ -136,8 +143,8 @@ score      = base_rate * atten_5h * worker.weight
 ### 3. 安装、配置与 MCP 注册
 
 - macOS / Linux，**Python 3.12+**、[`uv`](https://docs.astral.sh/uv/)、`git`
-- 安装并登录任意一个或多个 CLI：`claude`、`agy`、`codex`、`mcode`（MiniMax 官方 CLI，也兼容 `claude` 协议端点）、Kimi Code（隔离 `KIMI_CONFIG_DIR`）
-- 配置文件（`0600`，保存即热加载）：`~/.config/agent-broker/config.yaml`（独立扩展文件：`review_policy.yaml`、`tier_schedule.yaml`）
+- 安装并登录任意一个或多个 CLI：`claude`（同时承接 GLM / Kimi / DeepSeek / 百炼 / 火山 / 通用兼容隔离实例）、`agy`、`codex`、`mcode`（MiniMax 官方 CLI）
+- 配置文件（`0600`，保存即热加载）：`~/.config/agent-broker/config.yaml`（独立配套文件：`review_policy.yaml`、`tier_schedule.yaml`、`account_schedule.yaml`、`planner_policy.yaml`、`subscriptions.yaml`）
 - 运行数据 / SQLite / worktrees / 日志：`~/.local/state/agent-broker/`
 
 ```bash
@@ -157,10 +164,12 @@ agent-broker init-config && agent-broker status --refresh
 ### 4. 常用 CLI 命令
 
 ```bash
-agent-broker status --refresh                         # 不耗 token 刷新并查看各家实时余量
+agent-broker status --refresh                         # 不耗 token 刷新并查看各家实时余量与停派状态
 agent-broker watch                                    # 查看正在跑和最近的子代理
 agent-broker tail <task_id> -f -p                     # 跟踪可读进度
 agent-broker usage-report [--by month|week] [--json]  # 按月/周统计各服务配额与 token（查缩水）
+agent-broker dashboard --days 30                      # 生成离线 HTML 用量与双路效率对比看板
+agent-broker plan-gate status                         # 查看/开关 apply 计划审核门禁
 agent-broker cancel <task_id>                         # 中止任务并清理进程组
 agent-broker apply <task_id> --no-review-check        # 合入 worktree 补丁（或 discard 丢弃）
 agent-broker resolve-conflict <task_id> --resolution applied
@@ -171,8 +180,8 @@ agent-broker gc                                       # 清理过期日志与已
 ### 5. tmux 实时多行状态栏
 
 - 无子代理时占 2 行（AI 额度行 + 原底部状态栏）；有子代理时顶部自动扩 1～3 行（纯读缓存 ~2ms）。
-- **子代理显示**：`1/4  23m MNMX:M4:高:作业 [T4 4/6] W1:採樣層 Issue 030`（按当前活跃终端宽度和最长子代理宽度自动 1～4 列左对齐，宽屏 4 个只占 1～2 行；点击子代理行手动翻页）。
-- **三色余量进度条**：从左到右依次为**同色深一档（保留区：AGY-G / Claude 主对话预留，Codex 整段审核保留，MiniMax 15% 审核保留）｜同色浅一档（普通子代理可用余量）｜浅灰（已用完）**；剩余额度降到预留线内时浅色可用区消失、只剩深色预留与浅灰（含只看项 `Fable`；MiniMax 只显示 7d，省略无硬锁的 5h），按终端宽度自动切换宽/窄版。
+- **子代理显示**：`1/6  23m GLM:5.4:高:作业 [T4 4/6] W1:採樣層 Issue 030`（按当前活跃终端宽度和最长子代理宽度自动 1～4 列左对齐，宽屏 4～6 个只占 1～2 行；点击子代理行手动翻页）。
+- **三色余量进度条**：从左到右依次为**同色深一档（保留区：AGY-G / Claude 主对话预留，Codex 整段审核保留，MiniMax / GLM 15% 审核保留）｜同色浅一档（普通子代理可用余量）｜浅灰（已用完）**；剩余额度降到预留线内时浅色可用区消失、只剩深色预留与浅灰（含只看项 `Fable`；MiniMax 只显示 7d，省略无硬锁的 5h），按终端宽度自动切换宽/窄版。
 
 在 `~/.tmux.conf` 中加入：
 ```tmux
@@ -187,8 +196,9 @@ bind-key -T root MouseDown1Status if-shell -F '#{==:#{mouse_status_range},ai_sub
 
 > **macOS 内核泄漏注意**：macOS（15.7.7 等）直接 shebang 执行脚本会在内核 `data.kalloc.1024` 每次泄漏 1 KB；所有 `#()` 必须经解释器调用（`#(bash ~/.local/bin/tmux-ai-usage ...)`），`tmux-ai-usage` 内部已同样处理。查看当前占用：`zprint | grep data.kalloc.1024`。手动刷新缓存：`bash ~/.local/bin/tmux-ai-usage --refresh wide`。
 
-### 6. 多账号扩展与开发测试
+### 6. 多账号扩展、零代码接新模型与开发测试
 
-- 新增隔离账号：在 `config.yaml` 的 `accounts:` 下配置 `auth_isolation.mode: "isolated"` 和独立 `env` 凭据目录，再加到 `workers:` 与 `pools.*.tiers`，运行 `agent-broker status --refresh` 立即生效。
+- **免重启热重载**：`agent-broker-mcp` 外层保持常驻薄壳，每次调用自动通过无锁子进程执行 `_mcp_backend`，修改代码或新增驱动后旧对话直接热生效（仅修改 MCP 工具参数签名时才需重连）。
+- **零代码接入任意 Anthropic 兼容模型**：已内置 `deepseek`、`bailian`（阿里云百炼）、`volcengine`（火山方舟）预设和通用 `anthropic_compat` 驱动；在 `config.yaml` 中配 `auth_isolation.mode: "isolated"`、凭据目录（放 `0600` 的 `api_key`）及可选 `COMPAT_BASE_URL` / `CLAUDE_CODE_AUTO_COMPACT_WINDOW`，运行 `agent-broker status --refresh` 即可上线，无需写 Python 代码。
 - 详细设计与接口文档：[REQUIREMENTS.md](./REQUIREMENTS.md) · [STAGE0_CONTRACT.md](./STAGE0_CONTRACT.md) · [PLANNER_GUIDE.md](./PLANNER_GUIDE.md)
 - 运行全套测试：`uv run pytest -q`
