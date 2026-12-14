@@ -1260,6 +1260,13 @@ def canonical_model_family(model: str) -> str:
         return "glm"
     if low.startswith("kimi-") or low.startswith("k3"):
         return "kimi"
+    if low.startswith("deepseek-"):
+        return "deepseek"
+    if low.startswith("qwen"):
+        return "qwen"
+    # Volcengine Ark ids are model names (doubao-*), `ark-*` aliases or opaque endpoint ids (ep-*).
+    if low.startswith("doubao") or low.startswith("ark-") or low.startswith("ep-"):
+        return "volcengine"
     return low
 
 

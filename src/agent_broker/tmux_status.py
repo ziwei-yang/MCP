@@ -23,6 +23,7 @@ import time
 from typing import Any
 import unicodedata
 
+from agent_broker.adapters.anthropic_compat import LOCAL_WINDOW_ONLY_SOURCE
 from agent_broker.models import WindowUsage
 from agent_broker.progress import _sanitize_terminal_text, derive_task_title, extract_latest_progress
 from agent_broker.router import effective_window_threshold
@@ -56,6 +57,10 @@ _RESERVE_BG_BY_FILLED: dict[str, str] = {
     "colour111": "colour75",   # Codex blue -> deeper blue
     "colour151": "colour108",  # Kimi sage -> deeper sage
     "colour218": "colour211",  # MiniMax pink -> richer rose pink
+    "colour159": "colour80",   # DeepSeek mint -> deeper mint
+    "colour222": "colour179",  # Bailian apricot -> deeper apricot
+    "colour153": "colour110",  # Volcengine sky blue -> deeper blue
+    "colour187": "colour144",  # Compat sand -> deeper sand
 }
 
 
@@ -74,6 +79,10 @@ _PALETTE: dict[tuple[str, str], tuple[str, str, str, str, str]] = {
     ("glm", "default"): ("GLM", "GL", "colour183", EMPTY_BG, "colour54"),
     ("kimi", "default"): ("Kimi", "KM", "colour151", EMPTY_BG, "colour22"),
     ("minimax", "default"): ("MiniMax", "MM", "colour218", EMPTY_BG, "colour89"),
+    ("deepseek", "default"): ("DeepSeek", "DS", "colour159", EMPTY_BG, "colour23"),
+    ("bailian", "default"): ("Bailian", "BL", "colour222", EMPTY_BG, "colour94"),
+    ("volcengine", "default"): ("Volc", "VC", "colour153", EMPTY_BG, "colour24"),
+    ("anthropic_compat", "default"): ("Compat", "CP", "colour187", EMPTY_BG, "colour58"),
 }
 # Driver-level defaults for known drivers with an unlisted bucket.
 _DRIVER_DEFAULT: dict[str, tuple[str, str, str, str, str]] = {
@@ -83,6 +92,10 @@ _DRIVER_DEFAULT: dict[str, tuple[str, str, str, str, str]] = {
     "glm": ("GLM", "GL", "colour183", EMPTY_BG, "colour54"),
     "kimi": ("Kimi", "KM", "colour151", EMPTY_BG, "colour22"),
     "minimax": ("MiniMax", "MM", "colour218", EMPTY_BG, "colour89"),
+    "deepseek": ("DeepSeek", "DS", "colour159", EMPTY_BG, "colour23"),
+    "bailian": ("Bailian", "BL", "colour222", EMPTY_BG, "colour94"),
+    "volcengine": ("Volc", "VC", "colour153", EMPTY_BG, "colour24"),
+    "anthropic_compat": ("Compat", "CP", "colour187", EMPTY_BG, "colour58"),
 }
 FALLBACK_BG = "colour250"
 FALLBACK_LABEL_FG = "colour235"
@@ -120,6 +133,10 @@ PROVIDER_SHORT: dict[str, str] = {
     "glm": "GLM",
     "kimi": "KMI",
     "minimax": "MMX",
+    "deepseek": "DSK",
+    "bailian": "BLN",
+    "volcengine": "VLC",
+    "anthropic_compat": "CMP",
 }
 
 TIER_SHORT: dict[str, str] = {
@@ -393,6 +410,24 @@ def _fable_used_by_account(status_payload: Any, now: float) -> dict[str, float]:
     return out
 
 
+def _local_window_of(w: Any) -> dict[str, int] | None:
+    """Return ``{"used", "budget"}`` for a ``local_window_only`` worker payload with a usable budget.
+
+    Such workers have no cloud windows (``windows == {}``): routing gates them on the broker's local
+    rolling window budget, so the pill must render those live counters instead of ``~ ?``.
+    """
+    if not isinstance(w, dict) or w.get("quota_source") != LOCAL_WINDOW_ONLY_SOURCE:
+        return None
+    raw = w.get("local_window")
+    if not isinstance(raw, dict):
+        return None
+    budget = _to_float(raw.get("budget"))
+    used = _to_float(raw.get("used"))
+    if budget is None or budget <= 0.0 or used is None:
+        return None
+    return {"used": max(0, int(round(used))), "budget": int(round(budget))}
+
+
 def _worker_reserve_pct(w: Any, windows: Any, now: float, fable_used_pct: float | None) -> float:
     """Return the maximum effective planner-reserve % across active windows/methods of *w*.
 
@@ -542,14 +577,23 @@ def _build_entries(
             fable_used_by_account.get(account) if (driver == "claude" and bucket == "default") else None
         )
         freshness = str(w.get("freshness") or "")
+        local_window = _local_window_of(w)
+        if local_window is not None:
+            # The pill shows live local rem/budget counters, so an empty (or aged) sentinel snapshot
+            # must never grey it out: only a probe error or an unknown snapshot makes it stale.
+            stale = bool(w.get("last_probe_error")) or freshness == "unknown"
+        else:
+            stale = freshness not in ("fresh", "") or bool(w.get("last_probe_error"))
         entry: dict[str, Any] = {
             "driver": driver,
             "account": account,
             "bucket": bucket,
             "windows": windows,
-            "stale": freshness not in ("fresh", "") or bool(w.get("last_probe_error")),
+            "stale": stale,
             "reserve_pct": _worker_reserve_pct(w, windows, now, fable_used),
         }
+        if local_window is not None:
+            entry["local_window"] = local_window
         entries.append(entry)
         entry_by_qkey[qkey] = entry
 
@@ -918,6 +962,15 @@ _GLM_MODEL_RE = re.compile(
     r"^glm-([a-z0-9.-]+?)(?:\[[^\]]+\])?(?:-(low|medium|high|xhigh|max|ultra))?$",
     re.IGNORECASE,
 )
+# Anthropic-compatible vendors (DeepSeek / Bailian / Volcengine). Their ids never embed an effort
+# tier (``qwen3-max`` is a model name!), so the worker's explicit ``effort`` is the only tier source.
+_DEEPSEEK_MODEL_RE = re.compile(r"^deepseek-([a-z0-9.-]+)$", re.IGNORECASE)
+_QWEN_MODEL_RE = re.compile(r"^qwen([a-z0-9.-]+)$", re.IGNORECASE)
+_DOUBAO_MODEL_RE = re.compile(r"^doubao-([a-z0-9.-]+)$", re.IGNORECASE)
+_ARK_MODEL_RE = re.compile(r"^ark-([a-z0-9.-]+)$", re.IGNORECASE)
+_EP_MODEL_RE = re.compile(r"^ep-([a-z0-9-]+)$", re.IGNORECASE)
+# Volcengine endpoint ids look like ``ep-20250206175531-c8sqx``: keep the unique trailing segment.
+_ENDPOINT_ID_TAIL_MAX = 8
 _GENERIC_TIER_RE = re.compile(
     r"^(.+?)-(low|medium|high|xhigh|max|ultra)$",
     re.IGNORECASE,
@@ -941,6 +994,10 @@ def _short_model(model: Any, *, driver: Any = None, effort: Any = None) -> str:
       - ``gpt-6.2-sol``          + ``driver="codex", effort="xhigh"`` -> ``GPT:SOL:极高``
       - ``MiniMax-M4``           + ``driver="minimax", effort="high"`` -> ``MNMX:M4:高``
       - ``kimi-for-coding``      + ``driver="kimi", effort="high"`` -> ``KIMI:CODE:高``
+      - ``deepseek-reasoner``    + ``driver="deepseek", effort="high"`` -> ``DSK:REASONER:高``
+      - ``qwen3-coder-plus``     + ``driver="bailian"`` -> ``BLN:QWEN3-CODER-PLUS``
+      - ``doubao-seed-code``     + ``driver="volcengine"`` -> ``VOLC:DOUBAO-SEED-CODE``
+      - ``ep-20250206175531-c8sqx`` + ``driver="volcengine"`` -> ``VOLC:EP-C8SQX``
     """
     raw = _clean_unescaped(model)
     if not raw:
@@ -976,6 +1033,22 @@ def _short_model(model: Any, *, driver: Any = None, effort: Any = None) -> str:
     glmm = _GLM_MODEL_RE.match(raw)
     if glmm:
         return _with_tier(f"GLM:{glmm.group(1).upper()}", glmm.group(2))
+    dsm = _DEEPSEEK_MODEL_RE.match(raw)
+    if dsm:
+        return _with_tier(f"DSK:{dsm.group(1).upper()}", None)
+    qwm = _QWEN_MODEL_RE.match(raw)
+    if qwm:
+        return _with_tier(f"BLN:QWEN{qwm.group(1).upper()}", None)
+    dbm = _DOUBAO_MODEL_RE.match(raw)
+    if dbm:
+        return _with_tier(f"VOLC:DOUBAO-{dbm.group(1).upper()}", None)
+    akm = _ARK_MODEL_RE.match(raw)
+    if akm:
+        return _with_tier(f"VOLC:{akm.group(1).upper()}", None)
+    epm = _EP_MODEL_RE.match(raw)
+    if epm:
+        tail = epm.group(1).rsplit("-", 1)[-1]
+        return _with_tier(f"VOLC:EP-{tail[:_ENDPOINT_ID_TAIL_MAX].upper()}", None)
     tm = _GENERIC_TIER_RE.match(raw)
     if tm:
         return _with_tier(tm.group(1), tm.group(2))
@@ -1442,7 +1515,15 @@ def render_tmux_status(
         if narrow and d == "claude" and b == "fable" and e["account"] in claude_default_accounts:
             continue  # folded into the Claude default pill below
         _, _, filled_bg, empty_bg, label_fg = _palette(d, b)
-        body = _fmt_windows(e["windows"], now)
+        local_window = e.get("local_window")
+        if local_window is not None:
+            # Local rolling window: "rem/budget" text plus a bar filled by the remaining ratio.
+            used, budget = int(local_window["used"]), int(local_window["budget"])
+            body = f"{max(0, budget - used)}/{budget}"
+            ratio = max(0.0, min(1.0, (budget - used) / float(budget)))
+        else:
+            body = _fmt_windows(e["windows"], now)
+            ratio = _remaining_ratio(e["windows"], now)
         stale = e["stale"]
         if narrow and d == "agy" and b == "gemini" and e["account"] in agy_3p:
             e3 = agy_3p[e["account"]]
@@ -1452,7 +1533,6 @@ def render_tmux_status(
             ef = claude_fable[e["account"]]
             body += _fmt_fable_inline(ef["windows"], now)
             stale = stale or ef["stale"]
-        ratio = _remaining_ratio(e["windows"], now)
         reserve_pct = _to_float(e.get("reserve_pct")) or 0.0
         reserve_ratio = min(1.0, max(0.0, reserve_pct / 100.0))
         pills.append(

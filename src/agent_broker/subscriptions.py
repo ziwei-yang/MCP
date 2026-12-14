@@ -64,6 +64,14 @@ DEFAULT_PRICE_REFERENCE: dict[str, dict[str, float]] = {
     "glm-5.4": {"input": 0.6, "cache_read": 0.14, "cache_write": 0.6, "output": 2.2},
     "glm-5.3-flash": {"input": 0.3, "cache_read": 0.07, "cache_write": 0.3, "output": 1.1},
     "glm-5.3": {"input": 0.9, "cache_read": 0.22, "cache_write": 0.9, "output": 3.3},
+    # Anthropic-compatible vendors. Approximate public list prices (not billing data), rounded;
+    # CNY list prices converted at ~7.2 CNY/USD. Verify against the vendor price page and calibrate
+    # via `price_overrides` for cost estimates.
+    "deepseek-chat": {"input": 0.27, "cache_read": 0.07, "cache_write": 0.27, "output": 1.10},
+    "deepseek-reasoner": {"input": 0.55, "cache_read": 0.14, "cache_write": 0.55, "output": 2.19},
+    "deepseek-v4": {"input": 0.55, "cache_read": 0.14, "cache_write": 0.55, "output": 2.19},
+    "qwen3": {"input": 0.21, "cache_read": 0.05, "cache_write": 0.21, "output": 0.83},
+    "doubao": {"input": 0.11, "cache_read": 0.03, "cache_write": 0.11, "output": 0.28},
     # Google
     "gemini-4-neon": {"input": 1.25, "cache_read": 0.31, "cache_write": 1.25, "output": 10.0},
     "gemini-2.5-pro": {"input": 1.25, "cache_read": 0.31, "cache_write": 1.25, "output": 10.0},

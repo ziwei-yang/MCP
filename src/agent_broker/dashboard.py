@@ -52,6 +52,8 @@ _GRAY = "#98a2b3"
 _VENDORS: Mapping[str, str] = {
     "claude": "Claude", "codex": "Codex", "glm": "GLM", "minimax": "MiniMax", "agy": "Agy",
     "gemini": "Gemini", "openai": "OpenAI",
+    "anthropic_compat": "Compat", "deepseek": "DeepSeek", "bailian": "Bailian",
+    "volcengine": "Volcengine",
 }
 _GEN_RE = re.compile(r"config_generation:(\d+)\s*->\s*config_generation:(\d+)")
 

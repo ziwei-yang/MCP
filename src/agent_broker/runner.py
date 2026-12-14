@@ -18,6 +18,7 @@ import time
 from typing import Any, Sequence
 
 from agent_broker.adapters import AdapterRegistry, build_default_registry
+from agent_broker.adapters.anthropic_compat import LOCAL_WINDOW_ONLY_SOURCE
 from agent_broker.config import (
     DEFAULT_CONFIG_YAML,
     apply_account_schedule,
@@ -41,6 +42,7 @@ from agent_broker.models import (
     AttemptStatus,
     BrokerConfig,
     ErrorCode,
+    ExecutionDefaults,
     Freshness,
     PLANNER_STAGES,
     ProcessState,
@@ -322,6 +324,19 @@ def _planner_from_command(cmd: str) -> str:
     return ""
 
 
+def _caller_pid() -> int:
+    """PID whose command names the caller CLI in the caller label.
+
+    ``AGENT_BROKER_PARENT_PID`` wins when it is a valid positive integer: the MCP shell injects the
+    host CLI's PID (``agy`` / ``claude`` / ``codex``) for every stateless backend subprocess, whose
+    own ``os.getppid()`` is only the resident python shell. Otherwise fall back to ``os.getppid()``.
+    """
+    raw = os.environ.get("AGENT_BROKER_PARENT_PID", "").strip()
+    if raw.isascii() and raw.isdigit() and len(raw) <= 18 and int(raw) > 0:
+        return int(raw)
+    return os.getppid()
+
+
 def _detect_caller(workdir: Path, explicit_caller: str | None) -> str:
     """Detect a concise caller label (e.g. ``W5:mcp(Neon)``) from tmux/ppid/workdir."""
     project = _sanitize_terminal_text(workdir.name)
@@ -375,7 +390,7 @@ def _detect_caller(workdir: Path, explicit_caller: str | None) -> str:
     ppid_cmd = ""
     try:
         ps_proc = subprocess.run(
-            ["ps", "-o", "comm=", "-p", str(os.getppid())],
+            ["ps", "-o", "comm=", "-p", str(_caller_pid())],
             capture_output=True,
             text=True,
             timeout=0.2,
@@ -820,11 +835,16 @@ class BrokerService:
         }
 
     def cancel_task(self, task_id: str) -> dict[str, Any]:
-        config, _ = self.load_config()
+        try:
+            config, _ = self.load_config()
+            grace = float(config.execution_defaults.kill_grace_seconds)
+        except Exception:
+            # 运维紧急止损不被配置错误挡住：配置损坏（例如无 last_good 的坏 account_schedule.yaml）
+            # 时退回内置默认 kill_grace_seconds，仍然完成任务取消。
+            grace = float(ExecutionDefaults().kill_grace_seconds)
         res = self.db.request_cancel(task_id)
         if res["state"] == "cancelling" and res["attempt_id"]:
             aid = res["attempt_id"]
-            grace = float(config.execution_defaults.kill_grace_seconds)
             if res["worker_pgid"] is not None:
                 st = terminate_pgid(int(res["worker_pgid"]), str(res["worker_start_time"] or ""), aid, grace)
                 if st == ProcessState.CONFIRMED_GONE:
@@ -2365,7 +2385,7 @@ class BrokerService:
                     }
             # Planner-reserve policy for the status bar: maximum effective reserve %
             # across every active window/method of this worker.
-            b5, b7, _ = resolve_worker_thresholds(config, wcfg)
+            b5, b7, lbud = resolve_worker_thresholds(config, wcfg)
             reserve_policy = resolve_dynamic_reserve_policy(acfg, wcfg.quota_bucket, wcfg)
             max_reserve_5h = resolve_dynamic_reserve_5h_pct(acfg, wcfg.quota_bucket, wcfg)
             fable_used = (
@@ -2433,50 +2453,58 @@ class BrokerService:
                 if bw is not None
                 else None
             )
-            workers_out.append(
-                {
-                    "worker_id": wid,
-                    "enabled": bool(wcfg.enabled and acfg.enabled and dcfg.enabled),
-                    "in_blackout": bw is not None,
-                    "blackout_reason": bw_reason,
-                    "account": acfg.account_id,
-                    "account_subject": ainfo.account_subject if ainfo else None,
-                    "driver": acfg.driver,
-                    "capabilities": [c.value for c in dcfg.capabilities],
-                    "model": wcfg.model,
-                    "effort": wcfg.effort,
-                    "quota_key": wcfg.quota_key,
-                    "quota_scope_id": scope_id,
-                    "quota_policy": {
-                        "block_above_5h_pct": round(b5, 2),
-                        "block_above_7d_pct": round(b7, 2),
-                        "max_reserve_5h_pct": round(max_reserve_5h, 2) if max_reserve_5h is not None else None,
-                        "review_reserved_full": review_reserved_full,
-                        "reserve_7d": (
-                            {
-                                "per_hour_pct": round(reserve_policy[0], 4),
-                                "per_day_pct": round(reserve_policy[1], 4),
-                                "max_reserve_pct": round(reserve_policy[2], 4),
-                            }
-                            if reserve_policy is not None
-                            else None
-                        ),
-                    },
-                    "reserve_pct": round(reserve_pct, 2),
-                    "planner_shared": bool(acfg.is_planner_shared or (scope_id in shared_scopes)),
-                    "freshness": freshness.value,
-                    "observed_at": snap.observed_at if snap else None,
-                    "probe_seq": snap.probe_seq if snap else None,
-                    "windows": windows_out,
-                    "last_probe_error": lease_errors.get(acfg.account_id),
-                    "inflight": state.scope_inflight.get(scope_id, 0) if scope_id else 0,
-                    "unreconciled_ended": state.scope_unreconciled_ended.get(scope_id, 0) if scope_id else 0,
-                    "cooldown_until": cd.cooldown_until if (cd and now < cd.cooldown_until) else None,
-                    "eligible": ev.eligible,
-                    "reject_reason": ev.reason.value if ev.reason else None,
-                    "detail": ev.detail,
-                }
-            )
+            # Window-less sentinel snapshot (driver without a cloud quota API): expose the local rolling
+            # window spend that actually gates routing, so the status bar renders rem/budget.
+            local_window_out: dict[str, int] | None = None
+            if snap is not None and snap.source == LOCAL_WINDOW_ONLY_SOURCE:
+                local_used = state.scope_local_recent_runs.get(scope_id, 0) + state.scope_inflight.get(scope_id, 0)
+                local_window_out = {"used": local_used, "budget": lbud}
+            worker_out: dict[str, Any] = {
+                "worker_id": wid,
+                "enabled": bool(wcfg.enabled and acfg.enabled and dcfg.enabled),
+                "in_blackout": bw is not None,
+                "blackout_reason": bw_reason,
+                "account": acfg.account_id,
+                "account_subject": ainfo.account_subject if ainfo else None,
+                "driver": acfg.driver,
+                "capabilities": [c.value for c in dcfg.capabilities],
+                "model": wcfg.model,
+                "effort": wcfg.effort,
+                "quota_key": wcfg.quota_key,
+                "quota_scope_id": scope_id,
+                "quota_source": snap.source if snap else None,
+                "quota_policy": {
+                    "block_above_5h_pct": round(b5, 2),
+                    "block_above_7d_pct": round(b7, 2),
+                    "max_reserve_5h_pct": round(max_reserve_5h, 2) if max_reserve_5h is not None else None,
+                    "review_reserved_full": review_reserved_full,
+                    "reserve_7d": (
+                        {
+                            "per_hour_pct": round(reserve_policy[0], 4),
+                            "per_day_pct": round(reserve_policy[1], 4),
+                            "max_reserve_pct": round(reserve_policy[2], 4),
+                        }
+                        if reserve_policy is not None
+                        else None
+                    ),
+                },
+                "reserve_pct": round(reserve_pct, 2),
+                "planner_shared": bool(acfg.is_planner_shared or (scope_id in shared_scopes)),
+                "freshness": freshness.value,
+                "observed_at": snap.observed_at if snap else None,
+                "probe_seq": snap.probe_seq if snap else None,
+                "windows": windows_out,
+                "last_probe_error": lease_errors.get(acfg.account_id),
+                "inflight": state.scope_inflight.get(scope_id, 0) if scope_id else 0,
+                "unreconciled_ended": state.scope_unreconciled_ended.get(scope_id, 0) if scope_id else 0,
+                "cooldown_until": cd.cooldown_until if (cd and now < cd.cooldown_until) else None,
+                "eligible": ev.eligible,
+                "reject_reason": ev.reason.value if ev.reason else None,
+                "detail": ev.detail,
+            }
+            if local_window_out is not None:
+                worker_out["local_window"] = local_window_out
+            workers_out.append(worker_out)
 
         # Display-only quotas (e.g. Claude Fable weekly cap): exposed for status bar
         # observability only and never registered as routable subagent workers/pools.

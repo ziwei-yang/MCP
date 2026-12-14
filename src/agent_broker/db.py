@@ -553,6 +553,17 @@ CREATE INDEX IF NOT EXISTS idx_tasks_origin ON tasks(origin) WHERE origin IS NOT
 """
 
 
+def _local_window_only_source() -> str:
+    """``QuotaSnapshot.source`` sentinel of drivers without a cloud quota API.
+
+    Lazy import: ``agent_broker.adapters.*`` imports this module (via ``proc``), so the constant
+    cannot be imported at module top level without a cycle.
+    """
+    from agent_broker.adapters.anthropic_compat import LOCAL_WINDOW_ONLY_SOURCE
+
+    return LOCAL_WINDOW_ONLY_SOURCE
+
+
 class BrokerDBError(RuntimeError):
     def __init__(self, code: ErrorCode, message: str):
         super().__init__(message)
@@ -983,6 +994,8 @@ class BrokerDB:
         """
         ts = time.time() if now is None else now
         updated: list[str] = []
+        # Resolved before the write tx opens (the adapters package imports this module, so lazily).
+        local_window_only_source = _local_window_only_source()
         with self.immediate() as conn:
             # Verify config_generation still active and account still enabled
             cm = conn.execute("SELECT config_generation FROM config_meta WHERE id=1").fetchone()
@@ -1060,14 +1073,17 @@ class BrokerDB:
                     ),
                 )
                 updated.append(scope_id)
-                self._maybe_record_quota_history(
-                    conn,
-                    scope_id=scope_id,
-                    driver=acct.driver,
-                    bucket=snap.bucket,
-                    observed_at=snap.observed_at or ts,
-                    windows=snap.windows,
-                )
+                if snap.windows:
+                    # Only real window readings are history-worthy: a window-less sentinel (e.g.
+                    # source="local_window_only") must never insert all-NULL garbage rows.
+                    self._maybe_record_quota_history(
+                        conn,
+                        scope_id=scope_id,
+                        driver=acct.driver,
+                        bucket=snap.bucket,
+                        observed_at=snap.observed_at or ts,
+                        windows=snap.windows,
+                    )
 
                 # Update sticky hard-block state based on fresh cloud reading
                 b5 = config.quota_defaults.block_above_5h_pct
@@ -1103,11 +1119,17 @@ class BrokerDB:
                         (scope_id, probe_seq, ts, earliest_reset),
                     )
                 else:
-                    # Only clear sticky block if fresh snapshot is strictly newer than blocked_seq
-                    conn.execute(
-                        "DELETE FROM sticky_blocks WHERE quota_scope_id=? AND blocked_seq < ?",
-                        (scope_id, probe_seq),
-                    )
+                    # Only clear sticky block if fresh snapshot is strictly newer than blocked_seq.
+                    # Fail-closed: a reading WITHOUT windows proves nothing for a cloud-quota driver, so
+                    # only a real window reading may clear its sticky block. The single exception is the
+                    # `local_window_only` sentinel (ordinary usage allowed; spend is capped by the local
+                    # rolling window): once a 429 cooldown has been served and a newer probe succeeds it
+                    # clears the stale sticky block, so an account can never deadlock permanently.
+                    if not exceeded and (bool(snap.windows) or snap.source == local_window_only_source):
+                        conn.execute(
+                            "DELETE FROM sticky_blocks WHERE quota_scope_id=? AND blocked_seq < ?",
+                            (scope_id, probe_seq),
+                        )
 
             conn.execute(
                 "UPDATE probe_leases SET lease_until=?, error_count=0, backoff_until=0.0, last_error=NULL "

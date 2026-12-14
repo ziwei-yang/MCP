@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import threading
 from typing import Any
 
 import yaml
@@ -65,6 +66,10 @@ DEFAULT_DRIVER_BUCKETS: dict[str, frozenset[str]] = {
     "glm": frozenset({"default"}),
     "kimi": frozenset({"default"}),
     "minimax": frozenset({"default"}),
+    "anthropic_compat": frozenset({"default"}),
+    "deepseek": frozenset({"default"}),
+    "bailian": frozenset({"default"}),
+    "volcengine": frozenset({"default"}),
 }
 
 # Default home/config directory resolution per built-in driver for realpath collision checks.
@@ -76,7 +81,17 @@ DEFAULT_DRIVER_DIRS: dict[str, tuple[str, str]] = {
     "glm": ("GLM_CONFIG_DIR", "~/.config/agent-broker/glm_acc01"),
     "kimi": ("KIMI_CONFIG_DIR", "~/.config/agent-broker/kimi_acc01"),
     "minimax": ("MINIMAX_CONFIG_DIR", "~/.config/agent-broker/minimax_acc01"),
+    "anthropic_compat": ("COMPAT_CONFIG_DIR", "~/.config/agent-broker/compat_acc01"),
+    "deepseek": ("DEEPSEEK_CONFIG_DIR", "~/.config/agent-broker/deepseek_acc01"),
+    "bailian": ("BAILIAN_CONFIG_DIR", "~/.config/agent-broker/bailian_acc01"),
+    "volcengine": ("VOLCENGINE_CONFIG_DIR", "~/.config/agent-broker/volcengine_acc01"),
 }
+
+# Anthropic-compatible drivers (one adapter, see adapters/anthropic_compat.py). Besides their own
+# ``<PREFIX>_CONFIG_DIR`` they all accept the shared ``COMPAT_CONFIG_DIR`` / ``COMPAT_BASE_URL``.
+COMPAT_DRIVERS: frozenset[str] = frozenset({"anthropic_compat", "deepseek", "bailian", "volcengine"})
+COMPAT_CONFIG_DIR_ENV = "COMPAT_CONFIG_DIR"
+COMPAT_BASE_URL_ENV = "COMPAT_BASE_URL"
 
 SECRET_KEY_SUBSTRINGS = ("token", "secret", "api_key", "apikey", "password", "credential")
 
@@ -212,6 +227,11 @@ def _resolve_account_dir(driver: str, iso: AuthIsolationConfig) -> str:
         if driver == "agy":
             base = os.path.join(base, ".gemini", "antigravity-cli")
         return os.path.realpath(base)
+    # Compat drivers fall back to the shared key (same priority as the adapter): without this an
+    # account using COMPAT_CONFIG_DIR would resolve to a synthetic key here and a same-directory
+    # collision with a sibling account using <PREFIX>_CONFIG_DIR would go undetected.
+    if driver in COMPAT_DRIVERS and COMPAT_CONFIG_DIR_ENV in iso.env:
+        return os.path.realpath(os.path.expanduser(iso.env[COMPAT_CONFIG_DIR_ENV]))
     if iso.env:
         # Canonicalize all isolation env values deterministically
         items = tuple(sorted((k, os.path.realpath(os.path.expanduser(v))) for k, v in iso.env.items()))
@@ -536,6 +556,12 @@ def parse_and_validate_config(
             ("glm", "default"): (3.0, 0.5),
             ("kimi", "default"): (5.0, 2.0),
             ("minimax", "default"): (0.0, 0.5),
+            # Anthropic-compatible drivers have no cloud windows, so these are inert placeholders
+            # (no measured hold): routing spends against the local rolling window budget instead.
+            ("anthropic_compat", "default"): (0.0, 0.0),
+            ("deepseek", "default"): (0.0, 0.0),
+            ("bailian", "default"): (0.0, 0.0),
+            ("volcengine", "default"): (0.0, 0.0),
         }
         for (h_drv, h_bkt), (def_h5, def_h7) in _builtin_holds.items():
             if drv_id != h_drv or h_bkt not in valid_buckets:
@@ -1022,6 +1048,13 @@ def _parse_blackout_days(raw: Any, ctx: str) -> tuple[int, ...]:
         return ()
     if not isinstance(raw, list):
         raise ConfigValidationError(f"{ctx}.days must be a list of weekday names (mon..sun) or ints (0..6)")
+    if not raw:
+        # An explicit empty list would match no day at all, so it is always a config mistake:
+        # only an omitted or `null` `days` means "all 7 days".
+        raise ConfigValidationError(
+            f"{ctx}.days must not be empty: omit it (or pass null) for all 7 days, "
+            "or list weekday names (mon..sun) or ints (0..6)"
+        )
     days: set[int] = set()
     for item in raw:
         if isinstance(item, bool):
@@ -1096,7 +1129,8 @@ def _save_last_good_account_schedule(state_dir: Path, raw_text: str) -> None:
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         dst = state_dir / "account_schedule.last_good.yaml"
-        tmp = state_dir / f".account_schedule.last_good.{os.getpid()}.tmp"
+        # pid + thread id in the temp name: two threads of one process never clobber each other's write.
+        tmp = state_dir / f".account_schedule.last_good.{os.getpid()}.{threading.get_ident()}.tmp"
         tmp.write_text(raw_text, encoding="utf-8")
         os.chmod(tmp, 0o600)
         os.replace(tmp, dst)
@@ -1114,7 +1148,10 @@ def apply_account_schedule(
 
     Uses a tiered fail-closed policy so a typo or YAML syntax error never silently
     re-enables an account during a scheduled peak blackout:
-    - Per-account validation error -> inject ``always_blocked=True`` on THAT account only.
+    - Per-account validation error (including an explicit empty ``days: []``) -> inject
+      ``always_blocked=True`` on THAT account only.
+    - Entry for an account unknown to ``config.yaml`` (e.g. a typo'd id) -> warn and ignore it; the
+      valid entries still apply but the file is NOT saved as the last-good snapshot.
     - File-level syntax/structure error -> restore ``state_dir/account_schedule.last_good.yaml``
       if available; otherwise inject ``always_blocked=True`` on any configured account_id
       mentioned in the raw text; otherwise raise ``ConfigValidationError``.
@@ -1180,6 +1217,7 @@ def apply_account_schedule(
     new_accts = dict(config.accounts)
     changed = False
     has_account_error = False
+    has_unknown_account = False
     for key, val in accts_map.items():
         if not isinstance(key, str) or not key.strip():
             has_account_error = True
@@ -1202,8 +1240,17 @@ def apply_account_schedule(
         if aid in new_accts:
             new_accts[aid] = replace(new_accts[aid], blackout_windows=windows)
             changed = True
+        else:
+            # Unknown account id (most likely a typo such as `glm_ac01` -> `glm_ac1`): the valid
+            # entries still apply, but this file must never become the last-good snapshot, otherwise
+            # a later broken file would silently restore a schedule that lost the mistyped account.
+            has_unknown_account = True
+            warnings.append(
+                f"Ignored account_schedule.yaml entry for unknown account {aid} "
+                "(no such account in config.yaml); last-good schedule left unchanged"
+            )
 
-    if state_dir is not None and not has_account_error:
+    if state_dir is not None and not has_account_error and not has_unknown_account:
         _save_last_good_account_schedule(state_dir, raw_text)
 
     return (replace(config, accounts=new_accts) if changed else config), warnings

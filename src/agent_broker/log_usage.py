@@ -254,7 +254,8 @@ def scan_log_usage(
     drv = (driver or "").lower()
     p = Path(path)
     try:
-        if drv in ("claude", "glm"):
+        # Anthropic-compatible drivers all run through the `claude` CLI (stream-json log format).
+        if drv in ("claude", "glm", "kimi", "anthropic_compat", "deepseek", "bailian", "volcengine"):
             return _scan_claude(_iter_events(p), partial)
         if drv == "minimax":
             return _scan_minimax(p, partial)
