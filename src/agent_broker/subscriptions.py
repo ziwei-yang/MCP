@@ -40,6 +40,7 @@ DEFAULT_PLAN_BASELINE_USD: Mapping[str, float] = MappingProxyType(
         "claude": 200.0,
         "agy": 200.0,
         "minimax": 185.0,
+        "glm": 75.0,
     }
 )
 
@@ -59,6 +60,10 @@ DEFAULT_PRICE_REFERENCE: dict[str, dict[str, float]] = {
     # MiniMax
     "MiniMax-M4": {"input": 0.8, "cache_read": 0.08, "cache_write": 1.0, "output": 3.2},
     "MiniMax-M2": {"input": 0.3, "cache_read": 0.03, "cache_write": 0.375, "output": 1.2},
+    # Zhipu GLM
+    "glm-5.4": {"input": 0.6, "cache_read": 0.14, "cache_write": 0.6, "output": 2.2},
+    "glm-5.3-flash": {"input": 0.3, "cache_read": 0.07, "cache_write": 0.3, "output": 1.1},
+    "glm-5.3": {"input": 0.9, "cache_read": 0.22, "cache_write": 0.9, "output": 3.3},
     # Google
     "gemini-4-neon": {"input": 1.25, "cache_read": 0.31, "cache_write": 1.25, "output": 10.0},
     "gemini-2.5-pro": {"input": 1.25, "cache_read": 0.31, "cache_write": 1.25, "output": 10.0},
@@ -99,7 +104,7 @@ _ACCOUNT_KEYS = frozenset(
 )
 _CHANGE_KEYS = frozenset({"date", "kind", "from_plan", "to_plan", "notes"})
 _MILESTONE_KEYS = frozenset({"date", "label", "notes"})
-_BOUNDARY = ("-", ".", "@", ":", "_")
+_BOUNDARY = ("-", ".", "@", ":", "_", "[")
 
 
 class SubscriptionsValidationError(ValueError):

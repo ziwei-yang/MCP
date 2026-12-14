@@ -6,6 +6,7 @@ from dataclasses import replace
 import hashlib
 import os
 from pathlib import Path
+import re
 import stat
 from typing import Any
 
@@ -14,6 +15,7 @@ import yaml
 from agent_broker.models import (
     AccountConfig,
     AuthIsolationConfig,
+    BlackoutWindow,
     BrokerConfig,
     DriverConfig,
     DriverProbeConfig,
@@ -60,6 +62,7 @@ DEFAULT_DRIVER_BUCKETS: dict[str, frozenset[str]] = {
     "agy": frozenset({"gemini", "3p", "argon"}),
     "claude": frozenset({"default"}),
     "codex": frozenset({"default"}),
+    "glm": frozenset({"default"}),
     "kimi": frozenset({"default"}),
     "minimax": frozenset({"default"}),
 }
@@ -70,6 +73,7 @@ DEFAULT_DRIVER_DIRS: dict[str, tuple[str, str]] = {
     "agy": ("HOME", "~/.gemini/antigravity-cli"),
     "claude": ("CLAUDE_CONFIG_DIR", "~/.claude"),
     "codex": ("CODEX_HOME", "~/.codex"),
+    "glm": ("GLM_CONFIG_DIR", "~/.config/agent-broker/glm_acc01"),
     "kimi": ("KIMI_CONFIG_DIR", "~/.config/agent-broker/kimi_acc01"),
     "minimax": ("MINIMAX_CONFIG_DIR", "~/.config/agent-broker/minimax_acc01"),
 }
@@ -529,6 +533,7 @@ def parse_and_validate_config(
             ("agy", "3p"): (10.0, 15.0),
             ("claude", "default"): (0.0, 0.3),
             ("codex", "default"): (10.0, 1.5),
+            ("glm", "default"): (3.0, 0.5),
             ("kimi", "default"): (5.0, 2.0),
             ("minimax", "default"): (0.0, 0.5),
         }
@@ -989,6 +994,219 @@ def apply_tier_schedule(config: BrokerConfig, config_path: Path) -> BrokerConfig
                 new_tiers.append(tier)
         new_pools[pname] = replace(pool, tiers=tuple(new_tiers))
     return replace(config, pools=new_pools) if changed else config
+
+
+_WEEKDAY_NAME_MAP: dict[str, int] = {
+    "mon": 0,
+    "monday": 0,
+    "tue": 1,
+    "tues": 1,
+    "tuesday": 1,
+    "wed": 2,
+    "wednesday": 2,
+    "thu": 3,
+    "thur": 3,
+    "thurs": 3,
+    "thursday": 3,
+    "fri": 4,
+    "friday": 4,
+    "sat": 5,
+    "saturday": 5,
+    "sun": 6,
+    "sunday": 6,
+}
+
+
+def _parse_blackout_days(raw: Any, ctx: str) -> tuple[int, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ConfigValidationError(f"{ctx}.days must be a list of weekday names (mon..sun) or ints (0..6)")
+    days: set[int] = set()
+    for item in raw:
+        if isinstance(item, bool):
+            raise ConfigValidationError(f"{ctx}.days cannot contain boolean {item!r}")
+        if isinstance(item, int):
+            if not (0 <= item <= 6):
+                raise ConfigValidationError(f"{ctx}.days int {item!r} out of 0..6 range")
+            days.add(item)
+        elif isinstance(item, str):
+            mapped = _WEEKDAY_NAME_MAP.get(item.strip().lower())
+            if mapped is None:
+                raise ConfigValidationError(f"{ctx}.days contains invalid weekday {item!r}")
+            days.add(mapped)
+        else:
+            raise ConfigValidationError(f"{ctx}.days contains invalid entry {item!r}")
+    return tuple(sorted(days))
+
+
+def _parse_account_blackout_windows(raw_entry: Any, ctx: str) -> tuple[BlackoutWindow, ...]:
+    entry = _require_dict(raw_entry, ctx)
+    _reject_unknown_keys(entry, {"blackout_windows"}, ctx)
+    bw_list = entry.get("blackout_windows", [])
+    if not isinstance(bw_list, list):
+        raise ConfigValidationError(f"{ctx}.blackout_windows must be a list")
+    windows: list[BlackoutWindow] = []
+    for idx, item in enumerate(bw_list):
+        ictx = f"{ctx}.blackout_windows[{idx}]"
+        d = _require_dict(item, ictx)
+        _reject_unknown_keys(d, {"days", "hours", "tz", "reason"}, ictx)
+        raw_hours = d.get("hours")
+        if not isinstance(raw_hours, str) or not raw_hours.strip():
+            raise ConfigValidationError(f"{ictx}.hours must be a non-empty 'HH:MM-HH:MM' string")
+        hours_val, tz_val = _validate_active_hours_tz(
+            raw_hours,
+            d.get("tz", "Asia/Hong_Kong"),
+            ictx,
+        )
+        assert hours_val is not None
+        days_val = _parse_blackout_days(d.get("days"), ictx)
+        reason_raw = d.get("reason", "")
+        if not isinstance(reason_raw, str):
+            raise ConfigValidationError(f"{ictx}.reason must be a string")
+        windows.append(
+            BlackoutWindow(
+                days=days_val,
+                hours=hours_val,
+                tz=tz_val,
+                reason=reason_raw.strip(),
+            )
+        )
+    return tuple(windows)
+
+
+def _load_account_schedule_yaml_strict(raw_text: str) -> dict[str, tuple[BlackoutWindow, ...]]:
+    """Parse an entire account_schedule YAML strictly (used for validating last-good snapshots)."""
+    raw = yaml.load(raw_text, Loader=_UniqueKeySafeLoader)
+    if raw is None:
+        return {}
+    root = _require_dict(raw, "account_schedule")
+    _reject_unknown_keys(root, {"accounts"}, "account_schedule")
+    accts_map = _require_dict(root.get("accounts", {}), "account_schedule.accounts")
+    parsed: dict[str, tuple[BlackoutWindow, ...]] = {}
+    for key, val in accts_map.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ConfigValidationError("account_schedule.accounts keys must be non-empty strings")
+        aid = key.strip()
+        parsed[aid] = _parse_account_blackout_windows(val, f"account_schedule.accounts.{aid}")
+    return parsed
+
+
+def _save_last_good_account_schedule(state_dir: Path, raw_text: str) -> None:
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        dst = state_dir / "account_schedule.last_good.yaml"
+        tmp = state_dir / f".account_schedule.last_good.{os.getpid()}.tmp"
+        tmp.write_text(raw_text, encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dst)
+    except OSError:
+        pass
+
+
+def apply_account_schedule(
+    config: BrokerConfig,
+    config_path: Path,
+    *,
+    state_dir: Path | None = None,
+) -> tuple[BrokerConfig, list[str]]:
+    """Overlay optional companion ``account_schedule.yaml`` onto ``config.accounts``.
+
+    Uses a tiered fail-closed policy so a typo or YAML syntax error never silently
+    re-enables an account during a scheduled peak blackout:
+    - Per-account validation error -> inject ``always_blocked=True`` on THAT account only.
+    - File-level syntax/structure error -> restore ``state_dir/account_schedule.last_good.yaml``
+      if available; otherwise inject ``always_blocked=True`` on any configured account_id
+      mentioned in the raw text; otherwise raise ``ConfigValidationError``.
+    """
+    env_path = os.environ.get("AGENT_BROKER_ACCOUNT_SCHEDULE", "").strip()
+    sched_path = Path(os.path.expanduser(env_path)) if env_path else (config_path.parent / "account_schedule.yaml")
+    if not sched_path.is_file():
+        return config, []
+
+    warnings: list[str] = []
+    try:
+        raw_text = sched_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigValidationError(f"Failed to read {sched_path}: {exc}") from exc
+
+    if not raw_text.strip():
+        return config, []
+
+    try:
+        raw = yaml.load(raw_text, Loader=_UniqueKeySafeLoader)
+        if raw is None:
+            # Comment-only file: consistent with tier_schedule / review_policy / planner_policy.
+            return config, []
+        root = _require_dict(raw, "account_schedule")
+        _reject_unknown_keys(root, {"accounts"}, "account_schedule")
+        accts_map = _require_dict(root.get("accounts", {}), "account_schedule.accounts")
+    except (yaml.YAMLError, ConfigValidationError) as exc:
+        # Branch 3: File-level error -> prefer last-good snapshot, else fail-closed on mentioned accounts.
+        if state_dir is not None:
+            last_good = state_dir / "account_schedule.last_good.yaml"
+            if last_good.is_file():
+                try:
+                    lg_parsed = _load_account_schedule_yaml_strict(last_good.read_text(encoding="utf-8"))
+                    new_accts = dict(config.accounts)
+                    changed = False
+                    for aid, windows in lg_parsed.items():
+                        if aid in new_accts:
+                            new_accts[aid] = replace(new_accts[aid], blackout_windows=windows)
+                            changed = True
+                    warnings.append(
+                        f"Rejected account_schedule.yaml ({exc}); keeping last-good account schedule"
+                    )
+                    return (replace(config, accounts=new_accts) if changed else config), warnings
+                except (OSError, yaml.YAMLError, ConfigValidationError):
+                    pass
+
+        mentioned = [aid for aid in config.accounts if re.search(rf"\b{re.escape(aid)}\b", raw_text)]
+        if mentioned:
+            new_accts = dict(config.accounts)
+            fc = BlackoutWindow(
+                always_blocked=True,
+                reason=f"invalid account_schedule.yaml ({exc}); fail-closed",
+            )
+            for aid in mentioned:
+                new_accts[aid] = replace(new_accts[aid], blackout_windows=(fc,))
+            warnings.append(
+                f"Rejected account_schedule.yaml ({exc}); fail-closed applied to {','.join(sorted(mentioned))}"
+            )
+            return replace(config, accounts=new_accts), warnings
+        raise ConfigValidationError(f"Invalid account_schedule.yaml: {exc}") from exc
+
+    # Per-account validation & overlay (invalid entry fails closed for that account only).
+    new_accts = dict(config.accounts)
+    changed = False
+    has_account_error = False
+    for key, val in accts_map.items():
+        if not isinstance(key, str) or not key.strip():
+            has_account_error = True
+            warnings.append("Rejected non-string account key in account_schedule.yaml")
+            continue
+        aid = key.strip()
+        try:
+            windows = _parse_account_blackout_windows(val, f"account_schedule.accounts.{aid}")
+        except ConfigValidationError as exc:
+            has_account_error = True
+            warnings.append(f"Rejected account_schedule.yaml entry for {aid} ({exc}); fail-closed")
+            if aid in new_accts:
+                fc = BlackoutWindow(
+                    always_blocked=True,
+                    reason=f"invalid account_schedule.yaml entry ({exc}); fail-closed",
+                )
+                new_accts[aid] = replace(new_accts[aid], blackout_windows=(fc,))
+                changed = True
+            continue
+        if aid in new_accts:
+            new_accts[aid] = replace(new_accts[aid], blackout_windows=windows)
+            changed = True
+
+    if state_dir is not None and not has_account_error:
+        _save_last_good_account_schedule(state_dir, raw_text)
+
+    return (replace(config, accounts=new_accts) if changed else config), warnings
 
 
 _PLANNER_ALLOWED_FABLE_MODELS = frozenset({"claude-fable-5-2", "claude-fable-5-1", "claude-fable-5"})

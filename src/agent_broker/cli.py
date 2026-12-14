@@ -177,7 +177,7 @@ def _load_config_readonly() -> object | None:
     """Parse config.yaml (+ tier schedule) without publishing, locking or touching state.db; ``None`` on any failure."""
     try:
         from agent_broker.adapters import build_default_registry
-        from agent_broker.config import apply_tier_schedule, parse_and_validate_config
+        from agent_broker.config import apply_account_schedule, apply_tier_schedule, parse_and_validate_config
         from agent_broker.runner import default_config_path
 
         path = default_config_path()
@@ -188,6 +188,10 @@ def _load_config_readonly() -> object | None:
         )
         try:
             cfg = apply_tier_schedule(cfg, path)
+        except Exception:
+            pass
+        try:
+            cfg, _ = apply_account_schedule(cfg, path, state_dir=None)
         except Exception:
             pass
         return cfg

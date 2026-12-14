@@ -254,7 +254,7 @@ def scan_log_usage(
     drv = (driver or "").lower()
     p = Path(path)
     try:
-        if drv == "claude":
+        if drv in ("claude", "glm"):
             return _scan_claude(_iter_events(p), partial)
         if drv == "minimax":
             return _scan_minimax(p, partial)

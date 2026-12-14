@@ -239,6 +239,15 @@ class QuotaOverride:
 
 
 @dataclass(frozen=True)
+class BlackoutWindow:
+    days: tuple[int, ...] = ()  # 0=Mon .. 6=Sun; empty means all 7 days
+    hours: str = ""  # "HH:MM-HH:MM" half-open [start, end)
+    tz: str = "Asia/Hong_Kong"
+    reason: str = ""
+    always_blocked: bool = False  # fail-closed sentinel when schedule entry is invalid
+
+
+@dataclass(frozen=True)
 class AccountConfig:
     account_id: str
     driver: str
@@ -249,6 +258,7 @@ class AccountConfig:
     passive_quota_cache: str | None = None
     max_concurrency: int | None = None
     quota_overrides: dict[str, QuotaOverride] = field(default_factory=dict)
+    blackout_windows: tuple[BlackoutWindow, ...] = ()
 
 
 @dataclass(frozen=True)

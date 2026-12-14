@@ -20,6 +20,7 @@ from typing import Any, Sequence
 from agent_broker.adapters import AdapterRegistry, build_default_registry
 from agent_broker.config import (
     DEFAULT_CONFIG_YAML,
+    apply_account_schedule,
     apply_planner_policy,
     apply_tier_schedule,
     check_config_file_permissions,
@@ -89,6 +90,7 @@ from agent_broker.router import (
     _companion_fable_used_pct,
     _evaluate_worker_base,
     _snapshot_freshness,
+    account_in_blackout,
     aggregate_planner_shared_scopes,
     compute_review_effective_reserved,
     effective_window_threshold,
@@ -450,6 +452,8 @@ class BrokerService:
             cfg = apply_tier_schedule(cfg, self.config_path)
         except Exception as exc:
             warnings.append(f"Rejected tier_schedule.yaml ({exc}); ignoring schedule overrides")
+        cfg, acct_sched_warnings = apply_account_schedule(cfg, self.config_path, state_dir=self.state_dir)
+        warnings.extend(acct_sched_warnings)
         try:
             cfg = apply_planner_policy(cfg, self.config_path)
         except Exception as exc:
@@ -2423,10 +2427,18 @@ class BrokerService:
                     )
                 if reserves:
                     reserve_pct = max(reserves)
+            bw = account_in_blackout(acfg, now)
+            bw_reason = (
+                (bw.reason or ("fail-closed" if bw.always_blocked else f"{bw.hours} {bw.tz}"))
+                if bw is not None
+                else None
+            )
             workers_out.append(
                 {
                     "worker_id": wid,
                     "enabled": bool(wcfg.enabled and acfg.enabled and dcfg.enabled),
+                    "in_blackout": bw is not None,
+                    "blackout_reason": bw_reason,
                     "account": acfg.account_id,
                     "account_subject": ainfo.account_subject if ainfo else None,
                     "driver": acfg.driver,

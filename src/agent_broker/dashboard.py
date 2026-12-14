@@ -50,7 +50,7 @@ _GOOD = "#1f8a5b"
 _BAD = "#b42318"
 _GRAY = "#98a2b3"
 _VENDORS: Mapping[str, str] = {
-    "claude": "Claude", "codex": "Codex", "minimax": "MiniMax", "agy": "Agy",
+    "claude": "Claude", "codex": "Codex", "glm": "GLM", "minimax": "MiniMax", "agy": "Agy",
     "gemini": "Gemini", "openai": "OpenAI",
 }
 _GEN_RE = re.compile(r"config_generation:(\d+)\s*->\s*config_generation:(\d+)")

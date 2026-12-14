@@ -9,6 +9,8 @@ import re
 from zoneinfo import ZoneInfo
 
 from agent_broker.models import (
+    AccountConfig,
+    BlackoutWindow,
     BrokerConfig,
     CandidateEvaluation,
     ErrorCode,
@@ -45,6 +47,36 @@ def tier_is_active(tier: TierConfig, now: float) -> bool:
         return start <= cur < end
     # Wrap-around overnight window (e.g. 23:00-09:00)
     return cur >= start or cur < end
+
+
+def account_in_blackout(acct: AccountConfig, now: float) -> BlackoutWindow | None:
+    """Return the first active ``BlackoutWindow`` for ``acct`` at ``now``, or ``None``."""
+    for bw in acct.blackout_windows:
+        if bw.always_blocked:
+            return bw
+        if not bw.hours:
+            continue
+        parts = bw.hours.strip().split("-")
+        if len(parts) != 2:
+            continue
+        try:
+            sh, sm = (int(x) for x in parts[0].split(":"))
+            eh, em = (int(x) for x in parts[1].split(":"))
+            dt = datetime.fromtimestamp(now, tz=ZoneInfo(bw.tz))
+        except Exception:
+            continue
+        days = set(bw.days) if bw.days else {0, 1, 2, 3, 4, 5, 6}
+        cur = dt.hour * 60 + dt.minute
+        start = sh * 60 + sm
+        end = eh * 60 + em
+        if start < end:
+            if dt.weekday() in days and start <= cur < end:
+                return bw
+        else:
+            # Overnight wrap-around window (e.g. 23:00-02:00 on Mon covers Mon 23:00..23:59 & Tue 00:00..01:59)
+            if (dt.weekday() in days and cur >= start) or (((dt.weekday() - 1) % 7) in days and cur < end):
+                return bw
+    return None
 
 
 def compute_subject_hash(account_subject: str) -> str:
@@ -599,6 +631,18 @@ def _evaluate_worker_base(
             detail="driver runtime error",
         )
 
+    bw = account_in_blackout(acct, state.now)
+    if bw is not None:
+        bw_desc = bw.reason or ("fail-closed" if bw.always_blocked else f"{bw.hours} ({bw.tz})")
+        return CandidateEvaluation(
+            worker_id=worker_id,
+            account_id=acct.account_id,
+            quota_scope_id=None,
+            eligible=False,
+            reason=ErrorCode.DISABLED,
+            detail=f"scheduled blackout: {bw_desc}",
+        )
+
     acct_info = state.account_info.get(acct.account_id)
     if acct_info is not None and acct_info.auth_error is not None:
         return CandidateEvaluation(
@@ -1045,6 +1089,10 @@ def route_turn(
                 review_effective_reserved=r_eff,
             )
         reasons = [e.reason for e in explicit_evals if e.reason is not None]
+        details = list(dict.fromkeys(e.detail for e in explicit_evals if e.detail))
+        fb_reason = f"requested worker {requested_worker!r} unavailable"
+        if details:
+            fb_reason = f"{fb_reason} ({'; '.join(details)})"
         return RouteDecision(
             selected_worker_id=None,
             selected_tier_index=None,
@@ -1052,7 +1100,7 @@ def route_turn(
             announce_fallback=False,
             error_code=pick_highest_priority_error(reasons),
             evaluations=tuple(explicit_evals),
-            fallback_reason=f"requested worker {requested_worker!r} unavailable",
+            fallback_reason=fb_reason,
             review_effective_reserved=r_eff,
         )
 
@@ -1163,9 +1211,12 @@ def route_turn(
             )
 
         # 3(iv): Degrade to next tier
-        degraded_reasons.append(
-            f"tier {tier.name} unavailable ({','.join(sorted({r.value for r in reasons}))})"
-        )
+        deg = f"tier {tier.name} unavailable ({','.join(sorted({r.value for r in reasons}))})"
+        if tier.name == "sticky":
+            s_details = list(dict.fromkeys(e.detail for e in tier_evals if e.detail))
+            if s_details:
+                deg = f"{deg}: {'; '.join(s_details)}"
+        degraded_reasons.append(deg)
 
     # Step 4: Exhausted all tiers
     all_reasons = [e.reason for e in all_evals if e.reason is not None]
@@ -1182,11 +1233,13 @@ def route_turn(
 
 
 _EFFORT_SUFFIX_RE = re.compile(r"-(?:low|medium|high|xhigh|max|ultra)$", re.IGNORECASE)
+_CONTEXT_SUFFIX_RE = re.compile(r"\[[^\]]+\]$")
 
 
 def canonical_model_family(model: str) -> str:
     """Normalize a model ID to its distinct model family so two Opus/GPT accounts never pair together."""
-    low = _EFFORT_SUFFIX_RE.sub("", model.strip().lower())
+    low = _CONTEXT_SUFFIX_RE.sub("", model.strip().lower())
+    low = _EFFORT_SUFFIX_RE.sub("", low)
     if low.startswith("claude-fable"):
         return "claude-fable"
     if low.startswith("claude-opus"):
@@ -1203,6 +1256,8 @@ def canonical_model_family(model: str) -> str:
         return "gpt"
     if low.startswith("minimax-"):
         return "minimax"
+    if low.startswith("glm-"):
+        return "glm"
     if low.startswith("kimi-") or low.startswith("k3"):
         return "kimi"
     return low

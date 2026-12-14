@@ -380,7 +380,13 @@ def _mk_subs(*accs: Subscription) -> Subscriptions:
 
 
 def test_default_plan_baseline_usd_table() -> None:
-    assert dict(DEFAULT_PLAN_BASELINE_USD) == {"codex": 20.0, "claude": 200.0, "agy": 200.0, "minimax": 185.0}
+    assert dict(DEFAULT_PLAN_BASELINE_USD) == {
+        "codex": 20.0,
+        "claude": 200.0,
+        "agy": 200.0,
+        "minimax": 185.0,
+        "glm": 75.0,
+    }
 
 
 def test_capacity_scale_valid_value_parses(tmp_path: Path) -> None:

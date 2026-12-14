@@ -71,6 +71,7 @@ _PALETTE: dict[tuple[str, str], tuple[str, str, str, str, str]] = {
     ("claude", "default"): ("Claude", "CL", "colour216", EMPTY_BG, "colour130"),
     ("claude", "fable"): ("Fable", "Fable", "colour216", EMPTY_BG, "colour130"),
     ("codex", "default"): ("Codex", "CX", "colour111", EMPTY_BG, "colour18"),
+    ("glm", "default"): ("GLM", "GL", "colour183", EMPTY_BG, "colour54"),
     ("kimi", "default"): ("Kimi", "KM", "colour151", EMPTY_BG, "colour22"),
     ("minimax", "default"): ("MiniMax", "MM", "colour218", EMPTY_BG, "colour89"),
 }
@@ -79,6 +80,7 @@ _DRIVER_DEFAULT: dict[str, tuple[str, str, str, str, str]] = {
     "agy": ("AGY", "AGY", "colour116", EMPTY_BG, "colour23"),
     "claude": ("Claude", "CL", "colour216", EMPTY_BG, "colour130"),
     "codex": ("Codex", "CX", "colour111", EMPTY_BG, "colour18"),
+    "glm": ("GLM", "GL", "colour183", EMPTY_BG, "colour54"),
     "kimi": ("Kimi", "KM", "colour151", EMPTY_BG, "colour22"),
     "minimax": ("MiniMax", "MM", "colour218", EMPTY_BG, "colour89"),
 }
@@ -115,6 +117,7 @@ PROVIDER_SHORT: dict[str, str] = {
     "agy": "AGY",
     "claude": "CLD",
     "codex": "CDX",
+    "glm": "GLM",
     "kimi": "KMI",
     "minimax": "MMX",
 }
@@ -911,6 +914,10 @@ _KIMI_MODEL_RE = re.compile(
     r"^kimi-(?:(for-coding)|([a-z0-9.]+))(?:-(low|medium|high|xhigh|max|ultra))?$",
     re.IGNORECASE,
 )
+_GLM_MODEL_RE = re.compile(
+    r"^glm-([a-z0-9.-]+?)(?:\[[^\]]+\])?(?:-(low|medium|high|xhigh|max|ultra))?$",
+    re.IGNORECASE,
+)
 _GENERIC_TIER_RE = re.compile(
     r"^(.+?)-(low|medium|high|xhigh|max|ultra)$",
     re.IGNORECASE,
@@ -966,6 +973,9 @@ def _short_model(model: Any, *, driver: Any = None, effort: Any = None) -> str:
     if km:
         variant = "CODE" if km.group(1) else km.group(2).upper()
         return _with_tier(f"KIMI:{variant}", km.group(3))
+    glmm = _GLM_MODEL_RE.match(raw)
+    if glmm:
+        return _with_tier(f"GLM:{glmm.group(1).upper()}", glmm.group(2))
     tm = _GENERIC_TIER_RE.match(raw)
     if tm:
         return _with_tier(tm.group(1), tm.group(2))
