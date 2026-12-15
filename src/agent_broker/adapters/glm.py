@@ -51,6 +51,13 @@ DEFAULT_GLM_QUOTA_URL = "https://open.bigmodel.cn/api/monitor/usage/quota/limit"
 DEFAULT_GLM_CONFIG_DIR = Path("~/.config/agent-broker/glm_acc01")
 DEFAULT_GLM_AUTO_COMPACT_WINDOW = "512000"
 
+GLM_EFFICIENCY_SYSTEM_PROMPT = (
+    "【GLM 高效执行约束】"
+    "1. 思考保持精炼、直奔结论，不要反复复述已读代码，不要对已核实的事实反复自我确认；"
+    "2. 合并工具调用：并行一次性读完所需上下文，每个文件尽量整块写入或 1～2 次改完，禁止对同一文件做几十次碎步小改；"
+    "3. 跑测试与排错直接使用带短超时的定向命令定位（如 pytest -x），禁止连续编写多个临时调试脚本反复试探。"
+)
+
 _GLM_CREDIT_TYPES = frozenset({"CREDIT_LIMIT", "TOKENS_LIMIT"})
 _GLM_AUTH_BIZ_CODES = frozenset({401, 403, 1001, 1002, 1003, 1004})
 _GLM_QUOTA_BIZ_CODES = frozenset({429, 1302, 1305})
@@ -382,13 +389,14 @@ class GlmAdapter:
             )
 
         if role_mode == RoleMode.READ_ONLY and ro_spec is not None:
+            append_prompt = f"{RO_READONLY_SYSTEM_PROMPT}\n\n{GLM_EFFICIENCY_SYSTEM_PROMPT}"
             tool_args = [
                 "--tools",
                 "Read,Glob,Grep,Bash",
                 "--disallowedTools",
                 "Agent,Task,Write,Edit,NotebookEdit",
                 "--append-system-prompt",
-                RO_READONLY_SYSTEM_PROMPT,
+                append_prompt,
                 "--dangerously-skip-permissions",
             ]
         elif role_mode == RoleMode.READ_ONLY:
@@ -397,6 +405,8 @@ class GlmAdapter:
                 "Read,Glob,Grep",
                 "--disallowedTools",
                 "Agent,Task,Write,Edit,Bash,NotebookEdit",
+                "--append-system-prompt",
+                GLM_EFFICIENCY_SYSTEM_PROMPT,
                 "--dangerously-skip-permissions",
             ]
         else:
@@ -405,6 +415,8 @@ class GlmAdapter:
                 "Read,Glob,Grep,Edit,Write,Bash",
                 "--disallowedTools",
                 "Agent,Task,EnterWorktree,ExitWorktree,CronCreate,ScheduleWakeup",
+                "--append-system-prompt",
+                GLM_EFFICIENCY_SYSTEM_PROMPT,
                 "--dangerously-skip-permissions",
             ]
 

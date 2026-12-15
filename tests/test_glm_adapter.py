@@ -367,6 +367,31 @@ def test_glm_adapter_registered_and_isolated(tmp_path: Path, monkeypatch: pytest
     assert plan.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "512000"
     assert "ANTHROPIC_API_KEY" not in plan.env
     assert stat.S_IMODE(os.stat(pin_dir / "api_key").st_mode) == 0o400
+    # GLM efficiency system prompt injected exactly once in WRITE mode
+    assert plan.cmd.count("--append-system-prompt") == 1
+    sp_idx = plan.cmd.index("--append-system-prompt")
+    assert glm_mod.GLM_EFFICIENCY_SYSTEM_PROMPT in plan.cmd[sp_idx + 1]
+
+    # READ_ONLY with sandbox merges RO_READONLY_SYSTEM_PROMPT + GLM_EFFICIENCY_SYSTEM_PROMPT into one flag
+    from types import SimpleNamespace
+
+    fake_ro = SimpleNamespace(backend="landlock", seatbelt_profile=None, to_gate_dict=lambda: {"backend": "landlock"})
+    monkeypatch.setattr(glm_mod, "prepare_ro_sandbox", lambda **kw: (fake_ro, {}))
+    plan_ro_sb = adapter.prepare_pinned_execution(
+        drv, acct, wrk, RoleMode.READ_ONLY, tmp_path, "hello", "a-2", tmp_path / "pin_ro_sb"
+    )
+    assert plan_ro_sb.cmd.count("--append-system-prompt") == 1
+    ro_sp = plan_ro_sb.cmd[plan_ro_sb.cmd.index("--append-system-prompt") + 1]
+    assert glm_mod.RO_READONLY_SYSTEM_PROMPT in ro_sp
+    assert glm_mod.GLM_EFFICIENCY_SYSTEM_PROMPT in ro_sp
+
+    # READ_ONLY fallback (no sandbox) still injects GLM_EFFICIENCY_SYSTEM_PROMPT once
+    monkeypatch.setattr(glm_mod, "prepare_ro_sandbox", lambda **kw: (None, {}))
+    plan_ro_plain = adapter.prepare_pinned_execution(
+        drv, acct, wrk, RoleMode.READ_ONLY, tmp_path, "hello", "a-3", tmp_path / "pin_ro_plain"
+    )
+    assert plan_ro_plain.cmd.count("--append-system-prompt") == 1
+    assert glm_mod.GLM_EFFICIENCY_SYSTEM_PROMPT in plan_ro_plain.cmd[plan_ro_plain.cmd.index("--append-system-prompt") + 1]
 
 
 # ---------------------------------------------------------------------------
