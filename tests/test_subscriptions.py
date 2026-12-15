@@ -310,8 +310,10 @@ def test_price_for_builtin_exact_prefix_and_provider_prefix() -> None:
     assert price_for("gpt-6.2-sol") == price_for("gpt-6")
     assert price_for("gemini-4-neon") is not None
     assert price_for("gemini-4-neon-high") == price_for("gemini-4-neon")
-    # MiniMax-M3.1-Flash intentionally not priced
-    assert price_for("minimax/MiniMax-M3.1-Flash") is None
+    assert price_for("minimax/MiniMax-M3.1-Flash") == price_for("MiniMax-M3.1-Flash")
+    assert price_for("MiniMax-M3.1-Flash") is not None
+    # unknown model returns None
+    assert price_for("minimax/MiniMax-Unknown-99") is None
 
 
 def test_price_for_unknown_returns_none() -> None:

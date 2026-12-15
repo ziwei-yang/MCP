@@ -59,6 +59,8 @@ DEFAULT_PRICE_REFERENCE: dict[str, dict[str, float]] = {
     "gpt-5": {"input": 1.25, "cache_read": 0.125, "cache_write": 0.0, "output": 10.0},
     # MiniMax
     "MiniMax-M4": {"input": 0.8, "cache_read": 0.08, "cache_write": 1.0, "output": 3.2},
+    "MiniMax-M3.1-Flash": {"input": 0.24, "cache_read": 0.024, "cache_write": 0.3, "output": 0.96},
+    "MiniMax-M3": {"input": 0.4, "cache_read": 0.04, "cache_write": 0.5, "output": 1.6},
     "MiniMax-M2": {"input": 0.3, "cache_read": 0.03, "cache_write": 0.375, "output": 1.2},
     # Zhipu GLM
     "glm-5.4": {"input": 0.6, "cache_read": 0.14, "cache_write": 0.6, "output": 2.2},

@@ -951,7 +951,7 @@ _GPT_MODEL_RE = re.compile(
     re.IGNORECASE,
 )
 _MINIMAX_MODEL_RE = re.compile(
-    r"^minimax-([a-z0-9.]+)(?:-(low|medium|high|xhigh|max|ultra))?$",
+    r"^minimax-([a-z0-9.-]+?)(?:-(low|medium|high|xhigh|max|ultra))?$",
     re.IGNORECASE,
 )
 _KIMI_MODEL_RE = re.compile(
