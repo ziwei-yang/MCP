@@ -56,12 +56,12 @@ flowchart LR
 
 | 角色（`role`） | 写入模式 | 路由池 | 离峰 `23:00–08:55 HKT` | 白天非高峰 / 高峰时段 |
 | :--- | :--- | :--- | :--- | :--- |
-| `explore` | 只读 | `large_context` | `minimax` → `primary`（Neon / Opus / GLM）→ `codex` | `primary`（Neon / AGY-Opus / Claude-Opus / GLM*）→ `codex`（MiniMax `08:55–23:00` 自动停派） |
-| `implement` / `test` | 独立 `git worktree` | `execution` | `minimax` → `primary`（Neon / Opus / GLM / Kimi）→ `codex` | `primary`（Neon / AGY-Opus / Claude-Opus / GLM* / Kimi）→ `codex` |
-| `review`（兼容 `plan_review` / `code_review`） | 只读 | `review` | **双路**：`minimax` + 另一不同模型（`codex` / `glm` / Opus / Neon） | **双路**：`codex` + `glm`*（缺位自动回退 Opus / Neon） |
+| `explore` | 只读 | `large_context` | `minimax` → `primary`（Neon / Opus / GLM-5.4）→ `codex` | `primary`（Neon / AGY-Opus / Claude-Opus / GLM-5.4*）→ `codex`（MiniMax `08:55–23:00` 自动停派） |
+| `implement` / `test` | 独立 `git worktree` | `execution` | `minimax` → `primary`（Neon / Opus / GLM-5.3-Flash / Kimi）→ `codex` | `primary`（Neon / AGY-Opus / Claude-Opus / GLM-5.3-Flash* / Kimi）→ `codex` |
+| `review`（兼容 `plan_review` / `code_review`） | 只读 | `review` | **双路**：`minimax` + 另一不同模型（`codex` / `glm-5.4` / Opus / Neon） | **双路**：`codex` + `glm-5.4`*（缺位自动回退 Opus / Neon） |
 | `planner`（**仅人明确调用，主对话禁自动触发**） | 独立 `git worktree`（允许主工作区有未提交改动） | `planner`（配置在 `~/.config/agent-broker/planner_policy.yaml`） | 必须人工指定 `fable` 或 `neon`（思考档位 `high`，无默认路由） | 同左；无视一切预留线，只到 100% 或 429 才停 |
 
-> `*` GLM 在工作日 `13:55–18:00 HKT` 自动停派跳过，其余时段及周六日全天开放。
+> `*` GLM 在工作日 `13:55–18:00 HKT` 自动停派跳过，其余时段及周六日全天开放。GLM 按智谱官方搭配指南与实测结果拆分模型：`explore` / `review` 用 **`glm-5.4[1m]`**（审查深度稳、与 Neon 互补），`implement` / `test` 用 **`glm-5.3-flash`**（避免 GLM-5.4 在大型编码时思考占比超 70%、耗时达 Neon 5–6 倍并挤爆 5h 限额）。
 
 - **双路降级**：`review` 只剩 1 个可用模型时自动降级单路并明确提示；1 成 1 败时保留成功报告并提示失败路。
 - **禁用模型与人工指定 Fable**：默认路由和自动双路审核绝不选中 `fable`（`worker="claude"` 也不会选中 `fable`）；除 `planner` 外，`review`（含 `plan_review` / `code_review`）、`explore`（调研）和 `test`（测试）仅在**人明确要求**时允许显式指定 `worker="fable"`（或 `fable_planner_acc01`，主对话绝不自行指定；无视预留线，只到 100% 或 429 停）；`implement`（写代码）继续彻底禁用 `fable`。Claude 的 `Fable` 周用量继续显示在 tmux 状态栏供主对话参考。
@@ -94,7 +94,7 @@ score      = base_rate * atten_5h * worker.weight
 | **AGY 3P**（`agy_acc01:3p`） | `1.0` | `>= 100%` | `>= 100%` | 不跑主对话，用到 100% |
 | **Codex**（`codex_acc01:default`） | `1.0` | `>= 100%` | `>= 100%` | 专职审核（非审核仅兜底回退），状态栏整段余量以深蓝标示 |
 | **MiniMax**（`minimax_acc01:default`，`mcode`） | `1.0` | `>= 100%`（无硬锁） | 普通 `>= 85%` / 审核 `>= 100%` | 留最后 15% 专供审核（左侧明快粉标示）；每天 `08:55–23:00` 自动停派，仅 `23:00–08:55` 离峰半价自动派单（手动指定放行） |
-| **GLM**（`glm_acc01:default`，`glm-5.4[1m]`） | `1.0` | `>= 90%` | 普通 `>= 85%` / 审核 `>= 100%` | 留最后 15% 专供审核（左侧深紫标示）；工作日 `13:55–18:00` 自动停派，周六日全天开放（手动指定放行） |
+| **GLM**（`glm_acc01:default`，`glm-5.4[1m]` / `glm-5.3-flash`） | `1.0` | 调研 `>= 75%` / 编码 `>= 80%` / 审核 `>= 90%` | 普通 `>= 85%` / 审核 `>= 100%` | 留最后 15% 专供审核（左侧深紫标示）；`explore`/`review` 用 5.4、`implement`/`test` 用 Flash；工作日 `13:55–18:00` 自动停派，周六日全天开放（手动指定放行） |
 
 - **状态栏三色预留比例**：对每个配额桶，在其所有 worker 与活跃窗口的预留规则（`7d` 分段衰减、`5h` 线性衰减、Claude 的 `Fable` 剩余份额与时间保底、静态审核保留；以及仅在 `review` 与回退 tier 中的专职审核池按 `100%` 标示）中取**最大生效预留比例**，用**各服务同色系深一档**（AGY-G 深青、Claude 深橙、Codex 深蓝、MiniMax 明快粉、GLM 深紫）标在进度条左侧；一旦剩余额度跌入预留线以内，中段浅色可用区缩为 `0` 列完全消失，一眼看清普通子代理已停派。无云端额度 API 的兼容驱动（DeepSeek / 百炼 / 火山 / Compat）以真实彩色进度条展示本地窗口余量（如 `DeepSeek 20/20`）。
 
