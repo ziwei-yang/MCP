@@ -260,18 +260,10 @@ class CodexAdapter:
             os.symlink(src_mc, dst_mc)
 
         if role_mode == RoleMode.READ_ONLY:
-            perm_args_resume = [
-                "-c",
-                'sandbox_mode="read-only"',
-                "-c",
-                'sandbox_permissions=["disk-full-read-access"]',
-            ]
-            perm_args_fresh = [
-                "-s",
-                "read-only",
-                "-c",
-                'sandbox_permissions=["disk-full-read-access"]',
-            ]
+            # codex-cli >= 0.177 rejects the removed `-c sandbox_permissions=...` key;
+            # read-only sandbox mode alone already enforces read-only isolation.
+            perm_args_resume = ["-c", 'sandbox_mode="read-only"']
+            perm_args_fresh = ["-s", "read-only"]
         else:
             perm_args_resume = ["--dangerously-bypass-approvals-and-sandbox"]
             perm_args_fresh = ["--dangerously-bypass-approvals-and-sandbox"]

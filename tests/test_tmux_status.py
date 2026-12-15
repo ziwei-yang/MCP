@@ -2915,6 +2915,12 @@ def test_attempts_effort_column_migration_collect_and_codex_flag(tmp_path: Path)
     for lp in (lp_fresh, lp_resume):
         idx = lp.cmd.index('model_reasoning_effort="xhigh"')
         assert lp.cmd[idx - 1] == "-c"
+        assert all("sandbox_permissions" not in arg for arg in lp.cmd)
+    assert lp_fresh.cmd[lp_fresh.cmd.index("-s") + 1] == "read-only"
+    assert lp_resume.cmd[lp_resume.cmd.index('sandbox_mode="read-only"') - 1] == "-c"
+    lp_write = adapter.prepare_pinned_execution(drv, acct, wk, RoleMode.WRITE, tmp_path, "impl", "a3", tmp_path / "p3")
+    assert "--dangerously-bypass-approvals-and-sandbox" in lp_write.cmd
+    assert all("sandbox_permissions" not in arg for arg in lp_write.cmd)
 
 
 def test_subagent_row_step_field_migration_rendering_and_dedup(tmp_path: Path) -> None:
