@@ -425,17 +425,9 @@ def _balance_of(w: Any) -> dict[str, Any] | None:
 
 
 def _fmt_balance(amount: float, currency: str) -> str:
-    """Render a compact colored currency balance (e.g. ``¥50.0``) for a pastel pill."""
+    """Render a compact integer currency balance (e.g. ``¥50``) for a pastel pill."""
     sym = "¥" if currency in ("CNY", "RMB") else ("$" if currency == "USD" else f"{currency} ")
-    if amount <= 0.0:
-        num = "0"
-    elif amount < 10.0:
-        num = f"{amount:.2f}"
-    elif amount < 1000.0:
-        num = f"{amount:.1f}"
-    else:
-        num = f"{amount:.0f}"
-    txt = f"{sym}{num}"
+    txt = f"{sym}{max(0, int(round(amount)))}"
     if amount <= 0.0 or amount < 10.0:
         return f"#[fg=colour160]#[bright]{txt}#[nobright]#[fg={BASE_FG}]"
     if amount < 20.0:

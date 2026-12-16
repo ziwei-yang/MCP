@@ -2362,8 +2362,8 @@ def test_deepseek_balance_probe_routing_db_and_tmux_cny(
 
     wide = ts.render_tmux_status(status, now=TMUX_NOW)
     narrow = ts.render_tmux_status(status, narrow=True, now=TMUX_NOW)
-    assert "DeepSeek ¥50.0" in ts.strip_tmux_tags(wide)
-    assert "DS ¥50.0" in ts.strip_tmux_tags(narrow)
+    assert "DeepSeek ¥50" in ts.strip_tmux_tags(wide)
+    assert "DS ¥50" in ts.strip_tmux_tags(narrow)
     assert "#[bg=colour159]" in wide
 
     # Low & zero balance formatting + drained bar when balance == 0
@@ -2385,7 +2385,7 @@ def test_deepseek_balance_probe_routing_db_and_tmux_cny(
         },
         now=TMUX_NOW,
     )
-    assert "DeepSeek ¥8.50" in ts.strip_tmux_tags(low_out)
+    assert "DeepSeek ¥8" in ts.strip_tmux_tags(low_out)
     assert "#[fg=colour160]" in low_out
 
     zero_out = ts.render_tmux_status(
