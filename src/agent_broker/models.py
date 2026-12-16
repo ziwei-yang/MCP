@@ -355,6 +355,8 @@ class QuotaSnapshot:
     observed_at: float = 0.0
     source: str = "cli_probe"
     last_error: str | None = None
+    balance_amount: float | None = None
+    balance_currency: str | None = None
 
 
 @dataclass(frozen=True)

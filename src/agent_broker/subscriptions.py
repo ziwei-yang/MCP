@@ -71,7 +71,8 @@ DEFAULT_PRICE_REFERENCE: dict[str, dict[str, float]] = {
     # via `price_overrides` for cost estimates.
     "deepseek-chat": {"input": 0.27, "cache_read": 0.07, "cache_write": 0.27, "output": 1.10},
     "deepseek-reasoner": {"input": 0.55, "cache_read": 0.14, "cache_write": 0.55, "output": 2.19},
-    "deepseek-v4": {"input": 0.55, "cache_read": 0.14, "cache_write": 0.55, "output": 2.19},
+    "deepseek-v4": {"input": 0.66, "cache_read": 0.022, "cache_write": 0.66, "output": 1.98},
+    "deepseek-flash": {"input": 0.15, "cache_read": 0.003, "cache_write": 0.15, "output": 0.60},
     "qwen3": {"input": 0.21, "cache_read": 0.05, "cache_write": 0.21, "output": 0.83},
     "doubao": {"input": 0.11, "cache_read": 0.03, "cache_write": 0.11, "output": 0.28},
     # Google

@@ -2238,3 +2238,173 @@ def test_shell_cancel_task_survives_a_broken_account_schedule(
     assert res["error_code"] == "task_failed" and "Invalid account_schedule.yaml" in res["detail"]
     # ... while the emergency stop keeps working
     assert _call_tool(mcp, "cancel_task", {"task_id": created["task_id"]}) == {"state": "cancelled", "attempt_id": None}
+
+
+# ---------------------------------------------------------------------------
+# Pay-as-you-go balance API probe, routing & tmux CNY display (DeepSeek)
+# ---------------------------------------------------------------------------
+
+
+def test_deepseek_balance_probe_routing_db_and_tmux_cny(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    from urllib.error import HTTPError
+
+    from agent_broker.adapters.anthropic_compat import (
+        BALANCE_API_SOURCE,
+        _parse_balance_payload,
+    )
+    from agent_broker.models import RoleMode
+
+    # 1. Pure payload parsing: prefers CNY over USD, handles unavailable/empty/bad payloads.
+    assert _parse_balance_payload(
+        {
+            "is_available": True,
+            "balance_infos": [
+                {"currency": "USD", "total_balance": "0.00"},
+                {"currency": "CNY", "total_balance": "49.99"},
+            ],
+        }
+    ) == (True, 49.99, "CNY")
+    assert _parse_balance_payload(
+        {"is_available": False, "balance_infos": [{"currency": "CNY", "total_balance": "0.00"}]}
+    ) == (False, 0.0, "CNY")
+    assert _parse_balance_payload({"is_available": True, "balance_infos": []}) is None
+
+    # 2. Live-shaped probe via monkeypatched urlopen: CNY balance -> balance_api snapshot,
+    #    persisted in DB, bypasses local_window_budget, and renders ¥ in wide & narrow tmux pills.
+    cfg_dir = tmp_path / "ds_cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "api_key").write_text("sk-unit-test-ds\n", encoding="utf-8")
+    bal_payload = {
+        "is_available": True,
+        "balance_infos": [
+            {"currency": "USD", "total_balance": "0.00"},
+            {"currency": "CNY", "total_balance": "50.00"},
+        ],
+    }
+
+    class _FakeResp:
+        def __init__(self, body: str) -> None:
+            self._body = body.encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+    seen_urls: list[str] = []
+
+    def _fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeResp:
+        seen_urls.append(req.full_url)
+        return _FakeResp(json.dumps(bal_payload))
+
+    monkeypatch.setattr("agent_broker.adapters.anthropic_compat.urlopen", _fake_urlopen)
+
+    adapter = build_default_registry().get("deepseek")
+    drv = DriverConfig(driver_id="deepseek", binary="claude", capabilities=frozenset({RoleMode.READ_ONLY, RoleMode.WRITE}))
+    acct = AccountConfig(
+        account_id="deepseek_acc01",
+        driver="deepseek",
+        auth_isolation=AuthIsolationConfig(
+            mode="isolated",
+            env={
+                "DEEPSEEK_CONFIG_DIR": str(cfg_dir),
+                "DEEPSEEK_BASE_URL": "https://api.deepseek.com/anthropic",
+                "DEEPSEEK_BALANCE_URL": "https://api.deepseek.com/user/balance",
+            },
+        ),
+    )
+    pr = adapter.probe_quota(drv, acct, timeout_s=5.0)
+    assert seen_urls == ["https://api.deepseek.com/user/balance"]
+    assert pr.error_code is None
+    snap = pr.snapshots_by_bucket["default"]
+    assert snap.source == BALANCE_API_SOURCE
+    assert snap.ordinary_usage_allowed is True
+    assert snap.balance_amount == 50.0 and snap.balance_currency == "CNY"
+
+    # Zero balance -> ordinary_usage_allowed=False (router blocks cleanly).
+    bal_payload["balance_infos"][1]["total_balance"] = "0.00"
+    pr_zero = adapter.probe_quota(drv, acct, timeout_s=5.0)
+    assert pr_zero.snapshots_by_bucket["default"].ordinary_usage_allowed is False
+    assert pr_zero.snapshots_by_bucket["default"].balance_amount == 0.0
+
+    # HTTP 401 -> AUTH_ERROR
+    def _fake_401(req: Any, timeout: float = 0.0) -> Any:
+        raise HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b""))
+
+    monkeypatch.setattr("agent_broker.adapters.anthropic_compat.urlopen", _fake_401)
+    assert adapter.probe_quota(drv, acct, timeout_s=5.0).error_code == ErrorCode.AUTH_ERROR
+
+    # 3. End-to-end DB round-trip + router bypass of local_window_budget + tmux CNY pill.
+    monkeypatch.setattr("agent_broker.adapters.anthropic_compat.urlopen", _fake_urlopen)
+    bal_payload["balance_infos"][1]["total_balance"] = "50.00"
+    svc, cfg = _compat_service(tmp_path / "svc", local_window_budget=1)
+    # Attach DEEPSEEK_BALANCE_URL to the generated config and reload.
+    raw_cfg = yaml.safe_load(svc.config_path.read_text(encoding="utf-8"))
+    raw_cfg["accounts"]["deepseek_acc01"]["auth_isolation"]["env"]["DEEPSEEK_BALANCE_URL"] = (
+        "https://api.deepseek.com/user/balance"
+    )
+    svc.config_path.write_text(yaml.safe_dump(raw_cfg), encoding="utf-8")
+    cfg, _ = svc.load_config()
+    svc.refresh_quotas(cfg)
+    status = svc.engine_status()
+    w = _worker(status, "deepseek_acc01")
+    assert w["quota_source"] == BALANCE_API_SOURCE
+    assert w["balance"] == {"amount": 50.0, "currency": "CNY"}
+    assert w["eligible"] is True
+    assert "local_window" not in w
+
+    wide = ts.render_tmux_status(status, now=TMUX_NOW)
+    narrow = ts.render_tmux_status(status, narrow=True, now=TMUX_NOW)
+    assert "DeepSeek ¥50.0" in ts.strip_tmux_tags(wide)
+    assert "DS ¥50.0" in ts.strip_tmux_tags(narrow)
+    assert "#[bg=colour159]" in wide
+
+    # Low & zero balance formatting + drained bar when balance == 0
+    low_out = ts.render_tmux_status(
+        {
+            "workers": [
+                {
+                    "worker_id": "deepseek_acc01",
+                    "enabled": True,
+                    "driver": "deepseek",
+                    "account": "deepseek_acc01",
+                    "quota_key": "deepseek_acc01:default",
+                    "quota_source": BALANCE_API_SOURCE,
+                    "freshness": "fresh",
+                    "windows": {},
+                    "balance": {"amount": 8.5, "currency": "CNY"},
+                }
+            ]
+        },
+        now=TMUX_NOW,
+    )
+    assert "DeepSeek ¥8.50" in ts.strip_tmux_tags(low_out)
+    assert "#[fg=colour160]" in low_out
+
+    zero_out = ts.render_tmux_status(
+        {
+            "workers": [
+                {
+                    "worker_id": "deepseek_acc01",
+                    "enabled": True,
+                    "driver": "deepseek",
+                    "account": "deepseek_acc01",
+                    "quota_key": "deepseek_acc01:default",
+                    "quota_source": BALANCE_API_SOURCE,
+                    "freshness": "fresh",
+                    "windows": {},
+                    "balance": {"amount": 0.0, "currency": "CNY"},
+                }
+            ]
+        },
+        now=TMUX_NOW,
+    )
+    assert "DeepSeek ¥0" in ts.strip_tmux_tags(zero_out)
+    assert "#[bg=colour253]" in zero_out

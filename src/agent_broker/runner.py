@@ -2504,6 +2504,11 @@ class BrokerService:
             }
             if local_window_out is not None:
                 worker_out["local_window"] = local_window_out
+            if snap is not None and snap.balance_amount is not None:
+                worker_out["balance"] = {
+                    "amount": round(float(snap.balance_amount), 2),
+                    "currency": snap.balance_currency or "CNY",
+                }
             workers_out.append(worker_out)
 
         # Display-only quotas (e.g. Claude Fable weekly cap): exposed for status bar

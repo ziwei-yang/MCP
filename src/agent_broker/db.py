@@ -564,6 +564,12 @@ def _local_window_only_source() -> str:
     return LOCAL_WINDOW_ONLY_SOURCE
 
 
+def _balance_api_source() -> str:
+    from agent_broker.adapters.anthropic_compat import BALANCE_API_SOURCE
+
+    return BALANCE_API_SOURCE
+
+
 class BrokerDBError(RuntimeError):
     def __init__(self, code: ErrorCode, message: str):
         super().__init__(message)
@@ -676,6 +682,9 @@ class BrokerDB:
                 ):
                     if aj_col not in aj_cols:
                         conn.execute(f"ALTER TABLE apply_journals ADD COLUMN {aj_col} {aj_type}")
+                qs_cols = {row["name"] for row in conn.execute("PRAGMA table_info(quota_snapshots)").fetchall()}
+                if "balance_json" not in qs_cols:
+                    conn.execute("ALTER TABLE quota_snapshots ADD COLUMN balance_json TEXT")
                 conn.execute("INSERT OR IGNORE INTO sequences(name, val) VALUES ('quota_seq', 0)")
                 conn.execute("INSERT OR IGNORE INTO sequences(name, val) VALUES ('review_seq', 0)")
             # After the ALTER block: idx_tasks_origin depends on tasks.origin existing.
@@ -996,6 +1005,7 @@ class BrokerDB:
         updated: list[str] = []
         # Resolved before the write tx opens (the adapters package imports this module, so lazily).
         local_window_only_source = _local_window_only_source()
+        balance_api_source = _balance_api_source()
         with self.immediate() as conn:
             # Verify config_generation still active and account still enabled
             cm = conn.execute("SELECT config_generation FROM config_meta WHERE id=1").fetchone()
@@ -1051,15 +1061,21 @@ class BrokerDB:
                         for k, v in snap.windows.items()
                     }
                 )
+                bjson = (
+                    json.dumps({"amount": snap.balance_amount, "currency": snap.balance_currency or "CNY"})
+                    if snap.balance_amount is not None
+                    else None
+                )
                 conn.execute(
                     "INSERT INTO quota_snapshots("
                     "quota_scope_id, driver, bucket, windows_json, ordinary_usage_allowed, "
-                    "last_applied_seq, probe_started_at, observed_at, source, last_error"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) "
+                    "last_applied_seq, probe_started_at, observed_at, source, last_error, balance_json"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?) "
                     "ON CONFLICT(quota_scope_id) DO UPDATE SET "
                     "windows_json=excluded.windows_json, ordinary_usage_allowed=excluded.ordinary_usage_allowed, "
                     "last_applied_seq=excluded.last_applied_seq, probe_started_at=excluded.probe_started_at, "
-                    "observed_at=excluded.observed_at, source=excluded.source, last_error=NULL",
+                    "observed_at=excluded.observed_at, source=excluded.source, last_error=NULL, "
+                    "balance_json=excluded.balance_json",
                     (
                         scope_id,
                         acct.driver,
@@ -1070,6 +1086,7 @@ class BrokerDB:
                         probe_started_at,
                         snap.observed_at or ts,
                         snap.source,
+                        bjson,
                     ),
                 )
                 updated.append(scope_id)
@@ -1125,7 +1142,9 @@ class BrokerDB:
                     # `local_window_only` sentinel (ordinary usage allowed; spend is capped by the local
                     # rolling window): once a 429 cooldown has been served and a newer probe succeeds it
                     # clears the stale sticky block, so an account can never deadlock permanently.
-                    if not exceeded and (bool(snap.windows) or snap.source == local_window_only_source):
+                    if not exceeded and (
+                        bool(snap.windows) or snap.source in (local_window_only_source, balance_api_source)
+                    ):
                         conn.execute(
                             "DELETE FROM sticky_blocks WHERE quota_scope_id=? AND blocked_seq < ?",
                             (scope_id, probe_seq),
@@ -1549,6 +1568,17 @@ class BrokerDB:
                 )
                 for k, v in wraw.items()
             }
+            bal_amount: float | None = None
+            bal_currency: str | None = None
+            raw_bal = row["balance_json"] if "balance_json" in row.keys() else None
+            if raw_bal:
+                try:
+                    bobj = json.loads(raw_bal)
+                    if isinstance(bobj, dict) and bobj.get("amount") is not None:
+                        bal_amount = float(bobj["amount"])
+                        bal_currency = str(bobj.get("currency") or "CNY")
+                except (TypeError, ValueError):
+                    pass
             snapshots[row["quota_scope_id"]] = QuotaSnapshot(
                 quota_scope_id=row["quota_scope_id"],
                 driver=row["driver"],
@@ -1560,6 +1590,8 @@ class BrokerDB:
                 observed_at=float(row["observed_at"]),
                 source=row["source"],
                 last_error=row["last_error"],
+                balance_amount=bal_amount,
+                balance_currency=bal_currency,
             )
 
         cooldowns: dict[str, CooldownState] = {}

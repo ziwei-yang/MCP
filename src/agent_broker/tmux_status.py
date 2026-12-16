@@ -410,6 +410,39 @@ def _fable_used_by_account(status_payload: Any, now: float) -> dict[str, float]:
     return out
 
 
+def _balance_of(w: Any) -> dict[str, Any] | None:
+    """Return ``{"amount": float, "currency": str}`` for a pay-as-you-go balance worker."""
+    if not isinstance(w, dict):
+        return None
+    raw = w.get("balance")
+    if not isinstance(raw, dict):
+        return None
+    amt = _to_float(raw.get("amount"))
+    if amt is None:
+        return None
+    currency = str(raw.get("currency") or "CNY").strip().upper()
+    return {"amount": amt, "currency": currency}
+
+
+def _fmt_balance(amount: float, currency: str) -> str:
+    """Render a compact colored currency balance (e.g. ``¥50.0``) for a pastel pill."""
+    sym = "¥" if currency in ("CNY", "RMB") else ("$" if currency == "USD" else f"{currency} ")
+    if amount <= 0.0:
+        num = "0"
+    elif amount < 10.0:
+        num = f"{amount:.2f}"
+    elif amount < 1000.0:
+        num = f"{amount:.1f}"
+    else:
+        num = f"{amount:.0f}"
+    txt = f"{sym}{num}"
+    if amount <= 0.0 or amount < 10.0:
+        return f"#[fg=colour160]#[bright]{txt}#[nobright]#[fg={BASE_FG}]"
+    if amount < 20.0:
+        return f"#[fg=colour130]{txt}#[fg={BASE_FG}]"
+    return f"#[fg=colour22]{txt}#[fg={BASE_FG}]"
+
+
 def _local_window_of(w: Any) -> dict[str, int] | None:
     """Return ``{"used", "budget"}`` for a ``local_window_only`` worker payload with a usable budget.
 
@@ -577,6 +610,7 @@ def _build_entries(
             fable_used_by_account.get(account) if (driver == "claude" and bucket == "default") else None
         )
         freshness = str(w.get("freshness") or "")
+        balance = _balance_of(w)
         local_window = _local_window_of(w)
         if local_window is not None:
             # The pill shows live local rem/budget counters, so an empty (or aged) sentinel snapshot
@@ -592,6 +626,8 @@ def _build_entries(
             "stale": stale,
             "reserve_pct": _worker_reserve_pct(w, windows, now, fable_used),
         }
+        if balance is not None:
+            entry["balance"] = balance
         if local_window is not None:
             entry["local_window"] = local_window
         entries.append(entry)
@@ -1515,8 +1551,13 @@ def render_tmux_status(
         if narrow and d == "claude" and b == "fable" and e["account"] in claude_default_accounts:
             continue  # folded into the Claude default pill below
         _, _, filled_bg, empty_bg, label_fg = _palette(d, b)
+        balance = e.get("balance")
         local_window = e.get("local_window")
-        if local_window is not None:
+        if balance is not None:
+            amt = float(balance["amount"])
+            body = _fmt_balance(amt, str(balance.get("currency") or "CNY"))
+            ratio = 1.0 if amt > 0.0 else 0.0
+        elif local_window is not None:
             # Local rolling window: "rem/budget" text plus a bar filled by the remaining ratio.
             used, budget = int(local_window["used"]), int(local_window["budget"])
             body = f"{max(0, budget - used)}/{budget}"

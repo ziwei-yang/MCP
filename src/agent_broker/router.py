@@ -716,7 +716,7 @@ def _evaluate_worker_base(
                 freshness=freshness,
                 detail="ordinaryUsageAllowed is false",
             )
-        if not snap.windows:
+        if not snap.windows and snap.source != "balance_api":
             missing_required = True
 
     bypass_reserve = role_name == "planner" or explicit_fable
@@ -829,13 +829,16 @@ def _evaluate_worker_base(
                         f"({wusage.used_pct:.1f}% + {inflight} inflight * {hold_pct:.1f}%) >= {threshold:.1f}%"
                     ),
                 )
-        eff_rem = _hourly_effective_remaining(
-            snap,
-            state.now,
-            penalty,
-            threshold_7d=eff_threshold_7d,
-            threshold_5h=eff_threshold_5h,
-        )
+        if snap.source == "balance_api":
+            eff_rem = 100.0 / WEEKLY_WINDOW_HOURS
+        else:
+            eff_rem = _hourly_effective_remaining(
+                snap,
+                state.now,
+                penalty,
+                threshold_7d=eff_threshold_7d,
+                threshold_5h=eff_threshold_5h,
+            )
 
     # Step 1d: Concurrency limits (global, account, worker) — None means unlimited
     if check_concurrency:

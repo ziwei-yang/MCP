@@ -23,7 +23,10 @@ import os
 from pathlib import Path
 import shutil
 import time
+from typing import Any
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
 from agent_broker.adapters.base import (
     LaunchPlan,
@@ -52,8 +55,14 @@ from agent_broker.ro_sandbox import (
 #: ``QuotaSnapshot.source`` sentinel: the driver has no cloud quota API and the snapshot carries no
 #: windows; routing uses the local rolling window budget instead (see router ``local_window_budget``).
 LOCAL_WINDOW_ONLY_SOURCE = "local_window_only"
+#: ``QuotaSnapshot.source`` for pay-as-you-go balance API accounts (e.g. DeepSeek ``/user/balance``):
+#: no 5h/7d percentage cap; routing gates on positive available balance and status bar shows currency.
+BALANCE_API_SOURCE = "balance_api"
+COMPAT_BALANCE_URL_ENV = "COMPAT_BALANCE_URL"
 
 __all__ = [
+    "BALANCE_API_SOURCE",
+    "COMPAT_BALANCE_URL_ENV",
     "COMPAT_BASE_URL_ENV",
     "COMPAT_CONFIG_DIR_ENV",
     "LOCAL_WINDOW_ONLY_SOURCE",
@@ -81,6 +90,41 @@ def _read_api_key(cfg_dir: Path, driver_id: str) -> tuple[Path, str]:
     if not key:
         raise ValueError(f"{driver_id} API key file {key_path} is empty")
     return key_path, key
+
+
+def _parse_balance_payload(data: Any, preferred_currency: str = "CNY") -> tuple[bool, float, str] | None:
+    """Parse DeepSeek-style ``/user/balance`` JSON -> ``(is_available, amount, currency)``.
+
+    Prefers *preferred_currency* (CNY) when present; falls back to the first valid currency entry.
+    """
+    if not isinstance(data, dict):
+        return None
+    is_available = bool(data.get("is_available", True))
+    infos = data.get("balance_infos")
+    if isinstance(infos, list) and infos:
+        parsed: list[tuple[str, float]] = []
+        for item in infos:
+            if not isinstance(item, dict):
+                continue
+            cur = str(item.get("currency") or "").strip().upper()
+            raw_amt = item.get("total_balance")
+            if raw_amt is None:
+                continue
+            try:
+                amt = float(raw_amt)
+            except (TypeError, ValueError):
+                continue
+            if cur:
+                parsed.append((cur, amt))
+        if not parsed:
+            return None
+        pref = preferred_currency.upper()
+        for cur, amt in parsed:
+            if cur == pref:
+                return is_available, amt, cur
+        cur, amt = parsed[0]
+        return is_available, amt, cur
+    return None
 
 
 class AnthropicCompatAdapter:
@@ -145,6 +189,14 @@ class AnthropicCompatAdapter:
         override = account.auth_isolation.env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "").strip()
         return override or (self.default_auto_compact_window or "").strip()
 
+    def balance_url(self, account: AccountConfig) -> str:
+        """Optional ``<PREFIX>_BALANCE_URL`` -> ``COMPAT_BALANCE_URL`` (``""`` = disabled)."""
+        for key in (f"{self.env_prefix}_BALANCE_URL", COMPAT_BALANCE_URL_ENV):
+            val = account.auth_isolation.env.get(key, "").strip()
+            if val:
+                return val
+        return ""
+
     def _base_url_error(self, base_url: str, cfg_dir: Path) -> str:
         if not base_url:
             return (
@@ -193,6 +245,85 @@ class AnthropicCompatAdapter:
         # Strip any userinfo so credentials embedded in a URL never reach the subject line.
         host = urlparse(base_url).netloc.rsplit("@", 1)[-1]
         subject = f"{self.driver_id}:{hashlib.sha256(api_key.encode('utf-8')).hexdigest()[:12]}@{host}"
+
+        bal_url = self.balance_url(account)
+        if bal_url:
+            if not _is_valid_base_url(bal_url):
+                return _error(ErrorCode.CONFIG_ERROR, f"{self.driver_id} balance_url {bal_url!r} is invalid")
+            req = Request(
+                bal_url,
+                headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+                method="GET",
+            )
+            try:
+                with urlopen(req, timeout=max(1.0, float(timeout_s))) as resp:
+                    raw_body = resp.read().decode("utf-8", errors="replace")
+                data = json.loads(raw_body)
+            except HTTPError as exc:
+                code = ErrorCode.AUTH_ERROR if exc.code in (401, 403) else ErrorCode.PROTOCOL_ERROR
+                return ProbeResult(
+                    account_id=account.account_id,
+                    driver=self.driver_id,
+                    account_subject=subject,
+                    cred_fingerprint=fp,
+                    snapshots_by_bucket={},
+                    error_code=code,
+                    error_detail=f"{self.driver_id} balance probe HTTP {exc.code}",
+                )
+            except (URLError, TimeoutError, OSError) as exc:
+                return ProbeResult(
+                    account_id=account.account_id,
+                    driver=self.driver_id,
+                    account_subject=subject,
+                    cred_fingerprint=fp,
+                    snapshots_by_bucket={},
+                    error_code=ErrorCode.TIMEOUT,
+                    error_detail=f"{self.driver_id} balance probe failed: {exc}",
+                )
+            except ValueError as exc:
+                return ProbeResult(
+                    account_id=account.account_id,
+                    driver=self.driver_id,
+                    account_subject=subject,
+                    cred_fingerprint=fp,
+                    snapshots_by_bucket={},
+                    error_code=ErrorCode.PROTOCOL_ERROR,
+                    error_detail=f"{self.driver_id} balance probe invalid JSON: {exc}",
+                )
+            parsed = _parse_balance_payload(data)
+            if parsed is None:
+                return ProbeResult(
+                    account_id=account.account_id,
+                    driver=self.driver_id,
+                    account_subject=subject,
+                    cred_fingerprint=fp,
+                    snapshots_by_bucket={},
+                    error_code=ErrorCode.PROTOCOL_ERROR,
+                    error_detail=f"{self.driver_id} balance probe missing balance_infos",
+                )
+            is_avail, amount, currency = parsed
+            now = time.time()
+            return ProbeResult(
+                account_id=account.account_id,
+                driver=self.driver_id,
+                account_subject=subject,
+                cred_fingerprint=fp,
+                snapshots_by_bucket={
+                    "default": QuotaSnapshot(
+                        quota_scope_id="",
+                        driver=self.driver_id,
+                        bucket="default",
+                        windows={},
+                        ordinary_usage_allowed=bool(is_avail and amount > 0.0),
+                        probe_started_at=started,
+                        observed_at=now,
+                        source=BALANCE_API_SOURCE,
+                        balance_amount=amount,
+                        balance_currency=currency,
+                    )
+                },
+            )
+
         now = time.time()
         return ProbeResult(
             account_id=account.account_id,
