@@ -57,8 +57,8 @@ flowchart LR
 
 | 角色（`role`） | 写入模式 | 路由池 | 离峰 `23:00–08:45 HKT` | 白天非高峰 / 高峰时段 |
 | :--- | :--- | :--- | :--- | :--- |
-| `explore` | 只读 | `large_context` | `minimax-M4` → `primary`（Neon / Opus / GLM-5.4）→ `codex` | `primary`（Neon / AGY-Opus / Claude-Opus / GLM-5.4*）→ `codex`（MiniMax `08:45–23:00` 自动停派） |
-| `implement` / `test` | 独立 `git worktree` | `execution` | `minimax-M3.1-Flash` → `primary`（Neon / Opus / GLM-5.3-Flash / Kimi）→ `codex` | `primary`（Neon / AGY-Opus / Claude-Opus / GLM-5.3-Flash* / Kimi）→ `codex` |
+| `explore` | 只读 | `large_context` | `minimax-M4` → `primary`（Neon / Opus / GLM-5.4 / DeepSeek-Flash）→ `codex` | `primary`（Neon / AGY-Opus / Claude-Opus / GLM-5.4* / DeepSeek-Flash*）→ `codex`（MiniMax `08:45–23:00` 自动停派） |
+| `implement` / `test` | 独立 `git worktree` | `execution` | `minimax-M3.1-Flash` → `primary`（Neon / Opus / GLM-5.3-Flash / DeepSeek-Flash / Kimi）→ `codex` | `primary`（Neon / AGY-Opus / Claude-Opus / GLM-5.3-Flash* / DeepSeek-Flash* / Kimi）→ `codex` |
 | `review`（兼容 `plan_review` / `code_review`） | 只读 | `review` | **双路**：`minimax-M4` + 另一不同模型（`codex` / `glm-5.4` / `deepseek-v4-pro` / Opus / Neon） | **双路**：`codex` + `glm-5.4`* / `deepseek-v4-pro`*（缺位自动回退 Opus / Neon） |
 | `planner`（**仅人明确调用，主对话禁自动触发**） | 独立 `git worktree`（允许主工作区有未提交改动） | `planner`（配置在 `~/.config/agent-broker/planner_policy.yaml`） | 必须人工指定 `fable` 或 `neon`（思考档位 `high`，无默认路由） | 同左；无视一切预留线，只到 100% 或 429 才停 |
 
