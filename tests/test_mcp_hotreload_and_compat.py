@@ -2408,3 +2408,57 @@ def test_deepseek_balance_probe_routing_db_and_tmux_cny(
     )
     assert "DeepSeek ¥0" in ts.strip_tmux_tags(zero_out)
     assert "#[bg=colour253]" in zero_out
+
+
+def test_driver_name_explicit_override_picks_role_matched_worker(tmp_path: Path) -> None:
+    """Explicit driver-name override (e.g. worker='deepseek') prefers role-dedicated workers."""
+    from agent_broker.router import resolve_requested_workers
+
+    ds_dir = tmp_path / "deepseek_acc01"
+    ds_dir.mkdir()
+    raw = {
+        "schema_version": 1,
+        "drivers": {"deepseek": {"binary": "claude", "enabled": True, "capabilities": ["read_only", "write"]}},
+        "accounts": {
+            "deepseek_acc01": {
+                "driver": "deepseek",
+                "enabled": True,
+                "auth_isolation": {"mode": "isolated", "env": {"DEEPSEEK_CONFIG_DIR": str(ds_dir)}},
+            }
+        },
+        "workers": {
+            "deepseek_acc01": {
+                "account": "deepseek_acc01",
+                "quota_bucket": "default",
+                "model": "deepseek-v4-pro",
+                "roles_allowed": ["review", "plan_review", "code_review"],
+            },
+            "deepseek_flash_acc01": {
+                "account": "deepseek_acc01",
+                "quota_bucket": "default",
+                "model": "deepseek-flash",
+                "roles_allowed": ["explore", "implement", "test"],
+            },
+        },
+        "roles": {
+            "explore": {"pool": "p", "mode": "read_only"},
+            "implement": {"pool": "p", "mode": "write"},
+            "test": {"pool": "p", "mode": "write"},
+            "review": {"pool": "r", "mode": "read_only"},
+            "plan_review": {"pool": "r", "mode": "read_only"},
+            "code_review": {"pool": "r", "mode": "read_only"},
+        },
+        "pools": {
+            "p": {"tiers": [{"name": "primary", "workers": ["deepseek_flash_acc01"]}]},
+            "r": {"tiers": [{"name": "primary", "workers": ["deepseek_acc01"]}]},
+        },
+    }
+    cfg = parse_and_validate_config(yaml.safe_dump(raw), driver_buckets=build_default_registry().driver_buckets())
+
+    for r in ("review", "plan_review", "code_review"):
+        assert resolve_requested_workers(cfg, "deepseek", role_name=r) == ["deepseek_acc01"]
+    for r in ("explore", "implement", "test"):
+        assert resolve_requested_workers(cfg, "deepseek", role_name=r) == ["deepseek_flash_acc01"]
+    # Exact worker_id override still bypasses driver-level narrowing.
+    assert resolve_requested_workers(cfg, "deepseek_acc01", role_name="explore") == ["deepseek_acc01"]
+    assert resolve_requested_workers(cfg, "deepseek_flash_acc01", role_name="review") == ["deepseek_flash_acc01"]

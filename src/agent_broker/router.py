@@ -502,6 +502,25 @@ def resolve_requested_workers(
         acct = config.accounts.get(wcfg.account)
         if acct is not None and acct.driver.lower() == key_l:
             matched.append(wid)
+    if role_name is not None and len(matched) > 1:
+        # When selecting by generic driver name (e.g. worker="deepseek" / "glm" / "minimax"),
+        # pick workers dedicated to this role first, then unrestricted workers, falling back
+        # to all matched workers only when none explicitly matches the role.
+        dedicated = [
+            wid
+            for wid in matched
+            if config.workers[wid].roles_allowed is not None
+            and role_name in config.workers[wid].roles_allowed
+        ]
+        if dedicated:
+            return dedicated
+        unrestricted = [
+            wid
+            for wid in matched
+            if config.workers[wid].roles_allowed is None
+        ]
+        if unrestricted:
+            return unrestricted
     return matched
 
 
