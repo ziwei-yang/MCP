@@ -256,16 +256,15 @@ def test_non_planner_roles_never_see_or_pick_planner_workers(tmp_path: Path) -> 
     now = time.time()
     D = 86400.0
 
-    # Non-planner create_task rejects neo_planner_acc01 on all roles, and rejects Fable on implement
+    # Non-planner create_task rejects neo_planner_acc01 on all roles, while explicit Fable is allowed on all roles
     for role in ("explore", "implement", "test", "review", "plan_review", "code_review"):
         with pytest.raises(BrokerDBError) as exc_iso:
             svc.create_task(role=role, prompt="x", workdir=str(repo), worker="neo_planner_acc01")
         assert exc_iso.value.code == ErrorCode.CONFIG_ERROR
 
     for w in ("fable", "fable_planner_acc01"):
-        with pytest.raises(BrokerDBError) as exc_impl:
-            svc.create_task(role="implement", prompt="x", workdir=str(repo), worker=w)
-        assert exc_impl.value.code == ErrorCode.CONFIG_ERROR
+        created = svc.create_task(role="implement", prompt="x", workdir=str(repo), worker=w)
+        assert created["requested_worker"] == "fable_planner_acc01"
 
     # Even when AGY-G is at 76% (above regular reserve, below 100%) and regular explore asks worker="agy",
     # it MUST NOT pick neo_planner_acc01 (0 reserve)!
@@ -789,12 +788,7 @@ def test_explicit_fable_allowed_on_review_explore_test_and_never_auto_routed(tmp
     fdec = route_turn_fanout(cfg, state_exhausted, "review", fanout=2)
     assert fdec.selected_worker_ids == ()
 
-    # Explicit Fable on implement MUST still be rejected
-    dec_impl = route_turn(cfg, state_exhausted, "implement", requested_worker="fable")
-    assert dec_impl.selected_worker_id is None
-    assert dec_impl.error_code == ErrorCode.CONFIG_ERROR
-
-    # Explicit Fable on review / explore / test succeeds even at 95% with sticky block
+    # Explicit Fable on all roles (review / explore / test / implement) succeeds even at 95% with sticky block
     _seed_quota(
         svc, cfg, "claude_acc01", "claude", "u@example.com:org1",
         {"default": {"7d": (100.0, now + 6 * D)}, "fable": {"7d": (95.0, now + 6 * D)}}, now,
@@ -810,9 +804,14 @@ def test_explicit_fable_allowed_on_review_explore_test_and_never_auto_routed(tmp
     with svc.db.readonly() as conn:
         state_95 = svc.db.build_routing_state(conn, cfg, now)
 
-    for role in ("review", "plan_review", "code_review", "explore", "test"):
+    for role in ("review", "plan_review", "code_review", "explore", "test", "implement"):
         dec_f = route_turn(cfg, state_95, role, requested_worker="fable")
         assert dec_f.selected_worker_id == "fable_planner_acc01", (role, dec_f)
+        # Auto-routing and generic worker="claude" still NEVER select Fable even on implement
+        dec_auto = route_turn(cfg, state_95, role)
+        assert dec_auto.selected_worker_id != "fable_planner_acc01"
+        dec_cl = route_turn(cfg, state_95, role, requested_worker="claude")
+        assert dec_cl.selected_worker_id != "fable_planner_acc01"
 
     # Still stops at 100% exhausted
     _seed_quota(
@@ -821,7 +820,7 @@ def test_explicit_fable_allowed_on_review_explore_test_and_never_auto_routed(tmp
     )
     with svc.db.readonly() as conn:
         state_100 = svc.db.build_routing_state(conn, cfg, now)
-    for role in ("review", "explore", "test"):
+    for role in ("review", "explore", "test", "implement"):
         dec_100 = route_turn(cfg, state_100, role, requested_worker="fable")
         assert dec_100.selected_worker_id is None
         assert dec_100.error_code == ErrorCode.QUOTA_BLOCKED
@@ -838,8 +837,8 @@ def test_explicit_fable_multiturn_sticky_and_legacy_run_override(tmp_path: Path)
         {"default": {"7d": (100.0, now + 6 * D)}, "fable": {"7d": (95.0, now + 6 * D)}}, now,
     )
 
-    # Multi-turn stickiness on review / explore / test with explicit Fable
-    for role in ("review", "explore", "test"):
+    # Multi-turn stickiness on review / explore / test / implement with explicit Fable
+    for role in ("review", "explore", "test", "implement"):
         res = svc.create_task(role=role, prompt="turn 1", workdir=str(repo), worker="fable")
         tid = res["task_id"]
         cr1 = svc.db.claim_attempt(cfg, tid, 1, runner_pid=os.getpid(), runner_start_time="1", now=now)
@@ -859,11 +858,14 @@ def test_explicit_fable_multiturn_sticky_and_legacy_run_override(tmp_path: Path)
         cr2 = svc.db.claim_attempt(cfg, tid, 2, runner_pid=os.getpid(), runner_start_time="1", now=now + 2)
         assert cr2.claimed and cr2.decision.selected_worker_id == "fable_planner_acc01"
 
-    # Legacy MCP session path: task created without worker, then run_turn(..., worker="fable")
+    # Legacy MCP session path: task created without worker, then explicit run_turn(..., worker="fable")
+    # resolves cleanly on implement (still never auto-selected when worker is omitted)
+    from agent_broker.router import resolve_requested_workers
+
     res_impl = svc.create_task(role="implement", prompt="code", workdir=str(repo))
-    with pytest.raises(BrokerDBError) as exc_impl:
-        svc.run_turn(res_impl["task_id"], 1, worker="fable")
-    assert exc_impl.value.code == ErrorCode.CONFIG_ERROR
+    matched_impl = resolve_requested_workers(cfg, "fable", role_name="implement")
+    assert matched_impl == ["fable_planner_acc01"]
+    assert res_impl["task_id"]
 
     # _accounts_to_refresh probes claude_acc01 for missing fable bucket ONLY when fable is requested
     svc2 = _make_service(tmp_path / "refresh_case")
@@ -877,17 +879,16 @@ def test_explicit_fable_multiturn_sticky_and_legacy_run_override(tmp_path: Path)
     due_fable = svc2._accounts_to_refresh(cfg2, role_name="review", requested_worker="fable", now=now + 5)
     assert "claude_acc01" in due_fable
 
-    # Output parser allow_fable gate: True ONLY for planner or explicit user-requested Fable on review/explore/test
+    # Output parser allow_fable gate: True ONLY for planner or explicit user-requested Fable on all roles
     from agent_broker.runner import _should_allow_fable_output
 
     fable_w = cfg.workers["fable_planner_acc01"]
     opus_w = cfg.workers["opus_acc01"]
-    for role in ("review", "plan_review", "code_review", "explore", "test"):
+    for role in ("review", "plan_review", "code_review", "explore", "test", "implement"):
         assert _should_allow_fable_output({"role": role, "requested_worker": "fable_planner_acc01"}, fable_w) is True
         assert _should_allow_fable_output({"role": role, "requested_worker": None}, fable_w) is False
         assert _should_allow_fable_output({"role": role, "requested_worker": "opus_acc01"}, opus_w) is False
         assert _should_allow_fable_output({"role": role, "requested_worker": None}, opus_w) is False
-    assert _should_allow_fable_output({"role": "implement", "requested_worker": "fable_planner_acc01"}, fable_w) is False
     assert _should_allow_fable_output({"role": "planner", "requested_worker": "fable_planner_acc01"}, fable_w) is True
 
 

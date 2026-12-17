@@ -401,7 +401,7 @@ def _hourly_effective_remaining(
     return base_rate
 
 
-FABLE_EXPLICIT_ROLES = frozenset({"planner", "review", "plan_review", "code_review", "explore", "test"})
+FABLE_EXPLICIT_ROLES = frozenset({"planner", "review", "plan_review", "code_review", "explore", "test", "implement"})
 
 
 def is_planner_only_worker(worker: WorkerConfig) -> bool:
