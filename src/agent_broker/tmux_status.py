@@ -282,14 +282,14 @@ def pct_style(remaining_pct: float) -> str:
 
 
 def fmt_left(resets_at: Any, now: float) -> str:
-    """Compact countdown until reset: ``{d}D`` (>48h) / ``{h}H`` (1–48h) / ``<1H`` / ``""``."""
+    """Compact countdown until reset: ``{d}D`` (>=72h) / ``{h}H`` (1–71h) / ``<1H`` / ``""``."""
     r = _parse_timestamp(resets_at)
     if r is None:
         return ""
     delta = r - now
     if delta <= 0:
         return ""
-    if delta > 48 * 3600:
+    if delta >= 72 * 3600:
         return f"{int(delta) // 86400}D"
     hours = int(delta) // 3600
     if hours > 0:

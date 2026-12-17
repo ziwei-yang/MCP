@@ -172,11 +172,11 @@ def test_wide_renders_distinct_background_pills_without_pipe_separator() -> None
         else:
             assert f"#[bg={EMPTY_BG}]" not in pill
     assert strip_tmux_tags(line) == (
-        " AGY-G 3H88% 2D55% "
+        " AGY-G 3H88% 68H55% "
         " "
         " AGY-3P 6D100% "
         " "
-        " Claude 2H66% 2D3% "
+        " Claude 2H66% 68H3% "
         " "
         " Codex 60M95% 5D40% "
     )
@@ -241,10 +241,12 @@ def test_fmt_5h_left_boundaries() -> None:
 
 def test_7d_countdown_formatting() -> None:
     assert fmt_left(NOW + 6 * D + 12 * H, NOW) == "6D"
-    assert fmt_left(NOW + 2 * D + 20 * H + 59, NOW) == "2D"
-    assert fmt_left(NOW + 49 * H, NOW) == "2D"  # 2d 1h (>48h -> whole days)
-    assert fmt_left(NOW + 48 * H + 1, NOW) == "2D"  # 48h + 1s (>48h -> whole days)
-    assert fmt_left(NOW + 48 * H, NOW) == "48H"  # 48h + 0s (<=48h exact)
+    assert fmt_left(NOW + 72 * H, NOW) == "3D"  # 72h exact (>=72h -> whole days)
+    assert fmt_left(NOW + 72 * H - 1, NOW) == "71H"  # 71h 59m 59s (<72h -> hours)
+    assert fmt_left(NOW + 2 * D + 20 * H + 59, NOW) == "68H"
+    assert fmt_left(NOW + 49 * H, NOW) == "49H"
+    assert fmt_left(NOW + 48 * H + 1, NOW) == "48H"
+    assert fmt_left(NOW + 48 * H, NOW) == "48H"
     assert fmt_left(NOW + 36 * H, NOW) == "36H"
     assert fmt_left(NOW + 5 * H + 1200, NOW) == "5H"
     assert fmt_left(NOW + 1800, NOW) == "<1H"  # 30m
@@ -255,8 +257,10 @@ def test_7d_countdown_formatting() -> None:
     assert fmt_left("garbage", NOW) == ""
 
     assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 12, "resets_at": NOW + 6 * D + 12 * H}}, NOW)) == "6D88%"
-    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 49 * H}}, NOW)) == "2D2%"
-    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 48 * H + 1}}, NOW)) == "2D2%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 72 * H}}, NOW)) == "3D2%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 72 * H - 1}}, NOW)) == "71H2%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 49 * H}}, NOW)) == "49H2%"
+    assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 48 * H + 1}}, NOW)) == "48H2%"
     assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 48 * H}}, NOW)) == "48H2%"
     assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 36 * H}}, NOW)) == "36H2%"
     assert strip_tmux_tags(_fmt_windows({"7d": {"used_pct": 98, "resets_at": NOW + 1800}}, NOW)) == "<1H2%"
@@ -275,8 +279,10 @@ def test_7d_countdown_formatting() -> None:
         return strip_tmux_tags(render_tmux_status(p, now=NOW))
 
     assert text(NOW + 6 * D + 12 * H) == " Codex 6D2% "
-    assert text(NOW + 49 * H) == " Codex 2D2% "
-    assert text(NOW + 48 * H + 1) == " Codex 2D2% "
+    assert text(NOW + 72 * H) == " Codex 3D2% "
+    assert text(NOW + 72 * H - 1) == " Codex 71H2% "
+    assert text(NOW + 49 * H) == " Codex 49H2% "
+    assert text(NOW + 48 * H + 1) == " Codex 48H2% "
     assert text(NOW + 48 * H) == " Codex 48H2% "
     assert text(NOW + 36 * H) == " Codex 36H2% "
     assert text(NOW + 5 * H + 5) == " Codex 5H2% "
@@ -383,9 +389,9 @@ def test_multi_account_agy_suffix_placement_and_fold_per_account() -> None:
 def test_narrow_folds_agy_3p_inline() -> None:
     line = render_tmux_status(_payload(), now=NOW, narrow=True)
     assert strip_tmux_tags(line) == (
-        " AGY 3H88% 2D55% (3P 100%) "
+        " AGY 3H88% 68H55% (3P 100%) "
         " "
-        " CL 2H66% 2D3% "
+        " CL 2H66% 68H3% "
         " "
         " CX 60M95% 5D40% "
     )
@@ -398,7 +404,7 @@ def test_narrow_folds_agy_3p_inline() -> None:
     payload = _payload()
     payload["workers"][1]["windows"]["5h"] = {"used_pct": 3, "resets_at": NOW + H}
     folded = strip_tmux_tags(_pills(render_tmux_status(payload, now=NOW, narrow=True))[0])
-    assert folded == " AGY 3H88% 2D55% (3P 97%/100%) "
+    assert folded == " AGY 3H88% 68H55% (3P 97%/100%) "
 
 
 def test_narrow_keeps_orphan_3p_bucket_as_own_pill() -> None:
@@ -471,14 +477,14 @@ def test_claude_passive_merge_when_fresher() -> None:
 def test_claude_passive_ignored_when_older_or_not_planner_shared() -> None:
     passive = (NOW - 3600, {"seven_day": {"used_percentage": 1, "resets_at": None}})
     pills = _pills(render_tmux_status(_payload(), now=NOW, claude_passive=passive))
-    assert strip_tmux_tags(pills[2]) == " Claude 2H66% 2D3% "
+    assert strip_tmux_tags(pills[2]) == " Claude 2H66% 68H3% "
 
     payload = _payload()
     for w in payload["workers"]:
         w["planner_shared"] = False
     fresh = (NOW, {"seven_day": {"used_percentage": 1, "resets_at": None}})
     pills = _pills(render_tmux_status(payload, now=NOW, claude_passive=fresh))
-    assert strip_tmux_tags(pills[2]) == " Claude 2H66% 2D3% "
+    assert strip_tmux_tags(pills[2]) == " Claude 2H66% 68H3% "
 
 
 def test_claude_passive_partial_merge_keeps_other_window() -> None:
@@ -672,7 +678,8 @@ def _iso_utc(ts: float) -> str:
 
 
 def test_iso8601_resets_at_in_fmt_left_has_active_5h_and_passive_merge() -> None:
-    assert fmt_left(_iso_utc(NOW + 2 * D + 5 * H + 30), NOW) == "2D"
+    assert fmt_left(_iso_utc(NOW + 2 * D + 5 * H + 30), NOW) == "53H"
+    assert fmt_left(_iso_utc(NOW + 3 * D + 5 * H + 30), NOW) == "3D"
     assert fmt_left(datetime.fromtimestamp(NOW + 3 * H + 10, tz=timezone.utc).isoformat(), NOW) == "3H"
     assert fmt_left("2027-01-15T12:00:00.1234567Z", NOW) == fmt_left(
         datetime(2027, 1, 15, 12, 0, 0, tzinfo=timezone.utc).timestamp(), NOW
