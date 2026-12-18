@@ -541,7 +541,8 @@ def test_agy_verification_required_classified_as_auth_error_with_stderr_summary(
     )
     bad_res = CodexAdapter().parse_turn_output(bad_codex, "", 0, "gpt-6.2-sol")
     assert bad_res.ok is True
-    assert bad_res.context_stats == {}
+    # malformed usage yields no token stats; event-derived turn_steps is still recorded
+    assert bad_res.context_stats == {"turn_steps": 1}
 
     bad_codex_str_usage = "\n".join(
         [
@@ -550,7 +551,9 @@ def test_agy_verification_required_classified_as_auth_error_with_stderr_summary(
             json.dumps({"type": "turn.completed", "usage": "unknown"}),
         ]
     )
-    assert CodexAdapter().parse_turn_output(bad_codex_str_usage, "", 0, "gpt-6.2-sol").context_stats == {}
+    assert CodexAdapter().parse_turn_output(bad_codex_str_usage, "", 0, "gpt-6.2-sol").context_stats == {
+        "turn_steps": 1
+    }
 
     from agent_broker.adapters.base import safe_int
 
@@ -674,6 +677,7 @@ def test_adapters_extract_context_stats_and_keep_verdict_parsing() -> None:
         "turn_input_tokens": 475819,
         "turn_cached_input_tokens": 401664,
         "turn_output_tokens": 4186,
+        "turn_steps": 1,
     }
 
 

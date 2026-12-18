@@ -330,6 +330,13 @@ class CodexAdapter:
         messages: list[str] = []
         raw_usage: dict[str, Any] = {}
         turn_failed_msg = ""
+        # Count request "batches": consecutive item.started events (parallel tool
+        # calls) form one step; reasoning items are excluded. ``open_started`` pairs
+        # completions with prior starts so only truly unpaired completions (e.g. a
+        # final agent_message) add a step.
+        turn_steps = 0
+        in_started_batch = False
+        open_started = 0
 
         for line in stdout_text.splitlines():
             line = line.strip()
@@ -342,8 +349,24 @@ class CodexAdapter:
             etype = ev.get("type")
             if etype == "thread.started":
                 thread_id = ev.get("thread_id") or thread_id
+            elif etype == "item.started":
+                item = ev.get("item")
+                item = item if isinstance(item, dict) else {}
+                if item.get("type") != "reasoning":
+                    if not in_started_batch:
+                        turn_steps += 1
+                        in_started_batch = True
+                    open_started += 1
             elif etype == "item.completed":
-                item = ev.get("item", {})
+                item = ev.get("item")
+                item = item if isinstance(item, dict) else {}
+                if item.get("type") != "reasoning":
+                    if open_started > 0:
+                        open_started -= 1
+                    else:
+                        # Unpaired completed event (e.g. agent_message) is its own step.
+                        turn_steps += 1
+                    in_started_batch = False
                 if item.get("type") == "agent_message" and item.get("text"):
                     messages.append(str(item["text"]))
             elif etype == "turn.completed":
@@ -363,6 +386,11 @@ class CodexAdapter:
             v_out = safe_int(raw_usage.get("output_tokens"))
             if v_out is not None:
                 context_stats["turn_output_tokens"] = v_out
+            v_reason = safe_int(raw_usage.get("reasoning_output_tokens"))
+            if v_reason is not None:
+                context_stats["turn_reasoning_output_tokens"] = v_reason
+        if turn_steps > 0:
+            context_stats["turn_steps"] = turn_steps
 
         if is_model_forbidden(expected_model, extra_forbidden):
             return ParsedTurnResult(

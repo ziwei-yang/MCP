@@ -57,12 +57,12 @@ flowchart LR
 
 | 角色（`role`） | 写入模式 | 路由池 | 离峰 `23:00–08:45 HKT` | 白天非高峰 / 高峰时段 |
 | :--- | :--- | :--- | :--- | :--- |
-| `explore` | 只读 | `large_context` | `minimax-M4` → `primary`（Neon / Opus / GLM-5.4 / DeepSeek-Flash）→ `codex` | `primary`（Neon / AGY-Opus / Claude-Opus / GLM-5.4* / DeepSeek-Flash*）→ `codex`（MiniMax `08:45–23:00` 自动停派） |
+| `explore` | 只读 | `large_context` | `minimax-M4` → `primary`（Neon / Opus / GLM-5.3-Flash / DeepSeek-Flash）→ `codex` | `primary`（Neon / AGY-Opus / Claude-Opus / GLM-5.3-Flash* / DeepSeek-Flash*）→ `codex`（MiniMax `08:45–23:00` 自动停派） |
 | `implement` / `test` | 独立 `git worktree` | `execution` | `minimax-M3.1-Flash` → `primary`（Neon / Opus / GLM-5.3-Flash / DeepSeek-Flash / Kimi）→ `codex` | `primary`（Neon / AGY-Opus / Claude-Opus / GLM-5.3-Flash* / DeepSeek-Flash* / Kimi）→ `codex` |
 | `review`（兼容 `plan_review` / `code_review`） | 只读 | `review` | **双路**：`minimax-M4` + 另一不同模型（`codex` / `glm-5.4` / `deepseek-v4-pro` / Opus / Neon） | **双路**：`codex` + `glm-5.4`* / `deepseek-v4-pro`*（缺位自动回退 Opus / Neon） |
 | `planner`（**仅人明确调用，主对话禁自动触发**） | 独立 `git worktree`（允许主工作区有未提交改动） | `planner`（配置在 `~/.config/agent-broker/planner_policy.yaml`） | 必须人工指定 `fable` 或 `neon`（思考档位 `high`，无默认路由） | 同左；无视一切预留线，只到 100% 或 429 才停 |
 
-> `*` GLM（工作日 `13:45–18:00 HKT`）与 DeepSeek（工作日 `08:45–12:00` 与 `13:45–18:00 HKT`）在高峰前 15 分钟自动停派跳过，其余时段及周六日全天开放。GLM 与 MiniMax 按旗舰 / 轻量拆分：`explore` / `review` 用旗舰（**`glm-5.4[1m]`** / **`MiniMax-M4`**），`implement` / `test` 用高速轻量模型（**`glm-5.3-flash`** / **`MiniMax-M3.1-Flash`**）；DeepSeek 仅 `review` 用旗舰 **`deepseek-v4-pro`**，其余全部角色（`explore` / `implement` / `test`）均用 **`deepseek-flash`**（`DeepSeek-V4.1-Flash-1214`），兼顾审查深度、执行速度与成本。
+> `*` GLM（工作日 `13:45–18:00 HKT`）与 DeepSeek（工作日 `08:45–12:00` 与 `13:45–18:00 HKT`）在高峰前 15 分钟自动停派跳过，其余时段及周六日全天开放。MiniMax 按旗舰 / 轻量拆分：`explore` / `review` 用 **`MiniMax-M4`**、`implement` / `test` 用 **`MiniMax-M3.1-Flash`**；GLM 与 DeepSeek 仅 `review` 用旗舰（**`glm-5.4[1m]`** / **`deepseek-v4-pro`**），其余全部角色（`explore` / `implement` / `test`）均用高速轻量模型（**`glm-5.3-flash`** / **`deepseek-flash`**，后者即 `DeepSeek-V4.1-Flash-1214`），兼顾审查深度、执行速度与成本。
 
 - **双路降级**：`review` 只剩 1 个可用模型时自动降级单路并明确提示；1 成 1 败时保留成功报告并提示失败路。
 - **禁用模型与人工指定 Fable**：默认路由和自动双路审核绝不选中 `fable`（`worker="claude"` 也不会选中 `fable`）；除 `planner` 外，`review`（含 `plan_review` / `code_review`）、`explore`（调研）、`test`（测试）与 `implement`（写代码）全部角色均仅在**人明确要求**时允许显式指定 `worker="fable"`（或 `fable_planner_acc01`，主对话绝不自行指定；无视预留线，只到 100% 或 429 停）。Claude 的 `Fable` 周用量继续显示在 tmux 状态栏供主对话参考。
@@ -95,7 +95,7 @@ score      = base_rate * atten_5h * worker.weight
 | **AGY 3P**（`agy_acc01:3p`） | `1.0` | `>= 100%` | `>= 100%` | 不跑主对话，用到 100% |
 | **Codex**（`codex_acc01:default`，与网页对话共享） | `1.0` | `>= 98%` | `>= 85%` | 每周 `7d` 永久预留 15%（约 $3）给网页对话、`5h` 预留 2%；专职审核（非审核仅兜底回退），状态栏整段余量以深蓝标示 |
 | **MiniMax**（`minimax_acc01:default`，`MiniMax-M4` / `MiniMax-M3.1-Flash`） | `1.0` | `>= 100%`（无硬锁） | 普通 `>= 85%` / 审核 `>= 100%` | 留最后 15% 专供审核（左侧明快粉标示）；`explore`/`review` 用 M4、`implement`/`test` 用 M3.1-Flash；每天 `08:45–23:00` 自动停派，仅 `23:00–08:45` 离峰半价自动派单（手动指定放行） |
-| **GLM**（`glm_acc01:default`，`glm-5.4[1m]` / `glm-5.3-flash`） | `1.0` | 调研 `>= 75%` / 编码 `>= 80%` / 审核 `>= 90%` | 普通 `>= 85%` / 审核 `>= 100%` | 留最后 15% 专供审核（左侧深紫标示）；`explore`/`review` 用 5.4、`implement`/`test` 用 Flash；工作日 `13:45–18:00` 自动停派，周六日全天开放（手动指定放行） |
+| **GLM**（`glm_acc01:default`，`glm-5.4[1m]` / `glm-5.3-flash`） | `1.0` | 调研/编码 `>= 80%` / 审核 `>= 90%` | 普通 `>= 85%` / 审核 `>= 100%` | 留最后 15% 专供审核（左侧深紫标示）；仅 `review` 用 5.4，其余角色（`explore`/`implement`/`test`）均用 Flash；工作日 `13:45–18:00` 自动停派，周六日全天开放（手动指定放行） |
 | **DeepSeek**（`deepseek_acc01:default`，`deepseek-v4-pro` / `deepseek-flash`） | `1.0` | 无百分比上限（看余额） | 无百分比上限（看余额） | 走 `/user/balance` 实时人民币余额，余额 `<= ¥0` 自动停派；仅 `review` 用 V4-Pro，其余角色（`explore`/`implement`/`test`）均用 `deepseek-flash`（`DeepSeek-V4.1-Flash-1214`）；工作日 `08:45–12:00` 与 `13:45–18:00` 自动停派，其余时段及周末全天半价（手动指定放行） |
 
 - **状态栏三色预留比例与余额徽章**：对每个百分比配额桶，在其所有 worker 与活跃窗口的预留规则（`7d` 分段衰减、`5h` 线性衰减、Claude 的 `Fable` 剩余份额与时间保底、静态审核保留；以及仅在 `review` 与回退 tier 中的专职审核池按 `100%` 标示）中取**最大生效预留比例**，用**各服务同色系深一档**（AGY-G 深青、Claude 深橙、Codex 深蓝、MiniMax 明快粉、GLM 深紫）标在进度条左侧；一旦剩余额度跌入预留线以内，中段浅色可用区缩为 `0` 列完全消失，一眼看清普通子代理已停派。按量余额驱动（如 DeepSeek）直接以整数人民币显示余额（宽屏 `DeepSeek ¥50` / 窄屏 `DS ¥50`，按余量绿/橙/红着色，`¥0` 置灰）；无云端额度或余额 API 的兼容驱动（百炼 / 火山 / Compat）以真实彩色进度条展示本地窗口余量（如 `Bailian 20/20`）。
@@ -108,7 +108,7 @@ score      = base_rate * atten_5h * worker.weight
 
 - **续接原会话**（`reply_task`）：同一个任务的后续轮次固定回到原账号和原 CLI 会话，不中途换引擎。
 - **出错处理**：配置或安全违规立即停；登录/认证出错默认直接报错不悄悄换引擎；额度用尽或冷却时顺延下一 tier；首轮执行遇到 429 且 worktree 仍干净时自动冷却原桶并切到备选重试。
-- **隔离与换新会话**：子代理内部注入 `AGENT_BROKER_WORKER=1`（0 个 MCP 工具，禁止子代理再派子代理）；目标仓带有 `rules/rule_dictionary.md` 时按 `role` 自动注入对应规则字典条目（无字典的仓库则按原逻辑提取 `AGENTS.md`/`rules/` 摘要，绝不硬编码特定仓库名）；`implement`/`test` 每步结束后自检并在 `summary.session_context.next_step_recommendation` 按 `min(180k, 50% window)` 给换新建议；>8MB 日志头尾分段读取，不丢尾部结果。
+- **隔离、工具效率与换新会话**：子代理内部注入 `AGENT_BROKER_WORKER=1`（0 个 MCP 工具，禁止子代理再派子代理）；目标仓带有 `rules/rule_dictionary.md` 时按 `role` 自动注入对应规则字典条目（无字典的仓库则按原逻辑提取 `AGENTS.md`/`rules/` 摘要，绝不硬编码特定仓库名）；按角色下发精简工具调用约束（`implement`/`test` 带约 60 步客观交棒预算与防重读/合并修改/截短测试输出提示，非基准 `explore` 带按片段读提示，`review`/`planner` 与基准测试绝不注入）；`summary.session_context.next_step_recommendation` 按 `min(180k, 50% window)` 给换新建议（对不报逐步 usage 的 Codex/GLM/MiniMax 自动按本轮增量与步数做有界估算并标 `(estimated)`）；`agent-broker run` 默认输出精简回执、双路审核正文不再在 `reports[]` 重复存放；>8MB 日志头尾分段读取，不丢尾部结果。
 
 ---
 

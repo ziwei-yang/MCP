@@ -346,6 +346,17 @@ def test_run_benchmark_records_prompt_sha_from_build_full_prompt(svc: FakeSvc, t
     assert res2[0]["run_id"] != r["run_id"]
 
 
+def test_run_benchmark_skipped_and_executed_prompt_sha_match(svc: FakeSvc, tmp_path: Path) -> None:
+    q = BENCHMARK_QUESTIONS[0]
+    res = run_benchmark(svc, question=q.question_id, fixture_root=tmp_path / "fx")
+    by = {r["worker_id"]: r for r in res}
+    # w_ok (executed) and w_off (skipped, disabled) share the same claude driver
+    assert by["w_off"]["status"] == "skipped" and by["w_ok"]["status"] == "passed"
+    assert by["w_off"]["prompt_sha256"] == by["w_ok"]["prompt_sha256"]
+    # benchmark prompts never carry the non-benchmark explore efficiency block
+    assert svc.prompts and all("### Read Efficiency" not in p for p in svc.prompts)
+
+
 def test_run_benchmark_filters_and_failed_cli_version(svc: FakeSvc, tmp_path: Path) -> None:
     res = run_benchmark(svc, only="w_429", fixture_root=tmp_path / "fx")
     assert {r["worker_id"] for r in res} == {"w_429"}

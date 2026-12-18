@@ -19,6 +19,8 @@ from typing import Any, Sequence
 
 from agent_broker.adapters import AdapterRegistry, build_default_registry
 from agent_broker.adapters.anthropic_compat import LOCAL_WINDOW_ONLY_SOURCE
+from agent_broker.adapters.base import safe_int
+from agent_broker.analytics import BENCHMARK_ORIGIN
 from agent_broker.config import (
     DEFAULT_CONFIG_YAML,
     apply_account_schedule,
@@ -134,11 +136,96 @@ def _positive_int(val: Any) -> int | None:
     return n if n > 0 else None
 
 
-def _attach_context_advice(session_context: dict[str, Any]) -> None:
-    """Populate objective next-step reuse vs fresh-task advice on session_context."""
+def _estimate_latest_context_tokens(
+    session_context: dict[str, Any],
+    *,
+    driver_id: str | None = None,
+    prev_session_context: dict[str, Any] | None = None,
+) -> int | None:
+    """Bounded estimate of the final request's context size from per-turn usage totals.
+
+    Returns ``None`` whenever the inputs cannot support a trustworthy estimate (never misreport).
+    """
+    prev = prev_session_context if isinstance(prev_session_context, dict) else None
+
+    def _nn(src: dict[str, Any] | None, key: str) -> int:
+        v = safe_int(src.get(key)) if src is not None else None
+        return v if v is not None and v > 0 else 0
+
+    if driver_id == "codex":
+        # Codex: input_tokens INCLUDES cached_input_tokens; resumed turns report session-cumulative totals.
+        cur_in = safe_int(session_context.get("turn_input_tokens"))
+        if cur_in is None or cur_in <= 0:
+            return None
+        cur_cached = _nn(session_context, "turn_cached_input_tokens")
+        cur_out = _nn(session_context, "turn_output_tokens")
+        cur_reasoning = _nn(session_context, "turn_reasoning_output_tokens")
+        turn_id = safe_int(session_context.get("turn_id"))
+        if turn_id is not None and turn_id > 1:
+            prev_in = safe_int(prev.get("turn_input_tokens")) if prev is not None else None
+            if prev_in is None or prev_in < 0 or cur_in < prev_in:
+                return None
+            tot_in = cur_in - prev_in
+            cached_delta = max(0, cur_cached - _nn(prev, "turn_cached_input_tokens"))
+            uncached_in = max(0, tot_in - cached_delta)
+            out_delta = max(0, cur_out - _nn(prev, "turn_output_tokens"))
+            reasoning_delta = max(0, cur_reasoning - _nn(prev, "turn_reasoning_output_tokens"))
+            visible_out = max(0, out_delta - reasoning_delta)
+        else:
+            tot_in = cur_in
+            uncached_in = max(0, cur_in - cur_cached)
+            visible_out = max(0, cur_out - cur_reasoning)
+    else:
+        # Anthropic-compatible (Claude/GLM/MiniMax): per-turn totals, input EXCLUDES cache read/write.
+        v_in = _nn(session_context, "turn_input_tokens")
+        v_cr = _nn(session_context, "turn_cache_read_tokens")
+        v_cw = _nn(session_context, "turn_cache_write_tokens")
+        v_out = _nn(session_context, "turn_output_tokens")
+        v_reasoning = _nn(session_context, "turn_reasoning_output_tokens")
+        tot_in = v_in + v_cr + v_cw
+        uncached_in = v_in + v_cw
+        visible_out = max(0, v_out - v_reasoning)
+
+    if tot_in <= 0:
+        return None
+    delta = uncached_in + visible_out
+    steps = _positive_int(session_context.get("turn_steps"))
+    prev_ctx = (_positive_int(prev.get("latest_context_tokens")) if prev is not None else None) or 0
+    if steps is not None:
+        avg_ctx = tot_in / steps
+        if prev_ctx > 0:
+            est = max(int(avg_ctx), min(prev_ctx + delta, max(prev_ctx, int(2.0 * avg_ctx) - prev_ctx)))
+        else:
+            est = min(delta, int(2.0 * avg_ctx)) if delta > 0 else int(avg_ctx)
+    else:
+        est = (prev_ctx + delta) if delta > 0 else prev_ctx
+    cw = _positive_int(session_context.get("context_window"))
+    if cw is not None and est > cw:
+        est = cw
+    return est if est > 0 else None
+
+
+def _attach_context_advice(
+    session_context: dict[str, Any],
+    *,
+    driver_id: str | None = None,
+    prev_session_context: dict[str, Any] | None = None,
+) -> None:
+    """Populate objective next-step reuse vs fresh-task advice on session_context.
+
+    Exact adapter-reported ``latest_context_tokens`` is never overwritten; otherwise a bounded
+    estimate is attached and flagged with ``latest_context_tokens_estimated=True``.
+    """
     latest = _positive_int(session_context.get("latest_context_tokens"))
     if latest is None:
-        return
+        est = _estimate_latest_context_tokens(
+            session_context, driver_id=driver_id, prev_session_context=prev_session_context
+        )
+        if est is None or est <= 0:
+            return
+        session_context["latest_context_tokens"] = est
+        session_context["latest_context_tokens_estimated"] = True
+        latest = est
     cw = _positive_int(session_context.get("context_window"))
     threshold = (
         min(_DEFAULT_CONTEXT_FRESH_THRESHOLD, max(1, int(cw * 0.5)))
@@ -147,17 +234,22 @@ def _attach_context_advice(session_context: dict[str, Any]) -> None:
     )
     latest_k = round(latest / 1000)
     thresh_k = round(threshold / 1000)
+    latest_label = (
+        f"latest_context_tokens≈{latest_k}k (estimated)"
+        if session_context.get("latest_context_tokens_estimated") is True
+        else f"latest_context_tokens={latest_k}k"
+    )
     if latest >= threshold:
         session_context["next_step_recommendation"] = "start_new_task"
         session_context["recommendation_reason"] = (
-            f"latest_context_tokens={latest_k}k >= {thresh_k}k threshold; "
+            f"{latest_label} >= {thresh_k}k threshold; "
             "finish/apply this step and start a fresh create_task for the next step "
             "(for same-repo write tasks requiring a clean tree, commit on a feature branch or approved commit first; otherwise continue via reply_task with a tight slice)."
         )
     else:
         session_context["next_step_recommendation"] = "continue_same_task"
         session_context["recommendation_reason"] = (
-            f"latest_context_tokens={latest_k}k < {thresh_k}k threshold; "
+            f"{latest_label} < {thresh_k}k threshold; "
             "context is still light enough to continue via reply_task if appropriate."
         )
 
@@ -1223,6 +1315,19 @@ class BrokerService:
             return None
         return build_plan_review_prompt_section(str(pr["submitted_path"]), int(pr["plan_part"]))
 
+    def _get_prior_turn_session_context(self, task_id: str, turn_id: int) -> dict[str, Any] | None:
+        """Return turn ``turn_id - 1``'s persisted ``summary_json["session_context"]`` (best-effort)."""
+        try:
+            if int(turn_id) <= 1:
+                return None
+            _, prev_turn = self.db.get_task_and_turn(task_id, int(turn_id) - 1)
+            raw_summary = prev_turn.get("summary_json")
+            prev_summary = json.loads(raw_summary) if isinstance(raw_summary, str) and raw_summary else None
+            prev_ctx = prev_summary.get("session_context") if isinstance(prev_summary, dict) else None
+            return prev_ctx if isinstance(prev_ctx, dict) else None
+        except Exception:
+            return None
+
     def _build_full_prompt(self, task: dict[str, Any], turn: dict[str, Any], workdir: Path, driver_id: str) -> str:
         rules = discover_repo_rules(workdir, Path(task["repo_root"]), role=str(task["role"]))
         preamble = build_rules_preamble(rules, driver_id)
@@ -1256,25 +1361,29 @@ class BrokerService:
         elif task["role"] in ("implement", "test"):
             cur_turn = int(turn.get("turn_id", 1))
             prior_ctx_note = ""
-            if cur_turn > 1:
-                try:
-                    _, prev_turn = self.db.get_task_and_turn(task["task_id"], cur_turn - 1)
-                    raw_summary = prev_turn.get("summary_json")
-                    prev_summary = json.loads(raw_summary) if isinstance(raw_summary, str) and raw_summary else None
-                    prev_ctx = prev_summary.get("session_context") if isinstance(prev_summary, dict) else None
-                    prev_tok = _positive_int(prev_ctx.get("latest_context_tokens")) if isinstance(prev_ctx, dict) else None
-                    if prev_tok is not None:
-                        prior_ctx_note = f" (prior turn context: ~{round(prev_tok / 1000)}k tokens)"
-                except Exception:
-                    prior_ctx_note = ""
+            prev_ctx = self._get_prior_turn_session_context(str(task["task_id"]), cur_turn)
+            prev_tok = _positive_int(prev_ctx.get("latest_context_tokens")) if prev_ctx is not None else None
+            if prev_tok is not None:
+                prior_ctx_note = f" (prior turn context: ~{round(prev_tok / 1000)}k tokens)"
             parts.append(
                 f"### Step Hygiene & Handoff (Required Opening Lines)\n"
                 f"This is turn #{cur_turn} of `{task['task_id']}`{prior_ctx_note}. Work step-by-step: after finishing a discrete plan step and passing its verification, self-assess whether your context is still light and clean.\n"
-                f"If your context feels heavy (large reads, many edits/tool calls, repeated debugging) or the next step crosses into another module/repo, STOP cleanly at the step boundary with verified progress instead of plowing ahead.\n"
+                f"If your context feels heavy (large reads, many edits/tool calls, repeated debugging), you have used roughly ~60 tool calls in this turn, or the next step crosses into another module/repo, STOP cleanly at the step boundary with verified progress instead of plowing ahead.\n"
                 f"Put a concise 2-line `### Context & Next-Step Advice` section at the **very top** of your final response (before details/tables so it is never truncated):\n"
                 f"1. **Progress & handoff**: what is verified done vs remaining (key file paths/facts for the next step if stopping here).\n"
                 f"2. **Next-step recommendation**: explicitly state `continue_same_task` (still light, safe to continue via `reply_task`) OR `start_new_task` (context is heavy — stop here and open a fresh `create_task` for the next step), with a one-sentence reason.\n\n"
-                f"做了超出任务书的改动，请在回报里单独列出改了什么、为什么。"
+                f"做了超出任务书的改动，请在回报里单独列出改了什么、为什么。\n\n"
+                f"### Tool Efficiency\n"
+                f"1. Avoid re-reading files already in your context; for large files, read targeted line ranges instead of whole files.\n"
+                f"2. Batch related edits to the same file into 1–2 focused edits (no dozens of tiny edits, and do NOT rewrite entire files unnecessarily).\n"
+                f"3. Run targeted tests/commands with short timeouts and trimmed output (e.g. `pytest -x`, tail the output); avoid writing multiple throwaway debug scripts."
+            )
+        elif task["role"] == "explore" and task.get("origin") != BENCHMARK_ORIGIN:
+            parts.append(
+                "### Read Efficiency\n"
+                "- Locate the relevant line ranges (e.g. via search) before reading large files; read only those ranges.\n"
+                "- Avoid re-reading files already in your context.\n"
+                "- Keep command outputs concise (filter/trim instead of dumping full output)."
             )
         elif task["role"] == "planner":
             stage = str(task.get("plan_stage") or "").strip()
@@ -2098,7 +2207,11 @@ class BrokerService:
                 session_context: dict[str, Any] = {"turn_id": turn_id}
                 if parsed.context_stats:
                     session_context.update(parsed.context_stats)
-                _attach_context_advice(session_context)
+                _attach_context_advice(
+                    session_context,
+                    driver_id=att["driver"],
+                    prev_session_context=self._get_prior_turn_session_context(task_id, turn_id),
+                )
 
                 resolved_model = parsed.resolved_model or att["model_id"]
                 conclusion_body = parsed.summary_text[:3000]

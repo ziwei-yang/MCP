@@ -398,7 +398,8 @@ def run_benchmark(
                 # no task is created; fingerprint still comes from _build_full_prompt (synthetic task dict)
                 row["db_task_id"] = f"skipped:{wid}:{q.question_id}"
                 row["prompt_sha256"] = _prompt_sha(
-                    svc, {"task_id": "", "role": BENCHMARK_ROLE, "repo_root": str(fixture), "workdir": str(fixture)},
+                    svc, {"task_id": "", "role": BENCHMARK_ROLE, "origin": BENCHMARK_ORIGIN,
+                          "repo_root": str(fixture), "workdir": str(fixture)},
                     {"turn_id": 1, "prompt": q.prompt}, driver_id)
                 row["ended_at"] = started
                 _store(svc, row)
@@ -425,7 +426,8 @@ def run_benchmark(
                 error = exc
             if row["prompt_sha256"] is None:
                 row["prompt_sha256"] = _prompt_sha(
-                    svc, {"task_id": "", "role": BENCHMARK_ROLE, "repo_root": str(fixture), "workdir": str(fixture)},
+                    svc, {"task_id": "", "role": BENCHMARK_ROLE, "origin": BENCHMARK_ORIGIN,
+                          "repo_root": str(fixture), "workdir": str(fixture)},
                     {"turn_id": 1, "prompt": q.prompt}, driver_id)
             row["db_task_id"] = row["task_id"] or f"none:{wid}:{q.question_id}"
 

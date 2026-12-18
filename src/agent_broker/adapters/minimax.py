@@ -353,6 +353,8 @@ def _parse_mcode_output(
         context_stats["turn_steps"] = tool_calls + agent_msgs
     if model_used and "m4" in model_used.lower():
         context_stats["context_window"] = 400_000
+    if model_used and "flash" in model_used.lower():
+        context_stats["context_window"] = 1_000_000
 
     if model_used and is_model_forbidden(model_used, extra_forbidden):
         return ParsedTurnResult(
