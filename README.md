@@ -93,7 +93,7 @@ score      = base_rate * atten_5h * worker.weight
 | **AGY Gemini**（`agy_acc01:gemini`，主对话共享） | `1.0` | `100% - min(10%, 2%/时)` | `100% - min(30%, 15%/天 + 1%/时)` | 剩 `>=48h` 留 30%，最后 48h 逐步释放到 0% |
 | **Claude**（`claude_acc01:default`，主对话共享） | `0.5` | 无 `5h` 窗 | `100% - min(50%, max(reserve_fable, min(15%, 1%/时)))` | `reserve_fable = 50% * (1 - used_fable/100)`，保住 Fable 剩余份额 + 主对话 15% 最低余量 |
 | **AGY 3P**（`agy_acc01:3p`） | `1.0` | `>= 100%` | `>= 100%` | 不跑主对话，用到 100% |
-| **Codex**（`codex_acc01:default`，与网页对话共享） | `1.0` | `>= 98%` | `>= 98%` | 永久预留 2% 给网页对话；专职审核（非审核仅兜底回退），状态栏整段余量以深蓝标示 |
+| **Codex**（`codex_acc01:default`，与网页对话共享） | `1.0` | `>= 98%` | `>= 85%` | 每周 `7d` 永久预留 15%（约 $3）给网页对话、`5h` 预留 2%；专职审核（非审核仅兜底回退），状态栏整段余量以深蓝标示 |
 | **MiniMax**（`minimax_acc01:default`，`MiniMax-M4` / `MiniMax-M3.1-Flash`） | `1.0` | `>= 100%`（无硬锁） | 普通 `>= 85%` / 审核 `>= 100%` | 留最后 15% 专供审核（左侧明快粉标示）；`explore`/`review` 用 M4、`implement`/`test` 用 M3.1-Flash；每天 `08:45–23:00` 自动停派，仅 `23:00–08:45` 离峰半价自动派单（手动指定放行） |
 | **GLM**（`glm_acc01:default`，`glm-5.4[1m]` / `glm-5.3-flash`） | `1.0` | 调研 `>= 75%` / 编码 `>= 80%` / 审核 `>= 90%` | 普通 `>= 85%` / 审核 `>= 100%` | 留最后 15% 专供审核（左侧深紫标示）；`explore`/`review` 用 5.4、`implement`/`test` 用 Flash；工作日 `13:45–18:00` 自动停派，周六日全天开放（手动指定放行） |
 | **DeepSeek**（`deepseek_acc01:default`，`deepseek-v4-pro` / `deepseek-flash`） | `1.0` | 无百分比上限（看余额） | 无百分比上限（看余额） | 走 `/user/balance` 实时人民币余额，余额 `<= ¥0` 自动停派；仅 `review` 用 V4-Pro，其余角色（`explore`/`implement`/`test`）均用 `deepseek-flash`（`DeepSeek-V4.1-Flash-1214`）；工作日 `08:45–12:00` 与 `13:45–18:00` 自动停派，其余时段及周末全天半价（手动指定放行） |
