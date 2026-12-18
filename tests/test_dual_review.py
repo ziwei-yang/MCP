@@ -332,6 +332,8 @@ def test_dual_review_execution_both_ok_partial_failure_and_gate(
     assert dr1["partial_failure"] is False
     assert dr1["models"] == ["gpt-6.2-sol", "MiniMax-M4"]
     assert len(res1["summary"]["reports"]) == 2
+    for rep in res1["summary"]["reports"]:
+        assert "conclusion" not in rep
     concl1 = res1["summary"]["conclusion"]
     assert "双路审核" in concl1
     assert "gpt-6.2-sol (codex_acc01)" in concl1
@@ -357,6 +359,8 @@ def test_dual_review_execution_both_ok_partial_failure_and_gate(
     assert "⚠️ 注意：" in res2["summary"]["conclusion"]
     assert "Codex OK report" in res2["summary"]["conclusion"]
     assert "本路审核失败" in res2["summary"]["conclusion"]
+    for rep in res2["summary"]["reports"]:
+        assert "conclusion" not in rep
 
     # Case 3: Both fail -> overall failed
     scenario.clear()
@@ -366,6 +370,10 @@ def test_dual_review_execution_both_ok_partial_failure_and_gate(
     res3 = svc.run_turn(t3["task_id"], 1)
     assert res3["status"] == "failed"
     assert res3["summary"]["dual_review"]["succeeded_routes"] == 0
+    for rep in res3["summary"]["reports"]:
+        assert "conclusion" not in rep
+    assert "err1" in res3["summary"]["conclusion"]
+    assert "err2" in res3["summary"]["conclusion"]
 
     # Case 4: Patch-bound code_review gate requires BOTH routes approved; 1 approved + 1 failed -> FAILED verdict
     src_tid, _ = svc.db.create_task(
@@ -634,7 +642,12 @@ def test_dual_plan_review_child_prompts_reply_convergence_partial_failure_and_si
     t_deg = svc.create_task(
         role="plan_review", prompt="Degraded dual", workdir=str(repo), plan_path="wip/t2_dual/plan.md", plan_part=2
     )
-    svc.run_turn(t_deg["task_id"], 1)
+    res_deg1 = svc.run_turn(t_deg["task_id"], 1)
+    assert res_deg1["summary"]["dual_review"]["mode"] == "single_degraded"
+    assert len(res_deg1["summary"]["reports"]) == 1
+    assert "conclusion" not in res_deg1["summary"]["reports"][0]
+    assert "双路审核（自动降级单路）" in res_deg1["summary"]["conclusion"]
+    assert "Looks clean." in res_deg1["summary"]["conclusion"]
     pr_deg1 = svc.db.get_plan_review(t_deg["task_id"], 1)
     assert pr_deg1 is not None
     assert pr_deg1["review_mode"] == "single"
@@ -930,3 +943,206 @@ def test_t11_dual_review_turn2_first_declaration_followup_invalid_and_legacy_no_
     assert res_bad1["summary"]["plan_review"]["status"] == "invalid_declaration"
     assert res_bad1["summary"]["plan_review"]["converged"] is False
     assert res_bad1["summary"]["plan_review_notice"] == res_bad1["summary"]["plan_review"]["reason"]
+
+
+def _run_cli_with_result(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    res: dict[str, Any],
+    extra_args: list[str] | None = None,
+) -> tuple[int, str]:
+    import agent_broker.cli as cli_mod
+
+    calls: list[tuple[Any, ...]] = []
+
+    class _FakeSvc:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def run_turn(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            calls.append((args, kwargs))
+            return res
+
+    monkeypatch.setattr(cli_mod, "BrokerService", _FakeSvc)
+    monkeypatch.delenv("AGENT_BROKER_WORKER", raising=False)
+    argv = ["run", "t-abc123", "1", *(extra_args or [])]
+    rc = cli_mod.main(argv)
+    return rc, capsys.readouterr().out
+
+
+def test_cli_run_default_compact_receipt_omits_large_bodies(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    big_conclusion = "R" * 3000
+    res: dict[str, Any] = {
+        "task_id": "t-abc123",
+        "turn_id": 1,
+        "role": "review",
+        "status": "completed",
+        "apply_status": "pending",
+        "worker_id": "codex_acc01",
+        "model_id": "gpt-6.2-sol",
+        "patch_sha256": "sha256:abc",
+        "error_code": None,
+        "summary": {
+            "conclusion": big_conclusion,
+            "diff_stat": "diff --git a/x b/x\n" + ("+" * 2000),
+            "reports": [
+                {"route_index": 1, "conclusion": "route-1-body"},
+                {"route_index": 2, "conclusion": "route-2-body"},
+            ],
+            "review_verdict": "approved",
+            "changed_files": ["src/a.py", "src/b.py"],
+            "dual_review": {
+                "mode": "dual",
+                "succeeded_routes": 2,
+                "failed_routes": 0,
+                "degraded_to_single": False,
+                "partial_failure": False,
+                "models": ["gpt-6.2-sol", "MiniMax-M4"],
+                "workers": ["codex_acc01", "minimax_acc01"],
+                "notice": "heads up",
+            },
+            "session_context": {"next_step_recommendation": "start_new_task"},
+            "plan_review": {
+                "status": "converged",
+                "converged": True,
+                "reason": "no P0/P1",
+                "lanes": [{"body": "x" * 500}],
+            },
+            "fallback_reason": "primary exhausted",
+            "log_path": "/tmp/t-abc123.log",
+        },
+        "plan_review": {"status": "converged", "converged": True, "reason": "no P0/P1"},
+    }
+    rc, out = _run_cli_with_result(monkeypatch, capsys, res)
+    assert rc == 0
+    assert len(out.encode("utf-8")) < 1500
+    receipt = json.loads(out)
+    assert "conclusion" not in receipt
+    assert "summary" not in receipt
+    assert "diff_stat" not in receipt
+    assert "reports" not in receipt
+    assert "route-1-body" not in out
+    assert big_conclusion[:100] not in out
+    assert receipt["status"] == "completed"
+    assert receipt["worker_id"] == "codex_acc01"
+    assert receipt["model_id"] == "gpt-6.2-sol"
+    assert receipt["review_verdict"] == "approved"
+    assert receipt["changed_files_count"] == 2
+    assert receipt["next_step_recommendation"] == "start_new_task"
+    assert receipt["dual_review"] == {
+        "mode": "dual",
+        "succeeded_routes": 2,
+        "failed_routes": 0,
+        "degraded_to_single": False,
+        "partial_failure": False,
+        "models": ["gpt-6.2-sol", "MiniMax-M4"],
+        "notice": "heads up",
+    }
+    assert receipt["plan_review"] == {"status": "converged", "converged": True, "reason": "no P0/P1"}
+    assert receipt["fallback_reason"] == "primary exhausted"
+    assert receipt["log_path"] == "/tmp/t-abc123.log"
+    assert receipt["next_action"] == "call get_result(task_id) for full conclusion"
+
+
+def test_cli_run_failed_compact_receipt_includes_capped_error_preview(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    res: dict[str, Any] = {
+        "task_id": "t-abc123",
+        "turn_id": 1,
+        "role": "review",
+        "status": "failed",
+        "apply_status": "none",
+        "worker_id": "codex_acc01",
+        "model_id": "gpt-6.2-sol",
+        "patch_sha256": None,
+        "error_code": "task_failed",
+        "summary": {
+            "error": "E" * 900,
+            "conclusion": "C" * 900,
+            "dual_review": {
+                "mode": "dual",
+                "succeeded_routes": 0,
+                "failed_routes": 2,
+                "degraded_to_single": False,
+                "partial_failure": False,
+                "models": ["gpt-6.2-sol"],
+            },
+        },
+    }
+    rc, out = _run_cli_with_result(monkeypatch, capsys, res)
+    assert rc == 1
+    receipt = json.loads(out)
+    preview = receipt["error_preview"]
+    assert len(preview) <= 303
+    assert preview == ("E" * 300) + "..."
+    assert len(out.encode("utf-8")) < 1500
+    assert "conclusion" not in receipt
+
+
+def test_cli_run_failed_compact_receipt_uses_top_level_detail(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    res: dict[str, Any] = {
+        "task_id": "t-abc123",
+        "turn_id": 1,
+        "status": "failed",
+        "error_code": "quota_blocked",
+        "detail": "  quota blocked: peak blackout " + ("D" * 700) + "  ",
+    }
+    rc, out = _run_cli_with_result(monkeypatch, capsys, res)
+    assert rc == 1
+    receipt = json.loads(out)
+    preview = receipt["error_preview"]
+    assert preview.startswith("quota blocked: peak blackout ")
+    assert preview.endswith("...")
+    assert len(preview) <= 303
+    assert receipt["error_code"] == "quota_blocked"
+    assert "summary" not in receipt
+
+
+def test_cli_run_failed_compact_receipt_uses_plain_string_summary(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    res: dict[str, Any] = {
+        "task_id": "t-abc123",
+        "turn_id": 1,
+        "status": "failed",
+        "error_code": "task_failed",
+        "summary": "  plain failure reason " + ("S" * 700) + "  ",
+    }
+    rc, out = _run_cli_with_result(monkeypatch, capsys, res)
+    assert rc == 1
+    receipt = json.loads(out)
+    preview = receipt["error_preview"]
+    assert preview.startswith("plain failure reason ")
+    assert preview.endswith("...")
+    assert len(preview) <= 303
+    assert "summary" not in receipt
+
+
+def test_cli_run_full_prints_complete_result(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    res: dict[str, Any] = {
+        "task_id": "t-abc123",
+        "turn_id": 1,
+        "role": "review",
+        "status": "completed",
+        "apply_status": "pending",
+        "worker_id": "codex_acc01",
+        "model_id": "gpt-6.2-sol",
+        "patch_sha256": None,
+        "error_code": None,
+        "summary": {
+            "conclusion": "FULL CONCLUSION BODY " + ("Z" * 3000),
+            "diff_stat": "1 file changed",
+        },
+    }
+    rc, out = _run_cli_with_result(monkeypatch, capsys, res, extra_args=["--full"])
+    assert rc == 0
+    parsed = json.loads(out)
+    assert parsed == res
+    assert parsed["summary"]["conclusion"] == res["summary"]["conclusion"]

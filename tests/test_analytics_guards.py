@@ -78,6 +78,7 @@ _EXISTING_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
 _APPROVED_NEW_COLUMNS: dict[str, frozenset[str]] = {
     "apply_journals": frozenset({"apply_category", "plan_paths_json", "plan_body_edits_json"}),
     "attempts": frozenset({"token_status", "token_source"}),
+    "quota_snapshots": frozenset({"balance_json"}),
     "tasks": frozenset({"origin"}),
 }
 _APPROVED_NEW_TABLES = frozenset(

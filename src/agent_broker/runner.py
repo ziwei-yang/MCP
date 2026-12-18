@@ -1454,6 +1454,7 @@ class BrokerService:
                 signal.signal(signal.SIGINT, prev_int)
 
         reports: list[dict[str, Any]] = []
+        route_conclusions: dict[int, str] = {}
         succeeded: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
         for idx, (child_tid, wid, _) in enumerate(procs, start=1):
@@ -1477,12 +1478,12 @@ class BrokerService:
                 "status": st,
                 "error_code": err_code,
                 "review_verdict": verdict_val,
-                "conclusion": conclusion_txt,
                 "session_id": res.get("session_id") or csum.get("session_id"),
                 "session_context": csum.get("session_context"),
                 "log_path": csum.get("log_path"),
                 "plan_review_lane": csum.get("plan_review_lane"),
             }
+            route_conclusions[idx] = conclusion_txt
             reports.append(entry)
             if st == AttemptStatus.COMPLETED.value:
                 succeeded.append(entry)
@@ -1530,12 +1531,13 @@ class BrokerService:
         for r in reports:
             verdict_tag = f" | verdict: {r['review_verdict']}" if r["review_verdict"] else ""
             sec_head = f"## 审核报告 {r['route_index']}/{total} — {r['model_id']} ({r['worker_id']}) [状态: {r['status']}{verdict_tag}]"
+            route_body = route_conclusions.get(r["route_index"], "")
             if r["status"] == AttemptStatus.COMPLETED.value:
-                body = r["conclusion"] or "(无正文输出)"
+                body = route_body or "(无正文输出)"
             else:
                 body = f"❌ 本路审核失败：{r['error_code'] or r['status']}"
-                if r["conclusion"]:
-                    body += f"\n{r['conclusion']}"
+                if route_body:
+                    body += f"\n{route_body}"
             if r.get("log_path"):
                 body += f"\n\n*(log: `{r['log_path']}`)*"
             sections.append(f"{sec_head}\n\n{body}")
@@ -2127,7 +2129,6 @@ class BrokerService:
                             "status": final_status.value,
                             "error_code": final_err.value if final_err else None,
                             "review_verdict": parsed.review_verdict.value if parsed.review_verdict else None,
-                            "conclusion": conclusion_body,
                             "session_id": parsed.session_id,
                             "session_context": session_context,
                             "log_path": str(stdout_log),

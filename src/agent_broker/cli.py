@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sys
 import time
+from typing import Any
 
 from agent_broker.db import BrokerDBError
 from agent_broker.models import ErrorCode, TASK_ID_PATTERN
@@ -74,6 +75,88 @@ def _validate_task_id(tid: str) -> str:
             )
         )
     return tid
+
+
+def _compact_run_receipt(res: dict[str, Any]) -> dict[str, Any]:
+    """Build a compact `run` receipt without dumping conclusion/diff/report bodies."""
+    raw_summary = res.get("summary")
+    summary: dict[str, Any] = raw_summary if isinstance(raw_summary, dict) else {}
+
+    def _pick(key: str) -> Any:
+        val = res.get(key)
+        return summary.get(key) if val is None else val
+
+    out: dict[str, Any] = {
+        "task_id": res.get("task_id"),
+        "turn_id": res.get("turn_id"),
+        "role": res.get("role"),
+        "status": res.get("status"),
+        "apply_status": res.get("apply_status"),
+        "worker_id": _pick("worker_id"),
+        "model_id": _pick("model_id"),
+        "patch_sha256": _pick("patch_sha256"),
+        "error_code": _pick("error_code"),
+    }
+    review_verdict = summary.get("review_verdict")
+    if review_verdict is not None:
+        out["review_verdict"] = review_verdict
+    changed_files = summary.get("changed_files")
+    if isinstance(changed_files, list) and changed_files:
+        out["changed_files_count"] = len(changed_files)
+    dual_review = summary.get("dual_review")
+    if isinstance(dual_review, dict):
+        compact_dual = {
+            key: dual_review.get(key)
+            for key in (
+                "mode",
+                "succeeded_routes",
+                "failed_routes",
+                "degraded_to_single",
+                "partial_failure",
+                "models",
+            )
+        }
+        if dual_review.get("notice"):
+            compact_dual["notice"] = dual_review["notice"]
+        out["dual_review"] = compact_dual
+    plan_review_src = res.get("plan_review")
+    if not isinstance(plan_review_src, dict):
+        plan_review_src = summary.get("plan_review")
+    if isinstance(plan_review_src, dict):
+        compact_pr: dict[str, Any] = {
+            "status": plan_review_src.get("status"),
+            "converged": plan_review_src.get("converged"),
+        }
+        if plan_review_src.get("reason"):
+            compact_pr["reason"] = plan_review_src["reason"]
+        out["plan_review"] = compact_pr
+    session_context = summary.get("session_context")
+    if isinstance(session_context, dict):
+        next_step = session_context.get("next_step_recommendation")
+        if next_step is not None:
+            out["next_step_recommendation"] = next_step
+    if summary.get("fallback_reason"):
+        out["fallback_reason"] = summary["fallback_reason"]
+    if summary.get("log_path"):
+        out["log_path"] = summary["log_path"]
+    if res.get("status") != "completed":
+        err_source: Any = None
+        if isinstance(raw_summary, dict):
+            err_source = summary.get("error") or summary.get("conclusion")
+        if not err_source:
+            detail = res.get("detail")
+            if isinstance(detail, str) and detail:
+                err_source = detail
+        if not err_source and isinstance(raw_summary, str) and raw_summary:
+            err_source = raw_summary
+        raw_err = str(err_source or "").strip()
+        if raw_err:
+            preview = raw_err[:300]
+            if len(raw_err) > 300:
+                preview += "..."
+            out["error_preview"] = preview
+    out["next_action"] = "call get_result(task_id) for full conclusion"
+    return out
 
 
 def _cmd_tmux_status(ns: argparse.Namespace, svc: BrokerService | None) -> int:
@@ -487,6 +570,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Explicitly pin routing to a worker_id (e.g. minimax_acc01) or driver (e.g. minimax)",
     )
     p_run.add_argument("--expect-review-verdict", action="store_true", help=argparse.SUPPRESS)
+    p_run.add_argument(
+        "--full",
+        action="store_true",
+        default=False,
+        help="Print full get_result JSON including conclusion",
+    )
 
     p_st = sub.add_parser("status", help="Show engine and quota status")
     p_st.add_argument("--refresh", action="store_true")
@@ -726,7 +815,8 @@ def main(argv: list[str] | None = None) -> int:
             if getattr(ns, "expect_review_verdict", False):
                 run_kwargs["expect_review_verdict"] = True
             res = svc.run_turn(tid, ns.turn_id, **run_kwargs)
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            payload = res if ns.full else _compact_run_receipt(res)
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0 if res.get("status") == "completed" else 1
         if ns.cmd == "status":
             res = svc.engine_status(refresh=ns.refresh)
