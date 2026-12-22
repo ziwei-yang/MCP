@@ -841,6 +841,40 @@ def test_parse_plan_review_result_line_all_cases() -> None:
         assert r.valid is False and r.converged is False and r.error_code == "invalid_result_format", bad
 
 
+def test_build_plan_review_prompt_section_root_cause_deduction() -> None:
+    from agent_broker.plan_review import (
+        build_plan_review_prompt_section,
+        parse_plan_review_result_line,
+    )
+
+    expected_template = (
+        "PLAN_REVIEW_RESULT P0=<非负整数> P1=<非负整数> P2=<非负整数> "
+        "同类问题=<有|没有|不适用> 根源消灭=<有|没有|不适用>"
+    )
+    expected_example = (
+        "示例：`PLAN_REVIEW_RESULT P0=0 P1=0 P2=1 同类问题=有 根源消灭=不适用`"
+    )
+
+    for plan_part in (1, 2):
+        section = build_plan_review_prompt_section("wip/example.md", plan_part)
+        assert "`wip/example.md`" in section
+        assert f"第 {plan_part} 部分 (`plan_part={plan_part}`)" in section
+        assert "原因验证与逻辑推演" in section
+        assert "缺这一节或推演站不住脚同样答 `没有`" in section
+        assert expected_template in section
+        assert expected_example in section
+        lines = section.splitlines()
+        assert lines.count(expected_template) == 1
+        assert [ln for ln in lines if ln.startswith("PLAN_REVIEW_RESULT ")] == [
+            expected_template
+        ]
+
+    parsed = parse_plan_review_result_line(
+        "PLAN_REVIEW_RESULT P0=0 P1=0 P2=1 同类问题=有 根源消灭=不适用"
+    )
+    assert parsed.valid is True and parsed.converged is True
+
+
 def test_mid_review_body_edit_vs_tail_append_and_out_of_order_completion(tmp_path: Path) -> None:
     from agent_broker.plan_review import (
         SINGLE_LANE_CONFIG_SINGLE,
