@@ -343,18 +343,28 @@ def quote_found(quote: str, source: str) -> bool:
 `rules/rule_registry.json`（只在 `01_shared_headers`，不同步到兄弟仓）：
 
 ```json
-{"version": 1, "next_id": 241,
+{"version": 1, "next_id": 462,
  "rules": {
-   "7":  {"status": "active", "file": "backbone.md", "origin_text": "分到这个号时的原文",
-          "split_from": null, "split_into": [201, 202]},
-   "12": {"status": "void", "origin_text": "…", "void_reason": "…"}},
- "dropped_clauses": [{"text": "去掉的那句正文", "why": "为什么可以去掉"}],
+   "7":   {"status": "active", "file": "backbone.md", "origin_text": "分到这个号时的原文",
+           "split_from": null, "split_into": [436, 437]},
+   "<N>": {"status": "void", "origin_text": "…", "void_reason": "…"}},
+ "dropped_clauses": [{"text": "不再原样出现的那句旧正文", "why": "从句中拆开，见第 N 条"}],
  "single_ref_ok": [{"file": "…", "id": 11, "why": "这里只指原来那一条"}]}
 ```
 
-注册表里只存编号、正文出处、分到这个号时的原文（`origin_text`，给换号检测用）、拆分关系和 `void` 标记，不存旧标题：`dropped_clauses` 只记去掉的正文句子，旧标题写进注册表的任何一处都会报错。去掉的标题只在拆分对照表里，旧标题到编号的对照只放在 `wip/rule_numbers/split_map.md`（T3 产出，在 `01_shared_headers` 的功能分支上），`rule_ids.py find` 读它；对照表不进 `rules/`，也不发给审核方。
+注册表里只存编号、正文出处、分到这个号时的原文（`origin_text`，给换号检测用）、拆分关系和 `void` 标记，不存旧标题，旧标题写进注册表的任何一处都会报错。`dropped_clauses` 记旧文件里有、新正文里不再原样出现的整句，一句写一个原因：挪出规则文件的，写挪到哪里；从句中拆开的，或「以下」「下表」这类指代换成编号的，写见第几条。T4 做完后共 97 句，都属于后一种，没有句子挪出规则文件。`single_ref_ok` 现有 1 条，是 `01_shared_headers/AGENTS.md` 里只指第 7 条自己的那一处。`void` 的写法是格式示例，现在没有作废的号。去掉的标题只在拆分对照表里，旧标题到编号的对照只放在 `wip/rule_numbers/split_map.md`（T3 产出，在 `01_shared_headers` 的功能分支上），`rule_ids.py find` 读它；对照表不进 `rules/`，也不发给审核方。
 
-`backbone.md` 的 1–11 号原样保留，其他规则从 12 开始往后排，全库一个号码序列。注册表里主线的 1–11 号也有记录，编号从 1 起不断；空壳的 `next_id` 是 1。所以「按第 2、3 条走」继续有效。拆开的条目，原号留给原来第一个要求，拆出来的拿新号，引用处一起补上新号；第 11 条改成「下面这些编号都是红线：……」并保留它自己的第一个要求。
+全库一个号码序列，T4 做完后共 461 条，号码 1–461 连续，下一个新号是 462：
+
+| 文件 | 条数 | 号码 |
+|---|---|---|
+| `backbone.md` | 57 | 1–11、416–461 |
+| `01_collaboration_and_plan.md` | 205 | 12–216 |
+| `02_execution_and_git.md` | 112 | 217–328 |
+| `03_safety_principles.md` | 51 | 329–379 |
+| `writing_and_glossary.md` | 36 | 380–415 |
+
+`backbone.md` 的 1–11 号原样保留，其他规则从 12 开始往后排，主线拆出来的排在最后。注册表里主线的 1–11 号也有记录，编号从 1 起不断；空壳的 `next_id` 是 1。所以「按第 2、3 条走」继续有效。拆开的条目，原号留给原来第一个要求，拆出来的拿新号，引用处一起补上新号；主线拆出来的是 416–459，注册表里记着各自从哪一号拆出来；第 11 条写成「下面这些编号都是红线：……」并保留它自己的第一个要求。主线末尾「既有代码冻结」是第 460 条，「条文冲突时谁优先」是第 461 条，这两条不是从别的号拆出来的，不记拆分关系。
 
 `rules/rule_checks.md`：
 
@@ -362,12 +372,13 @@ def quote_found(quote: str, source: str) -> bool:
 状态：待使用者定
 | 编号 | 方案 | 第 1 部分 | 第 2 部分 | 程序查 | 审核查 | 违反必须改 |
 |---|---|---|---|---|---|---|
-| 57 | 两者 | 是 | 否 | one_page | 是 | 是 |
+| 168 | 两者 | 是 | 否 | no_code_tokens | 是 | 是 |
 ```
 
 - 「方案」一栏写这条规则管哪种计划：`triple`、`legacy` 或 `两者`。条文按 T3 的标准拆开后，每个编号只写一种情况，适用范围写在条文开头（按三路审的计划／按旧办法审的计划）；表里没有的编号默认 `两者`。
 - 「程序查」一栏写检查名或「否」。现有检查名：`one_page`、`no_code_tokens`、`snapshot_present`。写了没有的检查名，检查工具报错；程序运行时遇到，按「审核查」处理并提示。
 - 表里没有的编号，按「方案两者、两个部分都查、反方查、必须改」处理。反方可以答「用不上」并写理由。
+- 按 T3 的估数，反方审第 1 部分约查 165 条，审第 2 部分约查 214 条，其中两边都查的 115 条；两边都不查的 197 条，管的是回复、派活、提交这些做事过程，看计划正文判断不了。最终由使用者定表。这 197 条必须在表里逐条列出，「第 1 部分」「第 2 部分」两栏都写「否」；漏列的按上一条的默认两个部分都查：这 197 条全漏的话，审第 1 部分从约 165 条变成约 362 条，审第 2 部分从约 214 条变成约 411 条。
 - 反方拿到的编号清单按这份计划的方案从表里取：方案列等于这份计划的方案或 `两者` 的编号。
 - 程序只从规则仓主分支的已提交内容读（`git show <提交>:rules/…`），不读工作区。规则和表进主分支必须经使用者批准，所以没批准的改动不会生效。读到的提交号写进每一轮审核记录。
 - 「状态」一行是「待使用者定」时不能启用新审核。
@@ -416,7 +427,7 @@ RULE_ANSWER {"id":"57","verdict":"守住|违反|用不上","rule_quote":"…","p
 | 守住，靠数出来或看位置得出 | 规则原句、`evidence: "program:<事实名>"` | 引用的程序事实真实存在，且结论不和它矛盾 |
 | 用不上 | 规则原句、理由 | 理由不为空，不能只写「不适用」「无关」 |
 
-一行一条 JSON，某一行写坏只影响那一条。编号清单每批最多 40 条（默认，配置 `adversary_batch_size`），同一个模型在同一个会话里分批答完；续答的轮次只发增量提示，不重发整份任务书。
+一行一条 JSON，某一行写坏只影响那一条。编号清单和快照条目合起来分批，每批最多 40 条（默认，配置 `adversary_batch_size`）：审第 1 部分约 165 条加快照条目，快照不超过 35 条时是 5 批；审第 2 部分约 214 条加快照条目，快照 24 条时是 6 批。同一个模型在同一个会话里分批答完；续答的轮次只发增量提示，不重发整份任务书。
 
 快照条目怎么查：P1 到最后一条全部逐条列进清单，不按来源筛。来源和冲突位置里的文件名不算「夹带技术细节」，夹带的判定本身是规则库里的一条编号。
 
@@ -512,6 +523,7 @@ plan-review status   [--plan <路径>]
 - 只算「报了某条违反」不够，编号和位置都要对上标准答案。表中各类考题的份数是实现定的默认值，见第十节，出题时定，随考题文件走。
 - 考试读的规则文本由 `--rules-ref` 指定。T25 试考指到待启用的分支，提前看出问题、出成绩单，成绩不进正式库；算数的成绩在 U4 考，指到主分支，和正式审核读的是同一份（使用者定表、填生效日期都在 U4 之前）。程序那一半用 `plan-exam program` 考，模型那一半用 `plan-exam run` 考，成绩都写进 `plan_exam_results`；程序的成绩在「模型家族和型号」两栏固定写 `program`，考期填开考时间，不进定期再考，启用检查看最近一期。正式审核永远读主分支已提交内容。
 - 考试和正式审核用同一套任务书、分批、补答、核对代码，不另写一套。
+- 反方的题考第 1 部分时，一份约 5 批（4.8）。11 份都按这个算，考一遍约 55 批，启用前考 2 遍约 110 批，这是一个模型的量。一份题要用多久没有实测过，由 T25 试考量出来。
 - 作答的模型只看到题目，标准答案在另一个目录，任务书里不提。考试各路子任务的工作目录不是仓根目录，是仓外的冻结目录 `<state_dir>/plan_inputs/<考试运行 ID>/`，里面只有题目副本和规则副本；答案目录在 `mcp` 仓里，不在作答模型的工作目录下。
 - 合格的题要由出题以外的一方确认真的合格：T17 只出题；T25 由主会话派两个不同家族的审核任务各看一遍；T26 由子代理把确认结果记进答案文件，再列进启用清单给使用者看，不在实现过程中停下来问。当前第 1 部分已经由使用者定案并审核收敛，直接算一份。
 - 任何一份「该判出来的没判出来」就算没考过，误判超过限度也算没考过。
@@ -520,7 +532,7 @@ plan-review status   [--plan <路径>]
 - **考期怎么记**：`plan_exam_due` 按「哪一路 + 模型家族和型号 + 任务书版本」一行，不共用一个全局到期时间。`period_start`（本次考期开始时间）在一个考期里不变，成绩里的「考期」填的就是它；`next_due_at`（下次到期时间）只管什么时候可以开考，可以单独往后改。只考这一考期里还没有成绩的题。全部题考完才进入下一个考期：一条条件更新把 `last_done_start` 设成刚考完的考期，把 `period_start` 和 `next_due_at` 都设成「现在 + 一个考期」，条件是 `period_start` 还等于刚考完的那个值，所以做两遍和做一遍结果一样。
 - **考试进程怎么走**：启动时读一次 `period_start`，整场都用这个值，写成绩、推进考期、改期都以它为准，中途不重读来换考期。读完先查这一考期是不是已经全部考完，考完了就直接推进考期后退出，这样「最后一份成绩写完、推进考期前进程没了」也接得上。每份题开考前确认两件事：`next_due_at` 已到，库里的 `period_start` 还是启动时那个值；有一件不是就停下。再看库里有没有这份成绩，有就跳过。
 - **什么时候开考**：普通任务的一轮跑完，在 `runner.py` 的 `run_turn` 收尾处顺带看一眼：总开关开着、方案是 `triple`，并且 `next_due_at` 已到，就起独立进程去考，不占当前任务；标记关着就不查，和 6.2 一致。考试来源（`origin` 是 `plan_exam`）的轮结束时不看，考试进程不会自己再起一个考试进程。
-- **少重复**：每份题开考时把时间记进 `last_started_at`（最近一次开考时间）。到期检查看到它离现在很近（默认 60 分钟内，见第十节），就先不起新的考试进程。这只是省额度的提示：不记是哪个进程考的，不阻止别的进程考，不保证同一时间只有一个在考，正确性不靠它，所以不是锁；这个口径列进第九节请使用者确认；手动跑 `plan-exam run` 不看它。
+- **少重复**：每份题开考时把时间记进 `last_started_at`（最近一次开考时间）。到期检查看到它离现在很近（默认 60 分钟内，见第十节；T25 试考用这个默认值，T26 按试考实测的单份题用时调），就先不起新的考试进程。这只是省额度的提示：不记是哪个进程考的，不阻止别的进程考，不保证同一时间只有一个在考，正确性不靠它，所以不是锁；这个口径列进第九节请使用者确认；手动跑 `plan-exam run` 不看它。
 - **没跑成**（额度用完、超时、崩溃）不写成绩，不算没考过：保留旧成绩，不换模型，以后到期检查时接着考还没有成绩的题。每份题开考前先给「这份题连续没跑成的次数」加 1，成绩写进去就清零，进程中途崩溃也数得到。同一份题连续 3 次（默认值）没跑成，不再开考：写一条 `plan_notices`，把次数清零，把这个模型的 `next_due_at` 设为「现在 + 一个考期」，不在原值上累加，两个进程都推一次也只推后一个考期；`period_start` 不变，旧成绩和这一考期已考完的成绩都留着。两个进程碰巧同时考同一份题，次数会多加，最坏是早一点推后，不影响合格与否。
 - **停派窗口**：定期考试遵守 `account_schedule.yaml`，每份题开考前查一次，这个模型正处在停派时段就停下，只把 `next_due_at` 改成现值和窗口结束里较晚的那个，不会把已经推后的日期改早。`period_start` 不变，已考完的题仍算这一考期的，不重考；不判不及格，不算没跑成，不换模型。这里和上一条改 `next_due_at` 时，都带「`period_start` 没变」这个条件，别的进程已经考完进入下一期的，就不再往回改。
 - **合格与否怎么算**：这一考期已写入的成绩里，只要有该判出来的没判出来，或者误判已经超限，当场算没考过；否则看 `last_done_start` 那个考完的考期；一个考期都没考完过的，算没考过。都只读已写入的成绩。
@@ -561,6 +573,8 @@ plan-review status   [--plan <路径>]
 - `mcp` 仓的步骤在功能分支 `feat/plan-review-triple` 上依次做，工作区是独立的 linked worktree；`01_shared_headers` 的步骤在功能分支 `feat/rule-numbers` 上做，也用独立 worktree，避开主仓那个未跟踪的软链接。
 - 每步先写会失败的测试，看到它们因为功能缺失而失败，再实现。
 - 验证命令里的 `$W` 是该步工作区的绝对路径，`PYTEST` 指 `PYTHONPATH=$W/src /Users/hft/Proj/mcp/.venv/bin/python -B -m pytest -q -p no:cacheprovider`，`PYCLI` 指 `PYTHONPATH=$W/src /Users/hft/Proj/mcp/.venv/bin/python -B -m agent_broker.cli`。会用到 `agent_broker` 代码的命令一律走 `PYCLI`：`.venv` 是可编辑安装、指向主仓源码，直接敲 `agent-broker` 会跑到正在运行的主仓代码。`MAINCLI` 指 `/Users/hft/Proj/mcp/.venv/bin/python -B -m agent_broker.cli`，只由主会话用在第六节的上线和回退，以及 4.11 里改任务书前的成绩导入：那时要操作的就是正在运行的主仓代码。入口模块是 `agent_broker.cli`（`pyproject.toml:16` 的 `agent-broker = "agent_broker.cli:main"`，`cli.py:947` 有 `__main__` 入口）。子代理环境里 `cli.py:502` 只放行 `plan-count`、`plan-check`（T1）；其他子命令的验证，由子代理在测试进程里直接调对应的函数，不敲命令行。多个测试文件分组同时跑，不串行。
+- 考试分两种跑法。真考（T25 试考、U4 正式考）要起真实的模型进程、花真实额度、跑很久，由主会话启动 `plan-exam` 命令；启用之后的定期再考由程序自己起进程（4.11）。测试里验证判分、考期、导入这些逻辑，由子代理用 `fake`／`mock` 直接调函数，不起真实模型，不敲命令行。
+- `principles.py`、`principle_hook.py`、`rule_dict.py`、`rules.py` 里不许出现具体仓库名和 `05_design_principles`，有守卫测试（`test_rule_dict.py::test_rule_dict_module_is_repo_agnostic`、`test_rule_dict_hooks.py::test_repo_name_ban_covers_all_engine_modules`）。后面的步骤改这几个文件时，路径一律从配置或字典位置推出。
 - 每步的「回归」指：列出的新测试，加上改动文件对应的现有测试文件。全量 996 个用例在 T0、T15、T24 各跑一次，按文件分成 4 组同时跑。
 
 | 步骤 | 交付 | 仓 | 依赖 |
@@ -593,6 +607,8 @@ plan-review status   [--plan <路径>]
 | T25 | 启动考题确认和试考（主会话） | `mcp` | T24 |
 | T26 | 登记确认结果、成绩单、启用清单（子代理） | `mcp` | T25 |
 | T27 | 对照计划三问自查（子代理，一仓一个） | `01_shared_headers`、`mcp` | 全部 |
+
+T0–T5 已实现并提交在功能分支上，这几步下面写的就是做出来的样子。
 
 #### T0 核对基线，存档考题素材
 
@@ -672,35 +688,56 @@ def evaluate_part1(text: str) -> Part1Report: ... # 数字数、查命中、查�
 
 - **改动**：只产出 `wip/rule_numbers/split_map.md`（在 `01_shared_headers` 功能分支）。
 - **做法**：通读五个规则文件，一行一个要求：旧位置（`文件:行`）、旧标题、拆成几条、每条的正文原句、分到的号。旧标题到新编号的对照也写进这份表——全库只此一份，`rule_ids.py find` 读它；不进 `rules/`，不发给审核方。同时列出所有按标题引用规则的地方：字典、`rules/cases/`、`rule_dict_check.py`、三仓 `AGENTS.md`、`mcp` 仓测试数据。（`hft_zwy/doc/aws/04_s3_archive.md:183` 只引用了规则文件名，没引用标题，不用改。）
-- **表的格式**：markdown 表格，表头要有「旧标题」一栏，和名字里带「号」的一栏（如「分到的号」），`rule_ids.py` 靠这两栏查。
+- **表的格式**：markdown 表格，表头要有「旧标题」一栏，和名字里带「号」的一栏（「分到的号」），`rule_ids.py` 靠这两栏查。一张表里名字带「号」的只能有一栏：有几栏时工具只认最左边那一栏，会查错。
 - **不能只按标题找**：`01…md` 有 7 条、`02…md` 有 9 条没有加粗标题，要逐条读，这些条目的「旧标题」写「无」。
-- **主线末尾两段**：优先顺序和「既有代码冻结」说明不属于任何编号，照留会报错；在表里逐段写明是编成规则，还是挪出规则文件、挪到哪里；挪出去的句子记进 `dropped_clauses`，原因写挪到了哪里。
-- **拆分标准**：一条只留一个能单独回答「守住还是违反」的要求。触发时机、例子、理由跟着它所属的要求走，不单独成条。只拆，不改意思，不合并重复条目。
-- **验收**：五个文件的每一行都有去处；号码从 12 开始连续；估出反方在第 1、2 部分各要查多少条。
+- **主线末尾两段**：都编成规则，留在 `backbone.md`：「既有代码冻结」是第 460 条，「条文冲突时谁优先」是第 461 条，没有句子挪出规则文件。
+- **主线怎么拆**：第 10、11 条这类带子项的，第一个要求留在原号，其余和别的主线条目拆出来的一起拿 416–459。
+- **拆分标准**：一条只留一个能单独回答「守住还是违反」的要求。触发时机、例子、理由跟着它所属的要求走，不单独成条。并列的不同动作拆开；同一个动作的几个对象（如「停止、重启、重编」）、同一张词表不拆。只拆，不改意思，不合并重复条目。
+- **旧标题怎么去掉**：正文里没有这个要求、标题自己就是要求的 31 个，把这句话补进对应编号的正文；写的是适用范围、条件或名称的 25 个，接在正文前面；意思正文里已经有的，直接去掉。
+- **验收**：五个文件的每一行都有去处；号码 1–461 连续；估出反方在第 1、2 部分各要查多少条（4.6）。
 
 #### T4 规则拆条、编号、去标题
 
-- **改动**：`rules/backbone.md`、`01…md`、`02…md`、`03…md`、`writing_and_glossary.md`、`rule_dictionary.md`、`rule_registry.json`、`rule_dict_check.py`、`cases/check_cases.py`、`cases/*.md`、`rules/tests/*`、本仓 `AGENTS.md`。兄弟仓的补丁在 T21、T22 做。
+- **改动**：`rules/backbone.md`、`01…md`、`02…md`、`03…md`、`writing_and_glossary.md`、`rule_dictionary.md`、`rule_registry.json`、`rule_dict_check.py`、`sync_rules.sh`、`cases/check_cases.py`、`cases/*.md`、`rules/tests/*`、本仓 `AGENTS.md`。兄弟仓的补丁在 T21、T22 做。
 - **先写的失败测试**：`test_dictionary_refs_are_ids`（字典里每个引用是有效编号）、`test_every_active_rule_is_referenced_or_unmapped`、`test_cases_reference_ids`，替换原来按标题查的断言。
-- **实现**：照 T3 的表成批重写，不改意思。字典条目只写编号，写成 `第 12、57、58 条`，不带括号提示也不带标题；正文由程序按编号贴出来（T5）。字节上限不变。`rule_dict_check.py` 的 (a)(b) 两项改成按编号查，`rule_dictionary.md` 开头的 `sources files=` 加上 `backbone.md`。`backbone.md` 现在不作为文件同步到兄弟仓，只写进 `AGENTS.md` 的区块；`sync_rules.sh` 的文件列表要加上它，否则兄弟仓里按 1–11 号取不到正文。主线末尾的优先顺序和「既有代码冻结」两段，照 T3 的表编成规则或挪出规则文件。没有加粗标题的条目照 T3 的表按位置找，不按标题找。
+- **实现**：照 T3 的表成批重写，不改意思。字典条目只写编号，写成 `第 12、57、58 条`，不带括号提示也不带标题；正文由程序按编号贴出来（T5）。字节上限不变。`rule_dict_check.py` 的 (a)(b) 两项改成按编号查，`rule_dictionary.md` 开头的 `sources files=` 加上 `backbone.md`。`sync_rules.sh` 的文件列表含 `backbone.md`，它既写进 `AGENTS.md` 的区块，也作为文件同步到兄弟仓，否则兄弟仓里取不到主线条目的正文。主线末尾两段照 T3 编成第 460、461 条。从句中拆开、整句不再原样出现的句子，逐句记进 `dropped_clauses`（4.6）。没有加粗标题的条目照 T3 的表按位置找，不按标题找。
 - **引用第 11 条的地方**：第 11 条拆开后，引用它的地方要带上全部新号；确实只指原来那一条的，记进 `single_ref_ok` 并写原因。
+- **留给使用者看的一条**：第 372 条「避免僵尸死等」把标题补进正文后，仍只说了现象，没说该怎么做。这一步只拆不改意思，所以照留，由 T26 列进启用清单。
 - **在途旧计划按标题引用怎么找**：`rule_ids.py find "<旧标题>"` 从 T3 的对照表里查编号；对照表只放在 `wip/` 下，不进 `rules/`，也不发给审核方。
-- **验证**：`python3 -B -I rules/rule_ids.py check`、`python3 -B -I rules/rule_ids.py split-audit` 都返回 0；用临时目录里的三仓副本和 `CLAUDE.md` 副本跑 `sync_rules.sh` 和 `--check`；`rules/tests` 四个文件同时跑。
+- **验证**：`python3 -B -I rules/rule_ids.py check`、`python3 -B -I rules/rule_ids.py split-audit` 都返回 0；用临时目录里的三仓副本和 `CLAUDE.md` 副本跑 `sync_rules.sh` 和 `--check`；`rules/tests` 四个文件同时跑，共 189 个测试通过。
 - **之后每步多比一次**：主分支合入前没有编号记录，默认的比较只能靠 `origin_text`。所以 T4 之后每个改规则文件的提交，都再跑一次 `python3 -B -I rules/rule_ids.py check --base <上一步的提交>`。
-- **验收**：规则文件和引用处没有标题；四处主线区块逐字节一致；三仓 `AGENTS.md` 都小于 16384 字节。这一步单独一个提交。
+- **验收**：规则文件和引用处没有标题；四处主线区块逐字节一致，每处 6068 字节；三仓 `AGENTS.md` 都小于 16384 字节：在副本里同步后，`01_shared_headers` 是 11813，`websocket_pb` 是 14472，`hft_zwy` 是 14894（带着工作区里那处未提交改动；只用已提交内容是 14923）。这一步单独一个提交。
 
 #### T5 程序按编号贴正文
 
-- **改动**：`src/agent_broker/rule_dict.py`、`rules.py`；`tests/_rule_dict_fixture.py`、`tests/test_rule_dict.py`、`test_rule_dict_preamble.py`、`test_rule_dict_hooks.py`。
-- **先写的失败测试**：`test_reminder_expands_rule_ids`、`test_preamble_expands_rule_ids`、`test_old_title_dictionary_renders_unchanged`（旧字典输出逐字节不变）、`test_missing_rule_file_falls_back_to_ids`、`test_expansion_respects_byte_budget`。
-- **实现**：`expand_rule_ids(text, rules_dir, budget)`：认出 `第 N 条`，到字典同目录的规则文件里取正文，按顺序贴到字节上限，贴不下的只留编号和文件名。字典里没有编号时原样返回。hook 路径只多读 5 个小文件，要量一次耗时。
+- **改动**：`src/agent_broker/rule_dict.py`、`rules.py`、`principle_hook.py`；`tests/_rule_dict_fixture.py`、`tests/test_rule_dict.py`、`test_rule_dict_preamble.py`、`test_rule_dict_hooks.py`。
+- **先写的失败测试**：
+  - 贴正文：`test_reminder_expands_rule_ids`、`test_preamble_expands_rule_ids`、`test_hook_reminder_expands_rule_ids_across_events`、`test_expand_rule_ids_body_with_pipes_and_code_blocks`。
+  - 旧字典：`test_old_title_dictionary_renders_unchanged`（旧字典输出逐字节不变）。
+  - 认编号：`test_expand_rule_ids_range_and_list_variants`、`test_expand_rule_ids_ignores_fenced_refs_and_deduplicates_duplicates`。
+  - 贴不出正文：`test_missing_rule_file_falls_back_to_ids`、`test_expand_rule_ids_nonexistent_and_void_ids`、`test_expand_rule_ids_missing_or_corrupt_registry`、`test_expansion_respects_byte_budget`。
+  - 时间：`test_expand_rule_ids_time_budget_degrades_gracefully`、`test_hook_expansion_time_budget_degrades_to_ids`、`test_hook_expansion_latency_under_20ms`。
+- **实现**：`expand_rule_ids(text, rules_dir, budget, *, deadline=None, exclude_files=())`：认出编号引用，到字典同目录的规则文件里取正文，按顺序贴到字节上限。`deadline` 是到点就停的时刻，`exclude_files` 是不当规则文件读的文件名（传字典自己）。字典里没有编号，或规则文件还没编号时，原样返回。
+  - **认得的引用写法**：`第 12 条`，`第 12、57、58 条` 这种列举，`第 1–3 条`、`第 1 至 3 条` 这种区间，以及 `第 1 条至第 3 条`、`第 1 条-第 3 条` 这种中间带「条」字的区间。代码块里的不认。
+  - **贴不出正文时**，每个号一行：
+
+| 情况 | 输出 |
+|---|---|
+| 字节上限贴不下，或号有记录但没读到正文 | `- 第 N 条（见 <文件名>）` |
+| 号已作废 | `- 第 N 条（已作废）` |
+| 有编号记录，里面没有这个号 | `- 第 N 条（编号不存在）` |
+| 没有可用的编号记录（兄弟仓里就没有），规则文件里也找不到 | `- 第 N 条（未找到）` |
+| 读到一半时间用完，查不到文件名 | `- 第 N 条` |
+
+  - **hook 的时间预算**：`principle_hook.py` 把现有的 `deadline` 传给 `render_reminder`，再传到读规则文件这一步。开始读之前时间就用完的，字典条目原样贴，只有编号。不传的话，hook 这条路在时间用完时还会接着读文件。
+  - hook 路径多读的是 5 个规则文件，规则仓里再加一份编号记录。
 - **验证**：上述 4 个测试文件加 `tests/test_plan_gate_hook.py` 同时跑。
 - **验收**：新旧两种字典都能用，所以代码可以先于规则库上线。hook 多花的时间不超过 20 毫秒。
 
 #### T6 旧规则改写，表初稿
 
 - **改动**：1.2 列的规则条文、字典、`01_shared_headers/AGENTS.md:68` 手写的两阶段流程和模型顺位；新 `rules/rule_checks.md`；对应测试。分两个提交：一个只含先生效的两处，一个含其余全部。
-- **先生效的两处**：「不带技术细节」补上「换成中文说也不行」；「一页」写明 3000 字、数什么、范围到快照标题之前、用 `agent-broker` 的字数统计子命令数，条文里的用法写成 `PYTHONDONTWRITEBYTECODE=1 agent-broker plan-count <计划文件>`（写到 `plan-check` 时同理）。这个环境变量和 `-B` 效果一样，不含本机路径，照着敲就合规。规则会同步到别的仓和全局文件，条文里只写工具名和通用写法，不写本机绝对路径。条文写明「管第一次送审在 <合入主分支那天> 之后的计划」，日期在合入那天填。
+- **先生效的两处**：「不带技术细节」补上「换成中文说也不行」；「一页」写明 3000 字、数什么、范围到快照标题之前、用 `agent-broker` 的字数统计子命令数，条文里的用法写成 `PYTHONDONTWRITEBYTECODE=1 agent-broker plan-count <计划文件>`（写到 `plan-check` 时同理），后面带半句「设这个环境变量等同于带 `-B`」：第 350 条字面只写了「跑 Python 工具一律带 `-B`」，不带这半句，反方照字面会判违反。这种写法不含本机路径，照着敲就合规。这两处对应第 168 条和第 152 条。规则会同步到别的仓和全局文件，条文里只写工具名和通用写法，不写本机绝对路径。条文写明「管第一次送审在 <合入主分支那天> 之后的计划」，日期在合入那天填。
 - **跟着新审核启用和关掉的条文**：照 T3 的标准拆，一条只写一种情况，适用范围写在条文开头：
 
 ```
@@ -709,15 +746,16 @@ def evaluate_part1(text: str) -> Part1Report: ... # 数字数、查命中、查�
 ```
 
   现有条文改写时只在开头补适用范围，正文不动；新写法各拿新编号。送审时任务书写明这份计划按哪种方案审，审核方照编号清单回答，管不到的编号答「用不上」。所以启用、关掉只动一个标记，条文、文档不用跟着换，两头不会对不上。条文里写明三路只管计划审核，代码评审仍是两路。
+- **改掉的旧句要记账**：改写时旧句不再原样出现的，把那句旧文记进 `dropped_clauses` 并写原因，编号工具的 `check` 和 `split-audit` 都要仍返回 0。新条文从第 462 条开始拿号。
 - **第 8 步和旧条文对齐**：现在 `02…md:51` 的「只剩一路自动降级」「一成一败保留成功报告」，范围限定为按旧办法审的计划；按三路审的计划新写「缺路换模型重跑，不占轮次，换不到就停」并拿新号。现在 `:58` 的 3 轮、6 轮不变，补上「缺路和程序退回不算轮次，通过后清零」，以及「大规模跨模块的计划，送审时在任务说明里写一行 `计划规模：大规模`；到了上限之后才补写的不算」。现在 `:54` 的「违背设计原则算 P0」，按三路审的计划写成「照表定」。
-- **表初稿**：每个编号一行，先按「规则管不管计划写什么」填环节，再按条文开头的适用范围填「方案」；程序查的只有字数、文件名命令代码、快照位置三项，其中「不带技术细节」程序和反方都查；第一行写「状态：待使用者定」。用 `show-table` 生成带正文的版本给使用者看。
+- **表初稿**：每个编号一行，先按「规则管不管计划写什么」填环节，再按条文开头的适用范围填「方案」；两个部分都不查的约 197 条也要逐条列出、两栏都写「否」（4.6）；程序查的只有字数、文件名命令代码、快照位置三项，其中「不带技术细节」程序和反方都查；第一行写「状态：待使用者定」。用 `show-table` 生成带正文的版本给使用者看。
 - **先写的失败测试**：`test_table_ids_exist_and_active`、`test_table_program_checks_are_known`、`test_rules_scoped_by_scheme`（每条改写的规则要么按方案限定范围，要么两种方案各有对应编号）、`test_no_ladder_wording_left_for_triple`。
 - **验收**：1.2 表里每一行都有对应改动；这一步新写的条文里没有本机绝对路径；重跑 T4 的全部检查，两个提交各跑一次 `check --base <上一步的提交>`。
 
 #### T7 读规则和表
 
 - **改动**：新 `src/agent_broker/rule_book.py`、`tests/test_rule_book.py`。
-- **先写的失败测试**：`test_reads_committed_version_not_worktree`、`test_default_ref_is_main_branch_not_head`、`test_unlisted_rule_defaults_to_adversary_must_fix_both_parts`、`test_unknown_program_check_falls_back_to_reviewer`、`test_void_ids_never_sent`、`test_export_copy_matches_commit`、`test_old_unnumbered_rules_refuse_triple`。
+- **先写的失败测试**：`test_reads_committed_version_not_worktree`、`test_default_ref_is_main_branch_not_head`、`test_unlisted_rule_defaults_to_adversary_must_fix_both_parts`、`test_unknown_program_check_falls_back_to_reviewer`、`test_void_ids_never_sent`、`test_export_copy_matches_commit`、`test_old_unnumbered_rules_refuse_triple`、`test_bodies_match_rule_dict_parser`（同一份样例含续行和代码块，和 `rule_dict.py` 拆出的正文逐条相同）。
 - **实现**：
 
 ```python
@@ -730,7 +768,9 @@ def export_copy(book, dest: Path) -> None: ...
 ```
 
   规则仓位置由现有的 `plan_gate.shared_rule_dictionary_path` 推出。
-- **验证**：`PYTEST tests/test_rule_book.py`。
+
+  条文格式是 `- 第 N 条：正文`，续行缩进两格，正文里可以有围栏代码块（现有规则里没有，但两个现有解析都支持）。同一条文，这里、`rule_dict.py`（T5）和规则仓 `rule_ids.py`（T2）要拆出同样的正文，不然审核方引的原句和程序核对用的正文会对不上。
+- **验证**：`PYTEST tests/test_rule_book.py`；再对 `feat/rule-numbers` 分支的真实规则文件只读比一次，三处拆出的正文逐条相同。
 - **验收**：规则仓工作区里没提交的改动不影响读到的内容。
 
 #### T8 库表、标记、归类、指纹
@@ -842,7 +882,7 @@ def export_copy(book, dest: Path) -> None: ...
   - 考期：`test_only_unscored_papers_run`、`test_period_advances_only_when_all_papers_done`、`test_advancing_period_twice_same_as_once`、`test_period_start_read_once_and_kept`（中途别的进程推进了考期，这个进程不会把成绩记到新考期）、`test_stops_before_paper_when_not_due_or_period_changed`、`test_startup_advances_period_when_all_papers_already_done`（推进后直接退出，不派任何模型）、`test_repeated_failed_starts_write_notice_and_postpone`（进程崩溃也计数；旧成绩和已考完的成绩都还在）、`test_postpone_twice_same_as_once`（设为「现在 + 一个考期」，不累加）。
   - 导入：`test_exam_import_fills_results_and_due`、`test_import_twice_same_as_once`、`test_import_accepts_newer_brief_version`（任务书版本比当前代码新，照样收）。
 - **实现**：见 4.11。考试任务的 `origin` 写 `plan_exam`，不走 `create_task`，照 `claim_dual_review_turn` 的写法直接在库里建行。成绩按键写入，只认第一次，没写进去就停下；考试进程按 4.11「考试进程怎么走」的顺序走。`run` 边考边把成绩导出成隔离状态目录里的结果文件；加 `--with-quote-samples` 时一并跑 T14 的五道样题，结果只进结果文件，不算成绩。`import` 读隔离状态目录导出的结果文件，写进正式库的成绩行和到期行。贴通知挂在 `principle_hook.py` 的模式分支之前，hook 时间预算内做不完就放弃、不阻塞 hook。
-- **验证**：`PYTEST tests/test_plan_exam.py`、`test_analytics_q2_q7.py`；程序题在测试进程里直接调函数跑，全过（子代理环境里敲不了 `plan-exam`）。
+- **验证**：`PYTEST tests/test_plan_exam.py`、`test_analytics_q2_q7.py`；程序题不用模型，在测试进程里直接调函数跑，全过。其余判分逻辑用 `fake`／`mock` 直接调函数测；真考不在这一步，由主会话启动（共同约定）。
 - **验收**：用 mock 驱动走通「全对、漏一条、误判、作废后换模型、没跑成保留旧成绩」五种成绩。
 
 #### T17 考题库
@@ -859,7 +899,7 @@ def export_copy(book, dest: Path) -> None: ...
 - **先写的失败测试**：`test_due_check_runs_after_every_ordinary_turn`、`test_due_check_skipped_when_scheme_not_triple`（已到期、最近没开考过，但方案是 `legacy`、没有这个键或总开关关着，都不起考试进程）、`test_exam_turn_end_does_not_check_due`（考试来源的轮结束时，即使已到期、离上次开考超过 60 分钟，也不起新的考试进程）、`test_blackout_never_moves_due_earlier`（取现值和窗口结束里较晚的那个）、`test_exam_respects_blackout_windows`（每份题开考前查；正在停派时段就停下，触发时间改到窗口结束，考期不变，窗口后只考剩下的题）、`test_recent_start_skips_new_exam_process`、`test_due_model_not_judged_failed_when_skipped`、`test_version_change_due_immediately`。
 - **实现**：见 4.11。到期检查在 `run_turn` 收尾做：总开关开着且方案是 `triple`、这一轮不是考试来源、已到期、并且最近没有开考过，就起独立进程去考，不占当前任务。
 - **验证**：`PYTEST tests/test_periodic_exam.py`，加 `test_plan_exam.py`、`test_plan_gate_hook.py`。
-- **验收**：手动触发一次到期：模型不在停派窗口时考试真的起进程，在窗口时只推迟触发。
+- **验收**：在测试进程里用 `mock` 触发一次到期，不起真实模型：模型不在停派窗口时考试真的起进程，在窗口时只推迟触发。
 
 #### T19 统计和展示
 
@@ -872,7 +912,7 @@ def export_copy(book, dest: Path) -> None: ...
 #### T20 `mcp` 说明文档
 
 - **改动**：`mcp` 的 `README.md`、`PLANNER_GUIDE.md`。
-- **做法**：和规则条文一样按方案写：新计划的写法一段，旧办法的写法一段，看 `review_scheme`，启用和关掉都不用再改。`PLANNER_GUIDE.md` 写清新计划的固定标记、状态行写法、几个新命令、每种状态该怎么办；还写明大规模的计划送审时在任务说明里加一行 `计划规模：大规模`，到了上限之后才补写的不算。
+- **做法**：和规则条文一样按方案写：新计划的写法一段，旧办法的写法一段，看 `review_scheme`，启用和关掉都不用再改。`PLANNER_GUIDE.md` 写清新计划的固定标记、状态行写法、几个新命令、每种状态该怎么办；还写明大规模的计划送审时在任务说明里加一行 `计划规模：大规模`，到了上限之后才补写的不算。`plan-count`、`plan-check` 的用法照「一页」那条条文写：命令前带 `PYTHONDONTWRITEBYTECODE=1`，并带「设这个环境变量等同于带 `-B`」那半句。
 - **先写的失败测试**：`tests/test_docs_commands.py::test_documented_commands_exist`，核对文档里写到的子命令都真实存在。
 - **验证**：`PYTEST tests/test_docs_commands.py`。
 - **验收**：文档里写到的子命令和状态都真实存在。
@@ -882,11 +922,11 @@ def export_copy(book, dest: Path) -> None: ...
 - **改动**：只产出 `wip/principle_enforcement/patches/hft_zwy/` 下的补丁文件（`rules/` 下 5 个同步文件、新增同步的 `rules/backbone.md`、`AGENTS.md`）。不写 `hft_zwy` 仓里任何文件。
 - **前提**：`hft_zwy` 有未提交改动（1.2）。副本取那个仓已提交的内容，不碰它的工作区；未提交改动不归这一步管，上线套用时由使用者决定怎么办（U1、U3）。
 - **做法**：在临时目录里放三仓副本，按先后分两份补丁：
-  1. `sync.patch`：跑 `sync_rules.sh` 产生的改动，只有同步文件和 `AGENTS.md` 里的两个同步区块（`sync_rules.sh:86-89`）。它只给使用者看和核对，上线时由 U1、U2 跑脚本产生，不套这份。
+  1. `sync.patch`：跑 `sync_rules.sh` 产生的改动，只有同步文件和 `AGENTS.md` 里的两个同步区块（`sync_rules.sh:91-94`）。它只给使用者看和核对，上线时由 U1、U2 跑脚本产生，不套这份。
   2. `manual.patch`：在跑完同步的副本上，把 `hft_zwy/AGENTS.md:50` 手写的两阶段流程和模型顺位照 T6 的条文改掉，只含这一段。上线时在 U3 套。
 
   `hft_zwy` 本机 `.git` 只读，提交由主会话经 NUC 处理。
-- **验证**：在已提交内容的新副本上，先跑 `sync_rules.sh`，结果和 `sync.patch` 一致；再对 `manual.patch` 执行 `git apply --check` 能套上；套上之后 `sync_rules.sh --check` 仍通过。
+- **验证**：在已提交内容的新副本上，先跑 `sync_rules.sh`，结果和 `sync.patch` 一致；再对 `manual.patch` 执行 `git apply --check` 能套上；套上之后 `sync_rules.sh --check` 仍通过。`rule_ids.py check` 不看兄弟仓的文件，所以手写段落里写到的每个编号，都要对着编号记录逐个核对：号存在、没作废，拆开过的带齐新号。
 - **验收**：`hft_zwy` 仓的修改时间和内容都没变；清单一个文件一行。
 
 #### T22 `websocket_pb` 补丁
@@ -900,7 +940,7 @@ def export_copy(book, dest: Path) -> None: ...
 
 - **改动**：只产出 `wip/principle_enforcement/patches/global/` 下 `~/.claude/CLAUDE.md` 和 `~/.gemini/config/GEMINI.md` 的补丁文件。不动原文件。
 - **做法**：改临时副本，对副本生成 diff 存成补丁，分法同 T21：`sync.patch` 是 `CLAUDE.md` 的主线区块（同步脚本产生）；`manual.patch` 是 `CLAUDE.md` 第 62 行一带和 `GEMINI.md` 第 19 行一带。
-- **验证**：在副本上先跑同步脚本，再对 `manual.patch` 执行 `git apply --check` 能套上；原文件的修改时间和内容都没变。
+- **验证**：在副本上先跑同步脚本，再对 `manual.patch` 执行 `git apply --check` 能套上；手写段落里的编号核对同 T21；原文件的修改时间和内容都没变。
 - **验收**：给使用者的清单一个文件一行，写清每个补丁改什么、生效要主会话做哪些动作。
 
 #### T24 整体验收
@@ -908,7 +948,7 @@ def export_copy(book, dest: Path) -> None: ...
 - **改动**：新 `tests/test_plan_triple_e2e.py`；只补测试，查出的问题回到对应步骤改。
 - **场景**：用临时库、临时规则仓、mock 驱动走完：
   1. 新计划：退回一次 → 改 → 三路 → 反方补答 → 一路作废换模型 → 异议 → 通过 → 点名单模型再审一次且没跑成 → 第 2 部分 → 合入。
-  2. 第六节并存表里的每一格。
+  2. 第六节并存表里的每一格，「规则库已编号、`mcp` 还是旧代码」一行除外：那是旧代码自己的现象，由上线顺序挡住。
   3. 三路跑到一半关掉标记：这一轮按开跑时的办法收尾，下一轮走旧办法。
   4. 用 `62f3bff` 的旧代码打开升级过的库：能读、能审、能合入。
   5. 从头到尾没有新增锁：`git diff` 的新增行里没有 `flock`、`Lock`、`mutex`，也没有租约、独占占用式的列和函数名（`lease`、`owner`、`holder`、`acquire`、`expires`）。这些词都按整词匹配：标识符先按下划线和大小写拆成单词再比，所以 `lease_until` 会查出来，`release`、`placeholder` 不会误报；再逐条看新增的条件更新，没有一条是「先占住、别人不能动、过期才放」。并发写入走的仍是现有 `BEGIN IMMEDIATE` 事务写法。
@@ -918,29 +958,30 @@ def export_copy(book, dest: Path) -> None: ...
 
 #### T25 启动考题确认和试考
 
-- **谁来做**：主会话，只做下面两个启动动作，和平时启动子代理任务是同一类。子代理环境里敲 `agent-broker` 命令行会被拦（`cli.py:502`，T1 只放开 `plan-count`、`plan-check`），派审核任务、起考试都要走命令行这条路，所以由主会话做。其余都在 T26 交子代理。
+- **谁来做**：主会话，只做下面两个启动动作，和平时启动子代理任务是同一类。试考是真考，要起真实的模型进程、花真实额度、跑很久，由主会话启动命令；子代理环境里也敲不了这条命令（`cli.py:502`，T1 只放开 `plan-count`、`plan-check`）。考题确认要派审核任务，子代理不派子代理，也由主会话做。测试里直接调函数验证判分逻辑是另一回事（共同约定）。其余都在 T26 交子代理。
 - **前提**：试考会读规则分支，不改任何线上配置和线上库；成绩只写进隔离的状态目录，不导入正式库。使用者定表、填生效日期都会改规则文本，算数的成绩在 U4 用主分支规则重考。
 - **做法**：
   1. 派考题确认。派两个审核任务，点名两个不同家族的模型，各自看一遍合格的题是不是真的合格、「细节写成中文」的 3 份题写的是不是真的细节。有一边不认的，交子代理回 T17 改题，再派一次确认；两边都认了才做下一个动作。
-  2. 启动试考。`PYCLI plan-exam run --rules-ref feat/rule-numbers --state-dir <隔离目录> --with-quote-samples`，各模型同时考，同一模型内依次考，五道原话样题一并跑。
+  2. 启动试考。`PYCLI plan-exam run --rules-ref feat/rule-numbers --state-dir <隔离目录> --with-quote-samples`，各模型同时考，同一模型内依次考，五道原话样题一并跑。`exam_recent_start_minutes` 用默认的 60 分钟，不预先改。
 - **验收**：两份确认结论都已返回，试考进程已结束。主会话把两份结论文件和隔离目录的绝对路径写进 T26 的任务书。
 
 #### T26 登记确认结果、成绩单、启用清单
 
 - **谁来做**：子代理。只读结论文件和试考的结果文件，不派任务，不起考试，不敲 `agent-broker` 命令行。
-- **改动**：`exam_data/answers/` 的确认栏；新 `wip/principle_enforcement/exam_report.md`、`wip/principle_enforcement/enable_checklist.md`。
+- **改动**：`exam_data/answers/` 的确认栏；新 `wip/principle_enforcement/exam_report.md`、`wip/principle_enforcement/enable_checklist.md`；试考用时超出默认值时改 `src/agent_broker/config.py` 里的一个默认值（见做法 3）。
 - **做法**：
   1. 把两个家族的确认结果填进 `exam_data/answers/` 的确认栏，写明模型和任务号。
   2. 用 `python3 -B` 读隔离目录里的结果文件，写成绩单 `exam_report.md`：每个模型每道题的结果、误判的原文、能不能排出三路、每个模型考完一遍的实际用时、单份题最长用时、五道原话样题的结果。
-  3. 写启用清单 `enable_checklist.md`：第六节 U0–U6 每一步要使用者点头的事；请使用者定的误判限度和那张表；请使用者确认「最近一次开考时间」不算锁（第九节第 22 条）；考题的确认结果。
+  3. 看单份题最长用时：超过 60 分钟，就把 `exam_recent_start_minutes` 的默认值改到盖得住它，并跑 `tests/test_periodic_exam.py`、`tests/test_plan_exam.py`；没超过就不改。
+  4. 写启用清单 `enable_checklist.md`：第六节 U0–U6 每一步要使用者点头的事；请使用者定的误判限度和那张表；请使用者确认「最近一次开考时间」不算锁（第九节第 22 条）；请使用者看第 372 条要不要补上做法（T4）；考题的确认结果。
 - **给使用者的材料**：成绩单；启用清单；`show-table` 的带正文表格；规则库改动；兄弟仓和全局文件补丁；对外行为变化清单。
 - **验收**：用 T17 查确认栏的函数对真实答案目录跑一遍，没有还没确认的题；成绩单里没有「没跑」的格子，跑不了的写明原因。启用由使用者点头后主会话执行。
 
 #### T27 对照计划三问自查
 
 - **谁来做**：子代理，由主会话一个仓派一个，各自只改自己那个仓的功能分支，先规则仓后 `mcp`：
-  - `01_shared_headers`：查 T2、T3、T4、T6。
-  - `mcp`：查其余各步，包括 T21–T23 的补丁；规则仓这一轮有改动的，补丁重新生成。最后把两份结果合成一张对照表。
+  - `01_shared_headers`：查 T2、T3、T4、T6，逐条结果写在它的回报里，主会话把这份结论文件的绝对路径写进 `mcp` 那边的任务书。
+  - `mcp`：查其余各步，包括 T21–T23 的补丁；规则仓这一轮有改动的，补丁重新生成，手写段落里的新编号再对一遍。最后由这一边把两份结果合成一张对照表，写进 `mcp` 仓的 `wip/principle_enforcement/self_check.md`，不写规则仓。
   - 两个兄弟仓和全局文件只读核对，不写。
 
 对照第 1 部分 14 步、快照 P1–P24、第三节对应表，逐条查：要求都做了吗；有没有多做；有没有偏差。查出问题就改完再查，直到一轮查不出新东西。产出逐条对照表：要求、实现位置、证据测试、偏差。
@@ -960,7 +1001,7 @@ def export_copy(book, dest: Path) -> None: ...
 | U6 | 盯第一份新计划走完两部分 | 三路、补答、判定、合入都正常 |
 
 先后顺序有两条：
-- 代码必须先于规则库上线：旧代码读到只有编号的字典，会只贴出数字。
+- 代码必须先于规则库上线，所以 U0 在 U1 之前：旧代码读到只有编号的字典，会只贴出数字。U0 合入的代码包含 T5；hook 和任务开场每次都由新起的进程生成，合入后就用新代码，不用等旧会话退出。
 - 手写段落必须在 U2 的同步之后套：`manual.patch` 是在同步完的副本上生成的，里面写的编号也要等 U2 合入才有。同步脚本不碰手写段落，之后再跑同步也不会冲掉它。
 
 #### 6.2 新旧并存时每种动作会怎样
@@ -976,6 +1017,9 @@ def export_copy(book, dest: Path) -> None: ...
 | 规则编号 | 已生效，不退 | 同左 | 同左 | 不退 |
 | 定期考试 | 不跑 | 照常 | 照常 | 不跑 |
 | 旧 MCP 会话 | 照旧 | 照旧 | 靠任务书固定行识别，一样检查 | 照旧 |
+| 规则库已编号、`mcp` 还是旧代码时，hook 提醒和任务开场贴什么 | 字典条目只有一串编号，没有正文，不报错。U0 在 U1 之前，主仓和兄弟仓不会出现 | 不会出现：能打开标记，代码就已经是新的 | 同左 | 不会出现：回退保留 T5（R4） |
+
+「只有一串编号」的现象，上线前只在规则库功能分支的工作区里出现：在那里干活的会话，hook 由正在运行的旧代码生成，读到的却是编号后的字典。它只影响这个工作区，U0 之后消失；在那之前，那里的步骤（T6、T27）自己打开规则文件按编号读正文。
 
 关掉那一刻正在跑的三路审核按三路收尾。再次打开后，之前的新计划回到三路，关着期间才第一次送审的计划按旧办法。
 
@@ -1073,7 +1117,7 @@ def export_copy(book, dest: Path) -> None: ...
 | # | 改之前 | 改之后 |
 |---|---|---|
 | 1 | 规则带标题，编号只有 1–11 | 全部规则只有编号和正文；`AGENTS.md`、字典、全局 `CLAUDE.md` 里的引用都是编号；主线从 `1.` 改成 `第 1 条：` |
-| 2 | hook 提醒和任务开场贴字典里的标题 | 按编号贴规则正文，贴不下的只给编号和文件名 |
+| 2 | hook 提醒和任务开场贴字典里的标题 | 按编号贴规则正文，贴不下的只给编号和文件名；作废的、不存在的号注明「已作废」「编号不存在」或「未找到」。hook 的时间预算用完时不再往下读，没读到正文的只贴编号，查得到文件名的带上文件名 |
 | 3 | 「一页」没有数字；没写换成中文也不行 | 写明 3000 字和怎么数；写明换成中文也不行 |
 | 4 | 送审第 1 部分直接派模型 | 程序先查，不合格当场退回，不派模型 |
 | 5 | 计划审核两路，任务书一样 | 三路，两路正向、一路反方，各有任务书；用时和用量都会增加 |
@@ -1116,12 +1160,12 @@ def export_copy(book, dest: Path) -> None: ...
 | 该判的没判 | 不设配置 | 0 | 第 1 部分已定，漏一份就不用 |
 | 每道题考几遍 | `exam_repeats_enable`、`exam_repeats_periodic` | 启用前 2 遍，定期 1 遍 | 模型每次回答不完全一样，启用前多验一遍；定期考控制用量 |
 | 多久再考一次 | `exam_interval_days` | 14 天 | 模型型号变了会立即再考，平时两周够发现变差 |
-| 多近算「刚开考过」 | `exam_recent_start_minutes` | 60 分钟 | 单次审核实测最长 47.2 分钟（1.3），60 分钟盖得住一般情况；反方题要分几批答，单份可能更久，T26 出了单份题实测用时后按它调。最坏情况：一份题考了超过 60 分钟，这时别的任务跑完触发到期检查，又起一个进程考同一份题；先写成绩的继续，后写的发现撞键就停，每多起一个进程，就多花它撞上那份题的额度。这份题的没跑成次数也会多加，可能让这个模型提前推后一个考期，新型号要多等一期才能用。成绩仍然不会错：同一个键只认第一次写入，合格与否只读库 |
+| 多近算「刚开考过」 | `exam_recent_start_minutes` | 60 分钟 | 单次审核实测最长 47.2 分钟（1.3），60 分钟盖得住一般情况；反方题一份约 5 批（4.11），单份可能更久。T25 试考用这个默认值，T26 按实测的单份题最长用时调。最坏情况：一份题考了超过 60 分钟，这时别的任务跑完触发到期检查，又起一个进程考同一份题；先写成绩的继续，后写的发现撞键就停，每多起一个进程，就多花它撞上那份题的额度。这份题的没跑成次数也会多加，可能让这个模型提前推后一个考期，新型号要多等一期才能用。成绩仍然不会错：同一个键只认第一次写入，合格与否只读库 |
 | 同一份题连续几次没跑成就推后 | `exam_max_failed_starts` | 3 次 | 偶尔一两次可能是额度或网络；连续 3 次多半是这份题对这个模型跑不完，再试只会白花额度 |
 | 多久没有子任务在跑，算父进程已不在 | `parent_gone_minutes` | 10 分钟 | 父进程活着时，补答、换模型、判定之间只隔几秒到几分钟 |
 | 反方补答次数 | `max_reasks` | 2 次 | 第一次补漏，第二次补引错的；还不行多半是模型不合适 |
 | 换模型次数 | `max_lane_families` | 每个考过的家族各 1 次，不另设上限 | 第 1 部分写「能换的都试过」；审核池现在有 6 个家族，去掉另外两路占用的，最多试 4 个 |
-| 每批几条规则 | `adversary_batch_size` | 40 条 | 实测 GLM 一次答完 60 条没有漏，留出余量 |
+| 每批几条规则 | `adversary_batch_size` | 40 条 | 实测 GLM 一次答完 60 条没有漏，留出余量。按 4.6 的估数，审第 1 部分约 5 批，审第 2 部分约 6 批 |
 | 原句最短几个字 | `min_quote_chars` | 6 个 | 太短到处都能找到，等于没引 |
 | 原话往前查多久 | `quote_lookback_days` | 30 天 | 覆盖写计划之前的讨论 |
 | 各类考题份数 | 不设配置，随考题文件走 | 4.11 表里各行的份数 | 出题时定，随考题文件一起改，不单独设开关 |
@@ -1129,7 +1173,7 @@ def export_copy(book, dest: Path) -> None: ...
 ### 十一、文件清单
 
 **`mcp` 仓**（功能分支 `feat/plan-review-triple`）
-- 新增：`src/agent_broker/{plan_text,rule_book,plan_lanes,plan_triple,user_quotes,plan_exam}.py`、`src/agent_broker/exam_data/`；`tests/{test_plan_text,test_rule_book,test_plan_scheme,test_plan_submission,test_route_lanes,test_plan_triple,test_plan_lanes,test_plan_settle,test_user_quotes,test_plan_objections,test_plan_exam,test_periodic_exam,test_plan_triple_e2e,test_docs_commands}.py`、`tests/fixtures/plan_text/current_part1.md`；`wip/principle_enforcement/{t0_facts.md,exam_report.md,enable_checklist.md,patches/}`。
+- 新增：`src/agent_broker/{plan_text,rule_book,plan_lanes,plan_triple,user_quotes,plan_exam}.py`、`src/agent_broker/exam_data/`；`tests/{test_plan_text,test_rule_book,test_plan_scheme,test_plan_submission,test_route_lanes,test_plan_triple,test_plan_lanes,test_plan_settle,test_user_quotes,test_plan_objections,test_plan_exam,test_periodic_exam,test_plan_triple_e2e,test_docs_commands}.py`、`tests/fixtures/plan_text/current_part1.md`；`wip/principle_enforcement/{t0_facts.md,exam_report.md,enable_checklist.md,self_check.md,patches/}`。
 - 修改：`src/agent_broker/{adapters/codex,db,router,runner,plan_review,principle_hook,rule_dict,rules,cli,config,analytics,dashboard}.py`；`tests/{_rule_dict_fixture,test_rule_dict,test_rule_dict_preamble,test_rule_dict_hooks,test_plan_gate_settings,test_plan_apply,test_plan_gate_hook,test_analytics_q2_q7,test_dashboard}.py`；`README.md`、`PLANNER_GUIDE.md`。`pyproject.toml` 只在考题目录没有随包安装时才加一行。
 - 不改：`mcp_server.py`、`git_ops.py`（合入检查在 `plan_review.py` 里改，两个入口自动生效）、`REQUIREMENTS.md`、其他 `adapters/`。
 
@@ -1149,6 +1193,8 @@ def export_copy(book, dest: Path) -> None: ...
 ### 十二、已知边界
 
 - `hft_zwy/doc/05_design_principles.md` 不在 `rules/` 里，没有编号。这份计划不改它。审核冻结目录里放它的参考副本，反方答「动手前先读总设计原则，全程照做」这一条时，在「查过的地方」里写「`05_design_principles.md` 的 <章节标题>」，程序核对章节标题真实存在；计划特有的设计口径由快照条目逐条查。要不要给它编号，等使用者定。
+- `rule_ids.py check` 只看规则仓自己的规则文件、`AGENTS.md`、字典和用例。兄弟仓 `AGENTS.md` 和两份全局文件里手写段落写到的编号，没有程序核对，靠 T21–T23 生成补丁时和 T27 自查时逐个对。
+- 反方每次要查多少条（4.6）是估数，表由使用者定。表里漏标「不查」的规则会按默认全查，结果不会错，只是批数和用时变多。
 - 计划按「仓 + 相对路径」认。把全新的计划写进一个启用前就送审过的旧路径，会按旧办法走。新计划要用新路径，`PLANNER_GUIDE.md` 写明。
 - 本计划自己启用前就送审过，按旧办法走完。
 - `resolve_conflict(applied)` 和不经 `agent-broker` 直接改主仓，仍是现状，不在本计划范围。
