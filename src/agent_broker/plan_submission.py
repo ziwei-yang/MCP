@@ -1,0 +1,609 @@
+"""T9：送审入口检查（新审核专用；总开关关着的时候，旧行为一个字节都不变）。
+
+这一层在派模型之前跑，做三件事：
+
+1. 第 1 部分的程序检查：字数上限、结构、文件名/命令/代码。直接调 T1 的
+   plan_text.evaluate_part1，和 plan-check 用同一个计数器、同一套规则。
+2. 送第 2 部分之前，查第 1 部分现在的状态（调 T8 的 query_plan_part_state）。
+   状态是「没通过」或者「内容变过」就退回。
+3. 轮次到上限以后不再收新的送审（同样用 T8 的状态查询，不另查轮次表）。
+
+程序查到的问题写进 plan_findings，这样异议和原话放行能指到它；程序问题对应的
+规则编号照 T7 读到的表登记。同一处的命中要是已经「已定」或者「已放行」，不再退回
+（4.9 的表里「已定或已放行」那几行）；程序退回这条命中按 4.10 的「命中的词 + 所在
+那一句」定位。
+
+有异议停在「待核对」「待使用者定」的命中不挡送审（4.9：异议等不等使用者不拦送审），
+所以同一处有异议没定的命中也不重复报。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import re
+import sqlite3
+import time
+from typing import Any
+
+from agent_broker import plan_text
+from agent_broker import rule_book as rb
+from agent_broker.plan_review import (
+    PART_STATE_CHANGED,
+    PART_STATE_NOT_PASSED,
+    PART_STATE_NOT_REVIEWED,
+    PLAN_REVIEW_ROLES,
+    REVIEW_SCHEME_TRIPLE,
+    query_plan_part_state,
+    scheme_for_plan,
+)
+
+# 审核记录的状态（4.3）：程序退回、第 1 部分没通过、到轮次上限等使用者说继续。
+GATE_STATUS_PRECHECK_REJECTED = "precheck_rejected"
+GATE_STATUS_PART1_NOT_PASSED = "part1_not_passed"
+GATE_STATUS_NEEDS_USER = "needs_user"
+
+# 程序查的三种检查（rule_book.PROGRAM_CHECKS 里的名字）。
+CHECK_ONE_PAGE = "one_page"
+CHECK_NO_CODE_TOKENS = "no_code_tokens"
+CHECK_SNAPSHOT_PRESENT = "snapshot_present"
+
+# plan_findings.status 的取值（4.3：未处理／交使用者／已放行／已定）。
+FINDING_STATUS_OPEN = "open"
+FINDING_STATUS_TO_USER = "to_user"
+FINDING_STATUS_WAIVED = "waived"
+FINDING_STATUS_SETTLED = "settled"
+
+FINDING_SOURCE_PROGRAM = "program"
+FINDING_KIND_VIOLATION = "violation"
+
+# 原话登记的用途（4.10）：continue 是「使用者说继续」。
+QUOTE_PURPOSE_CONTINUE = "continue"
+
+# 两条出路：改掉这一处，或者请使用者给原话放行。
+WAYS_OUT = (
+    "两条出路：一是照着上面这几处改掉（文件名、路径、命令、代码改成大白话，字数压回一页以内）；"
+    "二是请使用者给原话放行这一处（plan-review waive --finding <问题 ID>）。"
+)
+
+
+def _normalize_sentence(text: str) -> str:
+    """一句规范化：压掉空白，末尾不留空格（4.10 说的「规范化后一样」）。"""
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+@dataclass(frozen=True)
+class ProgramHit:
+    """程序查到的一处问题。"""
+
+    check: str  # one_page / no_code_tokens / snapshot_present
+    detail: str  # 一句话说明（中文）
+    line_no: int  # 命中所在行（0 表示不是按行命中的）
+    token: str  # 命中的词
+    sentence: str  # 所在那一句
+    locator: str  # 同一处的定位：命中的词 + 所在那一句（4.10）
+    rule_ids: tuple[int, ...] = ()
+    rule_quotes: tuple[str, ...] = ()
+    must_fix: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "check": self.check,
+            "detail": self.detail,
+            "line_no": self.line_no,
+            "token": self.token,
+            "sentence": self.sentence,
+            "locator": self.locator,
+            "rule_ids": list(self.rule_ids),
+            "must_fix": self.must_fix,
+        }
+
+
+@dataclass(frozen=True)
+class SubmissionGateResult:
+    """送审入口检查的结果。"""
+
+    ok: bool  # 能不能收下这一轮
+    applied: bool  # 这道检查有没有真的跑（关着、旧计划、非送审任务就是 False）
+    status: str  # '' / precheck_rejected / part1_not_passed / needs_user
+    reason: str  # 一句话理由
+    conclusion: str  # 写进结论和提示的正文
+    hits: tuple[ProgramHit, ...] = ()
+    detail: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "applied": self.applied,
+            "status": self.status,
+            "reason": self.reason,
+            "conclusion": self.conclusion,
+            "hits": [h.to_dict() for h in self.hits],
+            "detail": dict(self.detail),
+        }
+
+
+def _not_applied(reason: str) -> SubmissionGateResult:
+    return SubmissionGateResult(ok=True, applied=False, status="", reason=reason, conclusion="")
+
+
+# ---------------------------------------------------------------------------
+# 程序查的规则编号（照 T7 读到的表登记）
+# ---------------------------------------------------------------------------
+
+
+def _rules_for_check(book: rb.RuleBook | None, part: int, check: str) -> tuple[rb.Rule, ...]:
+    """表里「程序查」这一列写着这个检查名的规则。"""
+    if book is None:
+        return ()
+    out: list[rb.Rule] = []
+    for rule in rb.rules_for(book, part, "program", scheme=REVIEW_SCHEME_TRIPLE):
+        row = rb.table_row_for(book, rule.id)
+        if row.program_check == check:
+            out.append(rule)
+    return tuple(out)
+
+
+def _hit_with_rules(hit: ProgramHit, book: rb.RuleBook | None, part: int) -> ProgramHit:
+    """给一处命中配上规则编号和规则原句。"""
+    rules = _rules_for_check(book, part, hit.check)
+    if not rules:
+        return hit
+    must_fix = True
+    for rule in rules:
+        row = rb.table_row_for(book, rule.id)
+        if not row.must_fix:
+            must_fix = False
+            break
+    return ProgramHit(
+        check=hit.check,
+        detail=hit.detail,
+        line_no=hit.line_no,
+        token=hit.token,
+        sentence=hit.sentence,
+        locator=hit.locator,
+        rule_ids=tuple(r.id for r in rules),
+        rule_quotes=tuple(r.body for r in rules),
+        must_fix=must_fix,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 第 1 部分的程序检查
+# ---------------------------------------------------------------------------
+
+
+def program_hits(path: Path, *, limit: int, book: rb.RuleBook | None = None) -> list[ProgramHit]:
+    """第 1 部分程序查到的问题（结构、字数上限、文件名/命令/代码）。
+
+    走 T1 的 evaluate_part1，和 plan-check 用同一套规则、同一个计数器。
+    """
+    text = Path(path).read_text(encoding="utf-8")
+    report = plan_text.evaluate_part1(text, limit=limit)
+    lines = text.split("\n")
+    hits: list[ProgramHit] = []
+
+    for problem in report.problems:
+        hits.append(
+            _hit_with_rules(
+                ProgramHit(
+                    check=CHECK_SNAPSHOT_PRESENT,
+                    detail=plan_text.PROBLEM_MESSAGES_ZH.get(problem, problem),
+                    line_no=0,
+                    token=problem,
+                    sentence="",
+                    locator=f"结构不对｜{problem}",
+                ),
+                book,
+                1,
+            )
+        )
+
+    if report.over_limit:
+        hits.append(
+            _hit_with_rules(
+                ProgramHit(
+                    check=CHECK_ONE_PAGE,
+                    detail=f"原则快照之前 {report.count} 字，超过上限 {report.limit}。",
+                    line_no=0,
+                    token=f"{report.count} 字",
+                    sentence="原则快照之前的正文",
+                    locator="字数超限｜原则快照之前",
+                ),
+                book,
+                1,
+            )
+        )
+
+    for hit in report.hits:
+        raw = lines[hit.line_no - 1] if 0 < hit.line_no <= len(lines) else ""
+        sentence = _normalize_sentence(raw)
+        hits.append(
+            _hit_with_rules(
+                ProgramHit(
+                    check=CHECK_NO_CODE_TOKENS,
+                    detail=f"第 {hit.line_no} 行出现{plan_text.KIND_LABELS_ZH[hit.kind]}「{hit.token}」。",
+                    line_no=hit.line_no,
+                    token=hit.token,
+                    sentence=sentence,
+                    locator=f"{hit.token}｜{sentence}",
+                ),
+                book,
+                1,
+            )
+        )
+    return hits
+
+
+# ---------------------------------------------------------------------------
+# 同一处以前的状态（已定／已放行／还在等使用者定的异议）
+# ---------------------------------------------------------------------------
+
+
+def prior_spot_status(
+    conn: sqlite3.Connection,
+    plan_repo_root: str,
+    plan_rel_path: str,
+    locator: str,
+    *,
+    exclude_review_id: int | None = None,
+) -> tuple[bool, str]:
+    """同一处以前是不是已经「已定」或者「已放行」，或者还有异议没定。
+
+    返回 (不再退回, 说明)。
+    """
+    sql = (
+        "SELECT f.status AS fstatus, o.id AS oid "
+        "FROM plan_findings f JOIN plan_reviews r ON r.id = f.review_id "
+        "LEFT JOIN plan_objections o ON o.finding_id = f.id "
+        "WHERE r.plan_repo_root=? AND r.plan_rel_path=? AND f.locator=?"
+    )
+    params: list[Any] = [plan_repo_root, plan_rel_path, locator]
+    if exclude_review_id is not None:
+        sql += " AND f.review_id <> ?"
+        params.append(int(exclude_review_id))
+    for row in conn.execute(sql, tuple(params)).fetchall():
+        status = str(row["fstatus"] or "")
+        if status in (FINDING_STATUS_WAIVED, FINDING_STATUS_SETTLED):
+            return True, "已定" if status == FINDING_STATUS_SETTLED else "已放行"
+        if status == FINDING_STATUS_TO_USER and row["oid"] is not None:
+            return True, "还有异议没定"
+    return False, ""
+
+
+def _continue_registered(
+    conn: sqlite3.Connection,
+    plan_repo_root: str,
+    plan_rel_path: str,
+    plan_part: int,
+    since: float,
+) -> bool:
+    """到上限以后，使用者有没有登记过「继续」（4.10 的 continue）。"""
+    rows = conn.execute(
+        "SELECT quoted_at, created_at, plan_part FROM user_quotes "
+        "WHERE purpose=? AND plan_repo_root=? AND plan_rel_path=?",
+        (QUOTE_PURPOSE_CONTINUE, plan_repo_root, plan_rel_path),
+    ).fetchall()
+    for row in rows:
+        part = row["plan_part"]
+        if part is not None and int(part) != int(plan_part):
+            continue
+        stamp = row["quoted_at"]
+        if stamp is None:
+            stamp = row["created_at"]
+        if stamp is not None and float(stamp) > float(since):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 写库
+# ---------------------------------------------------------------------------
+
+
+def _record_rejection(
+    db: Any,
+    pr: dict[str, Any],
+    *,
+    status: str,
+    reason: str,
+    hits: tuple[ProgramHit, ...],
+    now: float,
+) -> None:
+    """把这一轮记成程序退回，并且把程序查到的问题写进 plan_findings。"""
+    review_id = int(pr["id"])
+    with db.immediate() as conn:
+        conn.execute(
+            "UPDATE plan_reviews SET status=?, converged=0, reason=?, completed_at=? "
+            "WHERE id=? AND status='pending'",
+            (status, reason, now, review_id),
+        )
+        for hit in hits:
+            conn.execute(
+                "INSERT INTO plan_findings("
+                "review_id, source, kind, rule_id, rule_quote, plan_quote, checked_places, "
+                "missing_content, reason, must_fix, locator, status, created_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    review_id,
+                    FINDING_SOURCE_PROGRAM,
+                    FINDING_KIND_VIOLATION,
+                    hit.rule_ids[0] if hit.rule_ids else None,
+                    hit.rule_quotes[0] if hit.rule_quotes else None,
+                    hit.sentence or None,
+                    hit.sentence or None,
+                    None,
+                    hit.detail,
+                    1 if hit.must_fix else 0,
+                    hit.locator,
+                    FINDING_STATUS_OPEN,
+                    now,
+                ),
+            )
+
+
+# ---------------------------------------------------------------------------
+# 结论
+# ---------------------------------------------------------------------------
+
+
+def _reject_conclusion(head: str, hits: tuple[ProgramHit, ...], ways_out: str) -> str:
+    parts = [head]
+    if hits:
+        parts.extend(f"- {h.detail}" for h in hits)
+    parts.append(ways_out)
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# 主入口
+# ---------------------------------------------------------------------------
+
+
+def _part1_reason(state: Any) -> str:
+    """第 1 部分没过时的一句话理由（按 T8 的状态查询写，不写「等使用者定异议」）。"""
+    if state.state == PART_STATE_NOT_REVIEWED:
+        return "第 1 部分还没有审过"
+    if state.state == PART_STATE_CHANGED:
+        return "第 1 部分在审核之后改过"
+    if state.state == PART_STATE_NOT_PASSED:
+        return "第 1 部分没通过"
+    return "第 1 部分没通过"
+
+
+def gate_submission(
+    db: Any,
+    *,
+    task: dict[str, Any],
+    turn: dict[str, Any],
+    pr: dict[str, Any] | None,
+    settings: Any,
+    rules_repo: Path | None = None,
+    now: float | None = None,
+    record: bool = True,
+) -> SubmissionGateResult:
+    """送审入口检查：这一轮能不能收下。
+
+    task/turn/pr 分别是任务行、轮次行和这一轮的 plan_reviews 行。
+    pr 是 None、状态不是 pending、角色不是送审角色、父任务有值，都不检查。
+    record=False 时只算不写（create_task 的回执用）。
+    """
+    ts = time.time() if now is None else now
+
+    if task.get("parent_task_id") or str(task.get("role") or "") not in PLAN_REVIEW_ROLES:
+        return _not_applied("不是送审任务，不检查")
+    if not pr:
+        return _not_applied("这一轮没有计划信息，不检查")
+    if str(pr.get("status") or "") != "pending":
+        return _not_applied(f"这一轮的审核记录状态是 {pr.get('status')}，不检查")
+
+    repo_root = str(pr.get("plan_repo_root") or "")
+    rel_path = str(pr.get("plan_rel_path") or "")
+    part = int(pr.get("plan_part") or 1)
+    submitted_path = Path(str(pr.get("submitted_path") or ""))
+
+    with db.readonly() as conn:
+        scheme = scheme_for_plan(conn, repo_root, rel_path)
+    if scheme != REVIEW_SCHEME_TRIPLE:
+        return _not_applied("这份计划走旧办法，不检查")
+
+    book: rb.RuleBook | None = None
+
+    def _load_book() -> rb.RuleBook | None:
+        nonlocal book
+        if book is None and rules_repo is not None:
+            try:
+                book = rb.load_rule_book(Path(rules_repo))
+            except (FileNotFoundError, RuntimeError, OSError):
+                book = None
+        return book
+
+    # --- 轮次上限：到上限以后不收新的送审（只看 T8 的状态查询） ---
+    with db.readonly() as conn:
+        state = query_plan_part_state(conn, repo_root, rel_path, part, plan_path=submitted_path)
+        state_row = state.record
+        at_cap = state_row is not None and str(state_row.get("status") or "") == GATE_STATUS_NEEDS_USER
+        continued = False
+        if at_cap:
+            continued = _continue_registered(
+                conn, repo_root, rel_path, part, float(state_row.get("created_at") or 0.0)
+            )
+    if at_cap and not continued:
+        reason = f"轮次已到上限，要使用者说继续（第 {part} 部分）"
+        conclusion = _reject_conclusion(
+            f"退回：{reason}。这一轮没有派任何模型。",
+            (),
+            f"两条出路：一是请使用者说一声继续（plan-review continue --plan <计划路径> --part "
+            f"{part}）；二是这一轮先停下，等使用者定。",
+        )
+        if record:
+            _record_rejection(
+                db, pr, status=GATE_STATUS_NEEDS_USER, reason=reason, hits=(), now=ts
+            )
+        return SubmissionGateResult(
+            ok=False,
+            applied=True,
+            status=GATE_STATUS_NEEDS_USER,
+            reason=reason,
+            conclusion=conclusion,
+            detail={"part": part, "continue_registered": False},
+        )
+
+    # --- 送第 2 部分之前，先看第 1 部分现在的状态 ---
+    if part == 2:
+        with db.readonly() as conn:
+            state1 = query_plan_part_state(conn, repo_root, rel_path, 1, plan_path=submitted_path)
+        if not state1.passed:
+            reason = _part1_reason(state1)
+            conclusion = _reject_conclusion(
+                f"退回：{reason}，不能送第 2 部分。这一轮没有派任何模型。",
+                (),
+                "两条出路：一是照着第 1 部分上一轮的意见改，改完重新送审第 1 部分；"
+                "二是这一轮先不送第 2 部分。",
+            )
+            if record:
+                _record_rejection(
+                    db, pr, status=GATE_STATUS_PART1_NOT_PASSED, reason=reason, hits=(), now=ts
+                )
+            return SubmissionGateResult(
+                ok=False,
+                applied=True,
+                status=GATE_STATUS_PART1_NOT_PASSED,
+                reason=reason,
+                conclusion=conclusion,
+                detail={"part": part, "part1_state": state1.to_dict()},
+            )
+        return SubmissionGateResult(
+            ok=True,
+            applied=True,
+            status="",
+            reason="第 1 部分通过了，可以送第 2 部分",
+            conclusion="",
+            detail={"part": part, "part1_state": state1.to_dict()},
+        )
+
+    # --- 第 1 部分：程序检查 ---
+    limit = int(getattr(settings, "part1_char_limit", plan_text.PART1_CHAR_LIMIT))
+    try:
+        hits = program_hits(submitted_path, limit=limit, book=None)
+    except (OSError, UnicodeDecodeError) as exc:
+        return _not_applied(f"计划文件读不出来（{exc}），不检查")
+
+    if not hits:
+        return SubmissionGateResult(
+            ok=True,
+            applied=True,
+            status="",
+            reason="第 1 部分程序检查通过",
+            conclusion="",
+            detail={"part": part, "count_limit": limit},
+        )
+
+    # 同一处以前已经「已定」「已放行」，或者还有异议没定的，不再退回（4.9、4.10）。
+    kept: list[ProgramHit] = []
+    skipped: list[tuple[ProgramHit, str]] = []
+    with db.readonly() as conn:
+        for hit in hits:
+            done, why = prior_spot_status(
+                conn,
+                repo_root,
+                rel_path,
+                hit.locator,
+                exclude_review_id=int(pr.get("id") or 0) or None,
+            )
+            if done:
+                skipped.append((hit, why))
+            else:
+                kept.append(hit)
+
+    if not kept:
+        return SubmissionGateResult(
+            ok=True,
+            applied=True,
+            status="",
+            reason="命中的地方都已经定了或者放行了，不再退回",
+            conclusion="",
+            detail={"part": part, "skipped": [{"locator": h.locator, "why": why} for h, why in skipped]},
+        )
+
+    kept_with_rules = [_hit_with_rules(hit, _load_book(), 1) for hit in kept]
+    reason = "第 1 部分程序检查没过：" + "；".join(h.detail for h in kept_with_rules)
+    conclusion = _reject_conclusion(
+        "退回：第 1 部分程序检查没过，这一轮没有派任何模型。",
+        tuple(kept_with_rules),
+        WAYS_OUT,
+    )
+    if record:
+        _record_rejection(
+            db,
+            pr,
+            status=GATE_STATUS_PRECHECK_REJECTED,
+            reason=reason,
+            hits=tuple(kept_with_rules),
+            now=ts,
+        )
+    return SubmissionGateResult(
+        ok=False,
+        applied=True,
+        status=GATE_STATUS_PRECHECK_REJECTED,
+        reason=reason,
+        conclusion=conclusion,
+        hits=tuple(kept_with_rules),
+        detail={
+            "part": part,
+            "count_limit": limit,
+            "skipped": [{"locator": h.locator, "why": why} for h, why in skipped],
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# 退回以后怎么结束这一轮
+# ---------------------------------------------------------------------------
+
+
+def finish_rejected_turn(
+    db: Any,
+    *,
+    task: dict[str, Any],
+    turn: dict[str, Any],
+    pr: dict[str, Any] | None,
+    result: SubmissionGateResult,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """退回的这一轮正常结束：不派模型，把结论写进这一轮的小结。"""
+    ts = time.time() if now is None else now
+    task_id = str(task["task_id"])
+    turn_id = int(turn["turn_id"])
+    summary: dict[str, Any] = {
+        "plan_review": {
+            "status": result.status,
+            "converged": False,
+            "reason": result.reason,
+            "review_mode": "precheck",
+        },
+        "plan_review_notice": result.conclusion,
+        "precheck": result.to_dict(),
+    }
+    if pr is not None:
+        summary["plan_review"].update(
+            {
+                "plan_repo_root": pr.get("plan_repo_root"),
+                "plan_rel_path": pr.get("plan_rel_path"),
+                "plan_part": int(pr.get("plan_part") or 1),
+                "submitted_path": pr.get("submitted_path"),
+            }
+        )
+    with db.immediate() as conn:
+        conn.execute(
+            "UPDATE turns SET status='completed', summary_json=?, ended_at=? "
+            "WHERE task_id=? AND turn_id=? AND status IN ('queued','starting')",
+            (json.dumps(summary, ensure_ascii=False), ts, task_id, turn_id),
+        )
+    return {
+        "task_id": task_id,
+        "turn_id": turn_id,
+        "status": "completed",
+        "summary": summary,
+    }
