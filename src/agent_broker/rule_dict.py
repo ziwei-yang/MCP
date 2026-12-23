@@ -1200,6 +1200,9 @@ def _rule_id_text(ids: list[int]) -> str:
     return "第 " + "、".join(str(i) for i in ids) + " 条"
 
 
+_MERGED_LINE_PREFIX = "- 下面这些没贴出正文，动手前先到文件里按编号读："
+
+
 def _summary_lines(items: list[_RuleItem]) -> list[str]:
     """One line per situation: what could not be shown, and where to read it."""
     by_file: dict[str, list[int]] = {}
@@ -1221,7 +1224,7 @@ def _summary_lines(items: list[_RuleItem]) -> list[str]:
     lines: list[str] = []
     if by_file:
         chunks = [f"{fname} {_rule_id_text(ids)}" for fname, ids in by_file.items()]
-        lines.append("- 下面这些没贴出正文，动手前先到文件里按编号读：" + "；".join(chunks))
+        lines.append(_MERGED_LINE_PREFIX + "；".join(chunks))
     if void:
         lines.append("- 已作废：" + _rule_id_text(void))
     if missing:
@@ -1259,6 +1262,46 @@ def _expansion_size(base: str, lines: list[str]) -> tuple[int, int]:
     )
 
 
+def _within(nbytes: int, nchars: int, max_bytes: int | None, max_chars: int | None) -> bool:
+    """True when a size of "nbytes" bytes and "nchars" characters stays inside both caps."""
+    return (max_bytes is None or nbytes <= max_bytes) and (max_chars is None or nchars <= max_chars)
+
+
+class _MergedTracker:
+    """Size of the merged line while rule numbers are added to it.
+
+    The line reads "<file> 第 1、2 条"; the Chinese characters take three bytes
+    each, so the byte size and the character size are counted apart.
+    """
+
+    def __init__(self) -> None:
+        self._files: dict[str, list[int]] = {}
+        self._chunks = 0
+        self._chunk_bytes = 0
+        self._chunk_chars = 0
+
+    def add(self, fname: str, rid: int) -> None:
+        ids = self._files.setdefault(fname, [])
+        digits = len(str(rid))
+        if ids:
+            self._chunk_bytes += digits + 3
+            self._chunk_chars += digits + 1
+        else:
+            self._chunk_bytes += len(fname.encode("utf-8")) + 9 + digits
+            self._chunk_chars += len(fname) + 5 + digits
+            self._chunks += 1
+        ids.append(rid)
+
+    def sizes(self) -> tuple[int, int]:
+        if not self._files:
+            return 0, 0
+        sep = self._chunks - 1
+        return (
+            _blen(_MERGED_LINE_PREFIX) + self._chunk_bytes + sep * 3,
+            len(_MERGED_LINE_PREFIX) + self._chunk_chars + sep,
+        )
+
+
 def _expand_with_catalog(
     text: str,
     catalog: _RuleCatalog,
@@ -1269,9 +1312,11 @@ def _expand_with_catalog(
 ) -> str:
     """Paste the full body of every referenced rule, in reference order.
 
-    Bodies that do not fit into the caps are never cut in half: the largest
-    prefix that fits is pasted and the remaining numbers are merged into one
-    line naming the file to read.
+    A body that does not fit into the caps is never cut in half: that rule
+    number goes into the merged line naming the file to read, and the rules
+    after it are still pasted when they fit.  The merged line lists every
+    number whose body was not pasted; when the merged line itself does not fit
+    it is dropped and the bodies are kept.
     """
     ids = _extract_rule_ids_ordered(text)
     if not ids or not catalog.is_numbered:
@@ -1279,25 +1324,92 @@ def _expand_with_catalog(
 
     base = text.rstrip()
     items = _promote_rule_item(_classify_rule_items(ids, catalog), first_rule_id)
-    pasteable = [it for it in items if it.kind == "body"]
-    others = [it for it in items if it.kind != "body"]
-    bodies_only: list[str] | None = None
-    for k in range(len(pasteable), -1, -1):
-        body_lines = [it.body for it in pasteable[:k]]
-        summary = _summary_lines(others + pasteable[k:])
-        lines = body_lines + summary
-        nbytes, nchars = _expansion_size(base, lines)
-        if (max_bytes is None or nbytes <= max_bytes) and (max_chars is None or nchars <= max_chars):
-            return _compose_expansion(base, body_lines, summary)
-        if bodies_only is None:
-            # The "read it in the file" line does not fit either: keep the bodies alone
-            # (the violated rule still leads) rather than dropping everything.
-            b2, c2 = _expansion_size(base, body_lines)
-            if (max_bytes is None or b2 <= max_bytes) and (max_chars is None or c2 <= max_chars):
-                bodies_only = body_lines
-    if bodies_only is not None:
-        return _compose_expansion(base, bodies_only, [])
-    return _bound_text(text, max_bytes, max_chars)
+    body_items = [it for it in items if it.kind == "body"]
+    other_items = [it for it in items if it.kind != "body"]
+    nopaste_items = [it for it in other_items if it.kind == "nopaste"]
+    other_lines = _summary_lines([it for it in other_items if it.kind != "nopaste"])
+    n_other = len(other_lines)
+    other_b = sum(_blen(ln) for ln in other_lines)
+    other_c = sum(len(ln) for ln in other_lines)
+    base_b = _blen(base) + 2
+    base_c = len(base) + 2
+
+    # Everything fits: paste every body and keep no other line.
+    body_lines = [it.body for it in body_items]
+    summary = _summary_lines(other_items)
+    nb, nc = _expansion_size(base, body_lines + summary)
+    if _within(nb, nc, max_bytes, max_chars):
+        return _compose_expansion(base, body_lines, summary)
+
+    def _walk(reserved: set[int]) -> tuple[list[int], list[int], set[int]]:
+        """Walk the bodies in reference order.
+
+        A body that does not fit goes into the merged line; the bodies behind
+        it are tried as well.  Room for the merged line is reserved, so the
+        line naming the numbers without a body still fits next to the bodies.
+        """
+        tracker = _MergedTracker()
+        for it in nopaste_items:
+            tracker.add(it.fname or "", it.rid)
+        for i in sorted(reserved):
+            tracker.add(body_items[i].fname or "", body_items[i].rid)
+        pasted: list[int] = []
+        merged: list[int] = []
+        merged_set: set[int] = set()
+        body_b = 0
+        body_c = 0
+        for i, it in enumerate(body_items):
+            if i in reserved:
+                merged.append(i)
+                merged_set.add(i)
+                continue
+            b = _blen(it.body)
+            c = len(it.body)
+            mb, mc = tracker.sizes()
+            sep = len(pasted) + (1 if mb else 0) + n_other
+            tb = base_b + other_b + body_b + b + mb + sep
+            tc = base_c + other_c + body_c + c + mc + sep
+            if _within(tb, tc, max_bytes, max_chars):
+                pasted.append(i)
+                body_b += b
+                body_c += c
+            else:
+                merged.append(i)
+                merged_set.add(i)
+                tracker.add(it.fname or "", it.rid)
+        return pasted, merged, merged_set
+
+    # The merged line grows while the bodies are walked; reserve room for it
+    # until the set of merged numbers stops growing.
+    reserved: set[int] = set()
+    pasted: list[int] = []
+    merged: list[int] = []
+    plain_pasted: list[int] = []
+    for _ in range(len(body_items) + 2):
+        pasted, merged, merged_set = _walk(reserved)
+        if not plain_pasted and pasted:
+            plain_pasted = list(pasted)
+        if merged_set == reserved:
+            break
+        reserved = merged_set
+
+    body_lines = [body_items[i].body for i in pasted]
+    summary = _summary_lines(other_items + [body_items[i] for i in merged])
+    nb, nc = _expansion_size(base, body_lines + summary)
+    if not _within(nb, nc, max_bytes, max_chars):
+        # The merged line does not fit: drop it and keep the bodies that fit.
+        body_lines = [body_items[i].body for i in plain_pasted]
+        summary = _summary_lines(other_items)
+        nb, nc = _expansion_size(base, body_lines + summary)
+        if not _within(nb, nc, max_bytes, max_chars):
+            reduced = [ln for ln in summary if not ln.startswith(_MERGED_LINE_PREFIX)]
+            nb, nc = _expansion_size(base, body_lines + reduced)
+            if not _within(nb, nc, max_bytes, max_chars):
+                return _bound_text(text, max_bytes, max_chars)
+            summary = reduced
+    if not body_lines and not summary:
+        return _bound_text(text, max_bytes, max_chars)
+    return _compose_expansion(base, body_lines, summary)
 
 
 def _desired_expanded_sizes(text: str, catalog: _RuleCatalog) -> tuple[int, int]:
