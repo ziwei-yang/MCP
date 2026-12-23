@@ -575,11 +575,11 @@ class Part1Report:
         }
 
 
-def evaluate_part1(text: str) -> Part1Report:
+def evaluate_part1(text: str, *, limit: int | None = None) -> Part1Report:
     parts = split_plan(text)
     return Part1Report(
         count=count_chars(parts.front),
-        limit=PART1_CHAR_LIMIT,
+        limit=PART1_CHAR_LIMIT if limit is None else int(limit),
         hits=check_part1(text),
         problems=parts.problems,
     )

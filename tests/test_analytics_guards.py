@@ -79,7 +79,7 @@ _APPROVED_NEW_COLUMNS: dict[str, frozenset[str]] = {
     "apply_journals": frozenset({"apply_category", "plan_paths_json", "plan_body_edits_json"}),
     "attempts": frozenset({"token_status", "token_source"}),
     "quota_snapshots": frozenset({"balance_json"}),
-    "tasks": frozenset({"origin"}),
+    "tasks": frozenset({"origin", "review_lane"}),
 }
 _APPROVED_NEW_TABLES = frozenset(
     {
@@ -91,6 +91,16 @@ _APPROVED_NEW_TABLES = frozenset(
         "plan_apply_rejections",
         "runtime_flags",
         "plan_apply_hook_checks",
+        # T8: the new plan-review tables (plan 4.3).
+        "plan_lane_turns",
+        "plan_lanes",
+        "plan_findings",
+        "plan_objections",
+        "user_quotes",
+        "quote_plan_links",
+        "plan_exam_results",
+        "plan_exam_due",
+        "plan_notices",
     }
 )
 

@@ -1,0 +1,670 @@
+"""T8 tests: review scheme marker, plan classification, fingerprints, part-state query.
+
+Nothing here touches the live state DB or the live config directory: every test uses a
+temporary database under tmp_path and temporary config files.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import io
+import json
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+import pytest
+
+from agent_broker import plan_review as pr
+from agent_broker import plan_text as pt
+from agent_broker.cli import _cmd_plan_gate
+from agent_broker.config import load_plan_review_settings
+from agent_broker.db import BrokerDB, PLAN_GATE_REVIEW_SCHEME_FLAG_KEY
+
+REPO = "/repo"
+REL = "wip/plan.md"
+
+
+# ------------------------------------------------------------------ helpers
+
+
+def _db(tmp_path: Path) -> BrokerDB:
+    return BrokerDB(tmp_path / "state.db")
+
+
+def _insert_plan_review(
+    db: BrokerDB,
+    *,
+    task_id: str,
+    repo: str = REPO,
+    rel: str = REL,
+    part: int = 1,
+    scheme: str | None = None,
+    status: str = "converged",
+    converged: int = 1,
+    part1_sha256: str | None = None,
+    body_norm_sha256: str | None = None,
+    created_at: float | None = None,
+) -> None:
+    ts = created_at if created_at is not None else time.time()
+    with db.immediate() as conn:
+        conn.execute(
+            "INSERT INTO tasks(task_id, role, mode, repo_root, workdir, target_branch, base_oid, created_at, updated_at)"
+            " VALUES (?, 'plan_review', 'read_only', '/r', '/r', 'main', 'abc', ?, ?)",
+            (task_id, ts, ts),
+        )
+        conn.execute(
+            "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES (?, 1, 'p', 'completed', ?)",
+            (task_id, ts),
+        )
+        conn.execute(
+            "INSERT INTO plan_reviews(review_task_id, review_turn_id, plan_repo_root, plan_rel_path, plan_part,"
+            " submitted_path, submitted_body_sha256, submitted_has_marker, scheme, status, converged,"
+            " part1_sha256, body_norm_sha256, created_at)"
+            " VALUES (?, 1, ?, ?, ?, '/repo/wip/plan.md', 'deadbeef', 1, ?, ?, ?, ?, ?, ?)",
+            (task_id, repo, rel, part, scheme, status, converged, part1_sha256, body_norm_sha256, ts),
+        )
+
+
+def _run_plan_gate(
+    action: str,
+    *,
+    state_dir: Path,
+    scheme: str | None = None,
+    shared_dict: str | None = None,
+) -> tuple[int, str, str]:
+    ns = argparse.Namespace(
+        action=action,
+        scheme=scheme,
+        shared_dict=shared_dict,
+        state_dir=str(state_dir),
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = _cmd_plan_gate(ns)
+    return rc, out.getvalue(), err.getvalue()
+
+
+def _plan_text(status: str = "审核中", snapshot: str = "第一项口径。", part2: str = "第 2 部分的正文。") -> str:
+    return (
+        "# 计划标题\n"
+        "\n"
+        f"状态：{status}。\n"
+        "\n"
+        "## 目的\n"
+        "\n"
+        "这一段是第 1 部分的正文。\n"
+        "\n"
+        "### 本计划原则快照（Principle Snapshot — AI 缓存，人可略过）\n"
+        "\n"
+        f"- **P1** 表达 ｜ 口径 ｜ {snapshot} ｜ 冲突。\n"
+        "\n"
+        "<!-- plan-part1-end -->\n"
+        "\n"
+        "## 第 2 部分\n"
+        "\n"
+        f"{part2}\n"
+        "\n"
+        "<!-- plan-body-end：这一行之前是送审的正文，之后的内容不算正文 -->\n"
+    )
+
+
+def _write_rules_repo(root: Path, *, approved: bool = True) -> Path:
+    """A minimal rule repo whose check table is (or is not) final."""
+    repo = root / "rules_repo"
+    (repo / "rules").mkdir(parents=True, exist_ok=True)
+    status_line = "状态：使用者已定" if approved else "状态：待使用者定"
+    (repo / "rules" / "rule_checks.md").write_text(
+        status_line
+        + "\n\n"
+        + "| 编号 | 方案 | 第 1 部分 | 第 2 部分 | 程序查 | 审核查 | 违反必须改 |\n"
+        + "|---|---|---|---|---|---|---|\n"
+        + "| 1 | 两者 | 是 | 否 | 否 | 是 | 是 |\n",
+        encoding="utf-8",
+    )
+    (repo / "rules" / "backbone.md").write_text("- 第 1 条：这是一条规则正文。\n", encoding="utf-8")
+    (repo / "rules" / "rule_dictionary.md").write_text("# 规则字典\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "rules"], cwd=repo, check=True)
+    return repo
+
+
+def _write_plan_review_yaml(path: Path, body: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+def _insert_exam_results(
+    db: BrokerDB,
+    *,
+    families: tuple[str, ...] = ("claude", "gemini", "glm"),
+    period: float = 1_700_000_000.0,
+) -> None:
+    with db.immediate() as conn:
+        conn.execute(
+            "INSERT INTO plan_exam_results(lane, model_family, model, taskbook_version, period_start,"
+            " question_no, repeat_no, rules_commit, expected, actual, passed, reason, created_at)"
+            " VALUES ('program', 'program', 'program', 'v1', ?, 'q1', 1, 'abc', 'ok', 'ok', 1, '', ?)",
+            (period, time.time()),
+        )
+        for lane, family in zip(("forward1", "forward2", "adversary"), families):
+            conn.execute(
+                "INSERT INTO plan_exam_results(lane, model_family, model, taskbook_version, period_start,"
+                " question_no, repeat_no, rules_commit, expected, actual, passed, reason, created_at)"
+                " VALUES (?, ?, ?, 'v1', ?, 'q1', 1, 'abc', 'ok', 'ok', 1, '', ?)",
+                (lane, family, f"{family}-model", period, time.time()),
+            )
+
+
+# ------------------------------------------------------------------ scheme marker
+
+
+def test_default_scheme_is_legacy(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    with db.readonly() as conn:
+        assert pr.current_scheme(conn) == "legacy"
+        assert pr.scheme_for_plan(conn, REPO, REL) == "legacy"
+    with db.readonly() as conn:
+        rows = conn.execute(
+            "SELECT key, value FROM runtime_flags WHERE key=?", (PLAN_GATE_REVIEW_SCHEME_FLAG_KEY,)
+        ).fetchall()
+    assert rows == []
+
+
+def test_total_switch_off_means_legacy(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    db.set_plan_gate_settings(enabled=True)
+    db.set_plan_gate_scheme("triple")
+    db.set_plan_gate_settings(enabled=False)
+    with db.readonly() as conn:
+        assert pr.plan_gate_enabled(conn) is False
+        assert pr.scheme_for_plan(conn, REPO, REL) == "legacy"
+
+
+def test_plan_reviewed_before_enable_stays_legacy(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    # A row written before the upgrade has no scheme at all: always the old way.
+    _insert_plan_review(db, task_id="t-legacy-1", scheme=None)
+    db.set_plan_gate_settings(enabled=True)
+    db.set_plan_gate_scheme("triple")
+    with db.readonly() as conn:
+        first = pr.first_plan_review_row(conn, REPO, REL)
+        assert first is not None
+        assert first["scheme"] is None
+        assert pr.scheme_for_plan(conn, REPO, REL) == "legacy"
+
+
+def test_first_submission_after_enable_is_triple(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    db.set_plan_gate_settings(enabled=True)
+    db.set_plan_gate_scheme("triple")
+    with db.readonly() as conn:
+        assert pr.current_scheme(conn) == "triple"
+        assert pr.scheme_for_plan(conn, REPO, REL) == "triple"
+
+
+def test_disable_then_reenable_classification(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    db.set_plan_gate_settings(enabled=True)
+    db.set_plan_gate_scheme("triple")
+    # First submission while enabled: a new plan.
+    _insert_plan_review(db, task_id="t-first", scheme="triple")
+    # Switch off: everything runs the old way again.
+    db.set_plan_gate_settings(enabled=False)
+    with db.readonly() as conn:
+        assert pr.scheme_for_plan(conn, REPO, REL) == "legacy"
+    _insert_plan_review(db, task_id="t-second", scheme="legacy")
+    # Switch on again: the plan keeps its classification from the first submission.
+    db.set_plan_gate_settings(enabled=True)
+    with db.readonly() as conn:
+        assert pr.scheme_for_plan(conn, REPO, REL) == "triple"
+
+
+# ------------------------------------------------------------------ fingerprints
+
+
+def test_part1_hash_ignores_status_line_only(tmp_path: Path) -> None:
+    a = _plan_text(status="审核中").encode("utf-8")
+    b = _plan_text(status="已完成").encode("utf-8")
+    assert pt.part1_sha256(a) == pt.part1_sha256(b)
+    assert pt.body_norm_sha256(a) == pt.body_norm_sha256(b)
+
+
+def test_part1_hash_covers_snapshot(tmp_path: Path) -> None:
+    a = _plan_text(snapshot="第一项口径。").encode("utf-8")
+    b = _plan_text(snapshot="第一项口径改了。").encode("utf-8")
+    assert pt.part1_sha256(a) != pt.part1_sha256(b)
+
+
+def test_part2_edit_keeps_part1_hash(tmp_path: Path) -> None:
+    a = _plan_text(part2="第 2 部分的正文。").encode("utf-8")
+    b = _plan_text(part2="第 2 部分的正文改了。").encode("utf-8")
+    assert pt.part1_sha256(a) == pt.part1_sha256(b)
+    assert pt.body_norm_sha256(a) != pt.body_norm_sha256(b)
+
+
+# ------------------------------------------------------------------ migration
+
+
+def _old_db_module(tmp_path: Path):
+    """The newest revision of db.py that predates the T8 tables, loaded as its own module."""
+    repo_root = Path(__file__).resolve().parents[1]
+    if not (repo_root / ".git").exists():
+        return None
+    revs = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-list", "HEAD", "--", "src/agent_broker/db.py"],
+        capture_output=True,
+        text=True,
+    )
+    if revs.returncode != 0:
+        return None
+    for rev in revs.stdout.split():
+        src = subprocess.run(
+            ["git", "-C", str(repo_root), "show", f"{rev}:src/agent_broker/db.py"],
+            capture_output=True,
+            text=True,
+        )
+        if src.returncode != 0 or "plan_findings" in src.stdout:
+            continue
+        path = tmp_path / f"old_db_{rev[:8]}.py"
+        path.write_text(src.stdout, encoding="utf-8")
+        spec = importlib.util.spec_from_file_location(f"old_db_t8_{rev[:8]}", path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+    return None
+
+
+def test_migration_from_current_schema(tmp_path: Path) -> None:
+    old_db = _old_db_module(tmp_path)
+    if old_db is None:
+        pytest.skip("no pre-T8 revision of db.py available in git history")
+    db_path = tmp_path / "state.db"
+
+    # 1. An old database, built and written by the pre-T8 code.
+    old_db.BrokerDB(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO tasks(task_id, role, mode, repo_root, workdir, target_branch, base_oid, created_at, updated_at)"
+            " VALUES ('t-old', 'plan_review', 'read_only', '/r', '/r', 'main', 'abc', 1.0, 1.0)"
+        )
+        conn.execute(
+            "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES ('t-old', 1, 'p', 'completed', 1.0)"
+        )
+        conn.execute(
+            "INSERT INTO plan_reviews(review_task_id, review_turn_id, plan_repo_root, plan_rel_path, plan_part,"
+            " submitted_path, submitted_body_sha256, submitted_has_marker, status, converged, created_at)"
+            " VALUES ('t-old', 1, '/repo', 'wip/plan.md', 1, '/repo/wip/plan.md', 'abc123', 1, 'converged', 1, 1.0)"
+        )
+        conn.commit()
+
+    # 2. The new code opens it: the migration only adds, old rows stay as they are.
+    db = BrokerDB(db_path)
+    with db.readonly() as conn:
+        row = conn.execute("SELECT * FROM plan_reviews WHERE review_task_id='t-old'").fetchone()
+        assert row is not None
+        assert row["submitted_body_sha256"] == "abc123"
+        assert row["status"] == "converged"
+        assert row["converged"] == 1
+        assert row["scheme"] is None
+        assert row["part1_sha256"] is None
+        assert row["body_norm_sha256"] is None
+        assert row["created_at"] == 1.0
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(plan_reviews)").fetchall()}
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    assert {
+        "scheme",
+        "part1_sha256",
+        "body_norm_sha256",
+        "plan_copy_path",
+        "rules_commit",
+        "table_sha256",
+        "round_no",
+        "counts_round",
+        "plan_scale",
+        "user_notice",
+    }.issubset(cols)
+    assert {
+        "plan_lane_turns",
+        "plan_lanes",
+        "plan_findings",
+        "plan_objections",
+        "user_quotes",
+        "quote_plan_links",
+        "plan_exam_results",
+        "plan_exam_due",
+        "plan_notices",
+    }.issubset(tables)
+
+    # 3. The old code opens the migrated database and still reads the old row.
+    old_db.BrokerDB(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM plan_reviews WHERE review_task_id='t-old'").fetchone()
+        assert row is not None
+        assert row["submitted_body_sha256"] == "abc123"
+        assert row["status"] == "converged"
+        assert row["converged"] == 1
+        # The old code writes with the old column set only: still fine.
+        conn.execute(
+            "INSERT INTO plan_reviews(review_task_id, review_turn_id, plan_repo_root, plan_rel_path, plan_part,"
+            " submitted_path, submitted_body_sha256, submitted_has_marker, status, converged, created_at)"
+            " VALUES ('t-old-2', 1, '/repo', 'wip/plan2.md', 1, '/repo/wip/plan2.md', 'abc124', 1, 'pending', 0, 2.0)"
+        )
+        conn.commit()
+
+
+# ------------------------------------------------------------------ enable guard
+
+
+def test_enable_triple_refused_without_exam_or_approved_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    yaml_path = _write_plan_review_yaml(
+        tmp_path / "plan_review.yaml", "exam_max_false_positives: 0.5\npart1_char_limit: 3000\n"
+    )
+    monkeypatch.setenv("AGENT_BROKER_PLAN_REVIEW", str(yaml_path))
+    _write_rules_repo(tmp_path, approved=False)
+
+    rc, out, err = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
+    assert rc != 0
+    assert "triple" in err or "考试" in err or "表" in err
+    assert out == ""
+    # Nothing was switched on.
+    with sqlite3.connect(state_dir / "state.db") as conn:
+        flags = dict(conn.execute("SELECT key, value FROM runtime_flags").fetchall())
+    assert flags.get("plan_gate.enabled") != "1"
+    assert flags.get(PLAN_GATE_REVIEW_SCHEME_FLAG_KEY) != "triple"
+
+    # An approved table alone is not enough: no exam results yet.
+    rules_repo = _write_rules_repo(tmp_path / "approved", approved=True)
+    db = BrokerDB(state_dir / "state.db")
+    db.set_plan_gate_settings(shared_rule_dictionary_path=str(rules_repo / "rules" / "rule_dictionary.md"))
+    rc2, _out2, err2 = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
+    assert rc2 != 0
+    assert "考试" in err2
+
+
+def test_enable_triple_needs_three_distinct_families(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    yaml_path = _write_plan_review_yaml(tmp_path / "plan_review.yaml", "exam_max_false_positives: 0.5\n")
+    monkeypatch.setenv("AGENT_BROKER_PLAN_REVIEW", str(yaml_path))
+    rules_repo = _write_rules_repo(tmp_path, approved=True)
+    db = BrokerDB(state_dir / "state.db")
+    db.set_plan_gate_settings(shared_rule_dictionary_path=str(rules_repo / "rules" / "rule_dictionary.md"))
+
+    # Two different families cannot staff three lanes.
+    _insert_exam_results(db, families=("claude", "claude", "glm"))
+    rc, _out, err = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
+    assert rc != 0
+    assert "家族" in err
+
+    # Three distinct families: the switch goes on.
+    _insert_exam_results(db, families=("claude", "gemini", "glm"), period=1_700_000_100.0)
+    rc2, out2, err2 = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
+    assert rc2 == 0, err2
+    with sqlite3.connect(state_dir / "state.db") as conn:
+        flags = dict(conn.execute("SELECT key, value FROM runtime_flags").fetchall())
+    assert flags["plan_gate.enabled"] == "1"
+    assert flags[PLAN_GATE_REVIEW_SCHEME_FLAG_KEY] == "triple"
+
+
+# ------------------------------------------------------------------ state query
+
+
+def test_state_query_only_reads_verdict_records(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    db.set_plan_gate_settings(enabled=True)
+    db.set_plan_gate_scheme("triple")
+
+    plan_path = tmp_path / "repo" / "wip" / "plan.md"
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    raw = _plan_text().encode("utf-8")
+    plan_path.write_bytes(raw)
+    repo_root = str(tmp_path / "repo")
+    rel = "wip/plan.md"
+
+    _insert_plan_review(
+        db,
+        task_id="t-verdict",
+        repo=repo_root,
+        rel=rel,
+        part=1,
+        scheme="triple",
+        status="converged",
+        converged=1,
+        part1_sha256=pt.part1_sha256(raw),
+    )
+    # Later rows that are not verdicts must not change the answer.
+    for i, status in enumerate(("failed", "cancelled", "pending", "lanes_incomplete", "advisory")):
+        _insert_plan_review(
+            db,
+            task_id=f"t-noise-{i}",
+            repo=repo_root,
+            rel=rel,
+            part=1,
+            scheme="triple",
+            status=status,
+            converged=0,
+            created_at=time.time() + i + 1,
+        )
+
+    with db.readonly() as conn:
+        state = pr.query_plan_part_state(conn, repo_root, rel, 1, plan_path=plan_path)
+    assert state.state == pr.PART_STATE_PASSED
+    assert state.record is not None
+    assert state.record["review_task_id"] == "t-verdict"
+
+    # A verdict that is not a pass reads as not passed.
+    _insert_plan_review(
+        db,
+        task_id="t-notpassed",
+        repo=repo_root,
+        rel=rel,
+        part=1,
+        scheme="triple",
+        status="not_converged",
+        converged=0,
+        part1_sha256=pt.part1_sha256(raw),
+        created_at=time.time() + 100,
+    )
+    with db.readonly() as conn:
+        state2 = pr.query_plan_part_state(conn, repo_root, rel, 1, plan_path=plan_path)
+    assert state2.state == pr.PART_STATE_NOT_PASSED
+
+    # Nothing reviewed at all reads as not reviewed.
+    with db.readonly() as conn:
+        state3 = pr.query_plan_part_state(conn, repo_root, rel, 2, plan_path=plan_path)
+    assert state3.state == pr.PART_STATE_NOT_REVIEWED
+    assert state3.record is None
+
+
+def test_state_query_reports_changed_content(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    db.set_plan_gate_settings(enabled=True)
+    db.set_plan_gate_scheme("triple")
+    plan_path = tmp_path / "repo" / "wip" / "plan.md"
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    raw = _plan_text().encode("utf-8")
+    plan_path.write_bytes(raw)
+    repo_root = str(tmp_path / "repo")
+    rel = "wip/plan.md"
+    _insert_plan_review(
+        db,
+        task_id="t-verdict",
+        repo=repo_root,
+        rel=rel,
+        part=1,
+        scheme="triple",
+        status="converged",
+        converged=1,
+        part1_sha256=pt.part1_sha256(raw),
+    )
+    with db.readonly() as conn:
+        assert pr.query_plan_part_state(conn, repo_root, rel, 1, plan_path=plan_path).state == pr.PART_STATE_PASSED
+
+    # Part 1 changed after the review: the state reads as changed.
+    changed = _plan_text(snapshot="第一项口径改了。").encode("utf-8")
+    plan_path.write_bytes(changed)
+    with db.readonly() as conn:
+        state = pr.query_plan_part_state(conn, repo_root, rel, 1, plan_path=plan_path)
+    assert state.state == pr.PART_STATE_CHANGED
+
+    # Part 2 is checked with the whole-body fingerprint: a Part 2 edit counts too.
+    raw2 = _plan_text(part2="第 2 部分的正文。").encode("utf-8")
+    plan_path.write_bytes(raw2)
+    _insert_plan_review(
+        db,
+        task_id="t-verdict2",
+        repo=repo_root,
+        rel=rel,
+        part=2,
+        scheme="triple",
+        status="converged",
+        converged=1,
+        body_norm_sha256=pt.body_norm_sha256(raw2),
+    )
+    with db.readonly() as conn:
+        state2 = pr.query_plan_part_state(conn, repo_root, rel, 2, plan_path=plan_path)
+    assert state2.state == pr.PART_STATE_PASSED
+    plan_path.write_bytes(_plan_text(part2="第 2 部分的正文改了。").encode("utf-8"))
+    with db.readonly() as conn:
+        state3 = pr.query_plan_part_state(conn, repo_root, rel, 2, plan_path=plan_path)
+    assert state3.state == pr.PART_STATE_CHANGED
+
+
+# ------------------------------------------------------------------ schema / cli
+
+
+def test_new_tables_and_columns_created(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    with db.readonly() as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        task_cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        pr_cols = {r["name"] for r in conn.execute("PRAGMA table_info(plan_reviews)").fetchall()}
+    assert {
+        "plan_lane_turns",
+        "plan_lanes",
+        "plan_findings",
+        "plan_objections",
+        "user_quotes",
+        "quote_plan_links",
+        "plan_exam_results",
+        "plan_exam_due",
+        "plan_notices",
+    }.issubset(tables)
+    assert "review_lane" in task_cols
+    assert {
+        "scheme",
+        "part1_sha256",
+        "body_norm_sha256",
+        "plan_copy_path",
+        "rules_commit",
+        "table_sha256",
+        "round_no",
+        "counts_round",
+        "plan_scale",
+        "user_notice",
+    }.issubset(pr_cols)
+
+
+def test_plan_gate_status_shows_scheme(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    rc, out, err = _run_plan_gate("status", state_dir=state_dir)
+    assert rc == 0, err
+    payload = json.loads(out)
+    assert payload["scheme"] == "legacy"
+
+    db = BrokerDB(state_dir / "state.db")
+    db.set_plan_gate_scheme("triple")
+    rc2, out2, err2 = _run_plan_gate("status", state_dir=state_dir)
+    assert rc2 == 0, err2
+    assert json.loads(out2)["scheme"] == "triple"
+
+
+def test_set_scheme_command_sets_flag(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    rc, _out, err = _run_plan_gate("set-scheme", state_dir=state_dir, scheme="legacy")
+    assert rc == 0, err
+    with sqlite3.connect(state_dir / "state.db") as conn:
+        flags = dict(conn.execute("SELECT key, value FROM runtime_flags").fetchall())
+    assert flags[PLAN_GATE_REVIEW_SCHEME_FLAG_KEY] == "legacy"
+
+    rc2, _out2, err2 = _run_plan_gate("set-scheme", state_dir=state_dir, scheme="triple")
+    assert rc2 == 0, err2
+    with sqlite3.connect(state_dir / "state.db") as conn:
+        flags2 = dict(conn.execute("SELECT key, value FROM runtime_flags").fetchall())
+    assert flags2[PLAN_GATE_REVIEW_SCHEME_FLAG_KEY] == "triple"
+
+
+def test_legacy_enable_output_is_unchanged(tmp_path: Path) -> None:
+    """With the marker off, the enable output stays byte-identical to the old one."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    rc, out, err = _run_plan_gate("enable", state_dir=state_dir)
+    assert rc == 0, err
+    payload = json.loads(out)
+    assert payload["action"] == "enable"
+    assert payload["enabled"] is True
+    assert payload["shared_rule_dictionary_path"] is None
+    assert set(payload) == {"action", "enabled", "shared_rule_dictionary_path", "db_path"}
+
+
+# ------------------------------------------------------------------ config
+
+
+def test_plan_review_yaml_defaults_and_overrides(tmp_path: Path) -> None:
+    settings, warnings = load_plan_review_settings(None)
+    assert warnings == []
+    assert settings.part1_char_limit == 3000
+    assert settings.exam_max_false_positives is None
+    assert settings.exam_repeats_enable == 2
+    assert settings.exam_repeats_periodic == 1
+    assert settings.exam_interval_days == 14
+    assert settings.exam_recent_start_minutes == 60
+    assert settings.exam_max_failed_starts == 3
+    assert settings.parent_gone_minutes == 10
+    assert settings.max_reasks == 2
+    assert settings.adversary_batch_size == 40
+    assert settings.min_quote_chars == 6
+    assert settings.quote_lookback_days == 30
+
+    path = tmp_path / "plan_review.yaml"
+    path.write_text(
+        "part1_char_limit: 1200\nexam_max_false_positives: 0.5\nmin_quote_chars: 8\n",
+        encoding="utf-8",
+    )
+    settings2, warnings2 = load_plan_review_settings(path)
+    assert warnings2 == []
+    assert settings2.part1_char_limit == 1200
+    assert settings2.exam_max_false_positives == 0.5
+    assert settings2.min_quote_chars == 8
+    assert settings2.adversary_batch_size == 40
+
+
+def test_part1_char_limit_is_configurable(tmp_path: Path) -> None:
+    text = _plan_text()
+    report_default = pt.evaluate_part1(text)
+    assert report_default.limit == 3000
+    report_small = pt.evaluate_part1(text, limit=10)
+    assert report_small.limit == 10
+    assert report_small.over_limit is True
+    assert report_default.over_limit is False

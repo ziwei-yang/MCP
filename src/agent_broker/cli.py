@@ -364,20 +364,46 @@ def _cmd_mainchat_scan(ns: argparse.Namespace) -> int:
     return 0
 
 
+def _triple_enable_blockers(db: BrokerDB, shared_dict_path: str | None) -> list[str]:
+    """What is still missing before the new (three-lane) review may be switched on."""
+    from agent_broker import plan_review as pr
+    from agent_broker.config import load_plan_review_settings, plan_review_settings_path
+    from agent_broker.rule_book import rules_repo_from_dictionary_path
+
+    settings, _warnings = load_plan_review_settings(plan_review_settings_path())
+    rules_repo = None
+    if shared_dict_path:
+        rules_repo = rules_repo_from_dictionary_path(Path(shared_dict_path))
+    with db.readonly() as conn:
+        check = pr.check_triple_enable_preconditions(conn, rules_repo=rules_repo, settings=settings)
+    return list(check.blockers)
+
+
 def _cmd_plan_gate(ns: argparse.Namespace) -> int:
-    """`agent-broker plan-gate {status,enable,disable}`: manage DB-backed apply plan gate without load_config()."""
-    from agent_broker.db import BrokerDB, read_plan_gate_settings_readonly
+    """`agent-broker plan-gate {status,enable,disable,set-scheme}`: manage DB-backed apply plan gate without load_config()."""
+    from agent_broker.db import (
+        BrokerDB,
+        read_plan_gate_scheme_readonly,
+        read_plan_gate_settings_readonly,
+    )
     from agent_broker.rule_dict import has_usable_code_classifier, load_dictionary_file
 
     action = getattr(ns, "action", None)
     shared_dict_arg = getattr(ns, "shared_dict", None)
+    scheme_arg = getattr(ns, "scheme", None)
     sdir = _state_dir_arg(ns)
     db_path = sdir / "state.db"
 
-    if action not in ("status", "enable", "disable"):
-        return _err(f"unknown plan-gate action {action!r}; expected status, enable, or disable")
+    if action not in ("status", "enable", "disable", "set-scheme"):
+        return _err(
+            f"unknown plan-gate action {action!r}; expected status, enable, disable, or set-scheme"
+        )
     if action != "enable" and shared_dict_arg is not None:
         return _err("--shared-dict is only valid with 'plan-gate enable'")
+    if action == "set-scheme" and scheme_arg not in ("legacy", "triple"):
+        return _err("plan-gate set-scheme needs --scheme legacy or --scheme triple")
+    if action == "enable" and scheme_arg not in (None, "legacy", "triple"):
+        return _err("plan-gate enable needs --scheme legacy or --scheme triple")
 
     if action == "status":
         enabled, shared_dict = read_plan_gate_settings_readonly(db_path)
@@ -386,6 +412,7 @@ def _cmd_plan_gate(ns: argparse.Namespace) -> int:
                 {
                     "action": "status",
                     "enabled": enabled,
+                    "scheme": read_plan_gate_scheme_readonly(db_path),
                     "shared_rule_dictionary_path": shared_dict,
                     "db_path": str(db_path),
                     "db_exists": db_path.is_file(),
@@ -418,19 +445,47 @@ def _cmd_plan_gate(ns: argparse.Namespace) -> int:
                     f"--shared-dict at {sp} is unreadable or has no usable edit_code classification config"
                 )
             resolved_shared_dict = str(sp)
+        _enabled_now, shared_dict_now = db.get_plan_gate_settings()
+        effective_shared_dict = resolved_shared_dict or shared_dict_now
+        if scheme_arg == "triple":
+            blockers = _triple_enable_blockers(db, effective_shared_dict)
+            if blockers:
+                return _err("plan-gate enable --scheme triple 还不能开：" + "；".join(blockers))
+        settings: dict[str, object] = {"enabled": True}
         if resolved_shared_dict is not None:
-            enabled, shared_dict = db.set_plan_gate_settings(
-                enabled=True,
-                shared_rule_dictionary_path=resolved_shared_dict,
-            )
-        else:
-            enabled, shared_dict = db.set_plan_gate_settings(enabled=True)
+            settings["shared_rule_dictionary_path"] = resolved_shared_dict
+        if scheme_arg is not None:
+            settings["review_scheme"] = scheme_arg
+        enabled, shared_dict = db.set_plan_gate_settings(**settings)
         print(
             json.dumps(
                 {
                     "action": "enable",
                     "enabled": enabled,
                     "shared_rule_dictionary_path": shared_dict,
+                    "db_path": str(db_path),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if action == "set-scheme":
+        db = BrokerDB(db_path)
+        enabled_now, shared_dict_now = db.get_plan_gate_settings()
+        if enabled_now and scheme_arg == "triple":
+            blockers = _triple_enable_blockers(db, shared_dict_now)
+            if blockers:
+                return _err("plan-gate set-scheme triple 还不能开：" + "；".join(blockers))
+        db.set_plan_gate_scheme(str(scheme_arg))
+        print(
+            json.dumps(
+                {
+                    "action": "set-scheme",
+                    "scheme": scheme_arg,
+                    "enabled": enabled_now,
+                    "shared_rule_dictionary_path": shared_dict_now,
                     "db_path": str(db_path),
                 },
                 ensure_ascii=False,
@@ -790,7 +845,14 @@ def main(argv: list[str] | None = None) -> int:
         "plan-gate",
         help="Inspect, enable, or disable the DB-backed apply plan-review gate",
     )
-    p_pg.add_argument("action", choices=("status", "enable", "disable"))
+    p_pg.add_argument("action", choices=("status", "enable", "disable", "set-scheme"))
+    p_pg.add_argument(
+        "--scheme",
+        dest="scheme",
+        choices=("legacy", "triple"),
+        default=None,
+        help="Review scheme for new plans: legacy (the old way) or triple (the new three-lane review)",
+    )
     p_pg.add_argument(
         "--shared-dict",
         dest="shared_dict",

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import hashlib
 import os
 from pathlib import Path
@@ -1578,3 +1578,140 @@ pools:
         workers: ["agy_opus_acc01", "neo_acc01", "opus_acc01"]
         announce_fallback: true
 """
+
+
+# ---------------------------------------------------------------------------
+# plan_review.yaml: the optional companion file for the new plan review
+# ---------------------------------------------------------------------------
+
+PLAN_REVIEW_YAML_NAME = "plan_review.yaml"
+PLAN_REVIEW_SETTINGS_ENV = "AGENT_BROKER_PLAN_REVIEW"
+
+# Settings the user decides (values fixed by the plan; changing them needs the user's word).
+_PLAN_REVIEW_USER_KEYS = ("part1_char_limit", "exam_max_false_positives")
+# Settings the implementation decides (documented defaults; changing them needs no one).
+_PLAN_REVIEW_IMPL_KEYS = (
+    "exam_repeats_enable",
+    "exam_repeats_periodic",
+    "exam_interval_days",
+    "exam_recent_start_minutes",
+    "exam_max_failed_starts",
+    "parent_gone_minutes",
+    "max_reasks",
+    "max_lane_families",
+    "adversary_batch_size",
+    "min_quote_chars",
+    "quote_lookback_days",
+)
+PLAN_REVIEW_KEYS = _PLAN_REVIEW_USER_KEYS + _PLAN_REVIEW_IMPL_KEYS
+
+
+@dataclass(frozen=True)
+class PlanReviewSettings:
+    """Values the new (three-lane) plan review reads; the old way needs none of them."""
+
+    part1_char_limit: int = 3000
+    exam_max_false_positives: float | None = None
+    exam_repeats_enable: int = 2
+    exam_repeats_periodic: int = 1
+    exam_interval_days: int = 14
+    exam_recent_start_minutes: int = 60
+    exam_max_failed_starts: int = 3
+    parent_gone_minutes: int = 10
+    max_reasks: int = 2
+    # None means "no separate cap": every exam-passed family gets one try (plan §10).
+    max_lane_families: int | None = None
+    adversary_batch_size: int = 40
+    min_quote_chars: int = 6
+    quote_lookback_days: int = 30
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "part1_char_limit": self.part1_char_limit,
+            "exam_max_false_positives": self.exam_max_false_positives,
+            "exam_repeats_enable": self.exam_repeats_enable,
+            "exam_repeats_periodic": self.exam_repeats_periodic,
+            "exam_interval_days": self.exam_interval_days,
+            "exam_recent_start_minutes": self.exam_recent_start_minutes,
+            "exam_max_failed_starts": self.exam_max_failed_starts,
+            "parent_gone_minutes": self.parent_gone_minutes,
+            "max_reasks": self.max_reasks,
+            "max_lane_families": self.max_lane_families,
+            "adversary_batch_size": self.adversary_batch_size,
+            "min_quote_chars": self.min_quote_chars,
+            "quote_lookback_days": self.quote_lookback_days,
+        }
+
+
+def plan_review_settings_path(config_path: Path | str | None = None) -> Path:
+    """Where plan_review.yaml lives: the env var wins, then next to config.yaml, then the default dir."""
+    env_path = os.environ.get(PLAN_REVIEW_SETTINGS_ENV, "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    if config_path is not None:
+        return Path(config_path).expanduser().parent / PLAN_REVIEW_YAML_NAME
+    return Path.home() / ".config" / "agent-broker" / PLAN_REVIEW_YAML_NAME
+
+
+def _plan_review_int(raw: Any, key: str, warnings: list[str], *, min_value: int = 1) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < min_value:
+        warnings.append(f"plan_review.yaml：{key} 的值 {raw!r} 不对，要 >= {min_value} 的整数，用默认值")
+        return getattr(PlanReviewSettings(), key)
+    return raw
+
+
+def load_plan_review_settings(
+    path: Path | str | None,
+) -> tuple[PlanReviewSettings, list[str]]:
+    """Read the optional plan_review.yaml. Missing file -> defaults; bad values -> defaults + warnings.
+
+    The file is optional on purpose: without it the new review keeps its documented
+    default values, and the two values the user must decide stay unset (the new review
+    cannot be switched on until they are set).
+    """
+    defaults = PlanReviewSettings()
+    if path is None:
+        return defaults, []
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return defaults, []
+    try:
+        raw_text = p.read_text(encoding="utf-8")
+    except OSError as exc:
+        return defaults, [f"plan_review.yaml：读不出来（{exc}），用默认值"]
+    try:
+        data = yaml.load(raw_text, Loader=_UniqueKeySafeLoader)
+    except Exception as exc:
+        return defaults, [f"plan_review.yaml：不是合法的 YAML（{exc}），用默认值"]
+    if data is None:
+        return defaults, []
+    if not isinstance(data, dict):
+        return defaults, ["plan_review.yaml：顶层要是一个映射，用默认值"]
+    root = data.get("plan_review") if isinstance(data.get("plan_review"), dict) else data
+
+    warnings: list[str] = []
+    values: dict[str, Any] = {}
+    for key in PLAN_REVIEW_KEYS:
+        if key not in root:
+            continue
+        raw = root[key]
+        if key == "exam_max_false_positives":
+            if raw is None:
+                values[key] = None
+            elif isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0:
+                warnings.append(f"plan_review.yaml：{key} 的值 {raw!r} 不对，要是不小于 0 的数，用默认值")
+            else:
+                values[key] = float(raw)
+            continue
+        if key == "max_lane_families":
+            if raw is None:
+                values[key] = None
+            else:
+                values[key] = _plan_review_int(raw, key, warnings, min_value=1)
+            continue
+        values[key] = _plan_review_int(raw, key, warnings, min_value=1)
+
+    unknown = sorted(set(root) - set(PLAN_REVIEW_KEYS))
+    for key in unknown:
+        warnings.append(f"plan_review.yaml：{key} 不认识，忽略")
+    return PlanReviewSettings(**values), warnings

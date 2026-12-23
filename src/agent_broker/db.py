@@ -314,10 +314,153 @@ CREATE TABLE IF NOT EXISTS plan_apply_hook_checks (
 
 CREATE INDEX IF NOT EXISTS idx_plan_apply_hook_checks_lookup
     ON plan_apply_hook_checks(task_id, turn_id, patch_sha256, id DESC);
+
+CREATE TABLE IF NOT EXISTS plan_lane_turns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    review_id INTEGER NOT NULL,
+    task_id TEXT NOT NULL,
+    turn_id INTEGER NOT NULL,
+    lane TEXT NOT NULL,
+    batch_no INTEGER NOT NULL DEFAULT 1,
+    is_reask INTEGER NOT NULL DEFAULT 0 CHECK (is_reask IN (0, 1)),
+    reply_text TEXT,
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_lane_turns_review
+    ON plan_lane_turns(review_id, lane, id);
+
+CREATE TABLE IF NOT EXISTS plan_lanes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    review_id INTEGER NOT NULL,
+    lane TEXT NOT NULL,
+    model_index INTEGER NOT NULL DEFAULT 1,
+    model_family TEXT,
+    model TEXT,
+    reask_count INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    result_json TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL,
+    UNIQUE (review_id, lane, model_index)
+);
+
+CREATE TABLE IF NOT EXISTS plan_findings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    review_id INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    rule_id INTEGER,
+    rule_quote TEXT,
+    plan_quote TEXT,
+    checked_places TEXT,
+    missing_content TEXT,
+    reason TEXT,
+    must_fix INTEGER NOT NULL DEFAULT 0 CHECK (must_fix IN (0, 1)),
+    locator TEXT,
+    status TEXT NOT NULL DEFAULT 'open',
+    created_at REAL NOT NULL,
+    updated_at REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_findings_review
+    ON plan_findings(review_id, status, id);
+
+CREATE TABLE IF NOT EXISTS plan_objections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    finding_id INTEGER NOT NULL,
+    author_reason TEXT,
+    review_model TEXT,
+    review_verdict TEXT,
+    user_decision TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_objections_finding
+    ON plan_objections(finding_id, id);
+
+CREATE TABLE IF NOT EXISTS user_quotes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    purpose TEXT NOT NULL,
+    plan_repo_root TEXT,
+    plan_rel_path TEXT,
+    plan_part INTEGER,
+    finding_id INTEGER,
+    quote TEXT NOT NULL,
+    source_file TEXT,
+    session_id TEXT,
+    message_id TEXT,
+    quoted_at REAL,
+    context TEXT,
+    check_model TEXT,
+    check_result TEXT,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS quote_plan_links (
+    source TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    plan_repo_root TEXT,
+    plan_rel_path TEXT,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (source, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS plan_exam_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lane TEXT NOT NULL,
+    model_family TEXT NOT NULL,
+    model TEXT NOT NULL,
+    taskbook_version TEXT NOT NULL,
+    period_start REAL NOT NULL,
+    question_no TEXT NOT NULL,
+    repeat_no INTEGER NOT NULL DEFAULT 1,
+    rules_commit TEXT,
+    expected TEXT,
+    actual TEXT,
+    passed INTEGER NOT NULL CHECK (passed IN (0, 1)),
+    reason TEXT,
+    created_at REAL NOT NULL,
+    UNIQUE (lane, model_family, model, taskbook_version, period_start, question_no, repeat_no)
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_exam_results_period
+    ON plan_exam_results(lane, period_start);
+
+CREATE TABLE IF NOT EXISTS plan_exam_due (
+    lane TEXT NOT NULL,
+    model_family TEXT NOT NULL,
+    model TEXT NOT NULL,
+    taskbook_version TEXT NOT NULL,
+    period_start REAL NOT NULL,
+    last_done_start REAL,
+    next_due_at REAL,
+    last_started_at REAL,
+    failed_starts INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL,
+    PRIMARY KEY (lane, model_family, model, taskbook_version)
+);
+
+CREATE TABLE IF NOT EXISTS plan_notices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    delivered_at REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_notices_created
+    ON plan_notices(created_at);
 """
 
 PLAN_GATE_ENABLED_FLAG_KEY = "plan_gate.enabled"
 PLAN_GATE_SHARED_DICT_FLAG_KEY = "plan_gate.shared_rule_dictionary_path"
+# The marker for the new review scheme. It only matters while the total switch is on.
+PLAN_GATE_REVIEW_SCHEME_FLAG_KEY = "plan_gate.review_scheme"
+PLAN_GATE_REVIEW_SCHEMES = ("legacy", "triple")
+PLAN_GATE_DEFAULT_REVIEW_SCHEME = "legacy"
 PLAN_GATE_REQUIRED_TABLES = (
     "plan_reviews",
     "plan_apply_rejections",
@@ -332,6 +475,20 @@ PLAN_GATE_REQUIRED_APPLY_JOURNAL_COLUMNS = (
 _UNSET = object()
 
 
+def _plan_review_scheme(
+    conn: sqlite3.Connection,
+    plan_repo_root: str,
+    plan_rel_path: str,
+) -> str:
+    """The way this plan is reviewed right now (plan 4.2).
+
+    Legacy unless the new review is switched on and this plan counts as a new one.
+    """
+    from agent_broker.plan_review import scheme_for_plan
+
+    return scheme_for_plan(conn, plan_repo_root, plan_rel_path)
+
+
 def _read_plan_gate_settings_from_conn(conn: sqlite3.Connection) -> tuple[bool, str | None]:
     rows = conn.execute(
         "SELECT key, value FROM runtime_flags WHERE key IN (?, ?)",
@@ -343,6 +500,50 @@ def _read_plan_gate_settings_from_conn(conn: sqlite3.Connection) -> tuple[bool, 
     dict_raw = by_key.get(PLAN_GATE_SHARED_DICT_FLAG_KEY)
     shared_dict = str(dict_raw).strip() if dict_raw is not None and str(dict_raw).strip() else None
     return enabled, shared_dict
+
+
+def _read_plan_gate_scheme_from_conn(conn: sqlite3.Connection) -> str:
+    """The review scheme marker; a missing or unknown value means the old way."""
+    try:
+        row = conn.execute(
+            "SELECT value FROM runtime_flags WHERE key=?",
+            (PLAN_GATE_REVIEW_SCHEME_FLAG_KEY,),
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return PLAN_GATE_DEFAULT_REVIEW_SCHEME
+        raise
+    if row is None:
+        return PLAN_GATE_DEFAULT_REVIEW_SCHEME
+    value = str(row[0]).strip()
+    return value if value in PLAN_GATE_REVIEW_SCHEMES else PLAN_GATE_DEFAULT_REVIEW_SCHEME
+
+
+def read_plan_gate_scheme_readonly(
+    db_path: Path | str,
+    busy_timeout_ms: int = 800,
+) -> str:
+    """Strictly read-only read of the review scheme marker (never creates anything)."""
+    p = Path(db_path)
+    if not p.is_file():
+        return PLAN_GATE_DEFAULT_REVIEW_SCHEME
+    timeout_s = max(0.05, float(busy_timeout_ms) / 1000.0)
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(
+            f"{p.resolve().as_uri()}?mode=ro",
+            uri=True,
+            timeout=timeout_s,
+        )
+        conn.execute(f"PRAGMA busy_timeout={int(max(0, busy_timeout_ms))};")
+        return _read_plan_gate_scheme_from_conn(conn)
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return PLAN_GATE_DEFAULT_REVIEW_SCHEME
+        raise
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def read_plan_gate_settings_readonly(
@@ -648,6 +849,8 @@ class BrokerDB:
                     conn.execute("ALTER TABLE tasks ADD COLUMN parent_task_id TEXT")
                 if "plan_stage" not in task_cols:
                     conn.execute("ALTER TABLE tasks ADD COLUMN plan_stage TEXT")
+                if "review_lane" not in task_cols:
+                    conn.execute("ALTER TABLE tasks ADD COLUMN review_lane TEXT")
                 att_cols = {row["name"] for row in conn.execute("PRAGMA table_info(attempts)").fetchall()}
                 if "effort" not in att_cols:
                     conn.execute("ALTER TABLE attempts ADD COLUMN effort TEXT")
@@ -671,6 +874,17 @@ class BrokerDB:
                     ("reason", "TEXT"),
                     ("lanes_json", "TEXT"),
                     ("completed_at", "REAL"),
+                    # T8: the new (three-lane) review writes its own columns; all additive.
+                    ("scheme", "TEXT"),
+                    ("part1_sha256", "TEXT"),
+                    ("body_norm_sha256", "TEXT"),
+                    ("plan_copy_path", "TEXT"),
+                    ("rules_commit", "TEXT"),
+                    ("table_sha256", "TEXT"),
+                    ("round_no", "INTEGER"),
+                    ("counts_round", "INTEGER"),
+                    ("plan_scale", "TEXT"),
+                    ("user_notice", "TEXT"),
                 ):
                     if pr_col not in pr_cols:
                         conn.execute(f"ALTER TABLE plan_reviews ADD COLUMN {pr_col} {pr_type}")
@@ -1295,11 +1509,15 @@ class BrokerDB:
             # Persist pending plan review row in the same transaction for top-level plan-bound reviews.
             # Child fanout sub-tasks (parent_task_id IS NOT NULL) NEVER create rows in plan_reviews.
             if parent_val is None and plan_review is not None:
+                scheme = _plan_review_scheme(
+                    conn, plan_review.plan_repo_root, plan_review.plan_rel_path
+                )
                 conn.execute(
                     "INSERT INTO plan_reviews("
                     "review_task_id, review_turn_id, plan_repo_root, plan_rel_path, plan_part, "
-                    "submitted_path, submitted_body_sha256, submitted_has_marker, status, converged, created_at"
-                    ") VALUES (?, 1, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)",
+                    "submitted_path, submitted_body_sha256, submitted_has_marker, scheme, "
+                    "part1_sha256, body_norm_sha256, status, converged, created_at"
+                    ") VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)",
                     (
                         tid,
                         plan_review.plan_repo_root,
@@ -1308,6 +1526,9 @@ class BrokerDB:
                         plan_review.submitted_path,
                         plan_review.body_sha256,
                         1 if plan_review.has_marker else 0,
+                        scheme,
+                        plan_review.part1_sha256,
+                        plan_review.body_norm_sha256,
                         ts,
                     ),
                 )
@@ -1420,6 +1641,9 @@ class BrokerDB:
         submitted_path: str,
         submitted_body_sha256: str,
         submitted_has_marker: bool,
+        part1_sha256: str | None = None,
+        body_norm_sha256: str | None = None,
+        scheme: str | None = None,
         status: str = "pending",
         converged: bool = False,
         reason: str | None = None,
@@ -1429,12 +1653,14 @@ class BrokerDB:
         """Idempotently insert a ``plan_reviews`` row for ``(task_id, turn_id)`` if absent and return it."""
         ts = time.time() if now is None else now
         with self.immediate() as conn:
+            row_scheme = scheme or _plan_review_scheme(conn, plan_repo_root, plan_rel_path)
             conn.execute(
                 "INSERT OR IGNORE INTO plan_reviews("
                 "review_task_id, review_turn_id, plan_repo_root, plan_rel_path, plan_part, "
-                "submitted_path, submitted_body_sha256, submitted_has_marker, "
+                "submitted_path, submitted_body_sha256, submitted_has_marker, scheme, "
+                "part1_sha256, body_norm_sha256, "
                 "status, converged, reason, created_at, completed_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     task_id,
                     int(turn_id),
@@ -1444,6 +1670,9 @@ class BrokerDB:
                     submitted_path,
                     submitted_body_sha256,
                     1 if submitted_has_marker else 0,
+                    row_scheme,
+                    part1_sha256,
+                    body_norm_sha256,
                     status,
                     1 if converged else 0,
                     reason,
@@ -2621,11 +2850,30 @@ class BrokerDB:
         with self.readonly() as conn:
             return _read_plan_gate_settings_from_conn(conn)
 
+    def get_plan_gate_scheme(self) -> str:
+        """Read the review scheme marker: ``legacy`` (old way) or ``triple`` (new way)."""
+        with self.readonly() as conn:
+            return _read_plan_gate_scheme_from_conn(conn)
+
+    def set_plan_gate_scheme(self, scheme: str, *, now: float | None = None) -> str:
+        """Write the review scheme marker; it only matters while the total switch is on."""
+        if scheme not in PLAN_GATE_REVIEW_SCHEMES:
+            raise ValueError(f"review scheme must be one of {PLAN_GATE_REVIEW_SCHEMES} (got {scheme!r})")
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            conn.execute(
+                "INSERT INTO runtime_flags(key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (PLAN_GATE_REVIEW_SCHEME_FLAG_KEY, scheme, ts),
+            )
+        return scheme
+
     def set_plan_gate_settings(
         self,
         *,
         enabled: bool | None = None,
         shared_rule_dictionary_path: str | None | object = _UNSET,
+        review_scheme: str | None = None,
         now: float | None = None,
     ) -> tuple[bool, str | None]:
         """Atomically update plan-gate ``runtime_flags`` entries and return the resulting settings."""
@@ -2648,5 +2896,15 @@ class BrokerDB:
                     "INSERT INTO runtime_flags(key, value, updated_at) VALUES (?, ?, ?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
                     (PLAN_GATE_SHARED_DICT_FLAG_KEY, val, ts),
+                )
+            if review_scheme is not None:
+                if review_scheme not in PLAN_GATE_REVIEW_SCHEMES:
+                    raise ValueError(
+                        f"review scheme must be one of {PLAN_GATE_REVIEW_SCHEMES} (got {review_scheme!r})"
+                    )
+                conn.execute(
+                    "INSERT INTO runtime_flags(key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    (PLAN_GATE_REVIEW_SCHEME_FLAG_KEY, review_scheme, ts),
                 )
             return _read_plan_gate_settings_from_conn(conn)

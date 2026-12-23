@@ -10,9 +10,15 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Sequence, TYPE_CHECKING
 
-from agent_broker.db import BrokerDBError, query_latest_plan_review_for_plan
+from agent_broker import plan_text
+from agent_broker.db import (
+    BrokerDBError,
+    PLAN_GATE_ENABLED_FLAG_KEY,
+    PLAN_GATE_REVIEW_SCHEME_FLAG_KEY,
+    query_latest_plan_review_for_plan,
+)
 from agent_broker.models import (
     ApplyStatus,
     AttemptStatus,
@@ -26,7 +32,11 @@ from agent_broker.principles import (
     _resolve_common_git_dir,
     _resolve_git_main_checkout,
 )
+from agent_broker.rule_book import load_rule_book
 from agent_broker.rule_dict import classify_rel_path, load_dictionary_for_apply
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from agent_broker.config import PlanReviewSettings
 
 # Standalone marker line separating the reviewed plan body from post-body review records/status.
 PLAN_BODY_END_MARKER = "<!-- plan-body-end：这一行之前是送审的正文，之后的内容不算正文 -->"
@@ -108,6 +118,8 @@ class PlanReviewBinding:
     submitted_path: str
     body_sha256: str
     has_marker: bool
+    part1_sha256: str | None = None
+    body_norm_sha256: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -117,6 +129,8 @@ class PlanReviewBinding:
             "submitted_path": self.submitted_path,
             "body_sha256": self.body_sha256,
             "has_marker": self.has_marker,
+            "part1_sha256": self.part1_sha256,
+            "body_norm_sha256": self.body_norm_sha256,
         }
 
 
@@ -303,6 +317,10 @@ def build_plan_review_binding(
     part = validate_plan_part(plan_part)
     ident = resolve_plan_identity(raw_path, base_repo_root=base_repo_root)
     fp = compute_plan_body_fingerprint(Path(ident.submitted_path))
+    try:
+        prints = compute_plan_fingerprints(Path(ident.submitted_path))
+    except (OSError, UnicodeDecodeError):
+        prints = None
     return PlanReviewBinding(
         plan_repo_root=ident.plan_repo_root,
         plan_rel_path=ident.plan_rel_path,
@@ -310,6 +328,8 @@ def build_plan_review_binding(
         submitted_path=ident.submitted_path,
         body_sha256=fp.sha256,
         has_marker=fp.has_marker,
+        part1_sha256=prints.part1_sha256 if prints else None,
+        body_norm_sha256=prints.body_norm_sha256 if prints else None,
     )
 
 
@@ -1781,3 +1801,267 @@ def precheck_apply_for_hook(
         manifest=manifest,
         turn_prompts=turn_prompts,
     )
+
+
+# ---------------------------------------------------------------------------
+# Review scheme, fingerprints and part state (plan T8)
+# ---------------------------------------------------------------------------
+
+REVIEW_SCHEME_LEGACY = "legacy"
+REVIEW_SCHEME_TRIPLE = "triple"
+
+# Statuses that count as a verdict of the new review (plan 4.9): the three-lane
+# verdicts and the program verdicts. Waiting, failed, cancelled, lanes_incomplete
+# and advisory rows are skipped wherever they sit.
+VERDICT_REVIEW_STATUSES = (
+    "converged",
+    "not_converged",
+    "needs_user",
+    "precheck_rejected",
+    "part1_not_passed",
+)
+
+PART_STATE_PASSED = "passed"
+PART_STATE_NOT_PASSED = "not_passed"
+PART_STATE_NOT_REVIEWED = "not_reviewed"
+PART_STATE_CHANGED = "changed"
+
+# The lanes the new review runs (plan 4.7).
+REVIEW_LANES = ("forward1", "forward2", "adversary")
+
+
+def plan_gate_enabled(conn: sqlite3.Connection) -> bool:
+    """Whether the total switch is on. Off means: everything runs the old way."""
+    try:
+        row = conn.execute(
+            "SELECT value FROM runtime_flags WHERE key=?", (PLAN_GATE_ENABLED_FLAG_KEY,)
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    if row is None:
+        return False
+    return str(row[0]).strip() == "1"
+
+
+def current_scheme(conn: sqlite3.Connection) -> str:
+    """The review scheme marker: legacy (old way) or triple (new way)."""
+    try:
+        row = conn.execute(
+            "SELECT value FROM runtime_flags WHERE key=?", (PLAN_GATE_REVIEW_SCHEME_FLAG_KEY,)
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return REVIEW_SCHEME_LEGACY
+    if row is None:
+        return REVIEW_SCHEME_LEGACY
+    value = str(row[0]).strip()
+    return value if value in (REVIEW_SCHEME_LEGACY, REVIEW_SCHEME_TRIPLE) else REVIEW_SCHEME_LEGACY
+
+
+def first_plan_review_row(
+    conn: sqlite3.Connection,
+    plan_repo_root: str,
+    plan_rel_path: str,
+) -> dict[str, Any] | None:
+    """The first review row ever written for this plan file (lowest id)."""
+    row = conn.execute(
+        "SELECT * FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? ORDER BY id ASC LIMIT 1",
+        (plan_repo_root, plan_rel_path),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def scheme_for_plan(
+    conn: sqlite3.Connection,
+    plan_repo_root: str,
+    plan_rel_path: str,
+) -> str:
+    """Which way this plan is reviewed (plan 4.2).
+
+    The switch decides for everyone: off, everything runs the old way. On, a plan
+    that was never reviewed before is a new plan, and a plan that was first
+    reviewed before the switch was on keeps the old way for good.
+    """
+    if not plan_gate_enabled(conn) or current_scheme(conn) != REVIEW_SCHEME_TRIPLE:
+        return REVIEW_SCHEME_LEGACY
+    first = first_plan_review_row(conn, plan_repo_root, plan_rel_path)
+    if first is None:
+        return REVIEW_SCHEME_TRIPLE
+    return REVIEW_SCHEME_TRIPLE if first.get("scheme") == REVIEW_SCHEME_TRIPLE else REVIEW_SCHEME_LEGACY
+
+
+@dataclass(frozen=True)
+class PlanFingerprints:
+    """The two fingerprints of a plan file: Part 1 and the whole body."""
+
+    part1_sha256: str
+    body_norm_sha256: str
+
+
+def compute_plan_fingerprints(path: Path) -> PlanFingerprints:
+    """Fingerprint a plan file: Part 1 (status line excluded) and Part 1 + Part 2."""
+    raw = Path(path).read_bytes()
+    return PlanFingerprints(
+        part1_sha256=plan_text.part1_sha256(raw),
+        body_norm_sha256=plan_text.body_norm_sha256(raw),
+    )
+
+
+@dataclass(frozen=True)
+class PlanPartState:
+    """What one part of one plan is right now (plan 4.9)."""
+
+    state: str
+    record: dict[str, Any] | None
+    reason: str
+
+    @property
+    def passed(self) -> bool:
+        return self.state == PART_STATE_PASSED
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "state": self.state,
+            "passed": self.passed,
+            "reason": self.reason,
+            "record": self.record,
+        }
+
+
+def query_plan_part_state(
+    conn: sqlite3.Connection,
+    plan_repo_root: str,
+    plan_rel_path: str,
+    plan_part: Any,
+    *,
+    plan_path: Path | None = None,
+) -> PlanPartState:
+    """The state of one part of one plan: passed, not passed, not reviewed or changed.
+
+    Only the new review's verdict rows count: the latest one that says something.
+    Rows that are still running, failed, cancelled, incomplete or advisory are
+    skipped, and so are the rows of the old way.
+    """
+    part = validate_plan_part(plan_part)
+    placeholders = ",".join("?" for _ in VERDICT_REVIEW_STATUSES)
+    row = conn.execute(
+        "SELECT * FROM plan_reviews "
+        "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? AND scheme=? "
+        f"AND status IN ({placeholders}) ORDER BY id DESC LIMIT 1",
+        (
+            plan_repo_root,
+            plan_rel_path,
+            part,
+            REVIEW_SCHEME_TRIPLE,
+            *VERDICT_REVIEW_STATUSES,
+        ),
+    ).fetchone()
+    if row is None:
+        return PlanPartState(PART_STATE_NOT_REVIEWED, None, "没有新审核判出结果的记录")
+    record = dict(row)
+    passed = str(record.get("status") or "") == "converged" and int(record.get("converged") or 0) == 1
+    stored = record.get("part1_sha256") if part == 1 else record.get("body_norm_sha256")
+    if stored:
+        target = (
+            Path(plan_path)
+            if plan_path is not None
+            else main_checkout_plan_path(plan_repo_root, plan_rel_path)
+        )
+        try:
+            prints = compute_plan_fingerprints(target)
+        except (OSError, UnicodeDecodeError):
+            return PlanPartState(PART_STATE_CHANGED, record, "计划文件读不出来，没法核对指纹")
+        current = prints.part1_sha256 if part == 1 else prints.body_norm_sha256
+        if current != stored:
+            return PlanPartState(PART_STATE_CHANGED, record, "计划在审核之后改过")
+    if passed:
+        return PlanPartState(PART_STATE_PASSED, record, "通过了")
+    return PlanPartState(PART_STATE_NOT_PASSED, record, "没通过")
+
+
+def _latest_period_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The rows of the most recent exam period, per lane."""
+    latest: dict[str, float] = {}
+    for r in rows:
+        lane = str(r.get("lane") or "")
+        period = float(r.get("period_start") or 0.0)
+        if lane not in latest or period > latest[lane]:
+            latest[lane] = period
+    return [
+        r
+        for r in rows
+        if float(r.get("period_start") or 0.0) == latest.get(str(r.get("lane") or ""))
+    ]
+
+
+def exam_lane_status(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Which lanes have exam-passed models in the most recent exam period."""
+    rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT lane, model_family, model, period_start, passed FROM plan_exam_results ORDER BY id DESC"
+        ).fetchall()
+    ]
+    latest = _latest_period_rows(rows)
+    program_rows = [r for r in latest if str(r.get("lane")) == "program"]
+    lanes: dict[str, list[str]] = {}
+    families: list[str | None] = []
+    for lane in REVIEW_LANES:
+        passed = [
+            str(r.get("model_family"))
+            for r in latest
+            if str(r.get("lane")) == lane and int(r.get("passed") or 0) == 1
+        ]
+        lanes[lane] = passed
+        families.append(passed[0] if passed else None)
+    distinct = all(f is not None for f in families) and len(set(families)) == len(REVIEW_LANES)
+    return {
+        "program_ok": bool(program_rows) and all(int(r.get("passed") or 0) == 1 for r in program_rows),
+        "lanes": lanes,
+        "families": families,
+        "distinct": distinct,
+    }
+
+
+@dataclass(frozen=True)
+class TripleEnableCheck:
+    """Whether the new review may be switched on, and why not."""
+
+    ok: bool
+    blockers: tuple[str, ...]
+    exam: dict[str, Any]
+
+
+def check_triple_enable_preconditions(
+    conn: sqlite3.Connection,
+    *,
+    rules_repo: Path | None,
+    settings: "PlanReviewSettings",
+) -> TripleEnableCheck:
+    """Everything that has to be in place before the new review may be switched on.
+
+    The table has to be final (its first line is exactly the approved status), the
+    exam has to have passed for the program and for three different model families,
+    and the user has to have set the false-positive limit.
+    """
+    blockers: list[str] = []
+    if settings.exam_max_false_positives is None:
+        blockers.append("误判限度 exam_max_false_positives 还没定")
+    if rules_repo is None:
+        blockers.append("规则仓位置定不出来（plan_gate.shared_rule_dictionary_path 没设）")
+    else:
+        try:
+            book = load_rule_book(rules_repo)
+        except (FileNotFoundError, RuntimeError, OSError) as exc:
+            blockers.append(f"规则仓读不出来：{exc}")
+        else:
+            if not book.ready_for_triple:
+                blockers.append("规则仓的检查表还没定稿（第一行要是「状态：使用者已定」）")
+    exam = exam_lane_status(conn)
+    if not exam["program_ok"]:
+        blockers.append("程序那一路的考试还没全过")
+    for lane in REVIEW_LANES:
+        if not exam["lanes"].get(lane):
+            blockers.append(f"{lane} 这一路没有考过的模型")
+    if not exam["distinct"]:
+        blockers.append("三路要三个不同的模型家族，现在排不出来")
+    return TripleEnableCheck(ok=not blockers, blockers=tuple(blockers), exam=exam)
