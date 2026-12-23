@@ -59,6 +59,7 @@ from agent_broker.plan_review import (
     SINGLE_LANE_STICKY_RESUME,
     PlanReviewBinding,
     PlanReviewSettlement,
+    REVIEW_SCHEME_TRIPLE,
     build_plan_review_binding,
     build_plan_review_prompt_section,
     compute_plan_body_fingerprint,
@@ -1177,6 +1178,37 @@ class BrokerService:
         parent_task, _ = self.db.get_task_and_turn(parent_task_id)
         return self.db.get_plan_review(parent_task_id, int(parent_task["latest_turn_id"]))
 
+    def _store_lane_reply(
+        self,
+        task: dict[str, Any],
+        turn: dict[str, Any],
+        reply_text: str | None,
+    ) -> None:
+        """A lane child stores its full final reply before it finishes (plan 4.3).
+
+        The summary of a turn is cut down, so the whole reply has to be written
+        into `plan_lane_turns` while the child still has it.
+        """
+        lane = str(task.get("review_lane") or "").strip()
+        if not lane or not reply_text:
+            return
+        parent_tid = task.get("parent_task_id")
+        if not parent_tid:
+            return
+        parent_pr = self._get_parent_current_plan_review(str(parent_tid))
+        if parent_pr is None:
+            return
+        try:
+            self.db.save_lane_turn(
+                review_id=int(parent_pr["id"]),
+                task_id=str(task["task_id"]),
+                turn_id=int(turn["turn_id"]),
+                lane=lane,
+                reply_text=reply_text,
+            )
+        except Exception:
+            pass
+
     def ensure_plan_review_before_run(
         self,
         task: dict[str, Any],
@@ -1844,7 +1876,7 @@ class BrokerService:
                 self.db.set_requested_worker(task_id, clean_worker)
                 task["requested_worker"] = clean_worker
 
-        _, invalid_declaration_reason = self.ensure_plan_review_before_run(task, turn)
+        pr_row, invalid_declaration_reason = self.ensure_plan_review_before_run(task, turn)
 
         self.refresh_quotas(
             config,
@@ -1852,6 +1884,20 @@ class BrokerService:
             requested_worker=clean_worker or task.get("requested_worker"),
             force=False,
         )
+
+        # The new review: three lanes, one model family each (plan T10). Only when the
+        # plan review row says so, nobody named a worker and there is no patch to
+        # review; everything else keeps the old way.
+        if (
+            pr_row is not None
+            and str(pr_row.get("scheme") or "") == REVIEW_SCHEME_TRIPLE
+            and not task.get("source_task_id")
+            and clean_worker is None
+            and not task.get("requested_worker")
+        ):
+            from agent_broker.plan_triple import run_triple_turn
+
+            return run_triple_turn(self, task, turn, pr_row, config=config, warnings=warnings)
 
         # Dual-model parallel review when review_policy.yaml sets fanout=2 (zero restart for legacy MCP sessions).
         policy = load_review_policy(self.config_path)
@@ -2288,6 +2334,8 @@ class BrokerService:
                                 model_id=str(resolved_model),
                                 status=final_status.value,
                             )
+                            # A lane child stores its full final reply before it finishes (plan 4.3).
+                            self._store_lane_reply(task, turn, parsed.final_reply_text)
                         else:
                             err_lbl = final_err.value if final_err else final_status.value
                             summary_obj["plan_review_lane"] = {
@@ -2333,6 +2381,19 @@ class BrokerService:
                                 submitted_has_marker=bool(cur_pr["submitted_has_marker"]),
                                 turn_status=final_status,
                             )
+                            if str(cur_pr.get("scheme") or "") == REVIEW_SCHEME_TRIPLE:
+                                # A named model does not run the three lanes; its answer is a
+                                # reference opinion only: not a pass, not a round (plan 4.7).
+                                plan_settlement = PlanReviewSettlement(
+                                    review_mode="single",
+                                    single_lane_reason=single_lane_reason,
+                                    status="advisory",
+                                    converged=False,
+                                    reason="点名单模型的参考意见，只作参考，不算通过、不占轮次",
+                                    completed_body_sha256=plan_settlement.completed_body_sha256,
+                                    completed_has_marker=plan_settlement.completed_has_marker,
+                                    lanes=plan_settlement.lanes,
+                                )
                             summary_obj["plan_review"] = plan_settlement.to_summary_dict()
                         elif pr_status in ("invalid_declaration", "plan_file_missing"):
                             pr_reason = str(cur_pr.get("reason") or pr_status)
@@ -2912,8 +2973,57 @@ class BrokerService:
                                 (evict_tid,),
                             )
 
+        pruned_plan_inputs = 0
+        plan_inputs_root = self.state_dir / "plan_inputs"
+        if plan_inputs_root.is_dir():
+            grouped: dict[tuple[Any, ...], list[tuple[Path, dict[str, Any]]]] = {}
+            for d in plan_inputs_root.iterdir():
+                if not d.is_dir():
+                    continue
+                if plan_inputs_root not in d.parents:
+                    continue
+                manifest: dict[str, Any] = {}
+                try:
+                    manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    manifest = {}
+                key = (
+                    str(manifest.get("plan_repo_root") or ""),
+                    str(manifest.get("plan_rel_path") or ""),
+                    int(manifest.get("plan_part") or 0),
+                )
+                grouped.setdefault(key, []).append((d, manifest))
+
+            def _copy_ts(item: tuple[Path, dict[str, Any]]) -> float:
+                d, manifest = item
+                try:
+                    return float(manifest.get("created_at") or 0.0)
+                except (TypeError, ValueError):
+                    return 0.0
+
+            for items in grouped.values():
+                ordered = sorted(items, key=_copy_ts)
+                keep: set[Path] = set()
+                if ordered:
+                    # The newest copy of this plan and part is always kept.
+                    keep.add(ordered[-1][0])
+                complete = [item for item in ordered if item[1].get("complete")]
+                if complete:
+                    # The last round that finished all three lanes is always kept.
+                    keep.add(complete[-1][0])
+                for d, _manifest in ordered:
+                    if d in keep:
+                        continue
+                    try:
+                        if _effective_mtime(d, None) < log_cutoff:
+                            shutil.rmtree(d, ignore_errors=True)
+                            pruned_plan_inputs += 1
+                    except OSError:
+                        pass
+
         return {
             "reaped_attempts": reaped,
+            "pruned_plan_inputs": pruned_plan_inputs,
             "pruned_logs": pruned_logs,
             "pruned_artifacts": pruned_artifacts,
             "pruned_sessions": pruned_sessions,

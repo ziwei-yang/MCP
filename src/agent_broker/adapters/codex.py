@@ -34,6 +34,26 @@ from agent_broker.models import (
 from agent_broker.proc import compute_cred_fingerprint
 
 
+def _inside_git_repo(workdir: Path) -> bool:
+    """Whether the working directory sits inside a git repository.
+
+    The codex CLI refuses to start outside a git repository unless
+    --skip-git-repo-check is given; the plan review of a plan that lives outside
+    a repository needs that flag.
+    """
+    try:
+        current = Path(workdir).resolve()
+    except OSError:
+        return True
+    for candidate in [current, *current.parents]:
+        try:
+            if (candidate / ".git").exists():
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _codex_home_dir(account: AccountConfig) -> Path:
     if account.auth_isolation.mode == "isolated" and "CODEX_HOME" in account.auth_isolation.env:
         return Path(os.path.expanduser(account.auth_isolation.env["CODEX_HOME"])).resolve()
@@ -269,6 +289,9 @@ class CodexAdapter:
             perm_args_fresh = ["--dangerously-bypass-approvals-and-sandbox"]
 
         effort_args = ["-c", f'model_reasoning_effort="{worker.effort}"'] if worker.effort else []
+        # Outside a git repository codex needs this flag, for a new session and for a
+        # resumed one alike.
+        git_args = [] if _inside_git_repo(workdir) else ["--skip-git-repo-check"]
         if session_id:
             cmd = [
                 driver.binary,
@@ -276,6 +299,7 @@ class CodexAdapter:
                 "resume",
                 session_id,
                 *perm_args_resume,
+                *git_args,
                 "--ignore-user-config",
                 "-m",
                 worker.model,
@@ -291,6 +315,7 @@ class CodexAdapter:
                 "-C",
                 str(workdir),
                 *perm_args_fresh,
+                *git_args,
                 "--ignore-user-config",
                 "-m",
                 worker.model,

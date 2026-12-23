@@ -369,6 +369,7 @@ CREATE INDEX IF NOT EXISTS idx_plan_findings_review
 CREATE TABLE IF NOT EXISTS plan_objections (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     finding_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT '待核对',
     author_reason TEXT,
     review_model TEXT,
     review_verdict TEXT,
@@ -888,6 +889,12 @@ class BrokerDB:
                 ):
                     if pr_col not in pr_cols:
                         conn.execute(f"ALTER TABLE plan_reviews ADD COLUMN {pr_col} {pr_type}")
+                # T8: the objection's own state column (pending -> to the user -> settled).
+                obj_cols = {row["name"] for row in conn.execute("PRAGMA table_info(plan_objections)").fetchall()}
+                if "status" not in obj_cols:
+                    conn.execute(
+                        "ALTER TABLE plan_objections ADD COLUMN status TEXT NOT NULL DEFAULT '待核对'"
+                    )
                 aj_cols = {row["name"] for row in conn.execute("PRAGMA table_info(apply_journals)").fetchall()}
                 for aj_col, aj_type in (
                     ("apply_category", "TEXT"),
@@ -2748,6 +2755,318 @@ class BrokerDB:
                 )
                 children.append((ctid, wid))
             return children
+
+    # --- Notices for the user (plan 4.3; written here once, used by T13/T14/T16/T18) ---
+
+    def add_plan_notice(self, kind: str, body: str, *, now: float | None = None) -> int:
+        """Write one thing the user has to know about into the plan_notices table."""
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            cur = conn.execute(
+                "INSERT INTO plan_notices(kind, body, created_at) VALUES (?, ?, ?)",
+                (str(kind), str(body), ts),
+            )
+            return int(cur.lastrowid or 0)
+
+    def mark_plan_notice_delivered(self, notice_id: int, *, now: float | None = None) -> bool:
+        """Record that a notice has been shown to the user."""
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            cur = conn.execute(
+                "UPDATE plan_notices SET delivered_at=? WHERE id=? AND delivered_at IS NULL",
+                (ts, int(notice_id)),
+            )
+            return cur.rowcount == 1
+
+    def list_plan_notices(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """The newest notices first."""
+        with self.readonly() as conn:
+            rows = conn.execute(
+                "SELECT * FROM plan_notices ORDER BY id DESC LIMIT ?", (int(limit),)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # --- Three-lane review helpers (plan T10) ---
+
+    def claim_lane_review_turn(
+        self,
+        task_id: str,
+        turn_id: int,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Move a queued plan-review turn to running for the three-lane review.
+
+        Only one row is touched, so a plain conditional UPDATE keeps two runners
+        from taking the same turn.
+        """
+        _ = now
+        with self.immediate() as conn:
+            turn = conn.execute(
+                "SELECT status FROM turns WHERE task_id=? AND turn_id=?", (task_id, turn_id)
+            ).fetchone()
+            if turn is None:
+                raise BrokerDBError(ErrorCode.PERMISSION_ERROR, f"Unknown turn ({task_id}, {turn_id})")
+            if str(turn["status"]) != AttemptStatus.QUEUED.value:
+                return False
+            cur = conn.execute(
+                "UPDATE turns SET status='running' WHERE task_id=? AND turn_id=? AND status='queued'",
+                (task_id, turn_id),
+            )
+            return cur.rowcount == 1
+
+    def add_lane_child(
+        self,
+        parent_task_id: str,
+        parent_turn_id: int,
+        *,
+        lane: str,
+        worker_id: str,
+        prompt: str,
+        review_id: int,
+        model_family: str | None = None,
+        model: str | None = None,
+        now: float | None = None,
+    ) -> str:
+        """Create one child task for one lane and its plan_lanes row.
+
+        The child task carries review_lane, so the runner knows which lane it
+        belongs to and stores the full final reply in plan_lane_turns.
+        """
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            parent = conn.execute("SELECT * FROM tasks WHERE task_id=?", (parent_task_id,)).fetchone()
+            if parent is None:
+                raise BrokerDBError(ErrorCode.PERMISSION_ERROR, f"Unknown task_id {parent_task_id}")
+            child_id = f"t-{uuid.uuid4().hex[:10]}"
+            conn.execute(
+                "INSERT INTO tasks("
+                "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
+                "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
+                "title, caller, step, requested_worker, parent_task_id, review_lane, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'none', NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    child_id,
+                    parent["role"],
+                    parent["mode"],
+                    parent["repo_root"],
+                    parent["workdir"],
+                    parent["target_branch"],
+                    parent["base_oid"],
+                    parent["title"],
+                    parent["caller"],
+                    parent["step"],
+                    worker_id,
+                    parent_task_id,
+                    str(lane),
+                    ts,
+                    ts,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES (?, 1, ?, 'queued', ?)",
+                (child_id, prompt, ts),
+            )
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM plan_lanes WHERE review_id=? AND lane=?",
+                (int(review_id), str(lane)),
+            ).fetchone()
+            model_index = int(row["n"]) + 1
+            conn.execute(
+                "INSERT INTO plan_lanes(review_id, lane, model_index, model_family, model, reask_count, "
+                "status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 'running', ?, ?)",
+                (
+                    int(review_id),
+                    str(lane),
+                    model_index,
+                    model_family,
+                    model,
+                    ts,
+                    ts,
+                ),
+            )
+            return child_id
+
+    def save_lane_turn(
+        self,
+        *,
+        review_id: int,
+        task_id: str,
+        turn_id: int,
+        lane: str,
+        reply_text: str | None,
+        batch_no: int = 1,
+        is_reask: int = 0,
+        now: float | None = None,
+    ) -> int:
+        """Store the full final reply of one lane turn (plan 4.3 plan_lane_turns)."""
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            existing = conn.execute(
+                "SELECT id FROM plan_lane_turns WHERE task_id=? AND turn_id=? AND lane=? "
+                "ORDER BY id DESC LIMIT 1",
+                (str(task_id), int(turn_id), str(lane)),
+            ).fetchone()
+            if existing is not None:
+                conn.execute(
+                    "UPDATE plan_lane_turns SET review_id=?, batch_no=?, is_reask=?, reply_text=? WHERE id=?",
+                    (int(review_id), int(batch_no), int(is_reask), reply_text, int(existing["id"])),
+                )
+                return int(existing["id"])
+            cur = conn.execute(
+                "INSERT INTO plan_lane_turns(review_id, task_id, turn_id, lane, batch_no, is_reask, "
+                "reply_text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    int(review_id),
+                    str(task_id),
+                    int(turn_id),
+                    str(lane),
+                    int(batch_no),
+                    int(is_reask),
+                    reply_text,
+                    ts,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def set_plan_review_inputs(
+        self,
+        review_task_id: str,
+        review_turn_id: int,
+        *,
+        part1_sha256: str | None = None,
+        body_norm_sha256: str | None = None,
+        plan_copy_path: str | None = None,
+        rules_commit: str | None = None,
+        table_sha256: str | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Store what the new review needs about the content it reviews (plan 4.3)."""
+        _ = now
+        columns = {
+            "part1_sha256": part1_sha256,
+            "body_norm_sha256": body_norm_sha256,
+            "plan_copy_path": plan_copy_path,
+            "rules_commit": rules_commit,
+            "table_sha256": table_sha256,
+        }
+        sets = [f"{col}=?" for col, val in columns.items() if val is not None]
+        if not sets:
+            return False
+        params = [val for val in columns.values() if val is not None]
+        params.extend([str(review_task_id), int(review_turn_id)])
+        with self.immediate() as conn:
+            cur = conn.execute(
+                f"UPDATE plan_reviews SET {', '.join(sets)} WHERE review_task_id=? AND review_turn_id=?",
+                params,
+            )
+            return cur.rowcount > 0
+
+    def get_lane_turns(self, review_id: int, lane: str | None = None) -> list[dict[str, Any]]:
+        """The stored lane turns of one review, oldest first."""
+        with self.readonly() as conn:
+            if lane is None:
+                rows = conn.execute(
+                    "SELECT * FROM plan_lane_turns WHERE review_id=? ORDER BY id ASC",
+                    (int(review_id),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM plan_lane_turns WHERE review_id=? AND lane=? ORDER BY id ASC",
+                    (int(review_id), str(lane)),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_lane_rows(self, review_id: int) -> list[dict[str, Any]]:
+        """The plan_lanes rows of one review."""
+        with self.readonly() as conn:
+            rows = conn.execute(
+                "SELECT * FROM plan_lanes WHERE review_id=? ORDER BY lane ASC, model_index ASC",
+                (int(review_id),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_lane_status(
+        self,
+        review_id: int,
+        lane: str,
+        status: str,
+        *,
+        model_index: int | None = None,
+        result: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> int:
+        """Record how one lane ended (valid / failed / invalid ...)."""
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            if model_index is None:
+                row = conn.execute(
+                    "SELECT id FROM plan_lanes WHERE review_id=? AND lane=? ORDER BY model_index DESC LIMIT 1",
+                    (int(review_id), str(lane)),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT id FROM plan_lanes WHERE review_id=? AND lane=? AND model_index=?",
+                    (int(review_id), str(lane), int(model_index)),
+                ).fetchone()
+            if row is None:
+                return 0
+            payload = json.dumps(result, ensure_ascii=False) if result is not None else None
+            cur = conn.execute(
+                "UPDATE plan_lanes SET status=?, result_json=?, updated_at=? WHERE id=?",
+                (str(status), payload, ts, int(row["id"])),
+            )
+            return cur.rowcount
+
+    def find_reusable_lanes(
+        self,
+        *,
+        plan_repo_root: str,
+        plan_rel_path: str,
+        plan_part: int,
+        content_sha256: str | None,
+        rules_commit: str | None,
+        taskbook_version: str | None,
+    ) -> list[dict[str, Any]]:
+        """The lanes of the newest incomplete round that may be reused (plan 4.7).
+
+        Only a lanes_incomplete record of the same content, the same rules commit
+        and the same taskbook version may be reused; a round that was judged
+        "not passed" is never reused.
+        """
+        with self.readonly() as conn:
+            rows = conn.execute(
+                "SELECT * FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
+                "AND status='lanes_incomplete' ORDER BY id DESC",
+                (str(plan_repo_root), str(plan_rel_path), int(plan_part)),
+            ).fetchall()
+        for row in rows:
+            record = dict(row)
+            if content_sha256:
+                stored = record.get("submitted_body_sha256")
+                if stored not in (None, content_sha256):
+                    continue
+            if rules_commit and record.get("rules_commit") not in (None, rules_commit):
+                continue
+            lanes = self.get_lane_rows(int(record["id"]))
+            reusable: list[dict[str, Any]] = []
+            for lane_row in lanes:
+                if str(lane_row.get("status") or "") != "valid":
+                    continue
+                if taskbook_version:
+                    try:
+                        stored_result = json.loads(lane_row.get("result_json") or "{}")
+                    except (TypeError, ValueError):
+                        stored_result = {}
+                    if isinstance(stored_result, dict) and stored_result.get("taskbook_version") not in (
+                        None,
+                        taskbook_version,
+                    ):
+                        continue
+                reusable.append(lane_row)
+            if reusable:
+                return reusable
+        return []
 
     def finalize_dual_review_turn(
         self,

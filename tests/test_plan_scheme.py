@@ -668,3 +668,58 @@ def test_part1_char_limit_is_configurable(tmp_path: Path) -> None:
     assert report_small.limit == 10
     assert report_small.over_limit is True
     assert report_default.over_limit is False
+
+
+# ---------------------------------------------- objection state and notices (plan 4.3)
+
+
+def test_objection_has_its_own_state_column(tmp_path: Path) -> None:
+    """An objection has its own state (pending, to the user, settled).
+
+    The state of the plan review row does not change with it, and there is no
+    "waiting for the user" state there (plan 4.3).
+    """
+    db = _db(tmp_path)
+    with db.readonly() as conn:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(plan_objections)").fetchall()}
+    assert "status" in cols
+
+    with db.immediate() as conn:
+        conn.execute(
+            "INSERT INTO plan_findings(review_id, source, kind, status, created_at)"
+            " VALUES (1, 'adversary', 'violation', 'open', ?)",
+            (time.time(),),
+        )
+        conn.execute(
+            "INSERT INTO plan_objections(finding_id, status, author_reason, created_at)"
+            " VALUES (1, '待核对', '作者的理由', ?)",
+            (time.time(),),
+        )
+    with db.readonly() as conn:
+        row = conn.execute("SELECT status, author_reason FROM plan_objections").fetchone()
+    assert row["status"] == "待核对"
+    assert row["author_reason"] == "作者的理由"
+
+    # The states of an objection are exactly the three of plan 4.3.
+    assert pr.OBJECTION_STATUSES == ("待核对", "待使用者定", "已定")
+    # No state of the plan review row waits for the user.
+    assert not any("wait" in status.lower() for status in pr.VERDICT_REVIEW_STATUSES)
+    assert not hasattr(pr, "PART_STATE_WAITING_FOR_USER")
+
+
+def test_plan_notice_write_function(tmp_path: Path) -> None:
+    """The notice table has one write function that everyone else uses."""
+    db = _db(tmp_path)
+    notice_id = db.add_plan_notice("lanes_incomplete", "三路凑不齐，缺反方")
+    assert notice_id > 0
+    notices = db.list_plan_notices()
+    assert len(notices) == 1
+    assert notices[0]["kind"] == "lanes_incomplete"
+    assert notices[0]["body"] == "三路凑不齐，缺反方"
+    assert notices[0]["created_at"] > 0
+    assert notices[0]["delivered_at"] is None
+
+    assert db.mark_plan_notice_delivered(notice_id) is True
+    assert db.mark_plan_notice_delivered(notice_id) is False
+    notices2 = db.list_plan_notices()
+    assert notices2[0]["delivered_at"] is not None

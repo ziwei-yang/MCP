@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
 import hashlib
@@ -16,6 +17,7 @@ from agent_broker.models import (
     ErrorCode,
     FanoutRouteDecision,
     Freshness,
+    LaneRouteDecision,
     RoleMode,
     RouteDecision,
     RuntimeRoutingState,
@@ -1292,6 +1294,172 @@ def canonical_model_family(model: str) -> str:
         return "volcengine"
     return low
 
+
+
+# ---------------------------------------------------------------------------
+# Three-lane routing (plan 4.7)
+# ---------------------------------------------------------------------------
+
+# Which model families each lane prefers, in order. This is a preference, not a
+# restriction: families that are not listed come after the listed ones.
+LANE_PRIORITY_FAMILIES: dict[str, tuple[str, ...]] = {
+    "forward1": ("claude-opus", "gemini-neon"),
+    "forward2": ("claude-opus", "gemini-neon"),
+    "adversary": ("minimax", "glm", "deepseek", "gpt"),
+}
+
+
+def _lane_priority(lane: str, family: str, tier_index: int) -> int:
+    """How good a family is for a lane (smaller is better)."""
+    order = LANE_PRIORITY_FAMILIES.get(lane, ())
+    if family in order:
+        return order.index(family)
+    return len(order) + tier_index
+
+
+def route_lanes(
+    config: BrokerConfig,
+    state: RuntimeRoutingState,
+    role_name: str,
+    *,
+    missing: Sequence[str],
+    used_families: Sequence[str] = (),
+    tried: Mapping[str, Sequence[str]] | None = None,
+    tried_workers: Mapping[str, Sequence[str]] | None = None,
+    passed: Mapping[str, Sequence[str]] | None = None,
+    subs: Subscriptions | None = None,
+) -> LaneRouteDecision:
+    """Pick a worker for every lane that is still missing (plan 4.7).
+
+    The whole set of lanes is picked at once, like the two-lane fanout does: every
+    combination of eligible workers with distinct model families is enumerated and
+    the best one wins. The lanes must end up with three different model families,
+    a family that is already busy on another lane is never used, Fable is never
+    used, and only models that passed the exam for that lane may enter.
+    """
+    lanes = [lane for lane in missing if lane]
+    if not lanes:
+        return LaneRouteDecision((), None, "no lane is missing")
+    role = config.roles.get(role_name)
+    if role is None:
+        return LaneRouteDecision((), ErrorCode.CONFIG_ERROR, f"unknown role {role_name}")
+    pool = config.pools.get(role.pool)
+    if pool is None or not pool.tiers:
+        return LaneRouteDecision((), ErrorCode.CONFIG_ERROR, f"unknown or empty pool {role.pool}")
+
+    used = {str(f) for f in used_families}
+    tried_map: dict[str, set[str]] = {
+        str(lane): {str(f) for f in families} for lane, families in (tried or {}).items()
+    }
+    tried_worker_map: dict[str, set[str]] = {
+        str(lane): {str(w) for w in workers} for lane, workers in (tried_workers or {}).items()
+    }
+
+    shared_scopes, unresolved_shared_drivers = aggregate_planner_shared_scopes(config, state)
+    is_review_pool = pool.pool_name == "review"
+
+    ordered: list[tuple[int, str, CandidateEvaluation]] = []
+    seen_wids: set[str] = set()
+    active_tiers = [t for t in pool.tiers if tier_is_active(t, state.now)]
+    for tier_idx, tier in enumerate(active_tiers):
+        for wid in tier.workers:
+            if wid in seen_wids:
+                continue
+            seen_wids.add(wid)
+            if is_fable_worker(config.workers[wid]):
+                # Fable never reviews a plan lane, so it is not even looked at.
+                continue
+            ev = _evaluate_worker_base(
+                config, state, wid, role_name, shared_scopes, unresolved_shared_drivers,
+                check_concurrency=True, subs=subs,
+            )
+            ordered.append((tier_idx, wid, ev))
+
+    all_evals = tuple(ev for _, _, ev in ordered)
+    for _, _, ev in ordered:
+        if ev.reason in (ErrorCode.CONFIG_ERROR, ErrorCode.SAFETY_VIOLATION):
+            return LaneRouteDecision((), ev.reason, ev.detail, all_evals)
+
+    # One candidate list per lane.
+    candidates: dict[str, list[tuple[str, str, int, CandidateEvaluation]]] = {lane: [] for lane in lanes}
+    for tier_idx, wid, ev in ordered:
+        if not ev.eligible or ev.quota_scope_id is None:
+            continue
+        worker = config.workers[wid]
+        if is_fable_worker(worker):
+            # Fable never reviews a plan lane.
+            continue
+        family = canonical_model_family(worker.model)
+        if family in used:
+            continue
+        for lane in lanes:
+            if family in tried_map.get(lane, set()):
+                continue
+            if wid in tried_worker_map.get(lane, set()):
+                continue
+            if passed is not None:
+                allowed = passed.get(lane)
+                if allowed is None:
+                    continue
+                allowed_set = {str(x) for x in allowed}
+                if worker.model not in allowed_set and family not in allowed_set:
+                    continue
+            candidates[lane].append((wid, family, tier_idx, ev))
+
+    empty = [lane for lane in lanes if not candidates[lane]]
+    if len(empty) == len(lanes):
+        return LaneRouteDecision(
+            (),
+            None,
+            "no eligible model for lane(s): " + ", ".join(empty),
+            all_evals,
+        )
+
+    best_key: tuple | None = None
+    best_picks: tuple[tuple[str, str], ...] = ()
+
+    def _walk(index: int, used_families_now: frozenset[str], acc: list[tuple[Any, ...]]) -> None:
+        nonlocal best_key, best_picks
+        if index >= len(lanes):
+            key = (
+                -len(acc),
+                sum(item[3] for item in acc),
+                tuple(item[3] for item in acc),
+                sum(item[4] for item in acc),
+                -sum(item[5] for item in acc),
+                tuple(sorted(item[1] for item in acc)),
+            )
+            if best_key is None or key < best_key:
+                best_key = key
+                best_picks = tuple((str(item[0]), str(item[1])) for item in acc)
+            return
+        lane = lanes[index]
+        for wid, family, tier_idx, ev in candidates[lane]:
+            if family in used_families_now:
+                continue
+            score = ev.score if ev.score is not None else -1.0
+            lru = state.worker_last_dispatched.get(wid, 0.0)
+            acc.append((lane, wid, family, _lane_priority(lane, family, tier_idx), score, lru))
+            _walk(
+                index + 1,
+                used_families_now | frozenset({family}),
+                acc,
+            )
+            acc.pop()
+        # This lane may stay empty: the round then runs with fewer lanes and the
+        # missing one is reported (lanes_incomplete).
+        _walk(index + 1, used_families_now, acc)
+
+    _walk(0, frozenset(), [])
+
+    if not best_picks:
+        return LaneRouteDecision(
+            (),
+            None,
+            "no combination of distinct model families available for lanes: " + ", ".join(lanes),
+            all_evals,
+        )
+    return LaneRouteDecision(best_picks, None, None, all_evals)
 
 def route_turn_fanout(
     config: BrokerConfig,

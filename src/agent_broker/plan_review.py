@@ -1829,6 +1829,18 @@ PART_STATE_CHANGED = "changed"
 # The lanes the new review runs (plan 4.7).
 REVIEW_LANES = ("forward1", "forward2", "adversary")
 
+# The states an objection goes through (plan 4.3). The state of the plan review
+# row does not change with them, and there is no "waiting for the user" state
+# there: an objection that waits for the user waits on its own.
+OBJECTION_STATUS_PENDING = "待核对"
+OBJECTION_STATUS_TO_USER = "待使用者定"
+OBJECTION_STATUS_SETTLED = "已定"
+OBJECTION_STATUSES = (
+    OBJECTION_STATUS_PENDING,
+    OBJECTION_STATUS_TO_USER,
+    OBJECTION_STATUS_SETTLED,
+)
+
 
 def plan_gate_enabled(conn: sqlite3.Connection) -> bool:
     """Whether the total switch is on. Off means: everything runs the old way."""
