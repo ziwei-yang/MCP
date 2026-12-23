@@ -214,7 +214,7 @@ def _round(env: Env, pid: str, round_no: int, *, models: tuple[str | None, str |
            outs: tuple[int | None, int | None] = (2000, 1000),
            statuses: tuple[str, str] = ("completed", "completed"),
            started: float = T0, reports: bool = True, dur: float = 100.0,
-           scopes: tuple[str, str] = (SC, SC)) -> list[str]:
+           scopes: tuple[str, str] = (SC, SC), accounts: tuple[str, str] = ("acc1", "acc1")) -> list[str]:
     if round_no == 1:
         env.task(pid, "review", created=started)
     kids: list[tuple[str, str | None, str | None, str]] = []
@@ -222,7 +222,7 @@ def _round(env: Env, pid: str, round_no: int, *, models: tuple[str | None, str |
         cid = f"{pid}-r{round_no}-c{i}"
         env.task(cid, "review", created=started, parent=pid)
         aid = env.attempt(cid, status=statuses[i], model=models[i], started=started, ended=started + dur,
-                          out=outs[i], scope=scopes[i],
+                          out=outs[i], scope=scopes[i], account=accounts[i],
                           token_status="recorded" if outs[i] is not None else "unknown")
         env.turn(cid, 1, status=statuses[i], created=started, ended=started + dur, active_attempt=aid)
         kids.append((cid, models[i], verdicts[i], statuses[i]))
@@ -350,6 +350,239 @@ def test_q2_missing_verdicts_are_not_zero_disagreement(env: Env) -> None:
     assert r["disagree_rate"] is None
     assert r["verdict_missing_pairs"] == 1
     assert r["verdict_label"] == "历史缺失"
+
+
+# ---------------------------------------------------------------------------
+# Q2 同题隐含美元成本（plan_q2_implied_cost.md T0）
+# ---------------------------------------------------------------------------
+
+SA = "claude:acc1:default"
+SB = "glm:acc2:default"
+Q2_COST_KEYS = ("implied_usd_per_1m_a", "implied_usd_per_1m_b", "implied_cost_usd_a", "implied_cost_usd_b",
+                "cost_ratio_avg", "cost_basis_a", "cost_basis_b", "cost_verdict", "scope_a", "scope_b",
+                "account_a", "account_b", "monthly_cost_usd_a", "monthly_cost_usd_b",
+                "weekly_capacity_tokens_a", "weekly_capacity_tokens_b")
+
+
+def _q1row(scope: str, *, account: str | None = "acc1", tokens: float | None = 1.0e9, burned: float = 50.0,
+           mainchat: bool = True, zero: float | None = 0.05, comparable: bool = True,
+           win_end: float = T0 + 5 * D) -> dict[str, Any]:
+    per1 = (tokens / burned) if (tokens is not None and burned >= 10.0) else None
+    return {
+        "kind": "weekly_capacity", "scope": scope, "account_id": account, "driver": scope.split(":")[0],
+        "bucket": scope.split(":")[-1], "period": f"cycle:{win_end}", "win_start": win_end - 5 * D,
+        "win_end": win_end, "observed_hours": 120.0, "burned_pct": burned, "mainchat_source_present": mainchat,
+        "saturated": False, "comparable": comparable, "zero_activity_unattributed_pct": zero,
+        "unattributed_pct": zero if mainchat else 1.0, "tokens_total": tokens, "tokens_per_1pct_total": per1,
+        "weekly_capacity_tokens": per1 * 100.0 if per1 is not None else None, "status": "ok", "note": "",
+    }
+
+
+def _patch_q1(monkeypatch: pytest.MonkeyPatch, q1_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+
+    def fake(conn: Any, schema: Any, **kw: Any) -> analytics.Section:
+        calls.append(kw)
+        return analytics.make_section(1, analytics.Q1_TITLE, [], [dict(r) for r in q1_rows], METHODOLOGY_DOCS[1])
+
+    monkeypatch.setattr(analytics, "compute_q1", fake)
+    return calls
+
+
+def _cost_rounds(env: Env, *, models: tuple[str, str] = ("model-a", "model-b"),
+                 outs: tuple[int, int] = (1000, 2000), scopes: tuple[str, str] = (SA, SB),
+                 accounts: tuple[str, str] = ("acc1", "acc2"), n: int = 10) -> None:
+    for i in range(n):
+        _round(env, f"pc{i}", 1, started=T0 + i * H, models=models, outs=outs, scopes=scopes, accounts=accounts)
+
+
+def _ab_subs() -> Subscriptions:
+    return _subs(_sub("acc1", monthly=200.0), _sub("acc2", monthly=50.0))
+
+
+def _u(monthly: float, cap: float) -> float:
+    return (monthly / analytics.WEEKS_PER_MONTH) / (cap / 1e6)
+
+
+def test_q2_exact_cost_reverses_token_winner(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _patch_q1(monkeypatch, [_q1row(SA, account="acc1"), _q1row(SB, account="acc2")])
+    _cost_rounds(env)
+    rep = env.report(_ab_subs())
+    assert len(calls) == 1
+    r = one(rep, 2, kind="dual_pair", model_a="model-a", model_b="model-b")
+    assert r["token_ratio_avg"] == pytest.approx(0.5)  # A 省 Token
+    ua, ub = _u(200.0, 2.0e9), _u(50.0, 2.0e9)
+    assert r["implied_usd_per_1m_a"] == pytest.approx(ua)
+    assert r["implied_usd_per_1m_b"] == pytest.approx(ub)
+    assert r["implied_cost_usd_a"] == pytest.approx(1000 / 1e6 * ua)
+    assert r["implied_cost_usd_b"] == pytest.approx(2000 / 1e6 * ub)
+    assert r["cost_ratio_avg"] == pytest.approx(2.0)  # 但 B 更省钱
+    assert (r["cost_basis_a"], r["cost_basis_b"], r["cost_verdict"]) == ("sub_implied", "sub_implied", "exact")
+    assert (r["scope_a"], r["scope_b"], r["account_a"], r["account_b"]) == (SA, SB, "acc1", "acc2")
+    assert (r["monthly_cost_usd_a"], r["monthly_cost_usd_b"]) == (200.0, 50.0)
+    assert r["weekly_capacity_tokens_a"] == pytest.approx(2.0e9)
+    assert r["weekly_capacity_tokens_b"] == pytest.approx(2.0e9)
+    assert r["avg_tokens_a"] == pytest.approx(1000) and r["n_pairs_token"] == 10  # 旧字段原样保留
+
+
+def test_q2_at_least_when_cheaper_side_is_upper_bound(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_q1(monkeypatch, [_q1row(SA, account="acc1"), _q1row(SB, account="acc2", mainchat=False)])
+    _cost_rounds(env)
+    r = one(env.report(_ab_subs()), 2, kind="dual_pair")
+    assert (r["cost_basis_a"], r["cost_basis_b"]) == ("sub_implied", "sub_implied_upper")
+    assert r["implied_cost_usd_b"] < r["implied_cost_usd_a"]
+    assert r["cost_verdict"] == "at_least"
+
+
+@pytest.mark.parametrize("a_kw,b_kw", [
+    ({"zero": 0.30}, {}),  # 败方（A，较贵）未归因 > 20% -> 上界
+    ({"mainchat": False}, {"mainchat": False}),  # 双侧上界
+])
+def test_q2_upper_bound_only_when_loser_is_upper_bound(env: Env, monkeypatch: pytest.MonkeyPatch,
+                                                       a_kw: dict[str, Any], b_kw: dict[str, Any]) -> None:
+    _patch_q1(monkeypatch, [_q1row(SA, account="acc1", **a_kw), _q1row(SB, account="acc2", **b_kw)])
+    _cost_rounds(env)
+    r = one(env.report(_ab_subs()), 2, kind="dual_pair")
+    assert r["cost_basis_a"] == "sub_implied_upper"
+    assert r["implied_cost_usd_a"] > r["implied_cost_usd_b"]
+    assert r["cost_verdict"] == "upper_bound_only"
+
+
+def test_q2_subscribed_without_q1_is_unpriced_not_api_list(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_q1(monkeypatch, [_q1row(SA, account="acc1")])  # SB 无 Q1 行；model-b 却有参考价
+    _cost_rounds(env)
+    r = one(env.report(_ab_subs()), 2, kind="dual_pair")
+    assert r["implied_cost_usd_a"] is not None and r["cost_basis_a"] == "sub_implied"
+    assert r["implied_usd_per_1m_b"] is None and r["implied_cost_usd_b"] is None
+    assert r["cost_basis_b"] is None and r["cost_basis_b"] != "api_list"
+    assert r["monthly_cost_usd_b"] == 50.0
+    assert r["cost_ratio_avg"] is None
+    assert r["cost_verdict"] == "unpriced"
+
+
+def test_q2_pay_as_you_go_api_uses_list_price(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_q1(monkeypatch, [_q1row(SA, account="acc1")])
+    _cost_rounds(env, models=("model-a", "deepseek-v4-pro"), scopes=(SA, "deepseek:ds1:default"),
+                 accounts=("acc1", "ds1"))
+    r = one(env.report(_ab_subs()), 2, kind="dual_pair", model_a="deepseek-v4-pro", model_b="model-a")
+    assert r["cost_basis_a"] == "api_list" and r["monthly_cost_usd_a"] is None
+    assert r["implied_cost_usd_a"] == pytest.approx(2000 * 1.98 / 1e6)
+    assert r["implied_usd_per_1m_a"] == pytest.approx(1.98)
+    assert r["cost_basis_b"] == "sub_implied"
+    assert r["cost_verdict"] == "exact"
+
+
+def test_q2_same_model_pair_carries_cost_fields(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_q1(monkeypatch, [_q1row(SA, account="acc1")])
+    _cost_rounds(env, models=("model-a", "model-a"), scopes=(SA, SA), accounts=("acc1", "acc1"), outs=(1000, 1000))
+    r = one(env.report(_ab_subs()), 2, kind="same_model_pair")
+    assert all(k in r for k in Q2_COST_KEYS)
+    assert r["cost_verdict"] == "exact" and r["cost_ratio_avg"] == pytest.approx(1.0)
+
+
+def test_q2_without_subs_or_q1_never_fills_zero(env: Env) -> None:
+    _round(env, "p1", 1, models=("model-q", "model-r"))  # 无订阅、无参考价、无 Q1
+    r = one(env.report(_subs()), 2, kind="dual_pair")
+    for k in ("implied_usd_per_1m_a", "implied_usd_per_1m_b", "implied_cost_usd_a", "implied_cost_usd_b",
+              "cost_ratio_avg", "cost_basis_a", "cost_basis_b"):
+        assert r[k] is None, k
+    assert r["cost_verdict"] == "unpriced"
+
+
+def test_scope_implied_price_skips_near_all_zero_activity_cycles() -> None:
+    subs = _ab_subs()
+    rows_ = [_q1row(SA, tokens=1.0e9, burned=50.0, zero=0.05),
+             _q1row(SA, tokens=1.0e7, burned=40.0, zero=0.97, win_end=T0 + 12 * D),
+             _q1row(SA, tokens=5.0e8, burned=5.0, zero=0.0, comparable=False),  # 不可比，跳过
+             _q1row(SB, account="acc2", tokens=1.0e6, burned=30.0)]  # 其它桶，跳过
+    got = analytics._scope_implied_usd_per_1m(rows_, subs, SA, "acc1")
+    assert got["is_subscribed"] is True
+    assert got["weekly_capacity_tokens"] == pytest.approx(2.0e9)
+    assert got["implied_usd_per_1m"] == pytest.approx(_u(200.0, 2.0e9))
+    assert got["monthly_cost_usd"] == 200.0
+    # 过滤前 comp 的 burned 加权未归因 = (0.05*50 + 0.97*40) / 90 > 20% -> 诚实标上界
+    assert got["cost_basis"] == "sub_implied_upper"
+
+
+def test_scope_implied_price_all_zero_activity_returns_none() -> None:
+    rows_ = [_q1row(SA, zero=0.95), _q1row(SA, zero=0.99, win_end=T0 + 12 * D)]
+    got = analytics._scope_implied_usd_per_1m(rows_, _ab_subs(), SA, "acc1")
+    assert got["is_subscribed"] is True
+    assert got["implied_usd_per_1m"] is None and got["cost_basis"] is None
+
+
+def test_scope_implied_price_account_fallback_and_subscription_flags() -> None:
+    subs = _ab_subs()
+    got = analytics._scope_implied_usd_per_1m([_q1row(SA, account="acc1")], subs, SA, None)
+    assert got["account_id"] == "acc1" and got["is_subscribed"] is True
+    assert got["cost_basis"] == "sub_implied"
+    assert got["implied_usd_per_1m"] == pytest.approx(_u(200.0, 2.0e9))
+    missing = analytics._scope_implied_usd_per_1m([], subs, SB, "acc2")
+    assert missing["is_subscribed"] is True and missing["implied_usd_per_1m"] is None
+    api = analytics._scope_implied_usd_per_1m([], subs, "deepseek:ds1:default", "ds1")
+    assert api["is_subscribed"] is False and api["implied_usd_per_1m"] is None
+    none_subs = analytics._scope_implied_usd_per_1m([_q1row(SA)], None, SA, "acc1")
+    assert none_subs["is_subscribed"] is False and none_subs["implied_usd_per_1m"] is None
+
+
+@pytest.mark.parametrize("ca,cb,ba,bb,want", [
+    (None, 1.0, "sub_implied", "sub_implied", "unpriced"),
+    (1.0, 0.0, "sub_implied", "sub_implied", "unpriced"),
+    (1.0, 2.0, "sub_implied", "api_list", "exact"),
+    (2.0, 1.0, "api_list", "api_list", "exact"),
+    (1.0, 2.0, "sub_implied_upper", "sub_implied", "at_least"),
+    (2.0, 1.0, "api_list", "sub_implied_upper", "at_least"),
+    (1.0, 2.0, "sub_implied", "sub_implied_upper", "upper_bound_only"),
+    (1.0, 2.0, "sub_implied_upper", "sub_implied_upper", "upper_bound_only"),
+    (1.0, 1.0, "sub_implied_upper", "sub_implied", "at_least"),  # 相等时胜方取 A
+    (1.0, 1.0, "sub_implied", "sub_implied_upper", "upper_bound_only"),
+])
+def test_classify_cost_verdict_four_tiers(ca: float | None, cb: float | None, ba: str, bb: str, want: str) -> None:
+    assert analytics._classify_cost_verdict(ca, cb, ba, bb) == want
+
+
+def test_ctx_q1_is_lazy_and_cached(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.conn.commit()
+    calls = _patch_q1(monkeypatch, [])
+    subs = _subs()
+    conn = analytics.open_ro(env.path)
+    try:
+        schema = analytics.SchemaInfo(conn)
+        peak = analytics.load_peak_window(Path("/nonexistent/tier_schedule.yaml"))
+        th = analytics.resolve_thresholds(subs)
+        ctx = analytics._Ctx(conn, schema, SINCE, UNTIL, subs, peak, th)
+        assert calls == []
+        s1 = ctx.q1()
+        assert ctx.q1() is s1 and len(calls) == 1
+        assert (calls[0]["since"], calls[0]["until"], calls[0]["subs"]) == (SINCE, UNTIL, subs)
+        preset = analytics.make_section(1, analytics.Q1_TITLE, [], [])
+        ctx2 = analytics._Ctx(conn, schema, SINCE, UNTIL, subs, peak, th, _q1_section=preset)
+        assert ctx2.q1() is preset and len(calls) == 1
+    finally:
+        conn.close()
+
+
+def test_build_report_runs_compute_q1_once(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    orig = analytics.compute_q1
+    calls: list[int] = []
+
+    def counting(*a: Any, **k: Any) -> analytics.Section:
+        calls.append(1)
+        return orig(*a, **k)
+
+    monkeypatch.setattr(analytics, "compute_q1", counting)
+    _round(env, "p1", 1)
+    env.report(_subs())
+    assert len(calls) == 1
+
+
+def test_q2_title_and_methodology_mention_implied_cost() -> None:
+    assert "省钱" in analytics.SECTION_TITLES[2]
+    doc = METHODOLOGY_DOCS[2]
+    assert any("隐含单价" in f and "4.345" in f for f in doc["formulas"])
+    assert any("同题隐含花费" in f for f in doc["formulas"])
+    joined = "".join(doc["caveats"])
+    assert "≤" in joined and "95%" in joined and "Q6" in joined
 
 
 # ---------------------------------------------------------------------------

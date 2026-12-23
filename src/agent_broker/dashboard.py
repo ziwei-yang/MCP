@@ -32,6 +32,7 @@ import tempfile
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .analytics import MANUAL_CONFIRM_NOTE, SECTION_TITLES, SINGLE_LANE_REASON_LABELS, STATUS_ORDER
+from .analytics import _classify_cost_verdict
 
 STATUS_LABELS: Mapping[str, str] = {
     "ok": "正常",
@@ -317,6 +318,55 @@ def _q1_lines(rows: Sequence[Mapping[str, Any]]) -> list[Line]:
     return lines
 
 
+_COST_BASES = frozenset({"sub_implied", "sub_implied_upper", "api_list"})
+_PRICED_VERDICTS = frozenset({"exact", "at_least", "upper_bound_only"})
+
+
+def _q2_cost(r: Mapping[str, Any]) -> tuple[str, float, float] | None:
+    """`(cost_verdict, cost_a, cost_b)` when both sides carry a valid implied cost, else `None` (= unpriced).
+
+    Old JSON without `cost_verdict` derives it from `cost_basis_a/b`; missing basis, half fields or a verdict that
+    contradicts the numbers all fall back to the Token-only wording.
+    """
+    ca, cb = _num(r.get("implied_cost_usd_a")), _num(r.get("implied_cost_usd_b"))
+    if ca is None or cb is None or ca <= 0 or cb <= 0:
+        return None
+    verdict = r.get("cost_verdict")
+    if verdict is None:
+        ba, bb = r.get("cost_basis_a"), r.get("cost_basis_b")
+        if ba not in _COST_BASES or bb not in _COST_BASES:
+            return None
+        verdict = _classify_cost_verdict(ca, cb, ba, bb)
+    return (str(verdict), ca, cb) if verdict in _PRICED_VERDICTS else None
+
+
+def _q2_usd(v: Any, upper: bool) -> str:
+    f = _num(v)
+    return "—" if f is None else ("≤" if upper else "") + "$" + f"{f:.4f}"
+
+
+def _q2_cost_view(r: Mapping[str, Any], verdict: str, ca: float, cb: float) -> dict[str, Any]:
+    """Winner-first view of one priced pair (ties go to A, matching `_classify_cost_verdict`)."""
+    sides = []
+    for s, c in (("a", ca), ("b", cb)):
+        basis = r.get(f"cost_basis_{s}")
+        upper = basis == "sub_implied_upper"
+        tok = _num(r.get(f"avg_tokens_{s}"))
+        sides.append({"name": _label(r, f"model_{s}"), "cost": c, "c": _q2_usd(c, upper),
+                      "u": _q2_usd(r.get(f"implied_usd_per_1m_{s}"), upper),
+                      "t": _compact_tokens(tok) if tok is not None else "—",
+                      "f": _rate(r.get(f"fail_rate_{s}")), "api": basis == "api_list"})
+    w, l = (sides[0], sides[1]) if ca <= cb else (sides[1], sides[0])
+    pct = (l["cost"] - w["cost"]) / l["cost"] * 100.0
+    if verdict == "exact":
+        badge = f"{w['name']} 省钱 {pct:.0f}%"
+    elif verdict == "at_least":
+        badge = f"{w['name']} 至少省钱 {math.floor(pct + 1e-9)}%"
+    else:
+        badge = f"上界估 · {w['name']} 低 {pct:.0f}%"
+    return {"win": w, "lose": l, "pct": pct, "badge": badge, "api": w["api"] or l["api"], "sides": sides}
+
+
 def _q2_lines(rows: Sequence[Mapping[str, Any]]) -> list[Line]:
     lines: list[Line] = []
     for r in _pairs(rows, ("dual_pair", "same_model_pair"), "n_pairs_token")[:MAX_TAKEAWAYS]:
@@ -326,6 +376,25 @@ def _q2_lines(rows: Sequence[Mapping[str, Any]]) -> list[Line]:
         na, nb = _label(r, "model_a"), _label(r, "model_b")
         fa, fb = _rate(r.get("fail_rate_a")), _rate(r.get("fail_rate_b"))
         n = int(_num(r.get("n_pairs_token")) or 0)
+        cost = _q2_cost(r)
+        if cost is not None:
+            verdict, ca, cb = cost
+            v = _q2_cost_view(r, verdict, ca, cb)
+            w, l = v["win"], v["lose"]
+            api = "；含按量API参考价" if v["api"] else ""
+            tail_rest = f"失败率 {w['f']} vs {l['f']}{api}）"
+            if verdict == "upper_bound_only":
+                lines.append(_line(
+                    f"{w['name']} vs {l['name']}（按上界估：{w['c']} vs {l['c']}）",
+                    f"（同题 {n} 次，上界差 {v['pct']:.0f}%，含未归因上界方向仅供参考；"
+                    f"Token {w['t']} vs {l['t']}，单价 {w['u']} vs {l['u']}/1M；" + tail_rest,
+                ))
+                continue
+            lead = (f"{w['name']} 比 {l['name']} 省钱 {v['pct']:.0f}%" if verdict == "exact"
+                    else f"{w['name']} 比 {l['name']} 至少省钱 {math.floor(v['pct'] + 1e-9)}%")
+            lines.append(_line(lead, f"（同题 {n} 次：{w['c']} vs {l['c']}；Token {w['t']} vs {l['t']}，"
+                                     f"隐含单价 {w['u']} vs {l['u']}/1M；" + tail_rest))
+            continue
         if ta <= tb:
             win, lose, wv, lv, fw, fl = na, nb, ta, tb, fa, fb
         else:
@@ -709,6 +778,9 @@ _EXACT_UNITS: Mapping[str, str] = {
     "median_tok_before": "tokens", "median_tok_after": "tokens", "avg_tok_before": "tokens",
     "avg_tok_after": "tokens", "median_growth_tokens": "tokens", "p90_growth_tokens": "tokens",
     "real_sub_cost_usd_a": "usd4", "real_sub_cost_usd_b": "usd4",
+    "implied_cost_usd_a": "usd4", "implied_cost_usd_b": "usd4",
+    "implied_usd_per_1m_a": "usd4", "implied_usd_per_1m_b": "usd4", "cost_ratio_avg": "x",
+    "weekly_capacity_tokens_a": "tokens", "weekly_capacity_tokens_b": "tokens",
     "sub_cost_per_1pct_a": "usd_per_pct", "sub_cost_per_1pct_b": "usd_per_pct",
 }
 
@@ -866,13 +938,14 @@ def _paired_chart(title: str, groups: Sequence[Mapping[str, Any]], gray: bool, c
         by = y + head
         for i, bar in enumerate(g["bars"]):
             label, v, text = bar[0], bar[1], bar[2]
+            tip = bar[3] if len(bar) > 3 else text
             vv = float(v) if _num(v) is not None and float(v) > 0 else 0.0
             w = max(2.0, pw * vv / hi)
             color = _A_COLOR if i == 0 else _B_COLOR
             parts.append(f'<text class="lbl" x="{_L - 10}" y="{by + 15}" text-anchor="end">'
                          f"{_esc(_trunc(str(label), 26))}</text>")
             parts.append(f'<rect x="{_L}" y="{by}" width="{w:.1f}" height="{bar_h}" rx="4" fill="{color}">'
-                         f"<title>{_esc(label)}: {_esc(text)}</title></rect>")
+                         f"<title>{_esc(label)}: {_esc(tip)}</title></rect>")
             parts.append(f'<text class="val" x="{_W - 12}" y="{by + 15}" text-anchor="end">{_esc(text)}</text>')
             by += bar_h + gap
         y += gh
@@ -936,8 +1009,23 @@ def _main_chart(q: int, sec: Mapping[str, Any], rows: Sequence[Mapping[str, Any]
             items.append((_acct_name(r), cap, f"{cap / 1e8:.1f} 亿 Token", _A_COLOR))
         return _simple_bar_chart("各账号满周推算容量", items, gray, "横条越长 = 满周能用的 Token 越多")
     if q == 2:
+        pairs = _pairs(rows, ("dual_pair", "same_model_pair"), "n_pairs_token")
+        priced = [(r, c) for r in pairs for c in (_q2_cost(r),) if c is not None][:6]
+        if priced:
+            # cost mode: only pairs with a valid implied cost on BOTH sides (no misleading $0 bars)
+            cost_groups = []
+            for r, (verdict, ca, cb) in priced:
+                v = _q2_cost_view(r, verdict, ca, cb)
+                bars = [(s["name"], s["cost"], f"{s['c']} · {s['t']} Token",
+                         f"{s['c']} · {s['t']} Token · 隐含单价 {s['u']}/1M" + ("（按量API）" if s["api"] else ""))
+                        for s in v["sides"]]
+                n = int(_num(r.get("n_pairs_token")) or 0)
+                cost_groups.append({"title": f"{bars[0][0]} vs {bars[1][0]} · 同题 {n} 次", "badge": v["badge"],
+                                    "bars": bars})
+            return _paired_chart("同题隐含花费：谁更省钱", cost_groups, gray,
+                                 "每组按该组较大花费归一；条越短越省钱；≤ 为上界（实际更便宜）；只画双侧都有隐含花费的配对")
         groups = []
-        for r in _pairs(rows, ("dual_pair", "same_model_pair"), "n_pairs_token")[:4]:
+        for r in pairs[:4]:
             ta, tb = _num(r.get("avg_tokens_a")), _num(r.get("avg_tokens_b"))
             na, nb = _label(r, "model_a"), _label(r, "model_b")
             if ta and tb:

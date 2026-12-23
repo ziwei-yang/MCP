@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, time as dtime, timedelta
 import hashlib
+import html
 import json
 from pathlib import Path
 import re
@@ -1017,3 +1018,131 @@ def test_dashboard_mechanical_batch_hook_fallback_dedup_and_no_phantom_count(tmp
     assert page.count('<section class="q') == 7
     assert page.count("<table") == apx.count("<table")
     assert not FORBIDDEN.search(page)
+
+
+# ---------------------------------------------------------------------------
+# Q2 同题隐含美元成本（plan_q2_implied_cost.md T0）
+# ---------------------------------------------------------------------------
+
+
+def _q2_pair(ma: str = "model-a", mb: str = "model-b", *, n: int = 38, ta: float = 1.0e6, tb: float = 2.0e6,
+             **cost: Any) -> dict[str, Any]:
+    base = {k: v for k, v in _normal_sections()[1]["rows"][0].items()}
+    base.update({"model_a": ma, "model_b": mb, "pair_key": f"{ma}|{mb}", "n_pairs_token": n,
+                 "avg_tokens_a": ta, "avg_tokens_b": tb})
+    base.update(cost)
+    return base
+
+
+def _cost(ca: float | None, cb: float | None, ba: str | None, bb: str | None, verdict: str | None = None,
+          ua: float | None = 0.046, ub: float | None = 0.0115) -> dict[str, Any]:
+    out: dict[str, Any] = {"implied_cost_usd_a": ca, "implied_cost_usd_b": cb, "cost_basis_a": ba,
+                           "cost_basis_b": bb, "implied_usd_per_1m_a": ua, "implied_usd_per_1m_b": ub,
+                           "cost_ratio_avg": (ca / cb) if (ca and cb) else None}
+    if verdict is not None:
+        out["cost_verdict"] = verdict
+    return out
+
+
+def _q2_report(q2_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    secs = _normal_sections()
+    secs[1]["rows"] = q2_rows
+    return _report(secs)
+
+
+def _q2_outputs(rep: dict[str, Any]) -> tuple[str, str, str]:
+    """(terminal Q2 conclusions without the title line, HTML takeaways as plain text, the single Q2 SVG)."""
+    term = "\n".join(_blocks(render_terminal(rep))[2][1:])
+    page = render_html(rep)
+    body = _section_body(page, 2)
+    tk = re.search(r'<div class="takeaways">(.*?)</div>', body, re.S)
+    svg = re.search(r"<svg.*?</svg>", body, re.S)
+    assert tk and svg, body
+    assert body.count("<svg") == 1
+    assert not FORBIDDEN.search(page)
+    return term, html.unescape(re.sub(r"<[^>]+>", "", tk.group(1))), svg.group(0)
+
+
+def test_q2_exact_verdict_says_who_saves_money() -> None:
+    rep = _q2_report([_q2_pair(**_cost(0.046, 0.023, "sub_implied", "sub_implied", "exact"))])
+    term, body, svg = _q2_outputs(rep)
+    for out in (term, body):
+        assert "model-b 比 model-a 省钱 50%" in out, out
+        assert "隐含单价" in out and "Token 2.00M vs 1.00M" in out
+        assert "≤" not in out and "按量API" not in out
+    assert "同题隐含花费：谁更省钱" in svg and "model-b 省钱 50%" in svg
+    assert "$0.0230" in svg and "$0.0460" in svg
+
+
+def test_q2_at_least_verdict_floors_pct_and_marks_upper_bound() -> None:
+    rep = _q2_report([_q2_pair(**_cost(0.1, 0.3, "sub_implied_upper", "sub_implied", "at_least"))])
+    term, body, svg = _q2_outputs(rep)
+    for out in (term, body):
+        assert "model-a 比 model-b 至少省钱 66%" in out, out  # 66.67 -> floor 66
+        assert "≤$0.1000" in out
+    assert "model-a 至少省钱 66%" in svg
+
+
+def test_q2_upper_bound_only_verdict_never_claims_winner() -> None:
+    rep = _q2_report([_q2_pair(**_cost(0.1, 0.3, "sub_implied", "sub_implied_upper", "upper_bound_only"))])
+    term, body, svg = _q2_outputs(rep)
+    for out in (term, body):
+        assert "按上界估" in out and "上界差 67%" in out, out
+        assert "≤$0.3000" in out
+        assert not re.search(r"比 \S+ (至少)?省钱", out), out
+    assert "上界估 · model-a 低 67%" in svg
+
+
+def test_q2_api_list_mix_is_labelled() -> None:
+    rep = _q2_report([_q2_pair(**_cost(0.0396, 0.023, "api_list", "sub_implied", "exact", ua=1.98))])
+    term, body, _ = _q2_outputs(rep)
+    for out in (term, body):
+        assert "model-b 比 model-a 省钱 42%" in out and "按量API" in out, out
+
+
+def test_q2_legacy_json_without_verdict_derives_it_from_basis() -> None:
+    rep = _q2_report([_q2_pair(**_cost(0.1, 0.3, "sub_implied_upper", "sub_implied"))])
+    term, body, _ = _q2_outputs(rep)
+    assert "model-a 比 model-b 至少省钱 66%" in term and "至少省钱 66%" in body
+
+
+@pytest.mark.parametrize("cost", [
+    {},  # 旧 JSON：完全没有新字段
+    {"implied_cost_usd_a": 0.05},  # 半字段：只有一侧花费
+    {"implied_cost_usd_a": 0.05, "implied_cost_usd_b": None, "cost_verdict": "exact"},  # verdict 与数据不符
+    {"implied_cost_usd_a": 0.05, "implied_cost_usd_b": 0.02},  # 缺 cost_verdict 且缺 cost_basis
+    _cost(0.05, 0.02, "sub_implied", "sub_implied", "unpriced"),
+])
+def test_q2_old_or_partial_json_falls_back_to_token_text(cost: dict[str, Any]) -> None:
+    rep = _q2_report([_q2_pair(**cost)])
+    term, body, svg = _q2_outputs(rep)
+    for out in (term, body):
+        assert re.search(r"model-a 比 model-b 省 50% Token", out), out
+        assert "省钱" not in out and "隐含单价" not in out
+    assert "同题 Token：谁更省" in svg and "隐含花费" not in svg
+
+
+def test_q2_cost_chart_only_draws_fully_priced_pairs() -> None:
+    priced = _q2_pair(**_cost(0.046, 0.023, "sub_implied", "sub_implied", "exact"))
+    unpriced = _q2_pair("model-c", "model-d", n=20, **_cost(0.03, None, "sub_implied", None, "unpriced"))
+    term, body, svg = _q2_outputs(_q2_report([priced, unpriced]))
+    assert "model-b 比 model-a 省钱 50%" in term
+    assert re.search(r"model-c 比 model-d 省 50% Token", term), term  # 缺费用组照常回退 Token 文案
+    assert "同题隐含花费：谁更省钱" in svg
+    assert "model-a vs model-b" in svg and "model-c" not in svg and "model-d" not in svg
+    assert "$0.0000" not in svg
+
+
+def test_q2_cost_chart_caps_at_six_pairs() -> None:
+    pairs = [_q2_pair(f"m{i}a", f"m{i}b", n=40 - i, **_cost(0.04, 0.02, "sub_implied", "sub_implied", "exact"))
+             for i in range(8)]
+    _, _, svg = _q2_outputs(_q2_report(pairs))
+    assert svg.count("同题 ") == 6 and "m5a vs m5b" in svg and "m6a" not in svg
+
+
+def test_q2_new_columns_have_display_units() -> None:
+    unit = dashboard_mod._col_unit
+    for col in ("implied_cost_usd_a", "implied_cost_usd_b", "implied_usd_per_1m_a", "implied_usd_per_1m_b"):
+        assert unit(col) == "usd4", col
+    assert unit("cost_ratio_avg") == "x"
+    assert unit("weekly_capacity_tokens_a") == "tokens" and unit("weekly_capacity_tokens_b") == "tokens"

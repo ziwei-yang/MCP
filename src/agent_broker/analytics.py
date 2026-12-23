@@ -1305,7 +1305,7 @@ def _v1_compute_q1(
 # T8 — shared helpers for Q2–Q7
 # ---------------------------------------------------------------------------
 
-Q2_TITLE = "谁的 Token 使用效率最高？（双轨：自然双路 + 标定题）"
+Q2_TITLE = "谁最省钱、谁最省 Token？（双路同题隐含花费 + Token 效率）"
 Q3_TITLE = "谁干活最快？（同角色耗时 + 同题配对速度）"
 Q4_TITLE = "哪家厂商最大方？（免费提前 Reset 排行）"
 Q5_TITLE = "调度参数拍得准不准？（inflight_hold 校准建议）"
@@ -1389,6 +1389,7 @@ class _Ctx:
     _attempts: list[dict[str, Any]] | None = None
     _quota: dict[str, list[Any]] | None = None
     _bench: list[dict[str, Any]] | None = None
+    _q1_section: Section | None = None
 
     @property
     def win(self) -> tuple[float, float]:
@@ -1414,6 +1415,13 @@ class _Ctx:
             self._bench = load_benchmark_runs(self.conn, self.schema, since=self.since, until=self.until,
                                               subs=self.subs)
         return self._bench
+
+    def q1(self) -> Section:
+        """Q1 满周容量结果：``build_report`` 预置则直接复用，否则按同参数懒加载一次并缓存（Q2 / Q6 共用）。"""
+        if self._q1_section is None:
+            self._q1_section = compute_q1(self.conn, self.schema, since=self.since, until=self.until,
+                                          subs=self.subs, peak=self.peak, th=self.th)
+        return self._q1_section
 
 
 def load_attempt_rows(
@@ -2410,6 +2418,7 @@ V2_TREND_BAND_PCT = 5.0
 V2_SAT_STREAK = 6
 V2_SAT_USED_PCT = 99.5
 V2_UNATTRIBUTED_MAX = 0.20
+V2_MAX_ZERO_UNATTR_FOR_IMPLIED = 0.95  # Q2 隐含单价：零活动未归因 ≥ 95% 的残留空周期不参与（会把单价放大数十倍）
 V2_MIN_OBSERVED_HOURS = 24.0
 V2_RESET_JUMP_SECONDS = 3600.0
 V2_SCAN_SLACK_SECONDS = 60.0
@@ -2438,15 +2447,28 @@ METHODOLOGY_DOCS: Mapping[int, dict[str, Any]] = {
         ],
     },
     2: {
-        "how": "直接比双路审核里干同一份任务的两个引擎：先按父审核轮次配好同题，再按无序模型对合并。不比不同题的样本。",
+        "how": "直接比双路审核里干同一份任务的两个引擎：先按父审核轮次配好同题，再按无序模型对合并；"
+               "再把同题平均 Token 乘以各自账号的隐含 Token 单价，折成同题隐含花费看谁真正最省钱。不比不同题的样本。",
         "formulas": [
             "同题总 Token 比 (A ÷ B) = A 平均总 Token ÷ B 平均总 Token（同步给中位数比与 output 比）",
+            "订阅隐含单价（$/1M）= (月费 ÷ 4.345) ÷ (Q1 活跃可比周满额容量 ÷ 1e6)，"
+            "满额容量 = 活跃可比周期 Token 合计 ÷ (burned_pct 合计 ÷ 100)",
+            "同题隐含花费 = 同题平均总 Token × 隐含单价（按量 API 按公开参考价逐轮直算后取平均）",
+            "同题花费比 (A ÷ B) = A 同题隐含花费 ÷ B 同题隐含花费",
             "各自失败率 = 该路失败的双路轮次数 ÷ 该路全部已结束双路轮次数",
             "结论分歧率 = 两路 verdict 不一致的轮次 ÷ 两路都有 verdict 的轮次",
         ],
-        "explain": "Token 比 < 1 说明 A 干同一件事更省 Token。失败率覆盖全部已结束轮次，避免只挑成功的比。"
+        "explain": "花费比 < 1 说明 A 干同一件事更省钱；Token 比 < 1 只说明 A 更省 Token——Token 少但单价贵，"
+                   "或单价低但同题烧更多 Token，都可能让两者结论相反。失败率覆盖全部已结束轮次，避免只挑成功的比。"
                    "verdict 只反映两路一致性，不代表绝对对错。",
         "caveats": [
+            "缺主对话记录或未归因 > 20% 时单价与花费标 ≤（上界，实际更便宜）；只有双侧精确或胜方上界、败方精确时"
+            "才下『省钱 / 至少省钱』结论，败方或双侧为上界时只展示上界估价、不判严格胜负。",
+            "自动排除零活动未归因 ≥ 95% 的残留空周期；全部周期都被排除、已订阅但缺 Q1 数据、或既无月费又无参考价时"
+            "花费留空（绝不填 0），结论回退为同题 Token 对比。",
+            "多个额度桶共用一张月卡（如 AGY gemini + 3p、Claude default + fable）时各桶按整份月费保守计上界，"
+            "副桶单价会偏高。",
+            "Q2 合并活跃可比周期并允许上界参考；Q6 取最新周期且只对归因干净的桶折算，两题口径故意区分。",
             "无独立 verdict 的老数据诚实标『历史缺失』，绝不当成 0% 分歧。",
             "同模型自配对单独列在 same_model_pair 行，不和跨模型对比混在一起。",
             "只要有效配对 n ≥ 10 就正常展示；没有标定题数据不影响本题。",
@@ -3106,10 +3128,109 @@ def _mean(values: Iterable[float | None]) -> float | None:
     return (sum(vals) / len(vals)) if vals else None
 
 
+def _scope_implied_usd_per_1m(
+    q1_rows: Sequence[Mapping[str, Any]], subs: Subscriptions | None, scope_id: str | None, account_id: str | None,
+) -> dict[str, Any]:
+    """某额度桶的订阅隐含 Token 单价（$/1M）与口径；不可计算一律留 ``None``（绝不填 0）。
+
+    只取 Q1 中同桶、可比、burned_pct > 0 且 tokens_total > 0 的周期，并排除零活动未归因 ≥ 95% 的残留空周期；
+    已订阅但缺有效 Q1 数据时 ``is_subscribed=True`` 且单价为 ``None``（调用方据此绝不回退到 ``api_list``）。
+    ``cost_basis``：主对话齐全且 burned 加权未归因 ≤ 20%（过滤前后取较大值）为 ``sub_implied``，否则 ``sub_implied_upper``。
+    """
+    same = [r for r in q1_rows if scope_id is not None and r.get("scope") == scope_id]
+    comp = [r for r in same
+            if r.get("comparable") is True and r.get("tokens_per_1pct_total") is not None
+            and (_f(r.get("burned_pct")) or 0.0) > 0 and (_f(r.get("tokens_total")) or 0.0) > 0]
+    acct = account_id or next((str(r["account_id"]) for r in (*comp, *same) if r.get("account_id")), None)
+    sub = subs.accounts.get(acct) if (subs is not None and acct) else None
+    monthly = sub.monthly_cost_usd if sub is not None else None
+    out: dict[str, Any] = {
+        "is_subscribed": bool(monthly is not None and monthly > 0), "account_id": acct, "monthly_cost_usd": monthly,
+        "weekly_capacity_tokens": None, "implied_usd_per_1m": None, "cost_basis": None,
+    }
+    if not out["is_subscribed"] or not comp:
+        return out
+    active = [r for r in comp if r.get("zero_activity_unattributed_pct") is None
+              or float(r["zero_activity_unattributed_pct"]) < V2_MAX_ZERO_UNATTR_FOR_IMPLIED]
+    if not active:
+        return out
+    sum_tokens = sum(float(r["tokens_total"]) for r in active)
+    sum_burn = sum(float(r["burned_pct"]) for r in active)
+    capacity = sum_tokens / (sum_burn / 100.0)
+
+    def _weighted_unattr(rs: Sequence[Mapping[str, Any]]) -> float:
+        burn = sum(float(r["burned_pct"]) for r in rs)
+        return sum(float(r.get("zero_activity_unattributed_pct") or 0.0) * float(r["burned_pct"]) for r in rs) / burn
+
+    unattr = max(_weighted_unattr(active), _weighted_unattr(comp))
+    clean = all(bool(r.get("mainchat_source_present")) for r in active) and unattr <= V2_UNATTRIBUTED_MAX
+    out["weekly_capacity_tokens"] = capacity
+    out["implied_usd_per_1m"] = (float(monthly) / WEEKS_PER_MONTH) / (capacity / 1e6)
+    out["cost_basis"] = "sub_implied" if clean else "sub_implied_upper"
+    return out
+
+
+def _classify_cost_verdict(cost_a: float | None, cost_b: float | None, basis_a: str | None, basis_b: str | None) -> str:
+    """同题花费对比结论档位：``exact`` / ``at_least`` / ``upper_bound_only`` / ``unpriced``。
+
+    只有数学上严格成立时才给胜负：双侧精确 -> exact；胜方（较便宜，相等取 A）为上界、败方精确 -> at_least；
+    败方为上界（含双侧上界）-> upper_bound_only（方向不作严格保证）。
+    """
+    if cost_a is None or cost_b is None or cost_a <= 0 or cost_b <= 0:
+        return "unpriced"
+    up_a, up_b = basis_a == "sub_implied_upper", basis_b == "sub_implied_upper"
+    if not up_a and not up_b:
+        return "exact"
+    lose_upper = up_b if cost_a <= cost_b else up_a
+    return "upper_bound_only" if lose_upper else "at_least"
+
+
+def _q2_side_cost(st: Mapping[str, Any], side: str, model: str, q1_rows: Sequence[Mapping[str, Any]],
+                  subs: Subscriptions | None) -> dict[str, Any]:
+    """一侧的同题隐含花费：已订阅走 Q1 隐含单价；非订阅按量 API 逐轮按公开参考价直算。"""
+    tok_pairs = st["_tok_pairs"]
+    scopes = Counter(str(p[side]["quota_scope_id"]) for p in tok_pairs if p[side]["quota_scope_id"])
+    accts = Counter(str(p[side]["account_id"]) for p in tok_pairs if p[side]["account_id"])
+    sid = scopes.most_common(1)[0][0] if scopes else None
+    acct = accts.most_common(1)[0][0] if accts else None
+    info = _scope_implied_usd_per_1m(q1_rows, subs, sid, acct)
+    avg = st[f"avg_tokens_{side}"]
+    unit = basis = cost = None
+    if info["is_subscribed"]:
+        unit, basis = info["implied_usd_per_1m"], info["cost_basis"]
+        if unit is not None and avg is not None:
+            cost = (float(avg) / 1e6) * unit
+    elif tok_pairs:
+        costs = [token_cost(p[side]["tokens"], price_for(p[side]["model"] or model, subs)) for p in tok_pairs]
+        if all(c is not None for c in costs):
+            cost = _mean(costs)
+            unit = (cost / (float(avg) / 1e6)) if (cost is not None and avg) else None
+            basis = "api_list"
+    return {
+        "scope": sid, "account": info["account_id"], "monthly_cost_usd": info["monthly_cost_usd"],
+        "weekly_capacity_tokens": info["weekly_capacity_tokens"], "implied_usd_per_1m": unit,
+        "implied_cost_usd": cost, "cost_basis": basis,
+    }
+
+
+def _q2_cost_fields(st: Mapping[str, Any], ma: str, mb: str, q1_rows: Sequence[Mapping[str, Any]],
+                    subs: Subscriptions | None) -> dict[str, Any]:
+    sa, sb = _q2_side_cost(st, "a", ma, q1_rows, subs), _q2_side_cost(st, "b", mb, q1_rows, subs)
+    ca, cb = sa["implied_cost_usd"], sb["implied_cost_usd"]
+    out: dict[str, Any] = {}
+    for key in ("implied_usd_per_1m", "implied_cost_usd", "cost_basis", "scope", "account", "monthly_cost_usd",
+                "weekly_capacity_tokens"):
+        out[f"{key}_a"], out[f"{key}_b"] = sa[key], sb[key]
+    out["cost_ratio_avg"] = _div(ca, cb) if (ca is not None and cb is not None and ca > 0 and cb > 0) else None
+    out["cost_verdict"] = _classify_cost_verdict(ca, cb, sa["cost_basis"], sb["cost_basis"])
+    return out
+
+
 def compute_q2(ctx: "_Ctx") -> Section:
-    """Q2 v2：双路同题效率与质量（主表来自父轮次双路配对）。"""
+    """Q2 v2：双路同题效率与质量（主表来自父轮次双路配对）+ 同题隐含美元花费。"""
     win = ctx.win
     res = extract_dual_review_pairs(ctx.conn, ctx.schema, since=ctx.since, until=ctx.until)
+    q1_rows = ctx.q1().rows
     rows: list[dict[str, Any]] = []
     max_tok = 0
     for (ma, mb, same), plist in sorted(_dual_groups(res["pairs"]).items()):
@@ -3143,6 +3264,7 @@ def compute_q2(ctx: "_Ctx") -> Section:
             "segment": "all",
             "status": "ok" if st["n_pairs_token"] >= V2_MIN_PAIRS else "insufficient_sample",
             "note": "",
+            **_q2_cost_fields(st, ma, mb, q1_rows, ctx.subs),
         })
     bench = ctx.bench()
     series: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
@@ -3571,7 +3693,7 @@ def _local_date(ts: float) -> str:
 def compute_q6(ctx: "_Ctx") -> Section:
     """Q6 v2：按具体额度桶的同题真实月费 + 活跃日有效任务单价 + 浪费结构。"""
     win, min_n = ctx.win, ctx.min_n
-    q1 = compute_q1(ctx.conn, ctx.schema, since=ctx.since, until=ctx.until, subs=ctx.subs, peak=ctx.peak, th=ctx.th)
+    q1 = ctx.q1()
     q1_by_scope: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in q1.rows:
         q1_by_scope[str(r["scope"])].append(r)
@@ -4129,8 +4251,9 @@ def build_report(
     else:
         try:
             schema = SchemaInfo(conn)
-            sections.append(compute_q1(conn, schema, since=w_since, until=w_until, subs=subs, peak=peak, th=th))
-            ctx = _Ctx(conn, schema, w_since, w_until, subs, peak, th, config)
+            q1 = compute_q1(conn, schema, since=w_since, until=w_until, subs=subs, peak=peak, th=th)
+            sections.append(q1)
+            ctx = _Ctx(conn, schema, w_since, w_until, subs, peak, th, config, _q1_section=q1)
             sections.extend(fn(ctx) for fn in Q2_Q7)
             plan_gates = compute_plan_gates(conn, schema, since=w_since, until=w_until)
         finally:
