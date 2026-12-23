@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 
 import pytest
 
@@ -457,7 +458,8 @@ def test_render_reminder_bounded_with_tldr_and_source(tmp_path: Path) -> None:
     assert d_big is not None
     out = rd.render_reminder(d_big, "NOTE " * 50, d_big.entries_for_trigger("stop_after_edit"))
     raw = out.encode("utf-8")
-    assert len(raw) <= rd.MAX_REMINDER_BYTES == 4096
+    assert len(raw) <= rd.MAX_REMINDER_BYTES == 20480
+    assert len(out) <= rd.MAX_REMINDER_CHARS == 9500
     assert raw.decode("utf-8") == out
     for i in range(4):
         assert f"BIG{i}_HEAD" in out
@@ -584,22 +586,29 @@ def test_missing_rule_file_falls_back_to_ids(tmp_path: Path) -> None:
     assert d is not None
     out = rd.render_reminder(d, "", d.entries_for_trigger("edit_code"))
     assert "- 第 12 条：出现计划没预料到的问题先回原计划，改计划重新过审核后才合入。" in out
-    assert "- 第 57 条（见 02_b.md）" in out
-    assert "- 第 58 条（见 02_b.md）" in out
+    # The rules whose file is gone are merged into one line naming the file
+    assert "（见" not in out
+    merged = [ln for ln in out.splitlines() if ln.startswith("- 下面这些没贴出正文")]
+    assert len(merged) == 1
+    assert "02_b.md" in merged[0]
+    assert "第 57、58 条" in merged[0]
 
     # 2. All rule files missing, registry present -> falls back to ID + filename without crashing
     repo_all_missing = make_numbered_dict_repo(tmp_path / "all_missing", rule_files={})
     text = "第 12、57 条"
     out_reg = rd.expand_rule_ids(text, repo_all_missing / "rules", 2048)
-    assert "- 第 12 条（见 01_a.md）" in out_reg
-    assert "- 第 57 条（见 02_b.md）" in out_reg
+    merged_reg = [ln for ln in out_reg.splitlines() if ln.startswith("- 下面这些没贴出正文")]
+    assert len(merged_reg) == 1
+    assert "01_a.md 第 12 条" in merged_reg[0]
+    assert "02_b.md 第 57 条" in merged_reg[0]
 
     # 3. Missing rule file AND missing registry -> present rule expands, missing falls back to ID
     repo_noreg = make_numbered_dict_repo(tmp_path / "partial_noreg", include_registry=False)
     (repo_noreg / "rules" / "02_b.md").unlink()
     out_noreg = rd.expand_rule_ids("第 12、57 条", repo_noreg / "rules", 2048)
     assert "- 第 12 条：出现计划没预料到的问题先回原计划，改计划重新过审核后才合入。" in out_noreg
-    assert "第 57 条" in out_noreg
+    # No registry and no file -> the number was not found at all
+    assert "- 未找到：第 57 条" in out_noreg
 
     # 4. Nonexistent rules_dir -> falls back cleanly to original text with IDs
     assert rd.expand_rule_ids("第 12、57 条", tmp_path / "no_such_dir", 2048) == "第 12、57 条"
@@ -665,10 +674,10 @@ def test_expand_rule_ids_nonexistent_and_void_ids(tmp_path: Path) -> None:
     repo = make_numbered_dict_repo(tmp_path / "void_repo", rule_files=rule_files)
     out = rd.expand_rule_ids("第 12、60、999 条", repo / "rules", 2048)
     assert "- 第 12 条：正常规则十二。" in out
-    assert "- 第 60 条（已作废）" in out
+    assert "- 已作废：第 60 条" in out
     assert "绝不该贴出的作废残留正文" not in out
     assert "已经作废的旧规则原文" not in out
-    assert "- 第 999 条（编号不存在）" in out
+    assert "- 编号不存在：第 999 条" in out
 
 
 @pytest.mark.parametrize(
@@ -706,7 +715,8 @@ def test_expand_rule_ids_range_and_list_variants(tmp_path: Path, ref_text: str, 
         if 1 <= n <= 8:
             needle = f"- 第 {n} 条：规则{n}内容。"
         else:
-            needle = f"- 第 {n} 条（"
+            # Not in the library: listed in the merged summary line
+            needle = f"第 {n} 条"
         assert needle in out, (ref_text, n, out)
         positions.append(out.index(needle))
     assert positions == sorted(positions)
@@ -773,7 +783,7 @@ def test_expand_rule_ids_body_with_pipes_and_code_blocks(tmp_path: Path) -> None
     assert "尾部说明仍属于第 20 条。" in out
     assert "- 第 21 条：紧随其后的正常规则。" in out
     # Fake rule line inside code block was NOT parsed as rule 99
-    assert "- 第 99 条（未找到）" in out
+    assert "- 未找到：第 99 条" in out
 
 
 def test_expand_rule_ids_time_budget_degrades_gracefully(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -794,3 +804,137 @@ def test_expand_rule_ids_time_budget_degrades_gracefully(tmp_path: Path, monkeyp
     out = rd.expand_rule_ids(text, repo / "rules", 2048, deadline=time.monotonic() - 1.0)
     assert out == text
     assert called is False
+
+
+# ---------------------------------------------------------------------------
+# T5 rework: paste every body, merge the leftovers, char cap, violated rule first
+# ---------------------------------------------------------------------------
+
+
+def _pasted_bodies(text: str) -> list[int]:
+    """Rule numbers whose full body was pasted (one ``- 第 N 条：`` line each)."""
+    return [int(m.group(1)) for m in re.finditer(r"(?m)^- 第 ([0-9]+) 条：", text)]
+
+
+def _leftover_ids(text: str) -> list[int]:
+    """Rule numbers listed in the merged 'body not pasted' line."""
+    out: list[int] = []
+    for line in text.splitlines():
+        if not line.startswith("- 下面这些没贴出正文"):
+            continue
+        for chunk in line.split("：", 1)[1].split("；"):
+            m = re.search(r"第 ([0-9、]+) 条", chunk)
+            if m:
+                out.extend(int(x) for x in m.group(1).split("、"))
+    return out
+
+
+def test_expansion_respects_byte_budget(tmp_path: Path) -> None:
+    long_rules = {
+        "01_a.md": "\n".join(
+            f"- 第 {i} 条：规则{i}正文_" + ("字" * 80) for i in range(1, 7)
+        ) + "\n"
+    }
+    repo = make_numbered_dict_repo(
+        tmp_path / "budget_repo",
+        rule_files=long_rules,
+        include_registry=False,
+        specs=[("edit_code", "edit_code", "implement", True, False, "### Edit\n第 1、2、3、4、5、6 条")],
+    )
+    text = "### Edit\n第 1、2、3、4、5、6 条"
+    budget = 650
+    out = rd.expand_rule_ids(text, repo / "rules", budget)
+    raw = out.encode("utf-8")
+    assert len(raw) <= budget
+    assert raw.decode("utf-8") == out
+
+    # Bodies come first, in reference order; the rest is merged into ONE line naming the file
+    pasted = _pasted_bodies(out)
+    leftover = _leftover_ids(out)
+    assert pasted == sorted(pasted)
+    assert pasted + leftover == [1, 2, 3, 4, 5, 6]
+    assert pasted, "at least one full body must be pasted"
+    for rule_no in pasted:
+        assert f"- 第 {rule_no} 条：规则{rule_no}正文_" + ("字" * 80) in out
+    # No per-number placeholder lines, no truncated half body
+    assert "（见" not in out
+    assert "规则6正文_" not in out
+    summary = [ln for ln in out.splitlines() if ln.startswith("- 下面这些没贴出正文")]
+    assert len(summary) == 1
+    assert "01_a.md" in summary[0]
+
+    # A huge first rule cannot be pasted whole: it is merged into the same single line
+    mixed_rules = {
+        "01_a.md": (
+            "- 第 10 条：超长规则_" + ("甲" * 400) + "\n"
+            "- 第 11 条：简短规则正文。\n"
+        )
+    }
+    repo_mix = make_numbered_dict_repo(tmp_path / "mix_repo", rule_files=mixed_rules, include_registry=False)
+    out_mix = rd.expand_rule_ids("第 10、11 条", repo_mix / "rules", 300)
+    assert len(out_mix.encode("utf-8")) <= 300
+    assert "（见" not in out_mix
+    assert "超长规则_" not in out_mix
+    # The first k bodies that fit are pasted; the rest is merged into one line.
+    # The huge rule 10 blocks rule 11 as well, so nothing is pasted here.
+    assert _pasted_bodies(out_mix) == []
+    assert _leftover_ids(out_mix) == [10, 11]
+    assert "01_a.md" in out_mix
+
+    # render_reminder also obeys tight max_bytes
+    d = rd.load_dictionary_for(repo)
+    assert d is not None
+    rem = rd.render_reminder(d, "NOTE_B", d.entries_for_trigger("edit_code"), max_bytes=700)
+    assert len(rem.encode("utf-8")) <= 700
+    assert rem.encode("utf-8").decode("utf-8") == rem
+    assert "（见" not in rem
+    rem_pasted = _pasted_bodies(rem)
+    rem_leftover = _leftover_ids(rem)
+    assert rem_pasted + rem_leftover == [1, 2, 3, 4, 5, 6]
+    assert rem_pasted
+
+def test_reminder_respects_char_cap(tmp_path: Path) -> None:
+    # Pure ASCII bodies: 1 byte per character, so the character cap binds before the byte cap
+    ascii_rules = {"01_a.md": "\n".join(f"- 第 {i} 条：{'x' * 300}" for i in range(1, 7)) + "\n"}
+    repo = make_numbered_dict_repo(
+        tmp_path / "char_repo",
+        rule_files=ascii_rules,
+        include_registry=False,
+        specs=[("edit_code", "edit_code", "implement", True, False, "### Edit\n第 1、2、3、4、5、6 条")],
+    )
+    d = rd.load_dictionary_for(repo)
+    assert d is not None
+    out = rd.render_reminder(d, "NOTE_C", d.entries_for_trigger("edit_code"), max_bytes=20480, max_chars=900)
+    assert len(out) <= 900
+    assert len(out.encode("utf-8")) <= 20480
+    assert "（见" not in out
+    pasted = _pasted_bodies(out)
+    leftover = _leftover_ids(out)
+    assert pasted + leftover == [1, 2, 3, 4, 5, 6]
+    assert pasted
+    for rule_no in pasted:
+        assert f"- 第 {rule_no} 条：{'x' * 300}" in out
+
+
+def test_denied_entry_pastes_violated_rule_first(tmp_path: Path) -> None:
+    repo = make_numbered_dict_repo(
+        tmp_path / "deny_repo",
+        rule_files={"01_a.md": "\n".join(f"- 第 {i} 条：正文{i}。" for i in range(1, 7)) + "\n"},
+        include_registry=False,
+        specs=[("debug", "", "explore", False, False, "### Debug\n第 1、2、3、4 条")],
+    )
+    d = rd.load_dictionary_for(repo)
+    assert d is not None
+    debug = d.entry("debug")
+    assert debug is not None
+    out = rd.render_reminder(d, "NOTE_DENY", [debug], first_rule_id=3)
+    assert _pasted_bodies(out)[0] == 3
+    assert _pasted_bodies(out) == [3, 1, 2, 4]
+    # Without the field the entry order is kept
+    out_plain = rd.render_reminder(d, "NOTE_DENY", [debug])
+    assert _pasted_bodies(out_plain) == [1, 2, 3, 4]
+
+    # With a tight budget the violated rule still leads
+    out_tight = rd.expand_rule_ids("第 1、2、3、4 条", repo / "rules", 60, first_rule_id=3)
+    assert _pasted_bodies(out_tight)[0] == 3
+    assert len(out_tight.encode("utf-8")) <= 60

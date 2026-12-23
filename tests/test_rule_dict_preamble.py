@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 import pytest
 
@@ -12,6 +13,7 @@ from _rule_dict_fixture import (
     init_git,
     make_dict_repo,
     make_numbered_dict_repo,
+    make_realistic_dict_repo,
 )
 from agent_broker.db import BrokerDB
 from agent_broker.rules import (
@@ -82,8 +84,8 @@ def test_each_role_gets_its_entries(tmp_path: Path, role: str) -> None:
 
 
 def test_role_entries_byte_caps(tmp_path: Path) -> None:
-    assert ROLE_ENTRY_MAX_BYTES == 2048
-    assert ROLE_ENTRIES_TOTAL_MAX_BYTES == 8192
+    assert ROLE_ENTRY_MAX_BYTES == 24576
+    assert ROLE_ENTRIES_TOTAL_MAX_BYTES == 49152
     big3 = [(f"big{i}", "", "implement", False, False, f"### Big {i}\nBIG{i}_HEAD " + ("长" * 3000)) for i in range(3)]
     repo3 = make_dict_repo(tmp_path / "r3", dict_text=build_dict_text(specs=big3))
     sec3 = _section(build_rules_preamble(discover_repo_rules(repo3, repo3, role="implement"), driver="codex"))
@@ -282,5 +284,49 @@ def test_preamble_expands_rule_ids(tmp_path: Path) -> None:
     for de in [r for r in big_found if r.kind == "rule_dict_entry"]:
         assert de.inline_content is not None
         assert len(de.inline_content.encode("utf-8")) <= ROLE_ENTRY_MAX_BYTES
-    # Overflowing rules cleanly degrade to ID + filename instead of disappearing
-    assert "（见 01_a.md）" in body
+    # Every body is pasted whole; no per-number placeholder line is left
+    assert "（见" not in body
+    assert len(_pasted_rule_ids(body)) == 20
+
+
+# ---------------------------------------------------------------------------
+# T5 rework: realistic-scale library, every preamble entry pastes every body
+# ---------------------------------------------------------------------------
+
+
+def _pasted_rule_ids(text: str) -> list[int]:
+    return [int(m.group(1)) for m in re.finditer(r"(?m)^- 第 ([0-9]+) 条：", text)]
+
+
+@pytest.mark.parametrize(
+    ("role", "expected"),
+    [
+        ("planner", [("plan_request", 124), ("ask_user", 44), ("writing", 49)]),
+        ("implement", [("edit_code", 34), ("write_test", 37), ("deliver", 33), ("delete", 13)]),
+        ("test", [("edit_code", 34), ("write_test", 37), ("deliver", 33), ("delete", 13)]),
+        ("explore", [("debug", 43), ("host_safety", 63)]),
+        ("review", [("review", 62)]),
+        ("code_review", [("review", 62)]),
+        ("plan_review", [("review", 62)]),
+    ],
+)
+def test_realistic_library_preamble_pastes_every_body(
+    tmp_path: Path, role: str, expected: list[tuple[str, int]]
+) -> None:
+    repo = make_realistic_dict_repo(tmp_path / f"real_{role}")
+    found = discover_repo_rules(repo, repo, role=role)
+    rd_entries = [r for r in found if r.kind == "rule_dict_entry"]
+    assert [r.inline_content.split("\n", 1)[0] for r in rd_entries] == [f"[{eid}]" for eid, _ in expected]
+    for entry, (eid, count) in zip(rd_entries, expected):
+        assert entry.inline_content is not None
+        ids = _pasted_rule_ids(entry.inline_content)
+        assert len(ids) == count, (eid, len(ids), count)
+        assert "（见" not in entry.inline_content
+        assert len(entry.inline_content.encode("utf-8")) <= ROLE_ENTRY_MAX_BYTES
+
+    pre = build_rules_preamble(found, driver="claude")
+    sec = _section(pre)
+    body = sec[len(SECTION_HEADER) + 2:]
+    assert len(body.encode("utf-8")) <= ROLE_ENTRIES_TOTAL_MAX_BYTES
+    assert len(_pasted_rule_ids(body)) == sum(c for _, c in expected)
+    assert "（见" not in body

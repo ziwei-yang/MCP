@@ -256,3 +256,151 @@ def init_git(root: Path) -> None:
     git(root, "config", "user.name", "Tester")
     git(root, "config", "user.email", "tester@example.com")
     git(root, "config", "commit.gpgsign", "false")
+
+
+# ---------------------------------------------------------------------------
+# Realistic-scale fixture (T5 rework)
+#
+# The live rule library has ~490 numbered rules spread over 5 files; every
+# dictionary entry references between 13 and 124 of those numbers. These
+# builders reproduce that shape with self-contained synthetic data so the
+# tests never depend on an external rule library being present.
+# ---------------------------------------------------------------------------
+
+REALISTIC_RULE_COUNT = 490
+
+# entry id -> (triggers, roles, number of referenced rule numbers)
+REALISTIC_ENTRY_SHAPE: dict[str, tuple[str, str, int]] = {
+    "plan_request": ("", "planner", 124),
+    "edit_code": ("edit_code", "implement,test", 34),
+    "debug": ("", "explore", 43),
+    "write_test": ("", "implement,test", 37),
+    "dispatch": ("dispatch_subagent", "", 46),
+    "review": ("", "review,code_review,plan_review", 62),
+    "ask_user": ("ask_user", "planner", 44),
+    "deliver": ("stop_after_edit", "implement,test", 33),
+    "writing": ("stop_after_edit", "planner", 49),
+    "git_commit": ("git_commit_push", "", 17),
+    "delete": ("", "implement,test", 13),
+    "host_safety": ("", "explore", 63),
+    "compact_resume": ("compact_resume", "", 19),
+    "user_correction": ("", "", 29),
+}
+
+# Entries that block the first time they fire (mirrors the live dictionary).
+REALISTIC_BLOCK_FIRST: frozenset[str] = frozenset({"edit_code", "dispatch", "ask_user", "git_commit"})
+
+# Which rule numbers each entry references (inclusive range, may overlap).
+REALISTIC_REF_RANGES: dict[str, tuple[int, int]] = {
+    "plan_request": (1, 124),
+    "edit_code": (125, 158),
+    "debug": (159, 201),
+    "write_test": (202, 238),
+    "dispatch": (239, 284),
+    "review": (285, 346),
+    "ask_user": (347, 390),
+    "deliver": (391, 423),
+    "writing": (424, 472),
+    "git_commit": (473, 489),
+    "delete": (1, 13),
+    "host_safety": (159, 221),
+    "compact_resume": (424, 442),
+    "user_correction": (391, 419),
+}
+
+# Rule number -> which of the 5 rule files holds it (contiguous, like the real library).
+REALISTIC_FILE_RANGES: tuple[tuple[str, int, int], ...] = (
+    ("backbone.md", 1, 57),
+    ("01_collaboration_and_plan.md", 58, 262),
+    ("02_execution_and_git.md", 263, 374),
+    ("03_safety_principles.md", 375, 425),
+    ("writing_and_glossary.md", 426, 490),
+)
+
+# The violated rule each deny rule points at (T5: dictionary deny gains a rule field).
+REALISTIC_DENY_RULE_IDS: dict[str, int] = {
+    "git_stash": 170,
+    "kill_by_cmdline": 200,
+    "rm_literal_abs": 5,
+    "co_authored_by": 480,
+}
+
+
+def realistic_body_length(rule_no: int) -> int:
+    """Byte length of a synthetic rule body, following the real library's mix."""
+    bucket = rule_no % 20
+    if bucket < 7:
+        return 25 + (rule_no % 30)
+    if bucket < 15:
+        return 60 + (rule_no % 50)
+    if bucket < 18:
+        return 120 + (rule_no % 60)
+    if bucket < 20:
+        return 200 + (rule_no % 100)
+    return 320 + (rule_no % 200)
+
+
+def realistic_body(rule_no: int) -> str:
+    """Synthetic rule body text of roughly ``realistic_body_length`` bytes."""
+    target = realistic_body_length(rule_no)
+    text = f"规则{rule_no}。"
+    while len(text.encode("utf-8")) < target:
+        text += "按这一条做事，不许偷懒。"
+    raw = text.encode("utf-8")
+    if len(raw) > target:
+        text = raw[:target].decode("utf-8", errors="ignore")
+    return text
+
+
+def realistic_ref_line(entry_id: str) -> str:
+    lo, hi = REALISTIC_REF_RANGES[entry_id]
+    return "第 " + "、".join(str(i) for i in range(lo, hi + 1)) + " 条"
+
+
+def realistic_config(*, with_rule_field: bool = True) -> dict:
+    """Fixture config whose deny rules optionally carry the violated rule number."""
+    cfg = json.loads(json.dumps(FIXTURE_CONFIG))
+    deny: list[dict] = []
+    for raw in cfg["deny"]:
+        item = dict(raw)
+        if with_rule_field:
+            item["rule"] = REALISTIC_DENY_RULE_IDS[item["id"]]
+        deny.append(item)
+    cfg["deny"] = deny
+    return cfg
+
+
+def make_realistic_dict_repo(root: Path, *, with_rule_field: bool = True) -> Path:
+    """Temp repo holding ~490 numbered rules plus an ID-only dictionary."""
+    specs: list[tuple[str, str, str, bool, bool, str]] = []
+    for entry_id, (triggers, roles, _count) in REALISTIC_ENTRY_SHAPE.items():
+        body = f"### {entry_id}" + chr(10) + realistic_ref_line(entry_id)
+        specs.append((entry_id, triggers, roles, entry_id in REALISTIC_BLOCK_FIRST, False, body))
+    dict_text = build_dict_text(config=realistic_config(with_rule_field=with_rule_field), specs=specs)
+    make_dict_repo(root, dict_text=dict_text)
+    rules_dir = root / "rules"
+    for name, lo, hi in REALISTIC_FILE_RANGES:
+        lines = [f"# {name}", "", "本文件里的规则。", ""]
+        for rule_no in range(lo, hi + 1):
+            lines.append(f"- 第 {rule_no} 条：{realistic_body(rule_no)}")
+        (rules_dir / name).write_text(chr(10).join(lines) + chr(10), encoding="utf-8")
+    registry = {
+        "version": 1,
+        "next_id": REALISTIC_RULE_COUNT + 1,
+        "rules": {
+            str(rule_no): {
+                "status": "active",
+                "file": next(name for name, lo, hi in REALISTIC_FILE_RANGES if lo <= rule_no <= hi),
+                "origin_text": realistic_body(rule_no),
+                "split_from": None,
+                "split_into": [],
+            }
+            for rule_no in range(1, REALISTIC_RULE_COUNT + 1)
+        },
+        "dropped_clauses": [],
+        "single_ref_ok": [],
+    }
+    (rules_dir / "rule_registry.json").write_text(
+        json.dumps(registry, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return root

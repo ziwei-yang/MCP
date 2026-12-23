@@ -1075,7 +1075,9 @@ def _pre_tool(
         if decision == "danger":
             note = d.note("danger")
             head = f"{note}\n(rule: `{danger_rule.id}`)" if note else f"(rule: `{danger_rule.id}`)"
-            reason = rdm.render_reminder(d, head, shown_entries, deadline=dl)
+            reason = rdm.render_reminder(
+                d, head, shown_entries, deadline=dl, first_rule_id=getattr(danger_rule, "rule", None)
+            )
         else:
             reason = rdm.render_reminder(d, d.note("block"), shown_entries, deadline=dl)
         out = _format_deny(engine, reason)

@@ -17,8 +17,9 @@ from agent_broker.rule_dict import expand_role_entries, load_dictionary_for
 
 INLINE_MAX_BYTES = 16384
 PREAMBLE_TLDR_MAX_BYTES = 1600
-ROLE_ENTRY_MAX_BYTES = 2048
-ROLE_ENTRIES_TOTAL_MAX_BYTES = 8192
+# Per-entry and total caps of the role preamble's dictionary entries (T5 rework).
+ROLE_ENTRY_MAX_BYTES = 24576
+ROLE_ENTRIES_TOTAL_MAX_BYTES = 49152
 
 COMPACT_SAFETY_REDLINES = """\
 Fixed Repository Redlines (enforced for every subagent):
