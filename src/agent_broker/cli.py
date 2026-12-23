@@ -491,8 +491,71 @@ def _cmd_benchmark_run(ns: argparse.Namespace, svc: BrokerService) -> int:
     return 0
 
 
+_PLAN_TEXT_CMDS = ("plan-count", "plan-check")
+
+
+def _add_plan_text_parsers(sub: Any) -> None:
+    p_count = sub.add_parser(
+        "plan-count",
+        help="Count plan Part 1 words before the principle snapshot (Han + letters + digits; limit 3000)",
+    )
+    p_count.add_argument("path", help="Plan markdown file")
+    p_check = sub.add_parser(
+        "plan-check",
+        help="Check plan Part 1: word limit, snapshot/marker structure, file names / commands / code",
+    )
+    p_check.add_argument("path", help="Plan markdown file")
+
+
+def _cmd_plan_text(ns: argparse.Namespace) -> int:
+    """plan-count / plan-check: line 1 is JSON, line 2 a one-line Chinese verdict. Exit 0 pass, 1 reject, 2 unreadable."""
+    from agent_broker import plan_text
+
+    path = Path(ns.path).expanduser()
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(json.dumps({"ok": False, "path": str(path), "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False))
+        print(f"读不了文件：{path}（{type(exc).__name__}）")
+        return 2
+    report = plan_text.evaluate_part1(text)
+    if ns.cmd == "plan-check":
+        payload = {"path": str(path), **report.to_dict()}
+        ok, line = report.ok, report.conclusion_zh()
+    else:
+        scope_problems = [p for p in report.problems if p.startswith("snapshot_heading")]
+        ok = not report.over_limit and not scope_problems
+        payload = {
+            "ok": ok,
+            "path": str(path),
+            "count": report.count,
+            "limit": report.limit,
+            "over_limit": report.over_limit,
+            "problems": list(report.problems),
+            "problem_messages": [plan_text.PROBLEM_MESSAGES_ZH[p] for p in report.problems],
+        }
+        if scope_problems:
+            msgs = "；".join(plan_text.PROBLEM_MESSAGES_ZH[p] for p in scope_problems)
+            line = f"退回：{msgs}（没有唯一的原则快照标题，按第 1 部分结束标记之前的全文数得 {report.count} 字）。"
+        elif report.over_limit:
+            line = f"退回：原则快照之前 {report.count} 字，超过上限 {report.limit}。"
+        else:
+            line = f"原则快照之前 {report.count} 字（上限 {report.limit}），没有超过一页。"
+        payload["conclusion"] = line
+    print(json.dumps(payload, ensure_ascii=False))
+    print(line)
+    return 0 if ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     args_list = sys.argv[1:] if argv is None else argv
+
+    # Read-only plan text tools (pure functions, no DB/scheduler) are allowed inside workers:
+    # reviewers run as workers and must use the same counter as authors and the program.
+    if args_list and args_list[0] in _PLAN_TEXT_CMDS:
+        pt_parser = argparse.ArgumentParser(prog="agent-broker")
+        _add_plan_text_parsers(pt_parser.add_subparsers(dest="cmd", required=True))
+        return _cmd_plan_text(pt_parser.parse_args(args_list))
 
     # Internal gate helper is allowed inside worker subprocess (it is the gate itself!).
     if len(args_list) >= 2 and args_list[0] == "_exec-gate":
@@ -735,6 +798,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to shared rule_dictionary.md used when target repo has none (only for enable)",
     )
     p_pg.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
+
+    _add_plan_text_parsers(sub)  # listed in --help; dispatched before the worker guard above
 
     ns = parser.parse_args(args_list)
 
