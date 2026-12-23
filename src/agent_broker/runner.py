@@ -17,17 +17,21 @@ import sys
 import time
 from typing import Any, Sequence
 
+from agent_broker import plan_submission
 from agent_broker.adapters import AdapterRegistry, build_default_registry
 from agent_broker.adapters.anthropic_compat import LOCAL_WINDOW_ONLY_SOURCE
 from agent_broker.adapters.base import safe_int
 from agent_broker.analytics import BENCHMARK_ORIGIN
 from agent_broker.config import (
     DEFAULT_CONFIG_YAML,
+    PlanReviewSettings,
     apply_account_schedule,
     apply_planner_policy,
     apply_tier_schedule,
     check_config_file_permissions,
+    load_plan_review_settings,
     load_review_policy,
+    plan_review_settings_path,
 )
 from agent_broker.db import BrokerDB, BrokerDBError
 from agent_broker.git_ops import (
@@ -110,6 +114,7 @@ from agent_broker.router import (
     resolve_worker_thresholds,
     route_turn_fanout,
 )
+from agent_broker.rule_book import rules_repo_from_dictionary_path
 from agent_broker.rules import build_rules_preamble, discover_repo_rules
 from agent_broker.subscriptions import load_subscriptions_best_effort
 
@@ -568,6 +573,20 @@ class BrokerService:
             warnings.append(f"Rejected planner_policy.yaml ({exc}); planner role disabled")
         return cfg, warnings
 
+    # --- 新审核要用到的两样东西（T9 的送审入口检查用） ---
+
+    def plan_review_settings(self) -> PlanReviewSettings:
+        """plan_review.yaml 里的设置（新审核专用；文件不在就用默认值）。"""
+        settings, _warnings = load_plan_review_settings(plan_review_settings_path(self.config_path))
+        return settings
+
+    def plan_rules_repo(self) -> Path | None:
+        """规则仓的位置（从 plan_gate.shared_rule_dictionary_path 推出来）。"""
+        _enabled, shared_dict = self.db.get_plan_gate_settings()
+        if not shared_dict:
+            return None
+        return rules_repo_from_dictionary_path(Path(shared_dict))
+
     # --- On-demand parallel quota refresh (outside SQLite claim tx) ---
 
     def _accounts_to_refresh(
@@ -917,6 +936,26 @@ class BrokerService:
             result["plan_stage"] = clean_plan_stage
         if plan_binding is not None:
             result["plan_binding"] = plan_binding.to_dict()
+            # 送审入口检查（T9）：同样的结果也放进回执，调用方当场看得见。
+            precheck = plan_submission.gate_submission(
+                self.db,
+                task={"task_id": task_id, "role": role, "parent_task_id": None},
+                turn={"turn_id": turn_id},
+                pr=self.db.get_plan_review(task_id, turn_id),
+                settings=self.plan_review_settings(),
+                rules_repo=self.plan_rules_repo(),
+                record=False,
+            )
+            if precheck.applied:
+                # 只有「新审核」对这份计划生效的时候才多这一段；
+                # 总开关关着、或者这份计划走旧办法，回执和从前逐字节相同。
+                result["plan_precheck"] = {
+                    "ok": precheck.ok,
+                    "applied": precheck.applied,
+                    "status": precheck.status,
+                    "reason": precheck.reason,
+                    "conclusion": precheck.conclusion,
+                }
         return result
 
     def reply_task(self, task_id: str, expected_turn_id: int, prompt: str) -> dict[str, Any]:
@@ -1877,6 +1916,25 @@ class BrokerService:
                 task["requested_worker"] = clean_worker
 
         pr_row, invalid_declaration_reason = self.ensure_plan_review_before_run(task, turn)
+
+        # 送审入口检查（T9）：只有「新审核」开着、这份计划算新计划时才生效；
+        # 退回时不派任何模型，这一轮正常结束，结论写清每处命中的行、词、原因和两条出路。
+        gate = plan_submission.gate_submission(
+            self.db,
+            task=task,
+            turn=turn,
+            pr=pr_row,
+            settings=self.plan_review_settings(),
+            rules_repo=self.plan_rules_repo(),
+        )
+        if not gate.ok:
+            return plan_submission.finish_rejected_turn(
+                self.db,
+                task=task,
+                turn=turn,
+                pr=pr_row,
+                result=gate,
+            )
 
         self.refresh_quotas(
             config,
