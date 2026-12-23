@@ -6,7 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from _rule_dict_fixture import build_dict_text, git, init_git, make_dict_repo
+from _rule_dict_fixture import (
+    build_dict_text,
+    git,
+    init_git,
+    make_dict_repo,
+    make_numbered_dict_repo,
+)
 from agent_broker.db import BrokerDB
 from agent_broker.rules import (
     COMPACT_SAFETY_REDLINES,
@@ -246,3 +252,35 @@ def test_t2_role_fixed_prompt_additions_keep_rules_preamble_byte_identical(tmp_p
     assert "同类问题" in pb and "根源消灭" in pb and "不适用" in pb
     assert "PLAN_REVIEW_RESULT" in pb
     assert extra_sentence not in pb
+
+
+def test_preamble_expands_rule_ids(tmp_path: Path) -> None:
+    repo = make_numbered_dict_repo(tmp_path / "num_repo")
+    found = discover_repo_rules(repo, repo, role="implement")
+    rd_entries = [r for r in found if r.kind == "rule_dict_entry"]
+    assert [r.inline_content.split("\n", 1)[0] for r in rd_entries] == ["[edit_code]", "[write_test]", "[deliver]"]
+
+    pre = build_rules_preamble(found, driver="codex")
+    sec = _section(pre)
+    assert "- 第 12 条：出现计划没预料到的问题先回原计划，改计划重新过审核后才合入。" in sec
+    assert "- 第 57 条：任何行为改动先写计划，失败测试先于修复落地。" in sec
+    assert "- 第 58 条：禁止筛选或躲避合法输入让测试变绿。" in sec
+    assert "- 第 59 条：纯函数可模拟就造输入测，边角情况直接造输入密集测试。" in sec
+    assert "- 第 1 条：动手前先读项目的总设计原则和目标模块的设计文档，全程照做。" in sec
+    # Byte caps respected when many/large rules expand across entries
+    big_files = {"01_a.md": "\n".join(f"- 第 {i} 条：规则{i}_" + ("长" * 200) for i in range(1, 21)) + "\n"}
+    big_specs = [
+        (f"e{k}", "", "implement", False, False, f"### Entry {k}\n第 {k*4+1}-{k*4+4} 条")
+        for k in range(5)
+    ]
+    big_repo = make_numbered_dict_repo(tmp_path / "big_num", rule_files=big_files, include_registry=False, specs=big_specs)
+    big_found = discover_repo_rules(big_repo, big_repo, role="implement")
+    big_sec = _section(build_rules_preamble(big_found, driver="claude"))
+    body = big_sec[len(SECTION_HEADER) + 2:]
+    assert len(body.encode("utf-8")) <= ROLE_ENTRIES_TOTAL_MAX_BYTES
+    assert body.encode("utf-8").decode("utf-8") == body
+    for de in [r for r in big_found if r.kind == "rule_dict_entry"]:
+        assert de.inline_content is not None
+        assert len(de.inline_content.encode("utf-8")) <= ROLE_ENTRY_MAX_BYTES
+    # Overflowing rules cleanly degrade to ID + filename instead of disappearing
+    assert "（见 01_a.md）" in body

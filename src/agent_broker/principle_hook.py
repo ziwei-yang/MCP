@@ -1075,16 +1075,25 @@ def _pre_tool(
         if decision == "danger":
             note = d.note("danger")
             head = f"{note}\n(rule: `{danger_rule.id}`)" if note else f"(rule: `{danger_rule.id}`)"
-            reason = rdm.render_reminder(d, head, shown_entries)
+            reason = rdm.render_reminder(d, head, shown_entries, deadline=dl)
         else:
-            reason = rdm.render_reminder(d, d.note("block"), shown_entries)
+            reason = rdm.render_reminder(d, d.note("block"), shown_entries, deadline=dl)
         out = _format_deny(engine, reason)
     if need_pids:
         _record_client_pids(cdir, key, ts, dl)
     return out
 
 
-def _stop(engine: str, mode: str, payload: dict[str, Any], cdir: str, now: int | None, rd_mode: str) -> str:
+def _stop(
+    engine: str,
+    mode: str,
+    payload: dict[str, Any],
+    cdir: str,
+    now: int | None,
+    rd_mode: str,
+    *,
+    deadline: float | None = None,
+) -> str:
     quiet = _silent_output(mode)
     sid = _str_or_none(payload.get("conversationId" if engine == "agy" else "session_id"))
     if not sid:
@@ -1138,13 +1147,21 @@ def _stop(engine: str, mode: str, payload: dict[str, Any], cdir: str, now: int |
         return quiet
     from agent_broker import rule_dict as rdm
 
-    reason = rdm.render_reminder(d, d.note("stop"), entries)
+    reason = rdm.render_reminder(d, d.note("stop"), entries, deadline=deadline)
     if engine == "agy":
         return _dump({"decision": "continue", "reason": reason})
     return _dump({"decision": "block", "reason": reason})
 
 
-def _compact_rule_dict(payload: dict[str, Any], cdir: str, repo_root: str | None, now: int | None, rd_mode: str) -> tuple[bool, str]:
+def _compact_rule_dict(
+    payload: dict[str, Any],
+    cdir: str,
+    repo_root: str | None,
+    now: int | None,
+    rd_mode: str,
+    *,
+    deadline: float | None = None,
+) -> tuple[bool, str]:
     """Returns ``(handled, stdout)``; ``handled`` means the legacy card must not be rendered."""
     cwd = _extract_cwd("claude-compact", payload)
     d = _load_dict_lazy(cwd, repo_root)
@@ -1171,7 +1188,7 @@ def _compact_rule_dict(payload: dict[str, Any], cdir: str, repo_root: str | None
         return True, ""
     from agent_broker import rule_dict as rdm
 
-    text = rdm.render_reminder(d, "", entries)
+    text = rdm.render_reminder(d, "", entries, deadline=deadline)
     return True, _dump({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})
 
 
@@ -1234,8 +1251,8 @@ def handle_hook(
             if mode == "claude-pre-tool":
                 return _pre_tool("claude", mode, payload, cdir, repo_root, now, rd_mode, deadline=deadline)
             if mode == "agy-stop":
-                return _stop("agy", mode, payload, cdir, now, rd_mode)
-            return _stop("claude", mode, payload, cdir, now, rd_mode)
+                return _stop("agy", mode, payload, cdir, now, rd_mode, deadline=deadline)
+            return _stop("claude", mode, payload, cdir, now, rd_mode, deadline=deadline)
         except Exception:
             return _silent_output(mode)
 
@@ -1284,7 +1301,7 @@ def handle_hook(
                 return ""
             rd_mode = _resolve_rd_mode(cdir)
             if rd_mode != "legacy":
-                handled, out = _compact_rule_dict(payload, cdir, repo_root, now, rd_mode)
+                handled, out = _compact_rule_dict(payload, cdir, repo_root, now, rd_mode, deadline=deadline)
                 if handled:
                     sess_id = str(payload.get("session_id") or "").strip()
                     if sess_id:

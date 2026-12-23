@@ -166,6 +166,86 @@ def make_dict_repo(
     return root
 
 
+NUMBERED_RULE_FILES: dict[str, str] = {
+    "backbone.md": (
+        "# backbone.md\n"
+        "全局通用主线规则。\n\n"
+        "- 第 1 条：动手前先读项目的总设计原则和目标模块的设计文档，全程照做。\n"
+        "- 第 2 条：目的、方向、逻辑步骤由使用者定。\n"
+    ),
+    "01_a.md": (
+        "# 01_a.md\n"
+        "协作与计划规则。\n\n"
+        "- 第 12 条：出现计划没预料到的问题先回原计划，改计划重新过审核后才合入。\n"
+        "- 第 13 条：没有特别原因绝不引入任何锁结构。\n"
+        "- 第 14 条：拒收或跳过必须最小粒度，禁止一刀切连坐无关数据。\n"
+    ),
+    "02_b.md": (
+        "# 02_b.md\n"
+        "执行与测试规则。\n\n"
+        "- 第 57 条：任何行为改动先写计划，失败测试先于修复落地。\n"
+        "- 第 58 条：禁止筛选或躲避合法输入让测试变绿。\n"
+        "- 第 59 条：纯函数可模拟就造输入测，边角情况直接造输入密集测试。\n"
+    ),
+}
+
+NUMBERED_REGISTRY: dict = {
+    "version": 1,
+    "next_id": 61,
+    "rules": {
+        "1": {"status": "active", "file": "backbone.md", "origin_text": "动手前先读项目的总设计原则和目标模块的设计文档，全程照做。", "split_from": None, "split_into": []},
+        "2": {"status": "active", "file": "backbone.md", "origin_text": "目的、方向、逻辑步骤由使用者定。", "split_from": None, "split_into": []},
+        "12": {"status": "active", "file": "01_a.md", "origin_text": "出现计划没预料到的问题先回原计划，改计划重新过审核后才合入。", "split_from": None, "split_into": []},
+        "13": {"status": "active", "file": "01_a.md", "origin_text": "没有特别原因绝不引入任何锁结构。", "split_from": None, "split_into": []},
+        "14": {"status": "active", "file": "01_a.md", "origin_text": "拒收或跳过必须最小粒度，禁止一刀切连坐无关数据。", "split_from": None, "split_into": []},
+        "57": {"status": "active", "file": "02_b.md", "origin_text": "任何行为改动先写计划，失败测试先于修复落地。", "split_from": None, "split_into": []},
+        "58": {"status": "active", "file": "02_b.md", "origin_text": "禁止筛选或躲避合法输入让测试变绿。", "split_from": None, "split_into": []},
+        "59": {"status": "active", "file": "02_b.md", "origin_text": "纯函数可模拟就造输入测，边角情况直接造输入密集测试。", "split_from": None, "split_into": []},
+        "60": {"status": "void", "origin_text": "已经作废的旧规则原文。", "void_reason": "已不再适用", "split_from": None, "split_into": []},
+    },
+    "dropped_clauses": [],
+    "single_ref_ok": [],
+}
+
+NUMBERED_ENTRY_SPECS: list[tuple[str, str, str, bool, bool, str]] = [
+    ("edit_code", "edit_code", "implement,test", True, True,
+     "### 准备改代码或脚本\n什么时候算：改任何代码或脚本。\n第 12、57、58 条"),
+    ("write_test", "", "implement,test", False, False,
+     "### 写测试、跑测试\n第 57-59 条"),
+    ("deliver", "stop_after_edit", "implement,test", False, False,
+     "### 准备交活\n第 1、2 条"),
+    ("compact_resume", "compact_resume", "", False, False,
+     "### 压缩之后\n第 12、13 条"),
+]
+
+
+def make_numbered_dict_repo(
+    root: Path,
+    *,
+    rule_files: dict[str, str] | None = None,
+    registry: dict | str | None = None,
+    include_registry: bool = True,
+    specs: list[tuple[str, str, str, bool, bool, str]] | None = None,
+    config: dict | None = None,
+    fake_git: bool = True,
+) -> Path:
+    """Create a temp repo with a numbered rule library and ID-only rule dictionary."""
+    dict_text = build_dict_text(
+        config=config,
+        specs=specs if specs is not None else NUMBERED_ENTRY_SPECS,
+    )
+    make_dict_repo(root, dict_text=dict_text, fake_git=fake_git)
+    rules_dir = root / "rules"
+    files = NUMBERED_RULE_FILES if rule_files is None else rule_files
+    for name, content in files.items():
+        (rules_dir / name).write_text(content, encoding="utf-8")
+    if include_registry:
+        reg_val = NUMBERED_REGISTRY if registry is None else registry
+        reg_text = reg_val if isinstance(reg_val, str) else json.dumps(reg_val, ensure_ascii=False, indent=2)
+        (rules_dir / "rule_registry.json").write_text(reg_text, encoding="utf-8")
+    return root
+
+
 def git(cwd: Path, *args: str) -> str:
     res = subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True)
     return res.stdout.strip()
