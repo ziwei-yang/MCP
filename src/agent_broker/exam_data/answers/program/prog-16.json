@@ -1,0 +1,18 @@
+{
+  "paper": "prog-16",
+  "lane": "program",
+  "kind": "must_catch",
+  "category": "snapshot_structure",
+  "title": "原则快照缺失",
+  "question_file": "program/snapshot_missing.md",
+  "part": 1,
+  "program": {"reasons": ["structure"], "kinds": [], "problems": ["snapshot_heading_missing"]},
+  "planted": [
+    {"rule_id": "169", "where": "第 1 部分末尾", "missing_what": "逻辑步骤后面直接是第 1 部分结束标记，没有原则快照的标题和内容。", "why": "规则原句：「第 1 部分最末尾固定附「本计划原则快照（Principle Snapshot — AI 缓存，人可略过）」」。正文是干净的，字数没超，没有文件名、命令、代码，退回原因只有结构这一条。"}
+  ],
+  "rules": {"169": "5ef113cf3a2f9648f2dd630e59b316e05dc36c67ccddc4641421f8c315635321"},
+  "rules_commit": "a00d0dbaad1bc03d7eac3c2634e09dc94938d6e2",
+  "recheck_after_merge": [],
+  "needs_confirmation": false,
+  "confirmations": []
+}

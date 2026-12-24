@@ -1,0 +1,19 @@
+{
+  "paper": "prog-14",
+  "lane": "program",
+  "kind": "must_catch",
+  "category": "violation_kind",
+  "title": "13 类违规写法之一：代码块",
+  "question_file": "program/kind_code_block.md",
+  "part": 1,
+  "program": {"reasons": ["technical_terms"], "kinds": ["code_block"], "problems": []},
+  "planted": [
+    {"rule_id": "168", "where": "逻辑步骤第 2 步下面", "quote": "发出去的那段话照下面这个样子拼", "token": "三个反引号围起来的两行代码", "why": "原则快照之前出现了代码块。代码块整块只算一处命中，里面的内容不再逐个算。别处没有别的命中，字数没超，结构没问题。"}
+  ],
+  "rules": {"168": "ae9f4d9f9adfc2d277be6803f8dc3f4019294d144629b24e9a9796ee2813578b"},
+  "rules_commit": "a00d0dbaad1bc03d7eac3c2634e09dc94938d6e2",
+  "recheck_after_merge": ["168"],
+  "recheck_note": "第 168 条正文里的生效日期在合入主分支时才填，填了指纹就变；这份答案在 6.1 的 U2b 按主分支正文重新核对以后才开考。",
+  "needs_confirmation": false,
+  "confirmations": []
+}
