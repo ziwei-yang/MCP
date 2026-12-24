@@ -2,10 +2,9 @@
 
 作者认为某条意见判错了，可以提异议；另一个模型只核对这一条。
 
-- 审第 1 部分的异议：不管复核答什么，每条都交使用者定，复核结论只作参考；使用者的
-  决定只能由带原话、核对过的登记写入（原话核对是 T14 的活，这里只调接口）。
-- 审第 2 部分的异议：不找使用者、不停下等；只有复核明确说和原判相反才算成立，别的
-  都照原判改；每条记下来，事后一并报给使用者。
+- 只管审第 1 部分的异议（第 2 部分走两路，没有异议这一步）：不管复核答什么，每条都交
+  使用者定，复核结论只作参考；使用者的决定只能由带原话、核对过的登记写入（原话核对是
+  T14 的活，这里只调接口）。
 - 驳回过的异议，内容没改不能再提。
 
 这里只负责把异议的状态和结论写对；一条意见挡不挡通过只照 4.9 那张表
@@ -48,8 +47,7 @@ SAME_PLACE_NO = "不是同一处"
 SAME_PLACE_UNSURE = "拿不准"
 
 # plan_notices.kind。
-NOTICE_ASK = "objection_ask"  # 审第 1 部分：请使用者定
-NOTICE_REPORT = "objection_report"  # 审第 2 部分：事后报
+NOTICE_ASK = "objection_ask"  # 请使用者定
 NOTICE_REPEAT = "objection_repeat"  # 驳回过的没排出复核，按同一处处理
 NOTICE_REUSED = "decision_reused"  # 有一条例外被沿用（和 T12 用同一个种类）
 NOTICE_SAME_PLACE_NEW = "same_place_counted_new"  # 换说法的新报没法确认是不是同一处，按新问题计入
@@ -58,6 +56,7 @@ OVER_LIMIT_PREFIX = "字数超限｜"
 _LOGIC_KINDS = (pl.KIND_P0, pl.KIND_P1)
 _PENDING = (pr.OBJECTION_STATUS_PENDING, pr.OBJECTION_STATUS_TO_USER)
 _DETAIL_PLACEHOLDER = "（略）"
+_PART2_REFUSED = "第 2 部分走两路，没有异议这一步"
 
 
 # --------------------------------------------------------------------------
@@ -181,10 +180,8 @@ class _Dispatch:
 
 
 def recheck_template(finding: Mapping[str, Any]) -> str:
-    """这条意见的复核用哪种模板（4.10 的三种）。"""
+    """这条意见的复核用哪种模板（4.10 的两种）。"""
     kind = str(finding.get("kind") or "")
-    if kind == pl.KIND_IMPL_CHECK:
-        return "impl"
     if kind in _LOGIC_KINDS and finding.get("rule_id") is None:
         return "logic"
     # 违反类：规则违反、程序退回、「是不是实现问题」的分歧。
@@ -316,8 +313,6 @@ def original_statement(finding: Mapping[str, Any]) -> str:
             f"{kind}：{what}。怎样发生：{_one_line(raw.get('trigger')) or '（没写）'}。"
             f"后果：{_one_line(raw.get('effect')) or '（没写）'}。{quoted}"
         )
-    if kind == pl.KIND_IMPL_CHECK:
-        return f"遗留的实现问题核对结果是「没解决」：{reason}"
     if kind == pl.KIND_IMPL_QUESTION:
         return f"记成留给第 2 部分的实现问题：{reason}。{quoted}"
     if str(finding.get("source") or "") == ps.FINDING_SOURCE_PROGRAM:
@@ -325,15 +320,6 @@ def original_statement(finding: Mapping[str, Any]) -> str:
     missing = _one_line(finding.get("missing_content"))
     head = f"判这一处违反第 {finding.get('rule_id')} 条。" if finding.get("rule_id") is not None else "判这一处违反规则。"
     return head + quoted + (f"说计划里没写：{missing}。" if missing else "") + (f"理由：{reason}" if reason else "")
-
-
-def how_or_rule(finding: Mapping[str, Any], rule_body: str = "") -> str:
-    """事后报里带的：逻辑问题讲的怎样发生，违反类的规则原句。"""
-    if str(finding.get("kind") or "") in _LOGIC_KINDS and finding.get("rule_id") is None:
-        return "怎样发生：" + (_one_line(_detail(finding).get("trigger")) or "（没写）")
-    if str(finding.get("kind") or "") == pl.KIND_IMPL_CHECK:
-        return "核对时说的：" + (_one_line(finding.get("reason")) or "（没写）")
-    return "规则原句：" + (_one_line(finding.get("rule_quote")) or _one_line(rule_body) or "（没有规则原句）")
 
 
 def plain_sentence(text: Any, *, limit: int = 120) -> str:
@@ -382,26 +368,19 @@ def _recheck_item(service: Any, entry: Mapping[str, Any], book: Any) -> dict[str
     finding = entry["finding"]
     review = ptr._review_row(service.db, int(finding["review_id"])) or {}
     template = str(entry["template"])
-    item: dict[str, Any] = {
+    return {
         "finding_id": int(finding["id"]),
         "objection_id": int(entry["objection_id"]),
         "template": template,
         "part": int(finding["plan_part"]),
         "rule_id": finding.get("rule_id"),
         "rule_body": _rule_body(book, finding) if template == "violation" else "",
-        "plan_sections": "" if template == "impl" else _sections_for(finding, ptr._part_text(review)),
+        "plan_sections": _sections_for(finding, ptr._part_text(review)),
         "original": original_statement(finding),
         "author_reason": str(entry.get("reason") or ""),
         "plan_repo_root": str(finding["plan_repo_root"]),
         "parent_task_id": str(review.get("review_task_id") or ""),
     }
-    if template == "impl":
-        questions = dict(
-            ptr.impl_questions_for_plan(service.db, str(finding["plan_repo_root"]), str(finding["plan_rel_path"]))
-        )
-        question_id = str(finding.get("locator") or "").split(":", 1)[-1]
-        item["question"] = questions.get(question_id, "") + "\n核对时说的：" + _one_line(finding.get("reason"))
-    return item
 
 
 def build_recheck_prompt(items: Sequence[Mapping[str, Any]]) -> str:
@@ -414,21 +393,15 @@ def build_recheck_prompt(items: Sequence[Mapping[str, Any]]) -> str:
         '如果你觉得这一条像是规则没管到或者没写清，在这一行里加上 "rule_gap": true。',
     ]
     for index, item in enumerate(items, 1):
-        template = str(item["template"])
-        part = int(item.get("part") or 1)
-        ctx = pl.ReviewContext(lane="recheck", part=part, plan_repo_root=str(item.get("plan_repo_root") or ""))
+        ctx = pl.ReviewContext(lane="recheck", plan_repo_root=str(item.get("plan_repo_root") or ""))
         brief = pl.build_recheck_brief(
             ctx,
-            kind=template,
+            kind=str(item["template"]),
             rule_body=str(item.get("rule_body") or ""),
             plan_sections=str(item.get("plan_sections") or ""),
             original=str(item.get("original") or ""),
             author_reason=str(item.get("author_reason") or ""),
-            finding=str(item.get("question") or "") if template == "impl" else str(item.get("rule_id") or ""),
-            impl_state=pl.IMPL_STATE_UNSOLVED,
-            read_only_workdir=(
-                str(item.get("plan_repo_root") or "") if template == "logic" and part == 2 else ""
-            ),
+            finding=str(item.get("rule_id") or ""),
         )
         lines.extend(["", "---", "", f"## 第 {index} 条：问题 F{int(item['finding_id'])}", "", brief])
     return "\n".join(lines)
@@ -537,11 +510,8 @@ def build_same_place_prompt(items: Sequence[Mapping[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _recheck_workdir(service: Any, items: Sequence[Mapping[str, Any]], template: str) -> str:
-    part2_logic = template == "logic" and all(int(item.get("part") or 1) == 2 for item in items)
-    if part2_logic:
-        # 审第 2 部分的逻辑类：给计划所在仓的只读工作目录。
-        return str(items[0].get("plan_repo_root") or "")
+def _recheck_workdir(service: Any, items: Sequence[Mapping[str, Any]]) -> str:
+    """复核子任务的工作目录：状态目录里单独一个，不给计划所在的仓。"""
     first = int(items[0]["finding_id"])
     return str(Path(service.state_dir) / "plan_recheck" / f"{int(time.time() * 1000)}-F{first}")
 
@@ -593,7 +563,7 @@ def ask_same_place(
                 family=picked[0],
                 model=picked[1],
                 worker_id=picked[2],
-                workdir=_recheck_workdir(service, items, TEMPLATE_SAME_PLACE),
+                workdir=_recheck_workdir(service, items),
                 items=tuple(items),
                 title="异议复核：是不是同一处",
                 parent_task_id=parent_task_id,
@@ -641,43 +611,27 @@ def _refusal(
     """这条意见现在能不能提异议；不能就返回一句理由。"""
     db = service.db
     fid = int(finding["id"])
+    part = int(finding["plan_part"])
+    if part != 1:
+        return _PART2_REFUSED
     if str(finding.get("scheme") or "") != pr.REVIEW_SCHEME_TRIPLE:
         return "这条问题不是新审核记下的，不能提异议"
-    part = int(finding["plan_part"])
     kind = str(finding.get("kind") or "")
     template = recheck_template(finding)
     if not plain:
         return "理由文件是空的：第一行写一句大白话说清你为什么不同意，后面写详细理由"
-    if part == 1:
-        _cleaned, tokens = plan_text.strip_code_tokens(plain, _DETAIL_PLACEHOLDER)
-        if tokens:
-            return (
-                "理由文件第一行要交给使用者看，请改成一句不带实现细节的大白话（现在里面有："
-                + "、".join(tokens[:5])
-                + "）"
-            )
+    _cleaned, tokens = plan_text.strip_code_tokens(plain, _DETAIL_PLACEHOLDER)
+    if tokens:
+        return (
+            "理由文件第一行要交给使用者看，请改成一句不带实现细节的大白话（现在里面有："
+            + "、".join(tokens[:5])
+            + "）"
+        )
     latest = _latest_objection(db, fid)
     if latest is not None and str(latest["status"]) in _PENDING:
         return f"这条问题已经有一条异议在等（{latest['status']}），不另记一条"
 
     rows = db.list_plan_findings_for_plan(str(finding["plan_repo_root"]), str(finding["plan_rel_path"]), part)
-
-    if template == "impl":
-        if part != 2 or str(finding.get("status") or "") != pl.FINDING_STATUS_UNSOLVED:
-            return "这条实现问题的核对结果不是「没解决」，不用提异议"
-        with db.readonly() as conn:
-            for row in rows:
-                if str(row.get("kind") or "") != pl.KIND_IMPL_CHECK or row.get("locator") != finding.get("locator"):
-                    continue
-                if str(row.get("round_sha") or "") != str(finding.get("round_sha") or ""):
-                    continue
-                old = conn.execute(
-                    "SELECT 1 FROM plan_objections WHERE finding_id=? AND status=? AND review_verdict IN (?, ?)",
-                    (int(row["id"]), pr.OBJECTION_STATUS_SETTLED, pl.RECHECK_AGREE, pl.RECHECK_UNSURE),
-                ).fetchone()
-                if old is not None:
-                    return "这条实现问题的异议被核对模型驳回过，内容没改不能再提；请改计划或者改实现"
-        return None
 
     judgment = ptr.judge_review(service, int(finding["review_id"]))
     items = {item.finding_id: item for item in judgment.items}
@@ -696,13 +650,11 @@ def _refusal(
         if plan_text.same_place(row.get("locator"), finding.get("locator")):
             return f"同一处已经有一条异议在等（问题 F{int(row['id'])}，{row['objection_status']}），定了以后这一条一并算"
 
-    # 驳回过的异议，内容没改不能再提（审第 1 部分看使用者，审第 2 部分看核对模型；
-    # 算不算驳回过读 4.9 那张表判出来的结果）。
+    # 使用者驳回过的异议，内容没改不能再提（算不算驳回过读 4.9 那张表判出来的结果）。
     rejected = [by_id[item.finding_id] for item in judgment.items if item.rejected and item.finding_id in by_id]
     for row in rejected:
         if int(row["id"]) == fid or plan_text.same_place(row.get("locator"), finding.get("locator")):
-            who = "使用者" if part == 1 else "核对模型"
-            return f"这一处的异议被{who}驳回过（问题 F{int(row['id'])}），内容没改不能再提；理由换个说法不算改内容"
+            return f"这一处的异议被使用者驳回过（问题 F{int(row['id'])}），内容没改不能再提；理由换个说法不算改内容"
     if template == "logic":
         # 没有编号的 P0、P1：不是同一处的才问复核，复核明确说「不是同一处」才当新问题。
         candidates = [
@@ -736,8 +688,8 @@ def file_objections(
 ) -> dict[str, Any]:
     """登记异议并派复核（`plan-review object`）。items 是（问题 ID, 理由全文）。
 
-    同一次提的几条合成一次复核。审第 1 部分的每条都交使用者（写一条询问）；审第 2 部分的
-    照复核结论自己走，不找使用者。提异议不改这一轮的状态和轮次。
+    同一次提的几条合成一次复核，每条都交使用者（写一条询问）。提异议不改这一轮的状态和轮次。
+    第 2 部分的问题一律不收。
     """
     dispatch = _Dispatch(service, rechecker, config)
     db = service.db
@@ -789,12 +741,11 @@ def file_objections(
                     ts,
                 ),
             )
-            if entry["template"] != "impl":
-                # 4.9 的表：这条意见「交使用者」。实现问题的核对结果保持「没解决」，照旧挡着。
-                conn.execute(
-                    "UPDATE plan_findings SET status=?, updated_at=? WHERE id=?",
-                    (ps.FINDING_STATUS_TO_USER, ts, fid),
-                )
+            # 4.9 的表：这条意见「交使用者」。
+            conn.execute(
+                "UPDATE plan_findings SET status=?, updated_at=? WHERE id=?",
+                (ps.FINDING_STATUS_TO_USER, ts, fid),
+            )
             batch.append({**entry, "objection_id": int(cur.lastrowid or 0)})
 
     result = _run_rechecks(service, dispatch, batch, author_family=author_family, now=ts)
@@ -844,10 +795,10 @@ def _run_rechecks(
     author_family: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """派复核、记下结论、照部分结算。返回 {filed, notice, rejudge}。"""
+    """派复核、记下结论，交使用者定。返回 {filed, notice}。"""
     db = service.db
     ts = time.time() if now is None else now
-    out: dict[str, Any] = {"filed": [], "notice": None, "rejudge": None}
+    out: dict[str, Any] = {"filed": [], "notice": None}
     if not batch:
         return out
     book = ptr._load_rule_book(service)
@@ -866,7 +817,7 @@ def _run_rechecks(
             pick_recheck_model(service, template, excludes, config=dispatch.config) if family is not None else None
         )
         if picked is None:
-            # 排不出复核模型：审第 2 部分照原判改，审第 1 部分照样交使用者。
+            # 排不出复核模型：照样交使用者，写明没有复核结论。
             for item in group_items:
                 outcomes[int(item["objection_id"])] = {"state": RECHECK_STATE_NO_CHECKER}
             continue
@@ -880,7 +831,7 @@ def _run_rechecks(
                 family=picked[0],
                 model=picked[1],
                 worker_id=picked[2],
-                workdir=_recheck_workdir(service, group_items, template),
+                workdir=_recheck_workdir(service, group_items),
                 items=tuple(group_items),
                 title="异议复核：" + "、".join(f"F{int(i['finding_id'])}" for i in group_items),
                 parent_task_id=parent_task_id,
@@ -897,25 +848,19 @@ def _run_rechecks(
             else:
                 outcomes[int(item["objection_id"])] = {**base, "state": RECHECK_STATE_RAN, **answer}
 
-    # 二、记下复核结论；照部分结算。
+    # 二、记下复核结论。
     to_user: list[int] = []
-    settled_part2: list[int] = []
-    upheld: list[int] = []
     for oid, outcome in outcomes.items():
         entry = entries[oid]
         finding = entry["finding"]
-        fid, part = int(finding["id"]), int(finding["plan_part"])
         state = outcome["state"]
         verdict = outcome.get("verdict") if state == RECHECK_STATE_RAN else None
         if state == RECHECK_STATE_NOT_RUN:
             new_status = pr.OBJECTION_STATUS_PENDING
-        elif part == 1:
-            # 审第 1 部分：不管复核答什么（或者排不出复核模型），都交使用者。
+        else:
+            # 不管复核答什么（或者排不出复核模型），都交使用者。
             new_status = pr.OBJECTION_STATUS_TO_USER
             to_user.append(oid)
-        else:
-            new_status = pr.OBJECTION_STATUS_SETTLED
-            settled_part2.append(oid)
         with db.immediate() as conn:
             conn.execute(
                 "UPDATE plan_objections SET status=?, review_model=?, recheck_family=?, review_verdict=?, "
@@ -936,46 +881,20 @@ def _run_rechecks(
                     pr.OBJECTION_STATUS_PENDING,
                 ),
             )
-            if new_status == pr.OBJECTION_STATUS_SETTLED and verdict != pl.RECHECK_DISAGREE:
-                if entry["template"] != "impl":
-                    # 照原判改：这条意见回到未处理。
-                    conn.execute(
-                        "UPDATE plan_findings SET status=?, updated_at=? WHERE id=? AND status=?",
-                        (ps.FINDING_STATUS_OPEN, ts, fid, ps.FINDING_STATUS_TO_USER),
-                    )
-        if new_status == pr.OBJECTION_STATUS_SETTLED and verdict == pl.RECHECK_DISAGREE:
-            # 审第 2 部分：复核明确说和原判相反，异议成立。
-            upheld.append(oid)
-            if entry["template"] == "impl":
-                with db.immediate() as conn:
-                    conn.execute(
-                        "UPDATE plan_findings SET status=?, updated_at=? WHERE id=? AND status=?",
-                        (ps.FINDING_STATUS_SETTLED, ts, fid, pl.FINDING_STATUS_UNSOLVED),
-                    )
-            else:
-                ptr.mark_same_place(
-                    db,
-                    fid,
-                    ps.FINDING_STATUS_SETTLED,
-                    binding=pl.BINDING_TEXT,
-                    rule_body_hash=_rule_hash(book, finding.get("rule_id")),
-                    now=ts,
-                )
         out["filed"].append(
             {
-                "finding_id": fid,
+                "finding_id": int(finding["id"]),
                 "objection_id": oid,
-                "plan_part": part,
+                "plan_part": int(finding["plan_part"]),
                 "status": new_status,
                 "recheck_state": state,
                 "review_verdict": verdict,
                 "review_model": outcome.get("model"),
-                "upheld": oid in upheld,
             }
         )
 
     notices: list[str] = []
-    # 三、审第 1 部分：同一次的几条合成一次询问。
+    # 三、同一次的几条合成一次询问。
     for (root, rel), oids in _by_plan(entries, to_user).items():
         body = _ask_text(db, rel, oids)
         notice_id = db.add_plan_notice(NOTICE_ASK, body, now=ts)
@@ -985,16 +904,6 @@ def _run_rechecks(
                     "UPDATE plan_objections SET notice_id=?, asked_at=? WHERE id=?", (notice_id, ts, oid)
                 )
         notices.append(body)
-    # 四、审第 2 部分：每条都记下来，事后一并报给使用者；然后重算最新那一轮。
-    for (root, rel), oids in _by_plan(entries, settled_part2).items():
-        report = _report_text(db, rel, oids, book)
-        db.add_plan_notice(NOTICE_REPORT, report, now=ts)
-        with db.immediate() as conn:
-            for oid in oids:
-                conn.execute("UPDATE plan_objections SET reported_at=? WHERE id=?", (ts, oid))
-        notices.append(report)
-        rejudged = ptr.rejudge_latest_round(service, root, rel, 2)
-        out["rejudge"] = out["rejudge"] or rejudged
     out["notice"] = "\n\n".join(notices) if notices else None
     return out
 
@@ -1071,57 +980,6 @@ def _ask_text(db: Any, rel: str, oids: Sequence[int], *, again: str = "") -> str
             ]
         )
     return "\n".join(lines)
-
-
-def _part2_outcome(row: Mapping[str, Any]) -> str:
-    return px.objection_outcome_for_part2(row.get("review_verdict") or None)
-
-
-def _report_text(db: Any, rel: str, oids: Sequence[int], book: Any = None) -> str:
-    """审第 2 部分异议的事后报：原判讲的怎样发生或规则原句、作者理由、核对结论；像规则缺口的单独标出。"""
-    rows = _objection_rows(db, oids)
-    upheld = sum(1 for row in rows if _part2_outcome(row) == "异议成立")
-    lines = [
-        f"{rel} 审第 2 部分期间有 {len(rows)} 条异议由核对模型定了（不找使用者）："
-        f"异议成立 {upheld} 条，照原判改 {len(rows) - upheld} 条。"
-    ]
-    for row in rows:
-        lines.extend(
-            [
-                f"【问题 F{int(row['finding_id'])}】{_part2_outcome(row)}",
-                f"- 原判：{original_statement(row)}",
-                f"- {how_or_rule(row, _rule_body(book, row))}",
-                f"- 作者的理由：{_one_line(row.get('author_reason'))}",
-                f"- 核对结论：{_verdict_words(row)}"
-                + (f"；{row['recheck_reason']}" if row.get("recheck_reason") else ""),
-            ]
-        )
-    gaps = [f"F{int(row['finding_id'])}" for row in rows if row.get("rule_gap_flag")]
-    if gaps:
-        lines.append("像是规则没管到或者没写清的（复核模型标的）：" + "、".join(gaps))
-    return "\n".join(lines)
-
-
-def part2_report(db: Any, plan_repo_root: str, plan_rel_path: str) -> dict[str, Any]:
-    """这份计划审第 2 部分期间全部已定的异议（`plan-review report`；成绩单和启用清单用同一份）。"""
-    with db.readonly() as conn:
-        oids = [
-            int(row[0])
-            for row in conn.execute(
-                "SELECT o.id FROM plan_objections o JOIN plan_findings f ON f.id=o.finding_id "
-                "JOIN plan_reviews r ON r.id=f.review_id WHERE r.plan_repo_root=? AND r.plan_rel_path=? "
-                "AND r.plan_part=2 AND o.status=? ORDER BY o.id",
-                (str(plan_repo_root), str(plan_rel_path), pr.OBJECTION_STATUS_SETTLED),
-            ).fetchall()
-        ]
-    rows = _objection_rows(db, oids)
-    return {
-        "count": len(rows),
-        "upheld": [int(r["finding_id"]) for r in rows if _part2_outcome(r) == "异议成立"],
-        "rule_gaps": [int(r["finding_id"]) for r in rows if r.get("rule_gap_flag")],
-        "items": rows,
-        "text": _report_text(db, plan_rel_path, oids),
-    }
 
 
 # --------------------------------------------------------------------------
@@ -1454,7 +1312,7 @@ def register_user_decision(
         return _no("这条问题没有异议")
     part = int(finding["plan_part"])
     if part != 1:
-        return _no("审第 2 部分的异议不找使用者，由核对结论定")
+        return _no(_PART2_REFUSED)
     if str(objection["status"]) != pr.OBJECTION_STATUS_TO_USER:
         return _no(f"这条异议现在是「{objection['status']}」，不在等使用者定")
     oid = int(objection["id"])

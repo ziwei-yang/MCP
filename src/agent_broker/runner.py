@@ -69,8 +69,10 @@ from agent_broker.plan_review import (
     build_plan_review_prompt_section,
     compute_plan_body_fingerprint,
     evaluate_plan_review_round,
+    fingerprints_to_store,
     parse_plan_review_result_line,
     parse_review_prompt_declaration,
+    scheme_for_plan,
     validate_plan_part,
 )
 from agent_broker.proc import (
@@ -948,8 +950,7 @@ class BrokerService:
                 record=False,
             )
             if precheck.applied:
-                # 只有「新审核」对这份计划生效的时候才多这一段；
-                # 总开关关着、或者这份计划走旧办法，回执和从前逐字节相同。
+                # 只有开着新审核的时候才多这一段；关着的时候，回执和从前逐字节相同。
                 result["plan_precheck"] = {
                     "ok": precheck.ok,
                     "applied": precheck.applied,
@@ -1086,8 +1087,8 @@ class BrokerService:
                 "created_at": pr["created_at"],
                 "completed_at": pr["completed_at"],
             }
-            if str(pr.get("scheme") or "") == REVIEW_SCHEME_TRIPLE:
-                # 新审核的记录多返回几项（T12）；旧办法的记录一个字段都不多。
+            if str(pr.get("scheme") or "") == REVIEW_SCHEME_TRIPLE and int(pr["plan_part"]) == 1:
+                # 审第 1 部分的三路记录多返回几项（T12）；两路的记录一个字段都不多。
                 from agent_broker.plan_triple import result_fields
 
                 out["plan_review"].update(result_fields(self.db, dict(pr), sdict))
@@ -1368,6 +1369,7 @@ class BrokerService:
                         completed_at=now,
                     )
                     return row, None
+                part1_sha256, body_norm_sha256 = fingerprints_to_store(Path(decl.identity.submitted_path))
                 row = self.db.insert_plan_review_if_absent(
                     task_id=task_id,
                     turn_id=turn_id,
@@ -1377,6 +1379,8 @@ class BrokerService:
                     submitted_path=decl.identity.submitted_path,
                     submitted_body_sha256=fp.sha256,
                     submitted_has_marker=fp.has_marker,
+                    part1_sha256=part1_sha256,
+                    body_norm_sha256=body_norm_sha256,
                     status="pending",
                     converged=False,
                     now=now,
@@ -1429,6 +1433,7 @@ class BrokerService:
             )
             return row, None
 
+        part1_sha256, body_norm_sha256 = fingerprints_to_store(Path(sub_path))
         row = self.db.insert_plan_review_if_absent(
             task_id=task_id,
             turn_id=turn_id,
@@ -1438,6 +1443,8 @@ class BrokerService:
             submitted_path=sub_path,
             submitted_body_sha256=fp.sha256,
             submitted_has_marker=fp.has_marker,
+            part1_sha256=part1_sha256,
+            body_norm_sha256=body_norm_sha256,
             status="pending",
             converged=False,
             now=now,
@@ -1454,7 +1461,18 @@ class BrokerService:
             pr = self.db.get_plan_review(str(task["task_id"]), int(turn.get("turn_id", 1)))
         if pr is None or str(pr.get("status") or "") != "pending":
             return None
-        return build_plan_review_prompt_section(str(pr["submitted_path"]), int(pr["plan_part"]))
+        root, rel, part = str(pr["plan_repo_root"]), str(pr["plan_rel_path"]), int(pr["plan_part"])
+        impl_questions: list[tuple[str, str]] = []
+        if part == 2:
+            with self.db.readonly() as conn:
+                triple_on = scheme_for_plan(conn, root, rel, 1) == REVIEW_SCHEME_TRIPLE
+            if triple_on:
+                # 第 1 部分各轮记下的实现问题，交给审第 2 部分的两路逐条核对（计划 4.8）；
+                # 开关关着时不读新表，任务书和从前一样。
+                from agent_broker.plan_triple import impl_questions_for_plan
+
+                impl_questions = impl_questions_for_plan(self.db, root, rel)
+        return build_plan_review_prompt_section(str(pr["submitted_path"]), part, impl_questions=impl_questions)
 
     def _get_prior_turn_session_context(self, task_id: str, turn_id: int) -> dict[str, Any] | None:
         """Return turn ``turn_id - 1``'s persisted ``summary_json["session_context"]`` (best-effort)."""
@@ -2004,7 +2022,7 @@ class BrokerService:
 
         pr_row, invalid_declaration_reason = self.ensure_plan_review_before_run(task, turn)
 
-        # 送审入口检查（T9）：只有「新审核」开着、这份计划算新计划时才生效；
+        # 送审入口检查（T9）：只有「新审核」开着时才生效，不分新旧计划；
         # 退回时不派任何模型，这一轮正常结束，结论写清每处命中的行、词、原因和两条出路。
         gate = plan_submission.gate_submission(
             self.db,
@@ -2030,12 +2048,13 @@ class BrokerService:
             force=False,
         )
 
-        # The new review: three lanes, one model family each (plan T10). Only when the
-        # plan review row says so, nobody named a worker and there is no patch to
-        # review; everything else keeps the old way.
+        # The new review: three lanes, one model family each (plan T10). Only for Part 1,
+        # when the plan review row says so, nobody named a worker and there is no patch
+        # to review; everything else (Part 2 and code reviews included) runs the two lanes.
         if (
             pr_row is not None
             and str(pr_row.get("scheme") or "") == REVIEW_SCHEME_TRIPLE
+            and int(pr_row["plan_part"]) == 1
             and not task.get("source_task_id")
             and clean_worker is None
             and not task.get("requested_worker")
@@ -2536,7 +2555,10 @@ class BrokerService:
                                 submitted_has_marker=bool(cur_pr["submitted_has_marker"]),
                                 turn_status=final_status,
                             )
-                            if str(cur_pr.get("scheme") or "") == REVIEW_SCHEME_TRIPLE:
+                            if (
+                                str(cur_pr.get("scheme") or "") == REVIEW_SCHEME_TRIPLE
+                                and int(cur_pr["plan_part"]) == 1
+                            ):
                                 # A named model does not run the three lanes; its answer is a
                                 # reference opinion only: not a pass, not a round (plan 4.7).
                                 plan_settlement = PlanReviewSettlement(

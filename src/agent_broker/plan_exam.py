@@ -480,16 +480,6 @@ def score_checker_paper(paper: Paper, reply_text: str, question: Mapping[str, An
     return score
 
 
-def objection_outcome_for_part2(checker_verdict: str | None) -> str:
-    """审第 2 部分的异议怎么算（4.10）：只有复核明确说和原判相反才成立。
-
-    排不出复核模型（核对池空着）时传 None，照原判改。
-    """
-    if checker_verdict == CHECKER_DISAGREE:
-        return "异议成立"
-    return "照原判改"
-
-
 # --------------------------------------------------------------------------
 # 误判限度
 # --------------------------------------------------------------------------
@@ -1736,7 +1726,6 @@ def run_paper(
             original=str(question.get("original") or ""),
             author_reason=str(question.get("author_reason") or ""),
             finding=str(question.get("finding") or ""),
-            impl_state=str(question.get("impl_state") or ""),
         )
         reply = ask(AskRequest(key, paper.paper, repeat_no, 1, prompt, inputs, session))
         if not reply.ok:
@@ -2526,7 +2515,7 @@ def format_status(status: Mapping[str, Any]) -> str:
     families = [f for f in (status.get("families") or []) if f]
     three_detail = f"（{'／'.join(families)}）" if families else ""
     lines.append("三路：" + ("排得出来" + three_detail if status.get("can_arrange_three_lanes") else "排不出来"))
-    lines.append("核对池：" + ("、".join(status.get("checker_pool") or []) or "空着（审第 2 部分的异议都照原判改）"))
+    lines.append("核对池：" + ("、".join(status.get("checker_pool") or []) or "空着（审第 1 部分的异议照样交使用者定，写明没有复核结论）"))
     lines.append("定期再考：" + ("开" if status.get("periodic_exam_enabled") else "关（默认停用）"))
     models = status.get("models") or []
     if models:

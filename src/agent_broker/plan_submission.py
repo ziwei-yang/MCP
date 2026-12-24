@@ -1,4 +1,4 @@
-"""T9：送审入口检查（新审核专用；总开关关着的时候，旧行为一个字节都不变）。
+"""T9：送审入口检查（开着新审核才查；关着的时候，旧行为一个字节都不变）。
 
 这一层在派模型之前跑，做三件事：
 
@@ -6,7 +6,8 @@
    plan_text.evaluate_part1，和 plan-check 用同一个计数器、同一套规则。
 2. 送第 2 部分之前，查第 1 部分现在的状态（调 T8 的 query_plan_part_state）。
    状态是「没通过」或者「内容变过」就退回。
-3. 轮次到上限以后不再收新的送审（同样用 T8 的状态查询，不另查轮次表）。
+3. 第 1 部分轮次到上限以后不再收新的送审（同样用 T8 的状态查询，不另查轮次表）。
+   第 2 部分走两路，程序不拦轮次，由主会话照规则判断（计划 4.9）。
 
 程序查到的问题写进 plan_findings，这样异议和原话放行能指到它；程序问题对应的
 规则编号照 T7 读到的表登记。同一处的命中要是已经「已定」或者「已放行」，不再退回
@@ -35,8 +36,9 @@ from agent_broker.plan_review import (
     PART_STATE_NOT_REVIEWED,
     PLAN_REVIEW_ROLES,
     REVIEW_SCHEME_TRIPLE,
+    current_scheme,
+    plan_gate_enabled,
     query_plan_part_state,
-    scheme_for_plan,
 )
 
 # 审核记录的状态（4.3）：程序退回、第 1 部分没通过、到轮次上限等使用者说继续。
@@ -108,7 +110,7 @@ class SubmissionGateResult:
     """送审入口检查的结果。"""
 
     ok: bool  # 能不能收下这一轮
-    applied: bool  # 这道检查有没有真的跑（关着、旧计划、非送审任务就是 False）
+    applied: bool  # 这道检查有没有真的跑（关着、非送审任务就是 False）
     status: str  # '' / precheck_rejected / part1_not_passed / needs_user
     reason: str  # 一句话理由
     conclusion: str  # 写进结论和提示的正文
@@ -514,9 +516,9 @@ def gate_submission(
     submitted_path = Path(str(pr.get("submitted_path") or ""))
 
     with db.readonly() as conn:
-        scheme = scheme_for_plan(conn, repo_root, rel_path)
-    if scheme != REVIEW_SCHEME_TRIPLE:
-        return _not_applied("这份计划走旧办法，不检查")
+        switched_on = plan_gate_enabled(conn) and current_scheme(conn) == REVIEW_SCHEME_TRIPLE
+    if not switched_on:
+        return _not_applied("新审核没打开，不检查")
 
     book: rb.RuleBook | None = None
 
@@ -528,38 +530,6 @@ def gate_submission(
             except (FileNotFoundError, RuntimeError, OSError):
                 book = None
         return book
-
-    # --- 轮次上限：到上限以后不收新的送审（只看 T8 的状态查询） ---
-    with db.readonly() as conn:
-        state = query_plan_part_state(conn, repo_root, rel_path, part, plan_path=submitted_path)
-        state_row = state.record
-        at_cap = state_row is not None and str(state_row.get("status") or "") == GATE_STATUS_NEEDS_USER
-        continued = False
-        if at_cap:
-            threshold = round_cap_threshold(
-                conn, repo_root, rel_path, part, fallback_record=state_row
-            )
-            continued = _continue_registered(conn, repo_root, rel_path, part, threshold)
-    if at_cap and not continued:
-        reason = f"轮次已到上限，要使用者说继续（第 {part} 部分）"
-        conclusion = _reject_conclusion(
-            f"退回：{reason}。这一轮没有派任何模型。",
-            (),
-            f"两条出路：一是请使用者说一声继续（plan-review continue --plan <计划路径> --part "
-            f"{part}）；二是这一轮先停下，等使用者定。",
-        )
-        if record:
-            _record_rejection(
-                db, pr, status=GATE_STATUS_NEEDS_USER, reason=reason, hits=(), now=ts
-            )
-        return SubmissionGateResult(
-            ok=False,
-            applied=True,
-            status=GATE_STATUS_NEEDS_USER,
-            reason=reason,
-            conclusion=conclusion,
-            detail={"part": part, "continue_registered": False},
-        )
 
     # --- 送第 2 部分之前，先看第 1 部分现在的状态 ---
     if part == 2:
@@ -592,6 +562,38 @@ def gate_submission(
             reason="第 1 部分通过了，可以送第 2 部分",
             conclusion="",
             detail={"part": part, "part1_state": state1.to_dict()},
+        )
+
+    # --- 第 1 部分的轮次上限：到上限以后不收新的送审（只看 T8 的状态查询） ---
+    with db.readonly() as conn:
+        state = query_plan_part_state(conn, repo_root, rel_path, part, plan_path=submitted_path)
+        state_row = state.record
+        at_cap = state_row is not None and str(state_row.get("status") or "") == GATE_STATUS_NEEDS_USER
+        continued = False
+        if at_cap:
+            threshold = round_cap_threshold(
+                conn, repo_root, rel_path, part, fallback_record=state_row
+            )
+            continued = _continue_registered(conn, repo_root, rel_path, part, threshold)
+    if at_cap and not continued:
+        reason = f"轮次已到上限，要使用者说继续（第 {part} 部分）"
+        conclusion = _reject_conclusion(
+            f"退回：{reason}。这一轮没有派任何模型。",
+            (),
+            f"两条出路：一是请使用者说一声继续（plan-review continue --plan <计划路径> --part "
+            f"{part}）；二是这一轮先停下，等使用者定。",
+        )
+        if record:
+            _record_rejection(
+                db, pr, status=GATE_STATUS_NEEDS_USER, reason=reason, hits=(), now=ts
+            )
+        return SubmissionGateResult(
+            ok=False,
+            applied=True,
+            status=GATE_STATUS_NEEDS_USER,
+            reason=reason,
+            conclusion=conclusion,
+            detail={"part": part, "continue_registered": False},
         )
 
     # --- 第 1 部分：程序检查 ---

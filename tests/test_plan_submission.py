@@ -482,7 +482,7 @@ def test_precheck_uses_same_counter_as_cli(
 
 
 def test_legacy_plan_not_checked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """总开关关着、或者这份计划算旧计划，都不跑程序检查。"""
+    """总开关关着不跑程序检查；开着以后，启用前送审过的计划下一次送审第 1 部分照样检查。"""
     svc, repo, captured_prompts, _spec = _setup_runner(tmp_path, monkeypatch)
     plan = _write_plan(repo, _plan_text(front="这里提到了 plan.md 这个文件。\n\n"))
 
@@ -504,7 +504,7 @@ def test_legacy_plan_not_checked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert row is not None
     assert row["status"] != "precheck_rejected"
 
-    # 开关开着，但这份计划启用前就送审过：还是旧办法。
+    # 开关开着：不分新旧计划，启用前就送审过、收敛过的，再送第 1 部分也要过程序检查。
     captured_prompts.clear()
     _enable_new_review(svc.db)
     _insert_review(
@@ -523,13 +523,69 @@ def test_legacy_plan_not_checked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         plan_path=str(plan),
         plan_part=1,
     )
-    assert "plan_precheck" not in created2
+    assert created2["plan_precheck"]
 
-    res2 = svc.run_turn(created2["task_id"], 1)
-    assert len(captured_prompts) == 1
+    svc.run_turn(created2["task_id"], 1)
+    assert captured_prompts == []
     row2 = svc.db.get_plan_review(created2["task_id"], 1)
     assert row2 is not None
-    assert row2["status"] != "precheck_rejected"
+    assert (row2["scheme"], row2["status"]) == ("triple", "precheck_rejected")
+
+
+def test_part2_accepted_when_pre_enable_part1_converged(tmp_path: Path) -> None:
+    """启用前两路收敛的第 1 部分照认，第 2 部分照收；最新一条没收敛的退回。"""
+    db = BrokerDB(tmp_path / "state.db")
+    repo = _init_git_repo(tmp_path / "repo")
+    plan = _write_plan(repo, _plan_text())
+    repo_root = str(repo.resolve())
+    _insert_review(
+        db, repo_root=repo_root, part=1, status="converged", converged=1, scheme="legacy", submitted_path=str(plan)
+    )
+    _enable_new_review(db)
+
+    pr = _insert_review(db, repo_root=repo_root, part=2, scheme="legacy", submitted_path=str(plan))
+    res = _gate(db, pr)
+    assert (res.ok, res.applied, res.reason) == (True, True, "第 1 部分通过了，可以送第 2 部分")
+
+    _insert_review(
+        db, repo_root=repo_root, part=1, status="not_converged", scheme="legacy", submitted_path=str(plan)
+    )
+    pr = _insert_review(db, repo_root=repo_root, part=2, scheme="legacy", submitted_path=str(plan))
+    res = _gate(db, pr)
+    assert (res.ok, res.status) == (False, "part1_not_passed")
+
+
+def test_part2_does_not_hit_triple_round_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """第 2 部分两路连着 7 轮没收敛，第 8 轮送审照收、照样派两路，不记轮次、不写到上限的通知。"""
+    import test_plan_triple as _t10
+
+    workers = ("opus_acc01", "neo_acc01", "minimax_acc01", "glm_acc01", "deepseek_acc01", "codex_acc01")
+    svc, repo, plan, _ = _t10._setup(
+        tmp_path, monkeypatch, behavior={wid: {"ok": True, "reply": _t10.P1_REPLY} for wid in workers}
+    )
+    spawned: list[tuple[str, str]] = []
+    _t10._fake_child_runner(svc, monkeypatch, spawned)
+    _insert_review(
+        svc.db,
+        repo_root=str(repo.resolve()),
+        part=1,
+        status="converged",
+        converged=1,
+        part1_sha256=pt.part1_sha256(plan.read_bytes()),
+        submitted_path=str(plan),
+    )
+    for round_no in range(1, 9):
+        spawned.clear()
+        created = svc.create_task(
+            role="plan_review", prompt="审第 2 部分", workdir=str(repo), plan_path=REL, plan_part=2
+        )
+        res = svc.run_turn(created["task_id"], 1)
+        row = svc.db.get_plan_review(created["task_id"], 1)
+        assert row is not None
+        assert row["status"] == "not_converged", (round_no, row["status"], row["reason"])
+        assert "dual_review" in res["summary"] and len(spawned) == 2, round_no
+        assert row["round_no"] is None and not row["counts_round"]
+    assert [n for n in svc.db.list_plan_notices(limit=50) if n["kind"] == ps.NOTICE_KIND_ROUND_CAP] == []
 
 
 # ---------------------------------------------------------------------------

@@ -815,10 +815,9 @@ def test_enable_does_not_require_checker_exam(env: Env) -> None:
 def test_checker_pool_empty_falls_back_to_original_judgment(env: Env) -> None:
     with env.db.readonly() as conn:
         assert px.pick_checker(conn, SETTINGS) is None  # 核对池空着
-    assert px.objection_outcome_for_part2(None) == "照原判改"
-    assert px.objection_outcome_for_part2(px.CHECKER_AGREE) == "照原判改"
-    assert px.objection_outcome_for_part2(px.CHECKER_UNSURE) == "照原判改"
-    assert px.objection_outcome_for_part2(px.CHECKER_DISAGREE) == "异议成立"
+    text = px.format_status({"checker_pool": []})
+    assert "核对池：空着（审第 1 部分的异议照样交使用者定，写明没有复核结论）" in text
+    assert "第 2 部分" not in text
     env.approve("glm-5")
     with env.db.readonly() as conn:
         assert px.pick_checker(conn, SETTINGS) == ("glm", "glm-5")

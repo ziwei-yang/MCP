@@ -1763,8 +1763,8 @@ def _record_review_row(
 ) -> tuple[str, int]:
     """建一条审核记录，再把它的状态直接写成 ``status``。
 
-    记录按当时的标记写 ``scheme``（开着新办法、又是第一次送审的计划就是 ``triple``），
-    两个指纹取自送审那一刻的文件，和真实送审走的是同一条建记录的路。
+    记录按当时的标记和部分写 ``scheme``（开着新审核时第 1 部分是 ``triple``，第 2 部分一直是
+    ``legacy``），两个指纹取自送审那一刻的文件，和真实送审走的是同一条建记录的路。
     """
     binding = build_plan_review_binding(str(plan_path), plan_part, base_repo_root=base_repo_root)
     base = inspect_repo_baseline(base_repo_root, require_clean=False)
@@ -1780,7 +1780,8 @@ def _record_review_row(
     )
     with svc.db.immediate() as conn:
         conn.execute(
-            "UPDATE plan_reviews SET status=?, converged=?, reason=?, completed_at=? "
+            "UPDATE plan_reviews SET status=?, converged=?, reason=?, completed_at=?, "
+            "completed_body_sha256=submitted_body_sha256, completed_has_marker=submitted_has_marker "
             "WHERE review_task_id=? AND review_turn_id=?",
             (status, 1 if status == "converged" else 0, reason, time.time(), tid, turn_id),
         )
@@ -1835,7 +1836,7 @@ def test_triple_plan_apply_requires_part1_passed(tmp_path: Path) -> None:
     # 2. 只有第 2 部分通过的记录（第 1 部分没有）：照样不放行。
     p_only2 = _write_triple_plan(plan_repo / "wip/only2/plan.md")
     rt, _ = _record_review_row(svc, plan_path=p_only2, base_repo_root=plan_repo, plan_part=2)
-    assert _review_row_scheme(svc, rt) == "triple"
+    assert _review_row_scheme(svc, rt) == "legacy"
     assert _apply_reject_code(svc, tid, sha, p_only2)[0] == "part1_not_reviewed"
 
     # 3. 第 1 部分最近一轮没通过，第 2 部分通过了也不放行，理由写「没通过」。
@@ -1890,9 +1891,12 @@ def test_triple_plan_apply_requires_part1_passed(tmp_path: Path) -> None:
     p_ok = _write_triple_plan(plan_repo / "wip/ok/plan.md")
     rt1, rturn1 = _record_review_row(svc, plan_path=p_ok, base_repo_root=plan_repo, plan_part=1)
     assert _apply_reject_code(svc, tid, sha, p_ok)[0] == "part2_not_reviewed"
+    # 送审入口退回的那条没派任何模型，不算第 2 部分审过。
     _record_review_row(
         svc, plan_path=p_ok, base_repo_root=plan_repo, plan_part=2, status="part1_not_passed"
     )
+    assert _apply_reject_code(svc, tid, sha, p_ok)[0] == "part2_not_reviewed"
+    _record_review_row(svc, plan_path=p_ok, base_repo_root=plan_repo, plan_part=2, status="not_converged")
     assert _apply_reject_code(svc, tid, sha, p_ok)[0] == "review_not_converged"
     rt2, rturn2 = _record_review_row(svc, plan_path=p_ok, base_repo_root=plan_repo, plan_part=2)
 
@@ -1979,13 +1983,14 @@ def test_apply_allowed_after_status_only_edit(tmp_path: Path) -> None:
 
 
 def test_triple_scheme_checked_by_norm_hash_even_when_gate_off(tmp_path: Path) -> None:
+    """开着时按归一化指纹核对，状态行改了照样放行；关着时回到原来的办法，只比原始字节。"""
     from agent_broker.plan_review import evaluate_plans_for_apply
 
     svc, repo, plan_repo = _triple_service(tmp_path)
     plan = _write_triple_plan(plan_repo / "wip/back/plan.md", status="审核中")
     _record_review_row(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=1)
     rt2, _ = _record_review_row(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2)
-    assert _review_row_scheme(svc, rt2) == "triple"
+    assert _review_row_scheme(svc, rt2) == "legacy"
 
     def _verdict() -> str | None:
         with svc.db.readonly() as conn:
@@ -1995,9 +2000,21 @@ def test_triple_scheme_checked_by_norm_hash_even_when_gate_off(tmp_path: Path) -
         assert (ok_plans is None) != (rej is None)
         return None if rej is None else rej[0]
 
-    # 审完以后状态行改成进度，然后标记退回 legacy：第 2 部分那条记录是 triple，
-    # 仍按 body_norm_sha256 核对，不拿含状态行的原始字节指纹去比。
+    # 审完以后只改状态行：开着时放行。
     _write_triple_plan(plan, status="执行中")
+    assert _verdict() is None
+
+    # 标记退回 legacy，或者总开关整个关掉：不查第 1 部分，第 2 部分只比原始字节，状态行也算。
+    svc.db.set_plan_gate_scheme("legacy")
+    assert _verdict() == "body_changed_after_review"
+    svc.db.set_plan_gate_scheme("triple")
+    svc.db.set_plan_gate_settings(enabled=False)
+    assert _verdict() == "body_changed_after_review"
+    svc.db.set_plan_gate_settings(enabled=True)
+    assert _verdict() is None
+
+    # 改回审过的那一字节不差的内容：关着也放行。
+    _write_triple_plan(plan, status="审核中")
     svc.db.set_plan_gate_scheme("legacy")
     assert _verdict() is None
     tid, sha, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('v2')\n"})
@@ -2005,27 +2022,11 @@ def test_triple_scheme_checked_by_norm_hash_even_when_gate_off(tmp_path: Path) -
         tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(plan)]
     )
     assert res["status"] == "applied"
-    _commit_all(repo)
 
-    # 总开关整个关掉时直接调检查函数，结论一样。
-    svc.db.set_plan_gate_settings(enabled=False)
-    assert _verdict() is None
-    svc.db.set_plan_gate_settings(enabled=True)
-
-    # 正文真的改了：照样拦。
-    _write_triple_plan(plan, status="执行中", part2="第 2 部分的正文改过了。")
+    # 正文真的改了：开着关着都拦。
+    _write_triple_plan(plan, status="审核中", part2="第 2 部分的正文改过了。")
     assert _verdict() == "body_changed_after_review"
-    tid2, sha2, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('v3')\n"})
-    assert _apply_reject_code(svc, tid2, sha2, plan)[0] == "body_changed_after_review"
-
-    # 退回以后按旧办法重新审过一轮：最近一条有效记录是 legacy，回到旧办法的口径，
-    # 原始字节指纹一变就拦，状态行也算。
-    rt_legacy, _ = _record_plan_review_round(
-        svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2, converged=True
-    )
-    assert _review_row_scheme(svc, rt_legacy) == "legacy"
-    assert _verdict() is None
-    _write_triple_plan(plan, status="已完成", part2="第 2 部分的正文改过了。")
+    svc.db.set_plan_gate_scheme("triple")
     assert _verdict() == "body_changed_after_review"
 
 
@@ -2036,7 +2037,7 @@ def test_legacy_plan_apply_unchanged(tmp_path: Path) -> None:
     plan_repo = _init_repo(tmp_path / "plan_repo")
     svc, _, _ = _make_service(tmp_path, require_plan_review_on_apply=True)
 
-    # 这些计划都在开新办法之前送审过：第一条记录是旧办法的，之后一直走旧办法。
+    # 开关关着时（默认）：只看第 2 部分最近一轮，按原始字节核对，第 1 部分不查。
     p_ok = _write_triple_plan(plan_repo / "wip/ok/plan.md")
     _record_plan_review_round(svc, plan_path=p_ok, base_repo_root=plan_repo, plan_part=2, converged=True)
     p_p1bad = _write_triple_plan(plan_repo / "wip/p1bad/plan.md")
@@ -2074,18 +2075,11 @@ def test_legacy_plan_apply_unchanged(tmp_path: Path) -> None:
             )
         return out
 
-    before = _all_verdicts()
-    svc.db.set_plan_gate_scheme("triple")
     after = _all_verdicts()
-
-    # 开了新办法以后，旧计划的每一个结论、每一段提示文字、每一条记下的字段都和原来一样。
-    assert json.dumps(after, ensure_ascii=False, sort_keys=True) == json.dumps(
-        before, ensure_ascii=False, sort_keys=True
-    )
     codes = [None if rej is None else rej[0] for _ok, rej in after]
     assert codes == [
         None,  # 第 2 部分通过就放行
-        None,  # 第 1 部分没通过不拦旧计划
+        None,  # 第 1 部分没通过也不拦
         "part2_not_reviewed",
         "review_not_converged",
         "body_changed_after_review",  # 旧办法按原始字节核对，状态行也算
@@ -2122,13 +2116,26 @@ def test_legacy_plan_apply_unchanged(tmp_path: Path) -> None:
         f"{summary}"
     )
 
-    # 真走一遍合入：旧计划第 1 部分没通过也照常合入。
+    # 真走一遍合入：第 1 部分没通过也照常合入。
     tid, sha, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('v2')\n"})
     assert _apply_reject_code(svc, tid, sha, p_status)[0] == "body_changed_after_review"
     res = svc.worktree_action(
         tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(p_p1bad)]
     )
     assert res["status"] == "applied"
+
+    # 打开以后不分新旧计划：每一份都先查第 1 部分。
+    svc.db.set_plan_gate_scheme("triple")
+    codes = [None if rej is None else rej[0] for _ok, rej in _all_verdicts()]
+    assert codes == [
+        "part1_not_reviewed",
+        "part1_not_converged",
+        "part2_not_reviewed",  # 启用前收敛的第 1 部分照认，轮到第 2 部分
+        "part1_not_reviewed",
+        "part1_not_reviewed",
+        "part1_not_reviewed",
+        "missing_plan_path",
+    ]
 
 
 def test_docs_only_apply_not_blocked(tmp_path: Path) -> None:
@@ -2176,26 +2183,159 @@ def test_failed_or_cancelled_named_review_does_not_block_apply(tmp_path: Path) -
         _record_review_row(svc, plan_path=p_adv, base_repo_root=plan_repo, plan_part=1, status=status)
     assert _apply_reject_code(svc, tid, sha, p_adv)[0] == "part1_not_reviewed"
 
-    # 两部分都通过以后，再来几条没判出结果的记录：不改结论，照样放行。
+    # 两部分都通过以后，第 1 部分再来几条没判出结果的记录：不改结论，照样放行。
     plan = _write_triple_plan(plan_repo / "wip/named/plan.md")
     _record_review_row(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=1)
     _record_review_row(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2)
-    for part in (1, 2):
-        for status in ("failed", "cancelled", "advisory", "pending", "lanes_incomplete"):
-            rt, _ = _record_review_row(
-                svc, plan_path=plan, base_repo_root=plan_repo, plan_part=part, status=status
-            )
-            assert _review_row_scheme(svc, rt) == "triple"
+    for status in ("failed", "cancelled", "advisory", "pending", "lanes_incomplete"):
+        rt, _ = _record_review_row(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=1, status=status)
+        assert _review_row_scheme(svc, rt) == "triple"
     res = svc.worktree_action(
         tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(plan)]
     )
     assert res["status"] == "applied"
     _commit_all(repo)
 
-    # 标记退回 legacy 以后也一样：第 2 部分最近一条有效记录还是那条通过的 triple 记录。
+    # 标记退回 legacy 以后也一样：只看第 2 部分最近一轮。
     svc.db.set_plan_gate_scheme("legacy")
     tid2, sha2, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('v3')\n"})
     res2 = svc.worktree_action(
         tid2, "apply", expected_patch_sha256=sha2, require_review_match=False, plan_paths=[str(plan)]
     )
     assert res2["status"] == "applied"
+
+    # 第 2 部分走两路的老规矩：失败、取消的那一轮就是最近一轮，要重新审过。
+    svc.db.set_plan_gate_scheme("triple")
+    _record_review_row(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2, status="cancelled")
+    _commit_all(repo)
+    tid3, sha3, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('v4')\n"})
+    assert _apply_reject_code(svc, tid3, sha3, plan)[0] == "review_not_converged"
+
+
+# ---------------------------------------------------------------------------
+# T28：启用前审过的计划，启用后怎么合入（6.2 的 4 种状态）
+# ---------------------------------------------------------------------------
+
+
+END_LINE = "<!-- plan-part1-end -->\n"
+
+
+def _dual_service(tmp_path: Path) -> tuple[BrokerService, Path, Path]:
+    """合入检查开着、标记还是 legacy：启用之前的样子。"""
+    repo = _init_repo(tmp_path / "repo", with_dict=True)
+    plan_repo = _init_repo(tmp_path / "plan_repo")
+    svc, _, _ = _make_service(tmp_path, require_plan_review_on_apply=True)
+    return svc, repo, plan_repo
+
+
+def _verdict(svc: BrokerService, plan_repo: Path, plan: Path) -> str | None:
+    """合入检查的结论：放行是 None，拦下是原因代码。"""
+    from agent_broker.plan_review import evaluate_plans_for_apply
+
+    with svc.db.readonly() as conn:
+        _ok, rej = evaluate_plans_for_apply(
+            conn, repo_root=plan_repo, plan_paths=[str(plan)], code_files=["src/app.py"]
+        )
+    return None if rej is None else rej[0]
+
+
+def test_apply_accepts_pre_enable_converged_part1_without_part1_sha256(tmp_path: Path) -> None:
+    """启用前两部分都收敛、旧代码没存指纹：启用后不用重审，直接能合入。"""
+    svc, repo, plan_repo = _dual_service(tmp_path)
+    plan = _write_triple_plan(plan_repo / "wip/old/plan.md")
+    for part in (1, 2):
+        _record_plan_review_round(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=part)
+    with svc.db.immediate() as conn:
+        conn.execute("UPDATE plan_reviews SET scheme=NULL, part1_sha256=NULL, body_norm_sha256=NULL")
+    svc.db.set_plan_gate_scheme("triple")
+    tid, sha, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('v2')\n"})
+    res = svc.worktree_action(
+        tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(plan)]
+    )
+    assert res["status"] == "applied"
+
+    # 三路审的第 1 部分没有指纹就核对不了，照旧拦。
+    with svc.db.immediate() as conn:
+        conn.execute("UPDATE plan_reviews SET scheme='triple' WHERE plan_part=1")
+    assert _verdict(svc, plan_repo, plan) == "part1_changed_after_review"
+
+
+def test_apply_blocks_in_flight_plan_without_part1_review_after_enable(tmp_path: Path) -> None:
+    """第 1 部分从没审过：第 2 部分启用前已经收敛也拦，补审第 1 部分通过、正文没变就放行。"""
+    svc, _repo, plan_repo = _dual_service(tmp_path)
+    plan = _write_triple_plan(plan_repo / "wip/skip/plan.md")
+    _record_plan_review_round(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2)
+    assert _verdict(svc, plan_repo, plan) is None
+    svc.db.set_plan_gate_scheme("triple")
+    assert _verdict(svc, plan_repo, plan) == "part1_not_reviewed"
+    rt, _ = _record_review_row(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=1)
+    assert _review_row_scheme(svc, rt) == "triple"
+    assert _verdict(svc, plan_repo, plan) is None
+
+
+def test_apply_checks_part1_triple_and_part2_dual_after_enable(tmp_path: Path) -> None:
+    """启用后：第 1 部分认三路的结论，第 2 部分认两路最近一轮的结论。"""
+    svc, _repo, plan_repo = _triple_service(tmp_path)
+    plan = _write_triple_plan(plan_repo / "wip/new/plan.md")
+    rt1, _ = _record_review_row(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=1)
+    assert _review_row_scheme(svc, rt1) == "triple"
+    assert _verdict(svc, plan_repo, plan) == "part2_not_reviewed"
+    rt2, _ = _record_plan_review_round(
+        svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2, converged=False
+    )
+    assert _review_row_scheme(svc, rt2) == "legacy"
+    assert _verdict(svc, plan_repo, plan) == "review_not_converged"
+    _record_plan_review_round(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2)
+    assert _verdict(svc, plan_repo, plan) is None
+
+
+def test_part1_not_passed_rejection_does_not_hide_converged_part2(tmp_path: Path) -> None:
+    """误送一次第 2 部分被退回，不盖住原来那条收敛记录；失败的那一轮照旧算最近一轮。"""
+    svc, _repo, plan_repo = _dual_service(tmp_path)
+    plan = _write_triple_plan(plan_repo / "wip/hide/plan.md")
+    rt2, _ = _record_plan_review_round(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2)
+    svc.db.set_plan_gate_scheme("triple")
+    _record_review_row(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2, status="part1_not_passed")
+    root = str(plan_repo.resolve())
+    latest = svc.db.get_latest_plan_review_for_plan(root, "wip/hide/plan.md", 2)
+    assert latest is not None and latest["review_task_id"] == rt2
+    _record_review_row(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=1)
+    assert _verdict(svc, plan_repo, plan) is None
+    rt_failed, _ = _record_review_row(
+        svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2, status="failed"
+    )
+    latest = svc.db.get_latest_plan_review_for_plan(root, "wip/hide/plan.md", 2)
+    assert latest is not None and latest["review_task_id"] == rt_failed
+    assert _verdict(svc, plan_repo, plan) == "review_not_converged"
+
+
+def test_adding_end_marker_only_keeps_part2_with_norm_hash(tmp_path: Path) -> None:
+    """只补一行第 1 部分结束标记：存了整份正文指纹的第 2 部分收敛记录还算数，没存的要重审。"""
+    svc, _repo, plan_repo = _dual_service(tmp_path)
+    plan = plan_repo / "wip/marker/plan.md"
+    plan.parent.mkdir(parents=True)
+    full = _triple_plan_text()
+    plan.write_text(full.replace(END_LINE, ""), encoding="utf-8")
+    rt2, _ = _record_plan_review_round(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2)
+    svc.db.set_plan_gate_scheme("triple")
+    plan.write_text(full, encoding="utf-8")
+    _record_review_row(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=1)
+    assert _verdict(svc, plan_repo, plan) is None
+    with svc.db.immediate() as conn:
+        conn.execute("UPDATE plan_reviews SET body_norm_sha256=NULL WHERE review_task_id=?", (rt2,))
+    assert _verdict(svc, plan_repo, plan) == "body_changed_after_review"
+
+
+def test_apply_blocks_converged_part2_when_latest_part1_not_converged(tmp_path: Path) -> None:
+    """启用前第 2 部分收敛、第 1 部分最新一条却没收敛（6.2 状态 4）：拦，先前收敛过也不算。"""
+    svc, _repo, plan_repo = _dual_service(tmp_path)
+    plan = _write_triple_plan(plan_repo / "wip/p1bad/plan.md")
+    _record_plan_review_round(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=1)
+    _record_plan_review_round(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=1, converged=False)
+    _record_plan_review_round(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2)
+    assert _verdict(svc, plan_repo, plan) is None
+    svc.db.set_plan_gate_scheme("triple")
+    assert _verdict(svc, plan_repo, plan) == "part1_not_converged"
+    # 正文改过也还是这个原因，不说成「审完以后改过」。
+    _write_triple_plan(plan, front="第 1 部分改过了。")
+    assert _verdict(svc, plan_repo, plan) == "part1_not_converged"

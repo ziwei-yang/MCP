@@ -823,6 +823,45 @@ def test_continue_refused_when_message_predates_notice(tmp_path: Path) -> None:
         assert ps._continue_registered(conn, str(sc.repo), REL, 1, float(cap["created_at"])) is False
 
 
+def test_continue_refused_for_part2(tmp_path: Path) -> None:
+    """第 2 部分走两路，程序不拦轮次，没有「加一轮」可登记；命令行也只收 --part 1。"""
+    sc = _scene(tmp_path)
+    _insert_review(sc.db, str(sc.repo), part=2, status="needs_user", created_at=sc.t0 + 100)
+    _say(sc, "这份计划再审一轮")
+    before = _dump_db(sc.db)
+    out = uq.continue_round(
+        sc.db, _env(sc), plan_repo_root=str(sc.repo), plan_rel_path=REL, plan_part=2, quote="这份计划再审一轮"
+    )
+    assert out.outcome == uq.OUTCOME_REFUSED and "第 2 部分走两路" in out.reason
+    assert _dump_db(sc.db) == before
+
+
+def test_cli_continue_only_takes_part1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.delenv("AGENT_BROKER_WORKER", raising=False)
+    argv = ["plan-review", "continue", "--plan", "p.md", "--quote", "再审一轮", "--state-dir", str(tmp_path)]
+    with pytest.raises(SystemExit):
+        cli_mod.main([*argv, "--part", "2"])
+    assert "--part" in capsys.readouterr().err
+    assert cli_mod.main(argv) != 0
+    captured = capsys.readouterr()
+    assert "--part 1" in captured.err + captured.out and "1|2" not in captured.err + captured.out
+    # 事后报告这个动作没有了。
+    with pytest.raises(SystemExit):
+        cli_mod.main(["plan-review", "report", "--plan", "p.md", "--state-dir", str(tmp_path)])
+
+
+def test_waive_refused_for_part2(tmp_path: Path) -> None:
+    sc = _scene(tmp_path)
+    review = _insert_review(sc.db, str(sc.repo), part=2, created_at=sc.t0 + 100)
+    fid = _insert_finding(sc.db, int(review["id"]), created_at=sc.t0 + 101)
+    _say(sc)
+    before = _dump_db(sc.db)
+    checker = FakeChecker()
+    out = uq.waive(sc.db, _env(sc, checker), finding_id=fid, quote=QUOTE)
+    assert out.outcome == uq.OUTCOME_REFUSED and "第 2 部分走两路" in out.reason
+    assert checker.requests == [] and _dump_db(sc.db) == before
+
+
 def test_reply_compared_with_notice_created_time(tmp_path: Path) -> None:
     decide_reply = 'DECIDE_CHECK {"own":"是","side":"reviewer"}'
     for i, (reply_offset, delivered_offset, accepted) in enumerate(
@@ -1263,11 +1302,98 @@ def test_status_after_resubmit_shows_old_round_separately(tmp_path: Path) -> Non
     # 带 --plan：当前这一轮是新的那轮；判定只看判出结果的记录（_scene 里那条没通过）。
     assert [r["review_id"] for r in one["reviews"]] == [new["id"]]
     assert [r["review_id"] for r in one["stale"]] == [old["id"]]
-    part1 = [p for p in one["parts"] if p["part"] == 1][0]
+    part1, part2 = one["parts"]
     assert part1["state"] == pr.PART_STATE_NOT_PASSED and part1["verdict_review_id"] == sc.review["id"]
+    # 第 2 部分看两路最近一轮，这里一轮都没有。
+    assert (part2["part"], part2["state"], part2["verdict_review_id"]) == (2, pr.PART_STATE_NOT_REVIEWED, None)
+    assert part2["open_findings"] == [] and part2["pending_objections"] == []
     assert [f["id"] for f in part1["open_findings"]] == [sc.finding_id]
     text = "\n".join(one["lines"])
     assert "父进程已不在，已重新送审" in text and "等决定，或先改这一处" in text
+
+
+def _legacy_row(
+    sc: SimpleNamespace, *, part: int, status: str, created_at: float, rel: str = REL, reason: str | None = None
+) -> dict[str, Any]:
+    """一条两路审核的记录。"""
+    row = _insert_review(sc.db, str(sc.repo), rel=rel, part=part, status=status, created_at=created_at)
+    with sc.db.immediate() as conn:
+        conn.execute(
+            "UPDATE plan_reviews SET scheme='legacy', converged=?, counts_round=NULL, reason=? WHERE id=?",
+            (1 if status == "converged" else 0, reason, row["id"]),
+        )
+    return row
+
+
+def _dual_only_scene(tmp_path: Path) -> SimpleNamespace:
+    """库里只有两路记录：把 _scene 那条三路记录改成启用前的两路记录（问题留着）。"""
+    sc = _scene(tmp_path)
+    with sc.db.immediate() as conn:
+        conn.execute("UPDATE plan_reviews SET scheme='legacy', counts_round=NULL")
+    return sc
+
+
+def _cli_status(sc: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, *extra: str) -> str:
+    from agent_broker.config import PLAN_REVIEW_SETTINGS_ENV
+
+    monkeypatch.delenv("AGENT_BROKER_WORKER", raising=False)
+    monkeypatch.setenv(PLAN_REVIEW_SETTINGS_ENV, str(sc.tmp / "plan_review.yaml"))
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert cli_mod.main(["plan-review", "status", *extra, "--state-dir", str(sc.tmp)]) == 0
+    return buf.getvalue()
+
+
+def test_status_finds_plan_without_triple_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """只跑过两路的计划，从命令行查得到两个部分各自的状态。"""
+    sc = _dual_only_scene(tmp_path)
+    p1 = _legacy_row(sc, part=1, status="converged", created_at=sc.t0 + 10)
+    p2 = _legacy_row(sc, part=2, status="not_converged", created_at=sc.t0 + 20, reason="还剩 1 个 P1")
+    out = _cli_status(sc, monkeypatch, "--plan", str(sc.plan))
+    assert f"{REL} 第 1 部分：通过" in out
+    assert f"{REL} 第 2 部分：没通过" in out and "还剩 1 个 P1" in out
+    assert "没有正在跑的三路审核" not in out and "没有三路审核记录" not in out and "没有审核记录" not in out
+
+    payload = json.loads(_cli_status(sc, monkeypatch, "--plan", str(sc.plan), "--json"))
+    assert payload["reviews"] == [] and "pending_objections" not in payload
+    assert [(p["part"], p["state"], p["verdict_review_id"]) for p in payload["parts"]] == [
+        (1, pr.PART_STATE_PASSED, p1["id"]),
+        (2, pr.PART_STATE_NOT_PASSED, p2["id"]),
+    ]
+    assert payload["lines"]
+
+    # 第 2 部分看两路最近一轮：被退回的那条不算，收敛的算通过，正在审的照实写。
+    _legacy_row(sc, part=2, status="converged", created_at=sc.t0 + 30)
+    _legacy_row(sc, part=2, status="part1_not_passed", created_at=sc.t0 + 40)
+    assert f"{REL} 第 2 部分：通过" in _cli_status(sc, monkeypatch, "--plan", REL)
+    _legacy_row(sc, part=2, status="pending", created_at=sc.t0 + 50)
+    out = _cli_status(sc, monkeypatch, "--plan", REL)
+    assert f"{REL} 第 2 部分：还没判出结果" in out
+    # 不带 --plan 时照旧只看三路的。
+    assert _cli_status(sc, monkeypatch) == "没有正在跑的三路审核。\n"
+    # 只显示，不改库。
+    now = _dump_db(sc.db)
+    _cli_status(sc, monkeypatch, "--plan", REL)
+    assert _dump_db(sc.db) == now
+
+
+def test_status_without_triple_rows_still_prints_pending_objections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sc = _dual_only_scene(tmp_path)
+    _insert_objection(sc.db, sc.finding_id, status=pr.OBJECTION_STATUS_PENDING, created_at=sc.t0 + 5)
+    out = _cli_status(sc, monkeypatch, "--plan", str(sc.plan))
+    assert "第 1 部分：没通过" in out
+    assert "还没定的异议 1 条" in out and f"F{sc.finding_id}" in out
+    payload = json.loads(_cli_status(sc, monkeypatch, "--plan", str(sc.plan), "--json"))
+    assert [row["finding_id"] for row in payload["pending_objections"]] == [sc.finding_id]
+
+
+def test_status_plan_without_any_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sc = _dual_only_scene(tmp_path)
+    assert _cli_status(sc, monkeypatch, "--plan", "wip/never/plan.md") == "这份计划没有审核记录。\n"
+    payload = json.loads(_cli_status(sc, monkeypatch, "--plan", "wip/never/plan.md", "--json"))
+    assert payload["parts"] == [] and payload["reviews"] == []
 
 
 # ---------------------------------------------------------------------------

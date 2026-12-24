@@ -589,3 +589,18 @@ def test_cli_works_inside_worker_and_reads_workspace_source(tmp_path: Path) -> N
         timeout=60,
     )
     assert proc.returncode == 2 and "Nested agent-broker CLI invocation" in proc.stderr
+
+
+def test_has_unique_part1_end() -> None:
+    """只有唯一一行、并且在快照标题后面的结束标记才算；别的结构问题不影响这个判断。"""
+    head = "# 计划\n\n## 目的\n\n正文。\n\n"
+    snap = f"{SNAP}\n\n- **P1** 口径。\n\n"
+    tail = "\n## 第 2 部分\n\n细节。\n"
+    assert pt.has_unique_part1_end(head + snap + END + "\n" + tail)
+    assert not pt.has_unique_part1_end(head + snap + tail)
+    assert not pt.has_unique_part1_end(head + snap + END + "\n" + END + "\n" + tail)
+    assert not pt.has_unique_part1_end(head + END + "\n" + snap + tail)
+    # 写在代码块里的标记不算。
+    assert not pt.has_unique_part1_end(head + snap + "```\n" + END + "\n```\n" + tail)
+    # 没有快照标题是另一种结构问题，标记本身仍然唯一合法。
+    assert pt.has_unique_part1_end(head + END + "\n" + tail)

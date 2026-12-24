@@ -21,8 +21,6 @@ from test_plan_settle import (
     REL,
     RULES,
     S2_BAD,
-    S2_BAD_CHANGED,
-    S2_OTHER,
     S_BAD,
     S_BAD_CHANGED,
     S_OTHER,
@@ -164,11 +162,13 @@ class Env(base.Flow):
         assert first["status"] == "not_converged", first["reason"]
         return first, self.one(first, kind="violation")
 
-    def part2_violation(self) -> tuple[dict[str, Any], dict[str, Any]]:
+    def part2_finding(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """直接往库里摆一条第 2 部分的问题：两路审核自己不会写出这种行。"""
         self.pass_part1()
-        first = self.submit(2, adv={57: S2_BAD})
-        assert first["status"] == "not_converged", first["reason"]
-        return first, self.one(first, kind="violation")
+        review = self.put_review(part=2, scheme="triple", status="not_converged")
+        row = {"kind": "violation", "rule_id": 57, "plan_quote": S2_BAD, "must_fix": True, "locator": "x"}
+        self.db.insert_plan_findings(int(review["id"]), "adversary", [row])
+        return review, self.one(review, kind="violation")
 
 
 @pytest.fixture
@@ -215,9 +215,8 @@ def test_rule_type_recheck_uses_approved_model(env: Env) -> None:
     assert request.workdir != str(env.repo)
 
 
-def test_logic_type_recheck_uses_approved_model_with_repo_access(env: Env) -> None:
-    env.pass_part1()
-    first = env.submit(2, f1={"findings": [_p1(S2_BAD)]})
+def test_logic_type_recheck_uses_approved_model(env: Env) -> None:
+    first = env.submit(f1={"findings": [_p1(S_OTHER)]})
     finding = env.one(first, kind="P1")
     env.seed(GPT, "adversary")  # 只写了题库成绩、未进能用名单
     env.seed(NEON, "forward1", "checker")
@@ -225,9 +224,6 @@ def test_logic_type_recheck_uses_approved_model_with_repo_access(env: Env) -> No
     env.file(finding["id"], checker=checker)
     request = checker.requests[0]
     assert request.template == "logic" and request.model == NEON[1]
-    # 审第 2 部分时给计划所在仓的只读工作目录。
-    assert Path(request.workdir).resolve() == env.repo.resolve()
-    assert "只读工作目录" in request.prompt
 
 
 def test_checker_pool_requires_approved_model(env: Env) -> None:
@@ -240,17 +236,6 @@ def test_checker_pool_requires_approved_model(env: Env) -> None:
     # 审第 1 部分：排不出复核模型照样交使用者。
     assert row["status"] == prv.OBJECTION_STATUS_TO_USER
     assert row["recheck_state"] == po.RECHECK_STATE_NO_CHECKER and not row["review_verdict"]
-
-
-def test_checker_pool_requires_approved_model_part2(env: Env) -> None:
-    first, finding = env.part2_violation()
-    env.seed(OPUS, "adversary")
-    checker = FakeChecker(pl.RECHECK_DISAGREE)
-    env.file(finding["id"], checker=checker)
-    assert checker.calls == 0
-    # 审第 2 部分：照原判改。
-    assert env.obj(finding["id"])["status"] == prv.OBJECTION_STATUS_SETTLED
-    assert env.verdict(first, finding["id"]).row == pl.ROW_P2_NO_CHECKER
 
 
 # ---------------------------------------------------------------------------
@@ -275,7 +260,7 @@ def test_part1_objection_always_goes_to_user(env: Env, verdict: str) -> None:
     asks = env.notices(po.NOTICE_ASK)
     assert len(asks) == 1 and f"F{finding['id']}" in asks[0]["body"] and verdict in asks[0]["body"]
     assert result["filed"][0]["status"] == prv.OBJECTION_STATUS_TO_USER
-    assert result["rejudge"] is None
+    assert "rejudge" not in result
 
 
 def test_part1_objection_without_checker_goes_to_user(env: Env) -> None:
@@ -556,98 +541,44 @@ def test_upheld_objection_with_later_round_takes_effect_next_round(env: Env) -> 
 
 
 def test_resettle_same_round_without_rerun(env: Env) -> None:
-    first, finding = env.part2_violation()
-    env.seed_all()
+    first, finding = env.part1_violation()
     ran_before = list(env.ran)
     count = env.review_count()
-    result = env.file(finding["id"], checker=FakeChecker(pl.RECHECK_DISAGREE))
+    env.file(finding["id"])
+    result = env.decide(finding["id"], pl.USER_DECISION_AUTHOR)
     assert result["rejudge"]["rejudged"] is True and result["rejudge"]["passed"] is True
     assert _passed(env.row(first)) and env.ran == ran_before and env.review_count() == count
 
 
 # ---------------------------------------------------------------------------
-# 审第 2 部分：不找使用者
+# 审第 2 部分：走两路，没有异议这一步
 # ---------------------------------------------------------------------------
 
 
-def test_part2_objection_agree_keeps_violation(env: Env) -> None:
-    first, finding = env.part2_violation()
+def test_part2_finding_refused_for_objection(env: Env) -> None:
+    _review, finding = env.part2_finding()
     env.seed_all()
-    env.file(finding["id"], checker=FakeChecker(pl.RECHECK_AGREE))
-    row = env.obj(finding["id"])
-    assert row["status"] == prv.OBJECTION_STATUS_SETTLED and row["plan_part"] == 2
-    assert not row["user_decision"] and env.notices(po.NOTICE_ASK) == []
+    checker = FakeChecker()
+    out = env.file(finding["id"], checker=checker)
+    assert out["filed"] == [] and out["notice"] is None
+    assert out["refused"] == [{"finding_id": finding["id"], "reason": "第 2 部分走两路，没有异议这一步"}]
+    # 不派复核、不写异议、问题的状态不动、不写通知。
+    assert checker.calls == 0 and env.objections(finding["id"]) == []
     assert env.finding(finding["id"])["status"] == ps.FINDING_STATUS_OPEN
-    item = env.verdict(first, finding["id"])
-    assert item.row == pl.ROW_P2_AGREE and item.blocks and item.rejected
-    assert env.row(first)["status"] == "not_converged"
-    assert pl.BLOCK_REASON_REJECTED in env.row(first)["reason"]
+    assert env.notices(po.NOTICE_ASK) == [] and env.notices("objection_report") == []
 
 
-def test_part2_objection_disagree_is_upheld(env: Env) -> None:
-    first, finding = env.part2_violation()
-    env.seed_all()
-    env.file(finding["id"], checker=FakeChecker(pl.RECHECK_DISAGREE))
-    assert env.obj(finding["id"])["status"] == prv.OBJECTION_STATUS_SETTLED
-    assert env.finding(finding["id"])["status"] == ps.FINDING_STATUS_SETTLED
-    assert env.verdict(first, finding["id"]).row == pl.ROW_P2_DISAGREE
-    assert _passed(env.row(first))
+def test_register_user_decision_refuses_part2(env: Env) -> None:
+    _review, finding = env.part2_finding()
+    env.object(finding["id"], status=prv.OBJECTION_STATUS_TO_USER)
+    out = env.decide(finding["id"], pl.USER_DECISION_AUTHOR)
+    assert out["decided"] is False and out["reason"] == "第 2 部分走两路，没有异议这一步"
+    assert env.obj(finding["id"])["status"] == prv.OBJECTION_STATUS_TO_USER
 
 
-@pytest.mark.parametrize("bad_quote", [False, True])
-def test_part2_objection_unsure_keeps_original_judgment(env: Env, bad_quote: bool) -> None:
-    first, finding = env.part2_violation()
-    env.seed_all()
-    # 答拿不准；或者答「不同意原判」但引的原句在规则里找不到：都按拿不准，不算成立。
-    checker = FakeChecker(pl.RECHECK_DISAGREE if bad_quote else pl.RECHECK_UNSURE, bad_quote=bad_quote)
-    env.file(finding["id"], checker=checker)
-    assert env.obj(finding["id"])["review_verdict"] == pl.RECHECK_UNSURE
-    assert env.finding(finding["id"])["status"] == ps.FINDING_STATUS_OPEN
-    item = env.verdict(first, finding["id"])
-    assert item.row == pl.ROW_P2_UNSURE and item.blocks
-    assert env.row(first)["status"] == "not_converged"
-
-
-def test_part2_objection_without_checker_keeps_original_judgment(env: Env) -> None:
-    first, finding = env.part2_violation()
-    checker = FakeChecker(pl.RECHECK_DISAGREE)
-    env.file(finding["id"], checker=checker)
-    assert checker.calls == 0
-    row = env.obj(finding["id"])
-    assert row["status"] == prv.OBJECTION_STATUS_SETTLED and not row["review_verdict"]
-    assert row["recheck_state"] == po.RECHECK_STATE_NO_CHECKER
-    item = env.verdict(first, finding["id"])
-    assert item.row == pl.ROW_P2_NO_CHECKER and item.blocks and not item.rejected
-    assert env.row(first)["status"] == "not_converged"
-
-
-def test_part2_objection_not_checked_can_be_repeated(env: Env) -> None:
-    first, finding = env.part2_violation()
-    env.file(finding["id"])
-    env.seed_all()
-    again = env.file(finding["id"], checker=FakeChecker(pl.RECHECK_DISAGREE))
-    assert again["refused"] == [] and len(env.objections(finding["id"])) == 2
-    assert _passed(env.row(first))
-
-
-def test_unsure_checker_counts_as_rejected(env: Env) -> None:
-    _first, finding = env.part2_violation()
-    env.seed_all()
-    env.file(finding["id"], checker=FakeChecker(pl.RECHECK_UNSURE))
-    checker = FakeChecker(pl.RECHECK_DISAGREE)
-    again = env.file(finding["id"], checker=checker)
-    # 复核跑成了但答拿不准：按驳回过处理，内容没改不能再提，也不再问复核。
-    assert again["filed"] == [] and "驳回过" in again["refused"][0]["reason"]
-    assert checker.calls == 0 and len(env.objections(finding["id"])) == 1
-
-
-def test_part2_converged_notice_carries_objection_count(env: Env) -> None:
-    """第 2 部分通过时那一句汇报后面附上由核对模型定了的异议条数。"""
-    first, finding = env.part2_violation()
-    env.seed_all()
-    env.file(finding["id"], checker=FakeChecker(pl.RECHECK_DISAGREE))
-    row = env.row(first)
-    assert _passed(row) and "有 1 条异议由核对模型定了" in row["user_notice"]
+# ---------------------------------------------------------------------------
+# 复核派出去、没跑成
+# ---------------------------------------------------------------------------
 
 
 def test_broker_rechecker_creates_read_only_recheck_task(env: Env, tmp_path: Path) -> None:
@@ -673,26 +604,8 @@ def test_broker_rechecker_creates_read_only_recheck_task(env: Env, tmp_path: Pat
     assert task["parent_task_id"] is None and turn["prompt"] == "只核这一条。"
 
 
-def test_part2_objection_never_waits_for_user(env: Env) -> None:
-    first = None
-    env.pass_part1()
-    first = env.submit(2, f1={"findings": [_p1(S2_OTHER)]}, adv={57: S2_BAD})
-    v = env.one(first, kind="violation")
-    p = env.one(first, kind="P1")
-    env.seed_all()
-    env.file(v["id"], p["id"], checker=FakeChecker({v["id"]: pl.RECHECK_UNSURE, p["id"]: pl.RECHECK_AGREE}))
-    for row in (v, p):
-        assert env.obj(row["id"])["status"] == prv.OBJECTION_STATUS_SETTLED
-    assert env.notices(po.NOTICE_ASK) == []
-    assert po.pending_objections(env.db) == []
-    # 审第 2 部分的异议没有使用者决定这一栏：登记使用者决定的命令不收。
-    out = env.decide(v["id"], pl.USER_DECISION_AUTHOR)
-    assert out["decided"] is False
-    assert env.finding(v["id"])["status"] == ps.FINDING_STATUS_OPEN
-
-
 def test_recheck_not_run_keeps_objection_pending(env: Env) -> None:
-    first, finding = env.part2_violation()
+    first, finding = env.part1_violation()
     env.seed_all()
     env.file(finding["id"], checker=FakeChecker(ok=False))
     row = env.obj(finding["id"])
@@ -701,15 +614,17 @@ def test_recheck_not_run_keeps_objection_pending(env: Env) -> None:
     item = env.verdict(first, finding["id"])
     assert item.row == pl.ROW_OBJ_PENDING_CHECK and item.blocks
     assert env.row(first)["status"] == "not_converged"
+    assert env.notices(po.NOTICE_ASK) == []
     pending = po.pending_objections(env.db, str(env.repo.resolve()), REL)
     assert [p["finding_id"] for p in pending] == [finding["id"]]
     assert "重跑" in po.format_pending(pending)
-    # 主会话照同一条再派一次；跑成以后按重跑那条的结论结算，不另记一条异议。
+    # 主会话照同一条再派一次；跑成以后带着这一次的结论交使用者，不另记一条异议。
     out = po.rerun_rechecks(env.svc, rechecker=FakeChecker(pl.RECHECK_DISAGREE))
     assert len(out["filed"]) == 1 and len(env.objections(finding["id"])) == 1
     row = env.obj(finding["id"])
-    assert row["status"] == prv.OBJECTION_STATUS_SETTLED and row["recheck_state"] == po.RECHECK_STATE_RAN
-    assert _passed(env.row(first))
+    assert row["status"] == prv.OBJECTION_STATUS_TO_USER and row["recheck_state"] == po.RECHECK_STATE_RAN
+    assert row["review_verdict"] == pl.RECHECK_DISAGREE and row["recheck_error"] is None
+    assert len(env.notices(po.NOTICE_ASK)) == 1
 
 
 def test_recheck_not_run_in_part1_stays_pending_then_goes_to_user(env: Env) -> None:
@@ -721,29 +636,6 @@ def test_recheck_not_run_in_part1_stays_pending_then_goes_to_user(env: Env) -> N
     po.rerun_rechecks(env.svc, rechecker=FakeChecker(pl.RECHECK_DISAGREE))
     assert env.obj(finding["id"])["status"] == prv.OBJECTION_STATUS_TO_USER
     assert env.row(first)["status"] == "not_converged"
-
-
-def test_part2_objection_reported_to_user_afterwards(env: Env) -> None:
-    env.pass_part1()
-    first = env.submit(2, f1={"findings": [_p1(S2_OTHER)]}, adv={57: S2_BAD})
-    v = env.one(first, kind="violation")
-    p = env.one(first, kind="P1")
-    env.seed_all()
-    checker = FakeChecker({v["id"]: pl.RECHECK_AGREE, p["id"]: pl.RECHECK_DISAGREE}, rule_gap=True)
-    result = env.file(v["id"], p["id"], checker=checker)
-    reports = env.notices(po.NOTICE_REPORT)
-    assert len(reports) == 1 and result["notice"] == reports[0]["body"]
-    body = reports[0]["body"]
-    # 原判怎样发生（逻辑问题）或规则原句（违反类）、作者理由、核对结论都带上。
-    assert "先做了后一步" in body and RULES[57] in body
-    assert PLAIN in body and pl.RECHECK_AGREE in body and pl.RECHECK_DISAGREE in body
-    assert "像是规则没管到或者没写清" in body
-    for row in (v, p):
-        got = env.obj(row["id"])
-        assert got["reported_at"] is not None and got["rule_gap_flag"] == 1
-    report = po.part2_report(env.db, str(env.repo.resolve()), REL)
-    assert report["count"] == 2 and len(report["rule_gaps"]) == 2
-    assert "异议成立" in report["text"] and "照原判改" in report["text"]
 
 
 # ---------------------------------------------------------------------------
@@ -765,19 +657,6 @@ def test_rejected_objection_cannot_be_repeated(env: Env) -> None:
     assert env.finding(newer["id"])["status"] == ps.FINDING_STATUS_OPEN
 
 
-def test_rejected_objection_cannot_be_repeated_part2(env: Env) -> None:
-    _first, finding = env.part2_violation()
-    env.seed_all()
-    env.file(finding["id"], checker=FakeChecker(pl.RECHECK_AGREE))
-    again = env.file(finding["id"], checker=FakeChecker(pl.RECHECK_DISAGREE))
-    assert again["filed"] == [] and "驳回过" in again["refused"][0]["reason"]
-    # 内容改了（那一句改掉了）以后新报的，可以提。
-    env.write(_plan_text(part2=(S2_OTHER, S2_BAD_CHANGED)))
-    second = env.submit(2, adv={57: S2_BAD_CHANGED})
-    newer = env.one(second, kind="violation")
-    assert env.file(newer["id"], checker=FakeChecker(pl.RECHECK_DISAGREE))["refused"] == []
-
-
 def test_reworded_reason_counts_as_unchanged_content(env: Env) -> None:
     _first, finding = env.part1_violation()
     env.file(finding["id"])
@@ -788,19 +667,19 @@ def test_reworded_reason_counts_as_unchanged_content(env: Env) -> None:
 
 
 def test_reworded_rejected_objection_blocked(env: Env) -> None:
-    env.pass_part1()
-    first = env.submit(2, f1={"findings": [_p1(S2_BAD)]})
+    first = env.submit(f1={"findings": [_p1(S_BAD)]})
     finding = env.one(first, kind="P1")
     env.seed_all()
-    env.file(finding["id"], checker=FakeChecker(pl.RECHECK_AGREE))
+    env.file(finding["id"])
+    env.decide(finding["id"], pl.USER_DECISION_REVIEWER)  # 使用者判「审核对」才算驳回过
     # 同一处又报出来：不许再提，不用问复核。
-    second = env.submit(2, f1={"findings": [_p1(S2_BAD, what="换了一个说法讲同一个问题")]})
+    second = env.submit(f1={"findings": [_p1(S_BAD, what="换了一个说法讲同一个问题")]})
     same = env.one(second, kind="P1")
     checker = FakeChecker(pl.RECHECK_DISAGREE)
     out = env.file(same["id"], checker=checker)
     assert out["filed"] == [] and checker.calls == 0
     # 不是同一处（引了另一句）：问复核；复核拿不准按「同一处、内容没改」处理，并写通知。
-    third = env.submit(2, f1={"findings": [_p1(S2_OTHER, what="换了一个说法讲同一个问题")]})
+    third = env.submit(f1={"findings": [_p1(S_OTHER, what="换了一个说法讲同一个问题")]})
     other = env.one(third, kind="P1")
     checker = FakeChecker(pl.RECHECK_DISAGREE, same=po.SAME_PLACE_UNSURE)
     out = env.file(other["id"], checker=checker)
@@ -815,12 +694,12 @@ def test_reworded_rejected_objection_blocked(env: Env) -> None:
 
 
 def test_reworded_rejected_objection_blocked_without_checker(env: Env) -> None:
-    env.pass_part1()
-    first = env.submit(2, f1={"findings": [_p1(S2_BAD)]})
+    first = env.submit(f1={"findings": [_p1(S_BAD)]})
     finding = env.one(first, kind="P1")
     env.seed(NEON, "forward1", "checker")
-    env.file(finding["id"], checker=FakeChecker(pl.RECHECK_AGREE))
-    second = env.submit(2, f2={"findings": [_p1(S2_OTHER)]})
+    env.file(finding["id"])
+    env.decide(finding["id"], pl.USER_DECISION_REVIEWER)
+    second = env.submit(f2={"findings": [_p1(S_OTHER)]})
     other = env.one(second, kind="P1")
     # 这一条是 gemini 报的，核对池里只有 gemini：排不出复核模型，按同一处处理，不许再提。
     checker = FakeChecker(same=po.SAME_PLACE_NO)
@@ -1068,17 +947,17 @@ def test_meaning_binding_marked_for_reconfirmation_by_later_rule_gap(env: Env) -
 
 
 def test_rule_text_change_voids_exemption(env: Env) -> None:
-    _first, finding = env.part2_violation()
-    env.seed_all()
-    env.file(finding["id"], checker=FakeChecker(pl.RECHECK_DISAGREE))
+    _first, finding = env.part1_violation()
+    _settle_part1(env, finding["id"])
     assert env.finding(finding["id"])["rule_body_hash"] == env.book.rules[57].body_hash
     _change_rule_57(env)
-    second = env.submit(2, adv={57: S2_BAD})
+    second = env.submit(adv={57: S_BAD})
     assert second["status"] == "not_converged" and pl.BLOCK_REASON_MUST_FIX in second["reason"]
     newer = env.one(second, kind="violation")
-    # 审第 2 部分不找使用者，只重新走一遍核对；复核说拿不准的照原判改。
-    env.file(newer["id"], checker=FakeChecker(pl.RECHECK_UNSURE))
-    assert env.row(second)["status"] == "not_converged" and env.notices(po.NOTICE_ASK) == []
+    # 重新问使用者；这次使用者判审核对，照样挡着。
+    assert env.file(newer["id"])["refused"] == []
+    env.decide(newer["id"], pl.USER_DECISION_REVIEWER)
+    assert env.row(second)["status"] == "not_converged"
 
 
 def test_word_count_waiver_not_exceeded(env: Env) -> None:
@@ -1102,18 +981,8 @@ def test_word_count_waiver_not_exceeded(env: Env) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 实现问题核对结果的异议
+# 「是不是实现问题」的异议
 # ---------------------------------------------------------------------------
-
-
-def _unsolved_impl(env: Env) -> tuple[dict[str, Any], dict[str, Any]]:
-    first = env.submit(
-        f1={"findings": [{"level": "实现问题", "plan_quotes": [S_THIRD], "what": "验收用的数据从哪里来还没定"}]}
-    )
-    assert _passed(first), first["reason"]
-    second = env.submit(2, f1={"impl": {"*": ("没解决", "第 2 部分没有写数据从哪里来", [])}})
-    assert second["status"] == "not_converged" and pl.BLOCK_REASON_IMPL in second["reason"]
-    return second, env.one(second, kind=pl.KIND_IMPL_CHECK)
 
 
 def test_impl_question_dispute_goes_to_user_and_author_side_drops_it(env: Env) -> None:
@@ -1136,31 +1005,6 @@ def test_impl_question_dispute_goes_to_user_and_author_side_drops_it(env: Env) -
     assert ptr.impl_questions_for_plan(env.db, root, REL) == []
 
 
-def test_impl_question_objection_template(env: Env) -> None:
-    review, check = _unsolved_impl(env)
-    env.seed(GPT, "adversary")  # 只写了题库成绩、未进能用名单
-    env.seed(NEON, "forward1", "checker")
-    checker = FakeChecker(pl.RECHECK_AGREE)
-    env.file(check["id"], checker=checker)
-    request = checker.requests[0]
-    assert request.template == "impl" and request.model == NEON[1]
-    assert "验收用的数据从哪里来还没定" in request.prompt and "没解决" in request.prompt
-    # 复核没有明确说已经解决：照「没解决」算。
-    assert env.finding(check["id"])["status"] == pl.FINDING_STATUS_UNSOLVED
-    assert env.row(review)["status"] == "not_converged"
-    # 驳回过、内容没改不能再提。
-    assert env.file(check["id"], checker=FakeChecker(pl.RECHECK_DISAGREE))["filed"] == []
-
-
-def test_impl_question_objection_upheld_clears_unsolved(env: Env) -> None:
-    review, check = _unsolved_impl(env)
-    env.seed_all()
-    out = env.file(check["id"], checker=FakeChecker(pl.RECHECK_DISAGREE))
-    # 复核明确说已经解决：解除「没解决」，重算这一轮。
-    assert env.finding(check["id"])["status"] != pl.FINDING_STATUS_UNSOLVED
-    assert out["rejudge"]["passed"] is True and _passed(env.row(review))
-
-
 # ---------------------------------------------------------------------------
 # 命令、旧库、开关
 # ---------------------------------------------------------------------------
@@ -1169,7 +1013,7 @@ def test_impl_question_objection_upheld_clears_unsolved(env: Env) -> None:
 def test_cli_object_status_report(env: Env, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     from agent_broker import cli
 
-    first, finding = env.part2_violation()
+    first, finding = env.part1_violation()
     env.seed_all()
     reason_file = tmp_path / "reason.md"
     reason_file.write_text(REASON, encoding="utf-8")
@@ -1181,9 +1025,7 @@ def test_cli_object_status_report(env: Env, tmp_path: Path, capsys: pytest.Captu
     assert f"F{finding['id']}" in out and "待核对" in out
     lines = po.format_pending(po.pending_objections(env.db))
     assert f"F{finding['id']}" in lines and "没跑成" in lines
-    ns = argparse.Namespace(action="report", plan=str(env.plan), as_json=False)
-    assert cli._plan_review_report(ns, env.svc) == 0
-    assert "0 条" in capsys.readouterr().out
+    # 复核还没跑成，没到使用者面前：decide 不收，异议的状态不动。
     ns = argparse.Namespace(
         action="decide",
         finding=[str(finding["id"])],
@@ -1193,7 +1035,10 @@ def test_cli_object_status_report(env: Env, tmp_path: Path, capsys: pytest.Captu
         as_json=False,
     )
     assert cli._cmd_plan_review_write(ns) == 1
-    assert "不找使用者" in capsys.readouterr().out
+    assert "没有待使用者定的异议" in capsys.readouterr().out
+    assert env.obj(finding["id"])["status"] == prv.OBJECTION_STATUS_PENDING
+    # 事后报告这个动作没有了。
+    assert set(cli._PLAN_REVIEW_WRITE_ACTIONS) == {"object"} and not hasattr(cli, "_plan_review_report")
     assert not hasattr(cli, "_plan_review_decide")
 
 

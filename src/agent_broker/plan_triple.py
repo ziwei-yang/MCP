@@ -1,8 +1,9 @@
 """Three-lane plan review: routing the three lanes, running them, swapping models (plan T10).
 
-The old way (two lanes) is untouched. This module is only used when the plan
-review row of the turn says the new way (scheme = triple) and nobody named a
-worker.
+The old way (two lanes) is untouched. This module only reviews Part 1, and only when
+the plan review row of the turn says the new way (scheme = triple) and nobody named a
+worker. Part 2 and code reviews always run the two lanes; what Part 2 takes from here
+is the list of questions Part 1 left behind (impl_questions_for_plan).
 
 Shape of one round (plan 4.7):
 
@@ -262,7 +263,6 @@ def build_lane_context(
     batch_size: int = pl.DEFAULT_BATCH_SIZE,
     max_reasks: int = pl.DEFAULT_MAX_REASKS,
     lane: str = "adversary",
-    impl_questions: tuple[tuple[str, str], ...] = (),
 ) -> pl.ReviewContext:
     """The context one lane needs: what to read, what to answer, what the program knows."""
     inputs = ctx.inputs_dir
@@ -306,7 +306,6 @@ def build_lane_context(
             [rule_id for rule_id, _ in rule_ids]
             + [item_id for item_id, _ in pl.snapshot_items(plan_text_content)]
         ),
-        impl_questions=tuple(impl_questions),
         batch_size=batch_size,
         max_reasks=max_reasks,
     )
@@ -774,7 +773,6 @@ def settle_round(
     if judgment is None:
         judgment = pl.judge_round(
             pl.JudgeInput(
-                part=ctx.plan_part,
                 review_id=ctx.review_id,
                 lanes=lane_validity(done, validity),
                 findings=(),
@@ -825,7 +823,6 @@ def finding_rows_from_check(
     check: pl.LaneCheck,
     *,
     plan_text: str,
-    part: int,
     book: rb.RuleBook | None,
     min_quote_chars: int = pl.MIN_QUOTE_CHARS,
 ) -> list[dict[str, Any]]:
@@ -836,7 +833,6 @@ def finding_rows_from_check(
       轻重不算数；表里没列的规则按必须改算。
     - REVIEW_FINDING：P0、P1 带了「怎样一步步发生」才是必须改的，拿不出的不计入；
       P2 和实现问题不必改。
-    - IMPL_CHECK（只在审第 2 部分、正向第 1 路）：答「没解决」的记「没解决」。
     """
     rows: list[dict[str, Any]] = []
 
@@ -902,27 +898,11 @@ def finding_rows_from_check(
             _per_quote(base, "", finding.plan_quotes)
         else:
             rows.append({**base, "locator": pt.missing_place("", finding.what)})
-
-    if int(part) == 2 and lane == pl.IMPL_CHECK_LANE:
-        for item in check.impl_checks.values():
-            unsolved = item.state == pl.IMPL_STATE_UNSOLVED
-            rows.append(
-                {
-                    "kind": pl.KIND_IMPL_CHECK,
-                    "rule_id": None,
-                    "plan_quote": item.plan_quotes[0] if item.plan_quotes else None,
-                    "reason": item.reason or None,
-                    "must_fix": False,
-                    "locator": pl.impl_check_locator(item.id),
-                    "status": pl.FINDING_STATUS_UNSOLVED if unsolved else ps.FINDING_STATUS_SETTLED,
-                    "detail_json": _detail(item.raw),
-                }
-            )
     return rows
 
 
 def impl_questions_for_plan(db: Any, plan_repo_root: str, plan_rel_path: str) -> list[tuple[str, str]]:
-    """第 1 部分各轮记下的实现问题，按归一化后的正文合并（T12）。
+    """第 1 部分各轮记下的实现问题，按归一化后的正文合并（T12）；审第 2 部分的两路拿它逐条核对。
 
     返回（编号, 正文）；编号用最早记下它的那一行的问题 ID，前面加 Q。
     """
@@ -969,7 +949,6 @@ def record_lane_findings(
             lane,
             check,
             plan_text=lane_context.plan_text,
-            part=ctx.plan_part,
             book=book,
             min_quote_chars=lane_context.min_quote_chars,
         )
@@ -1035,7 +1014,6 @@ def judge_review(
         min_quote_chars = pl.MIN_QUOTE_CHARS
     return pl.judge_round(
         pl.JudgeInput(
-            part=part,
             review_id=int(review_id),
             lanes=dict(lanes or {}),
             findings=views,
@@ -1047,7 +1025,6 @@ def judge_review(
                 if book is not None
                 else {}
             ),
-            impl_questions=impl_questions_for_plan(service.db, root, rel) if part == 2 else (),
             file_unchanged=file_unchanged,
             min_quote_chars=min_quote_chars,
         )
@@ -1092,7 +1069,7 @@ def apply_inherited_decisions(service: Any, review_id: int, judgment: pl.RoundJu
 
 
 def open_findings(service: Any, review_id: int, judgment: pl.RoundJudgment) -> list[dict[str, Any]]:
-    """这一轮的未处理问题清单（带问题 ID）：照表挡着的意见，加上「没解决」的实现问题。"""
+    """这一轮的未处理问题清单（带问题 ID）：照表挡着的意见。"""
     review = _review_row(service.db, review_id)
     if review is None:
         return []
@@ -1123,28 +1100,6 @@ def open_findings(service: Any, review_id: int, judgment: pl.RoundJudgment) -> l
                 "row_zh": pl.TABLE_ROWS_ZH.get(item.row, item.row),
             }
         )
-    for row in rows.values():
-        if (
-            int(row["review_id"]) == int(review_id)
-            and str(row.get("kind") or "") == pl.KIND_IMPL_CHECK
-            and str(row.get("status") or "") == pl.FINDING_STATUS_UNSOLVED
-        ):
-            out.append(
-                {
-                    "id": int(row["id"]),
-                    "review_id": int(review_id),
-                    "source": row.get("source"),
-                    "kind": pl.KIND_IMPL_CHECK,
-                    "rule_id": None,
-                    "plan_quote": row.get("plan_quote"),
-                    "missing": None,
-                    "what": row.get("reason"),
-                    "status": pl.FINDING_STATUS_UNSOLVED,
-                    "reason": pl.BLOCK_REASON_IMPL,
-                    "row": "",
-                    "row_zh": "审第 2 部分时遗留的实现问题还是「没解决」",
-                }
-            )
     return out
 
 
@@ -1156,16 +1111,10 @@ def user_notice_for(
     cap: int,
     reason: str,
     lanes_notice: str | None = None,
-    objections_settled: int = 0,
 ) -> str:
     """这一轮的结果，一句能直接转给使用者看的话。"""
     if status == "converged":
-        tail = (
-            f"审第 2 部分期间有 {int(objections_settled)} 条异议由核对模型定了（没有找使用者），详见事后报告。"
-            if objections_settled
-            else ""
-        )
-        return f"第 {part} 部分通过了：三路都审完，没有必须改的问题挡着。" + tail
+        return f"第 {part} 部分通过了：三路都审完，没有必须改的问题挡着。"
     if status == "lanes_incomplete":
         return lanes_notice or STATUS_EXPLAIN_ZH[status]
     if status == "needs_user":
@@ -1179,20 +1128,6 @@ def user_notice_for(
             "照未处理清单改完再送审；不同意哪一条可以提异议。"
         )
     return STATUS_EXPLAIN_ZH.get(status, status)
-
-
-def part2_objections_settled(db: Any, plan_repo_root: str, plan_rel_path: str, plan_part: int) -> int:
-    """审第 2 部分期间由核对模型定了的异议有几条（T13：通过时那一句汇报后面附上条数）。"""
-    if int(plan_part) != 2:
-        return 0
-    with db.readonly() as conn:
-        row = conn.execute(
-            "SELECT COUNT(*) FROM plan_objections o JOIN plan_findings f ON f.id=o.finding_id "
-            "JOIN plan_reviews r ON r.id=f.review_id "
-            "WHERE r.plan_repo_root=? AND r.plan_rel_path=? AND r.plan_part=2 AND o.status=?",
-            (str(plan_repo_root), str(plan_rel_path), pr.OBJECTION_STATUS_SETTLED),
-        ).fetchone()
-    return int(row[0] or 0) if row is not None else 0
 
 
 def mark_same_place(
@@ -1414,7 +1349,6 @@ def rejudge_latest_round(
         round_no=round_no,
         cap=cap,
         reason=judgment.reason,
-        objections_settled=part2_objections_settled(service.db, plan_repo_root, plan_rel_path, part),
     )
     patch = _plan_review_summary_patch(
         judgment,
@@ -1572,6 +1506,8 @@ def _diff_against_previous(service: Any, ctx: TripleContext, plan_copy: Path) ->
                 "content_sha256": row.get("submitted_body_sha256"),
             }
             for row in rows
+            # 只看三路自己的记录（4.9）：启用前两路审的没有冻结副本，选中了就比不出差异。
+            if row.get("scheme") == pr.REVIEW_SCHEME_TRIPLE
         ],
         ctx.content_sha256,
     )
@@ -1621,12 +1557,6 @@ def _build_round_lane_context(
         diff_text=_diff_against_previous(service, ctx, plan_copy),
         batch_size=batch_size,
         max_reasks=max_reasks,
-        # 审第 2 部分：第 1 部分各轮留下的实现问题，由正向第 1 路逐条答。
-        impl_questions=(
-            tuple(impl_questions_for_plan(service.db, ctx.plan_repo_root, ctx.plan_rel_path))
-            if ctx.plan_part == 2
-            else ()
-        ),
     )
     return pl.ReviewContext.from_dict(
         {**context.to_dict(), "min_quote_chars": min_quote_chars}
@@ -1642,7 +1572,9 @@ def run_triple_turn(
     config: BrokerConfig | None = None,
     warnings: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Run one round of the three-lane review and write everything down."""
+    """Run one round of the three-lane review of Part 1 and write everything down."""
+    if int(pr_row["plan_part"]) != 1:
+        raise ValueError("三路只审第 1 部分；第 2 部分走两路")
     warnings = list(warnings or [])
     if config is None:
         config, config_warnings = service.load_config()
@@ -1749,11 +1681,7 @@ def run_triple_turn(
         if prints is not None:
             try:
                 now_prints = pr.compute_plan_fingerprints(ctx.submitted_path)
-                file_unchanged = (
-                    now_prints.part1_sha256 == prints.part1_sha256
-                    if ctx.plan_part == 1
-                    else now_prints.body_norm_sha256 == prints.body_norm_sha256
-                )
+                file_unchanged = now_prints.part1_sha256 == prints.part1_sha256
             except (OSError, UnicodeDecodeError, ValueError):
                 file_unchanged = False
         judge_args = {"book": book, "lanes": lane_validity(done), "file_unchanged": file_unchanged}
@@ -1792,9 +1720,6 @@ def run_triple_turn(
             cap=cap,
             reason=settlement.reason,
             lanes_notice=settlement.notice,
-            objections_settled=part2_objections_settled(
-                service.db, ctx.plan_repo_root, ctx.plan_rel_path, ctx.plan_part
-            ),
         )
         plan_review_summary = settlement.to_summary_dict()
         if judgment is not None:

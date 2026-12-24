@@ -244,6 +244,17 @@ def split_plan(text: str) -> PlanParts:
     return _split(text)[0]
 
 
+# 结束标记不唯一或者不合法的三种情况；有一种，第 1 部分到哪里为止就说不准。
+_PART1_END_PROBLEMS = frozenset(
+    {"part1_end_marker_missing", "part1_end_marker_duplicate", "part1_end_marker_before_snapshot"}
+)
+
+
+def has_unique_part1_end(text: str) -> bool:
+    """有没有唯一合法的第 1 部分结束标记。没有时第 1 部分的指纹会把后面的正文也算进去，不能存。"""
+    return not _PART1_END_PROBLEMS.intersection(split_plan(text).problems)
+
+
 # ---------------------------------------------------------------- fingerprints
 
 

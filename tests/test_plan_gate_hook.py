@@ -1367,14 +1367,15 @@ def _record_review_row(
     )
     with svc.db.immediate() as conn:
         conn.execute(
-            "UPDATE plan_reviews SET status=?, converged=?, completed_at=? "
+            "UPDATE plan_reviews SET status=?, converged=?, completed_at=?, "
+            "completed_body_sha256=submitted_body_sha256, completed_has_marker=submitted_has_marker "
             "WHERE review_task_id=? AND review_turn_id=?",
             (status, 1 if status == "converged" else 0, time.time(), tid, turn_id),
         )
         scheme = conn.execute(
             "SELECT scheme FROM plan_reviews WHERE review_task_id=?", (tid,)
         ).fetchone()["scheme"]
-    assert scheme == "triple"
+    assert scheme == ("triple" if plan_part == 1 else "legacy")
     return tid
 
 

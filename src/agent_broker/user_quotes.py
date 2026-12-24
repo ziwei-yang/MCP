@@ -44,6 +44,7 @@ from agent_broker import plan_objection as po
 from agent_broker import plan_review as pr
 from agent_broker import plan_text as pt
 from agent_broker import plan_triple
+from agent_broker.db import query_latest_plan_review_for_plan
 from agent_broker.plan_submission import (
     FINDING_STATUS_OPEN,
     FINDING_STATUS_SETTLED,
@@ -686,8 +687,9 @@ def _load_finding(conn: sqlite3.Connection, finding_id: int) -> tuple[dict[str, 
     return dict(row), dict(review)
 
 
-def _is_triple(conn: sqlite3.Connection, root: str, rel: str) -> bool:
-    return pr.scheme_for_plan(conn, root, rel) == pr.REVIEW_SCHEME_TRIPLE
+def _is_triple(conn: sqlite3.Connection) -> bool:
+    """新审核开着没有。不分新旧计划：开着，所有计划的第 1 部分都走三路（计划 4.2）。"""
+    return pr.plan_gate_enabled(conn) and pr.current_scheme(conn) == pr.REVIEW_SCHEME_TRIPLE
 
 
 def _since_ts(conn: sqlite3.Connection, root: str, rel: str, lookback_days: int, now: float) -> float:
@@ -977,8 +979,10 @@ def waive(db: Any, env: QuoteEnv, *, finding_id: int, quote: str) -> QuoteOutcom
             return _refused(action, "没有这条问题", finding_id)
         finding, review = loaded
         root, rel, part = str(review["plan_repo_root"]), str(review["plan_rel_path"]), int(review["plan_part"])
-        if not _is_triple(conn, root, rel):
-            return _refused(action, "这份计划不走新审核（开关关着，或者它是按旧办法审的），原话放行不适用", finding_id)
+        if not _is_triple(conn):
+            return _refused(action, "这份计划不走新审核（开关关着），原话放行不适用", finding_id)
+        if part != 1:
+            return _refused(action, "第 2 部分走两路，没有原话放行这一步", finding_id)
         since = _since_ts(conn, root, rel, env.lookback_days, now)
         stored = _quote_row(conn, PURPOSE_WAIVE, int(finding_id), quote)
         checker = pick_checker(conn, env.workers, author_family=env.author_family, settings=env.settings)
@@ -1011,7 +1015,7 @@ def waive(db: Any, env: QuoteEnv, *, finding_id: int, quote: str) -> QuoteOutcom
     # 第二关：作者以外的一方核对。
     if checker is None:
         _set_check(db, quote_id, model=None, result=CHECK_PENDING)
-        return _to_user(db, action, "排不出核对模型（要考过反方、不是作者那个家族、不是 Fable），不放行",
+        return _to_user(db, action, "排不出核对模型（要在使用者定的能用名单里、不是作者那个家族、不是 Fable），不放行",
                         check_result=CHECK_PENDING, **common)
     rule = env.rule_lookup(int(finding["rule_id"])) if env.rule_lookup and finding.get("rule_id") is not None else None
     plan_text = _plan_text(review)
@@ -1080,8 +1084,10 @@ def continue_round(
     now = time.time() if env.now is None else float(env.now)
     root, rel, part = str(plan_repo_root), str(plan_rel_path), pr.validate_plan_part(plan_part)
     with db.readonly() as conn:
-        if not _is_triple(conn, root, rel):
-            return _refused(action, "这份计划不走新审核（开关关着，或者它是按旧办法审的），不用登记")
+        if not _is_triple(conn):
+            return _refused(action, "这份计划不走新审核（开关关着），不用登记")
+        if part != 1:
+            return _refused(action, "第 2 部分走两路，程序不拦轮次，不用登记")
         record = pr.query_plan_part_state(conn, root, rel, part).record
         if record is None or str(record.get("status") or "") != "needs_user":
             return _refused(action, "这一部分没有停在轮次上限上，不用登记")
@@ -1275,9 +1281,9 @@ def read_decision(
             return po.DecisionReading(accepted=False, refused=True, reason="没有这条问题")
         finding, review = loaded
         root, rel = str(review["plan_repo_root"]), str(review["plan_rel_path"])
-        if not _is_triple(conn, root, rel):
+        if not _is_triple(conn):
             return po.DecisionReading(
-                accepted=False, refused=True, reason="这份计划不走新审核（开关关着，或者它是按旧办法审的），不适用"
+                accepted=False, refused=True, reason="这份计划不走新审核（开关关着），不适用"
             )
         obj_row = conn.execute("SELECT * FROM plan_objections WHERE id=?", (int(request.objection_id),)).fetchone()
         if obj_row is None:
@@ -1306,10 +1312,10 @@ def decide(db: Any, env: QuoteEnv, *, finding_id: int, quote: str | None = None)
             return _refused(action, "没有这条问题", finding_id)
         finding, review = loaded
         root, rel, part = str(review["plan_repo_root"]), str(review["plan_rel_path"]), int(review["plan_part"])
-        if not _is_triple(conn, root, rel):
-            return _refused(action, "这份计划不走新审核（开关关着，或者它是按旧办法审的），不适用", finding_id)
+        if not _is_triple(conn):
+            return _refused(action, "这份计划不走新审核（开关关着），不适用", finding_id)
         if part != 1:
-            return _refused(action, "审第 2 部分的异议不找使用者，由核对结论定", finding_id)
+            return _refused(action, "第 2 部分走两路，没有异议这一步", finding_id)
         if not str(env.author_family or "").strip():
             return _refused(action, "登记使用者决定必须提供作者模型家族（--author-family），守住作者以外的一方核对", finding_id)
         objection = conn.execute(
@@ -1379,7 +1385,32 @@ _PART_STATE_ZH = {
     pr.PART_STATE_NOT_PASSED: "没通过",
     pr.PART_STATE_NOT_REVIEWED: "没审过",
     pr.PART_STATE_CHANGED: "内容变过",
+    # 第 2 部分走两路，照最近一轮的状态显示；下面这些是还没判出收不收敛的。
+    "pending": "还没判出结果",
+    "queued": "还没判出结果",
+    "starting": "还没判出结果",
+    "running": "还没判出结果",
+    "failed": "最近一轮没跑成",
+    "cancelled": "最近一轮取消了",
+    "plan_file_missing": "最近一轮没审成，计划文件读不出来",
+    "invalid_declaration": "最近一轮没审成，送审的写法不对",
 }
+
+
+def _part2_state(conn: sqlite3.Connection, root: str, rel: str) -> pr.PlanPartState:
+    """第 2 部分走两路：显示两路最近一轮的状态，和合入检查查的是同一条记录。"""
+    record = query_latest_plan_review_for_plan(conn, root, rel, 2)
+    if record is None:
+        return pr.PlanPartState(pr.PART_STATE_NOT_REVIEWED, None, "第 2 部分没有审核记录")
+    status = str(record.get("status") or "")
+    if pr.is_plan_review_converged(record):
+        state = pr.PART_STATE_PASSED
+    else:
+        state = pr.PART_STATE_NOT_PASSED if status == "not_converged" else status
+    reason = f"两路最近一轮：{record['review_task_id']} 第 {record['review_turn_id']} 轮"
+    if state != pr.PART_STATE_PASSED and record.get("reason"):
+        reason += f"，{record['reason']}"
+    return pr.PlanPartState(state, record, reason)
 
 
 def _parent_gone(conn: sqlite3.Connection, review: Mapping[str, Any], now: float, minutes: float) -> bool:
@@ -1422,7 +1453,8 @@ def status_overview(
     """`plan-review status` 要显示的全部。只读，不改库。
 
     不带 plan：全部正在跑的三路审核（running）；父进程已不在、并且已经重新送审的旧父轮单独列（stale），
-    不算正在跑的审核。带 plan：各部分最近一轮（reviews）、旧父轮（stale）、各部分的状态和未处理的问题（parts）。
+    不算正在跑的审核。带 plan：最近一轮三路审核（reviews）、旧父轮（stale）、两个部分的状态和未处理的
+    问题（parts）；计划按路径找，只跑过两路的也找得到，一条审核记录都没有时 parts 是空的。
     """
     from agent_broker.analytics import SchemaInfo, extract_triple_rounds, plan_lane_status
 
@@ -1458,15 +1490,14 @@ def status_overview(
             {
                 (str(row["plan_repo_root"]), str(row["plan_rel_path"]))
                 for row in conn.execute(
-                    "SELECT DISTINCT plan_repo_root, plan_rel_path FROM plan_reviews WHERE scheme=?",
-                    (pr.REVIEW_SCHEME_TRIPLE,),
+                    "SELECT DISTINCT plan_repo_root, plan_rel_path FROM plan_reviews"
                 ).fetchall()
                 if _plan_matches(str(plan), str(row["plan_repo_root"]), str(row["plan_rel_path"]))
             }
         )
         for root, rel in idents:
             for part in (1, 2):
-                state = pr.query_plan_part_state(conn, root, rel, part)
+                state = pr.query_plan_part_state(conn, root, rel, 1) if part == 1 else _part2_state(conn, root, rel)
                 record = state.record or {}
                 findings = [
                     dict(row)

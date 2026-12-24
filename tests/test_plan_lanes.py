@@ -500,19 +500,26 @@ def test_recheck_brief_has_rule_body_and_finding():
     assert "同意原判" in brief
 
 
-def test_recheck_brief_has_three_templates():
+def test_forward_brief_has_no_impl_check_line():
+    """审第 1 部分的正向任务书里不再教审核方写没人认的回答。"""
+    for lane in ("forward1", "forward2"):
+        assert "IMPL_CHECK" not in pl.build_forward_brief(_ctx(lane=lane, part=1))
+
+
+def test_recheck_brief_has_two_templates():
     ctx = _ctx()
     violation = pl.build_recheck_brief(ctx, kind="violation", rule_body=RULE_57, finding="57")
-    logic = pl.build_recheck_brief(ctx, kind="logic", plan_sections="正文一段", read_only_workdir="/tmp/repo")
-    impl = pl.build_recheck_brief(ctx, kind="impl", finding="第 2 部分的表结构", impl_state="没解决")
+    logic = pl.build_recheck_brief(ctx, kind="logic", plan_sections="正文一段")
     assert "违反类" in violation
     assert "逻辑类" in logic
-    assert "实现问题核对结果类" in impl
     assert RULE_57 in violation
-    assert "/tmp/repo" in logic
-    assert "没解决" in impl
-    with pytest.raises(ValueError):
-        pl.build_recheck_brief(ctx, kind="不知道")
+    assert "正文一段" in logic
+    for brief in (violation, logic):
+        assert "实现问题核对结果" not in brief
+    assert pl.RECHECK_TEMPLATES == ("violation", "logic")
+    for kind in ("impl", "不知道"):
+        with pytest.raises(ValueError):
+            pl.build_recheck_brief(ctx, kind=kind)
 
 
 def test_quote_check_brief_has_quote_and_rule_body():

@@ -45,10 +45,6 @@ VERDICT_NOT_APPLICABLE = "用不上"
 VERDICTS = (VERDICT_KEEP, VERDICT_VIOLATION, VERDICT_NOT_APPLICABLE)
 
 FINDING_LEVELS = ("P0", "P1", "P2", "实现问题")
-IMPL_STATES = ("解决了", "没解决", "用不上")
-IMPL_STATE_UNSOLVED = "没解决"
-# 审第 2 部分时，遗留的实现问题由正向第 1 路逐条答（T12）。
-IMPL_CHECK_LANE = "forward1"
 
 # 「查过哪些地方」认的三种形式（4.8 那张表的备注）。
 WHOLE_PART1 = ("整个第 1 部分", "整个第1部分")
@@ -167,8 +163,6 @@ class ReviewContext:
     author_note: str = ""
     diff_text: str = ""
     required_ids: tuple[str, ...] = ()
-    # 审第 1 部分各轮记下的实现问题（编号, 正文）；审第 2 部分时正向第 1 路逐条答 IMPL_CHECK。
-    impl_questions: tuple[tuple[str, str], ...] = ()
     min_quote_chars: int = MIN_QUOTE_CHARS
     batch_size: int = DEFAULT_BATCH_SIZE
     max_reasks: int = DEFAULT_MAX_REASKS
@@ -194,7 +188,6 @@ class ReviewContext:
             "author_note": self.author_note,
             "diff_text": self.diff_text,
             "required_ids": list(self.required_ids),
-            "impl_questions": [list(item) for item in self.impl_questions],
             "min_quote_chars": self.min_quote_chars,
             "batch_size": self.batch_size,
             "max_reasks": self.max_reasks,
@@ -222,7 +215,6 @@ class ReviewContext:
             author_note=str(data.get("author_note") or ""),
             diff_text=str(data.get("diff_text") or ""),
             required_ids=tuple(str(x) for x in (data.get("required_ids") or [])),
-            impl_questions=tuple((str(a), str(b)) for a, b in (data.get("impl_questions") or [])),
             min_quote_chars=int(data.get("min_quote_chars") or MIN_QUOTE_CHARS),
             batch_size=int(data.get("batch_size") or DEFAULT_BATCH_SIZE),
             max_reasks=int(data.get("max_reasks") or DEFAULT_MAX_REASKS),
@@ -391,21 +383,6 @@ class Finding:
 
 
 @dataclass(frozen=True)
-class ImplCheck:
-    """一行 IMPL_CHECK。"""
-
-    id: str
-    state: str
-    plan_quotes: tuple[str, ...] = ()
-    reason: str = ""
-    raw: Mapping[str, Any] = field(default_factory=dict)
-
-    @property
-    def key(self) -> str:
-        return f"impl|{self.id}"
-
-
-@dataclass(frozen=True)
 class InvalidItem:
     """一条不合格的回答，或者一条没答的。"""
 
@@ -421,7 +398,6 @@ class ParsedReply:
 
     rule_answers: tuple[RuleAnswer, ...] = ()
     findings: tuple[Finding, ...] = ()
-    impl_checks: tuple[ImplCheck, ...] = ()
     result: Mapping[str, Any] | None = None
     broken: tuple[InvalidItem, ...] = ()
 
@@ -467,7 +443,6 @@ def parse_reply(text: str) -> ParsedReply:
     """把一份回答解析成一条条的内容（某一行写坏只影响那一条）。"""
     answers: list[RuleAnswer] = []
     findings: list[Finding] = []
-    impl_checks: list[ImplCheck] = []
     broken: list[InvalidItem] = []
     for raw in str(text or "").splitlines():
         line = raw.strip()
@@ -477,8 +452,6 @@ def parse_reply(text: str) -> ParsedReply:
             kind = "rule_answer"
         elif line.startswith("REVIEW_FINDING"):
             kind = "finding"
-        elif line.startswith("IMPL_CHECK"):
-            kind = "impl_check"
         else:
             continue
         payload = line.split(None, 1)[1] if " " in line else ""
@@ -505,7 +478,7 @@ def parse_reply(text: str) -> ParsedReply:
                     raw=data,
                 )
             )
-        elif kind == "finding":
+        else:
             findings.append(
                 Finding(
                     level=str(data.get("level") or "").strip(),
@@ -516,20 +489,9 @@ def parse_reply(text: str) -> ParsedReply:
                     raw=data,
                 )
             )
-        else:
-            impl_checks.append(
-                ImplCheck(
-                    id=str(data.get("id") or "").strip(),
-                    state=str(data.get("state") or "").strip(),
-                    plan_quotes=_as_str_tuple(data.get("plan_quotes")),
-                    reason=str(data.get("reason") or "").strip(),
-                    raw=data,
-                )
-            )
     return ParsedReply(
         rule_answers=tuple(answers),
         findings=tuple(findings),
-        impl_checks=tuple(impl_checks),
         result=parse_result_line(text),
         broken=tuple(broken),
     )
@@ -679,23 +641,6 @@ def check_finding(finding: Finding, ctx: ReviewContext) -> list[str]:
     return problems
 
 
-def check_impl_check(check: ImplCheck, ctx: ReviewContext) -> list[str]:
-    """核一条 IMPL_CHECK。"""
-    problems: list[str] = []
-    if not check.id:
-        problems.append("没写是哪一条实现问题")
-    elif ctx.impl_questions and check.id not in {qid for qid, _ in ctx.impl_questions}:
-        problems.append("清单里没有这一条实现问题，编号照任务书里列的写")
-    if check.state not in IMPL_STATES:
-        problems.append(f"状态不对，只能是 {'／'.join(IMPL_STATES)}")
-    if not check.reason:
-        problems.append("没写理由")
-    for quote in check.plan_quotes:
-        if not quote_found(quote, ctx.plan_text, min_quote_chars=ctx.min_quote_chars):
-            problems.append(f"计划原句找不到：{quote}")
-    return problems
-
-
 # --------------------------------------------------------------------------
 # 一路回答的核对和补答
 # --------------------------------------------------------------------------
@@ -708,7 +653,6 @@ class LaneState:
     lane: str = "adversary"
     answers: dict[str, RuleAnswer] = field(default_factory=dict)
     findings: dict[str, Finding] = field(default_factory=dict)
-    impl_checks: dict[str, ImplCheck] = field(default_factory=dict)
     first_verdicts: dict[str, str] = field(default_factory=dict)
     problems: dict[str, str] = field(default_factory=dict)
     missing: dict[str, str] = field(default_factory=dict)
@@ -720,7 +664,6 @@ class LaneState:
         return {
             "answers": dict(self.answers),
             "findings": dict(self.findings),
-            "impl_checks": dict(self.impl_checks),
             "first_verdicts": dict(self.first_verdicts),
             "problems": dict(self.problems),
             "missing": dict(self.missing),
@@ -738,7 +681,6 @@ class LaneCheck:
     state: LaneState
     answers: dict[str, RuleAnswer] = field(default_factory=dict)
     findings: dict[str, Finding] = field(default_factory=dict)
-    impl_checks: dict[str, ImplCheck] = field(default_factory=dict)
     invalid: list[InvalidItem] = field(default_factory=list)
     result: Mapping[str, Any] | None = None
 
@@ -759,7 +701,6 @@ class LaneCheck:
             "ok": self.ok,
             "answers": {key: dict(value.raw) for key, value in self.answers.items()},
             "findings": {key: dict(value.raw) for key, value in self.findings.items()},
-            "impl_checks": {key: dict(value.raw) for key, value in self.impl_checks.items()},
             "invalid": [
                 {
                     "kind": item.kind,
@@ -835,14 +776,6 @@ def evaluate_reply(
         st.findings[finding.key] = finding
         st.problems.pop(finding.key, None)
 
-    for check in parsed.impl_checks:
-        problems = check_impl_check(check, ctx)
-        if problems:
-            st.problems[check.key] = "；".join(problems)
-            continue
-        st.impl_checks[check.key] = check
-        st.problems.pop(check.key, None)
-
     if parsed.result is not None:
         st.result = parsed.result
         st.problems.pop("result_line", None)
@@ -876,9 +809,6 @@ def evaluate_reply(
         elif key == "mandatory":
             kind = "mandatory"
             item_id = None
-        elif key.startswith("impl|"):
-            kind = "impl_check"
-            item_id = key[len("impl|"):]
         elif "|" in key:
             kind = "finding"
             item_id = key.split("|", 1)[1]
@@ -894,22 +824,11 @@ def evaluate_reply(
             continue
         invalid.append(InvalidItem("missing", required, reason))
 
-    if lane_name == IMPL_CHECK_LANE and int(ctx.part) == 2:
-        for qid, _text in ctx.impl_questions:
-            if f"impl|{qid}" in st.impl_checks:
-                continue
-            if any(item.kind == "impl_check" and item.item_id == qid for item in invalid):
-                continue
-            invalid.append(
-                InvalidItem("impl_check", qid, "这一条实现问题还没答，用 IMPL_CHECK 答 解决了／没解决／用不上")
-            )
-
     return LaneCheck(
         lane=lane_name,
         state=st,
         answers=dict(st.answers),
         findings=dict(st.findings),
-        impl_checks=dict(st.impl_checks),
         invalid=invalid,
         result=st.result,
     )
@@ -1125,7 +1044,6 @@ FORWARD_FINDING_FORMAT_ZH = [
     '"trigger":"真实情况下怎么一步步发生","effect":"…"}',
     'RULE_ANSWER {"id":"57","verdict":"违反","rule_quote":"…","plan_quotes":["…"],'
     '"checked":["目的","逻辑步骤"],"missing":"…","reason":"…"}',
-    'IMPL_CHECK {"id":"…","state":"解决了|没解决|用不上","plan_quotes":["…"],"reason":"…"}',
     "",
     "最后另加一行结果，全文恰有一行，独占一行：",
     "PLAN_REVIEW_RESULT P0=<非负整数> P1=<非负整数> P2=<非负整数> 同类问题=<有|没有|不适用> 根源消灭=<有|没有|不适用>",
@@ -1148,8 +1066,8 @@ def build_forward_brief(
 ) -> str:
     """正向的任务书（4.8）。
 
-    写明计划所在仓根目录和冻结目录里各副本的绝对路径；作者附言标明只作背景；
-    审第 1 部分时写明实现问题不挡通过；第 2 轮起带送审差异。
+    只审第 1 部分。写明计划所在仓根目录和冻结目录里各副本的绝对路径；作者附言标明只作背景；
+    写明实现问题不挡通过；第 2 轮起带送审差异。
     """
     lines = [
         f"# 正向的任务书（{ctx.lane}）",
@@ -1174,25 +1092,12 @@ def build_forward_brief(
             f"## 审第 {ctx.part} 部分的特别说明",
         ]
     )
-    if ctx.part == 1:
-        lines.append(
-            "- 第 1 部分是给人看的：目的、方向、逻辑步骤，一页以内，不放技术细节。\n"
-            "- 实现上的疑问标「实现问题」，不要标 P0、P1。\n"
-            "- 实现问题不算这一部分没通过（第 1 部分只审原则）。程序会把它记下来，"
-            "审第 2 部分时再逐条核对。"
-        )
-    else:
-        lines.append(
-            "- 在工作目录（上面的仓根目录）里自己核对 src/…、表结构和测试，别只看计划文字。\n"
-            "- 上一轮第 1 部分记下的实现问题，逐条答 IMPL_CHECK（解决了／没解决／用不上）。\n"
-            "- 逻辑问题和真 bug 要讲清真实情况下怎么一步步发生（trigger）。"
-        )
-        if ctx.lane == IMPL_CHECK_LANE:
-            lines.extend(["", "## 第 1 部分留下的实现问题（逐条答 IMPL_CHECK，编号照下面写）"])
-            if ctx.impl_questions:
-                lines.extend(f"- {qid}：{text}" for qid, text in ctx.impl_questions)
-            else:
-                lines.append("（第 1 部分没有留下实现问题）")
+    lines.append(
+        "- 第 1 部分是给人看的：目的、方向、逻辑步骤，一页以内，不放技术细节。\n"
+        "- 实现上的疑问标「实现问题」，不要标 P0、P1。\n"
+        "- 实现问题不算这一部分没通过（第 1 部分只审原则）。程序会把它记下来，"
+        "审第 2 部分时再逐条核对。"
+    )
     lines.extend(
         [
             "",
@@ -1213,12 +1118,11 @@ def build_forward_brief(
     return "\n".join(lines)
 
 
-RECHECK_TEMPLATES = ("violation", "logic", "impl")
+RECHECK_TEMPLATES = ("violation", "logic")
 
 RECHECK_KIND_ZH = {
     "violation": "违反类",
     "logic": "P0、P1 逻辑类",
-    "impl": "实现问题核对结果类",
 }
 
 
@@ -1231,14 +1135,11 @@ def build_recheck_brief(
     original: str = "",
     author_reason: str = "",
     finding: str = "",
-    impl_state: str = "",
-    read_only_workdir: str = "",
 ) -> str:
-    """复核的任务书（4.10 的三种模板）。
+    """复核的任务书（4.10 的两种模板，只管审第 1 部分的异议）。
 
-    违反类给规则正文、计划相关段落、原判、作者理由；P0、P1 逻辑类给计划相关段落和
-    （审第 2 部分时）计划所在仓的只读工作目录；实现问题核对结果类给这一条实现问题、
-    作者的回应和「没解决」这个状态。三种都要一行结论加引用的原句。
+    违反类给规则正文、计划相关段落、原判、作者理由；P0、P1 逻辑类给计划相关段落、原判、
+    作者理由。两种都要一行结论加引用的原句。
     """
     if kind not in RECHECK_TEMPLATES:
         raise ValueError("复核模板只能是 " + "／".join(RECHECK_TEMPLATES))
@@ -1261,24 +1162,13 @@ def build_recheck_brief(
                 f"- 作者的理由：{author_reason.strip() or '（作者没有写理由）'}",
             ]
         )
-    elif kind == "logic":
+    else:
         lines.extend(
             [
                 "- 计划相关段落：",
                 plan_sections.strip() or "（没有计划段落）",
                 f"- 原判：{original.strip() or '（没有原判）'}",
                 f"- 作者的理由：{author_reason.strip() or '（作者没有写理由）'}",
-            ]
-        )
-        if read_only_workdir:
-            lines.append(f"- 计划所在仓的只读工作目录：{read_only_workdir}")
-    else:
-        lines.extend(
-            [
-                "- 这一条实现问题：",
-                finding.strip() or "（没有实现问题）",
-                f"- 作者的回应：{author_reason.strip() or '（作者没有回应）'}",
-                f"- 现在的状态：{impl_state.strip() or '没解决'}",
             ]
         )
     lines.extend(
@@ -1292,7 +1182,7 @@ def build_recheck_brief(
             'RULE_ANSWER {"id":"57","verdict":"同意原判|不同意原判|拿不准",'
             '"rule_quote":"…","plan_quotes":["…"],"reason":"…"}',
             "",
-            "违反类要引规则原句；逻辑类和实现问题核对结果类不要求规则原句。",
+            "违反类要引规则原句；逻辑类不要求规则原句。",
         ]
     )
     return "\n".join(lines)
@@ -1592,16 +1482,12 @@ def redact_credentials(text: str) -> str:
 # 一行，分支旁边写着是哪一行；别处不再另写一套判断。
 # --------------------------------------------------------------------------
 
-# plan_findings.kind 的取值（4.3：违反／P0／P1／P2／实现问题；核对结果另记一种）。
+# plan_findings.kind 的取值（4.3：违反／P0／P1／P2／实现问题）。
 KIND_VIOLATION = "violation"
 KIND_P0 = "P0"
 KIND_P1 = "P1"
 KIND_P2 = "P2"
 KIND_IMPL_QUESTION = "impl_question"
-KIND_IMPL_CHECK = "impl_check"
-
-# 审第 2 部分时实现问题的核对结果记「没解决」（4.3）；别的状态用 FINDING_STATUS_*。
-FINDING_STATUS_UNSOLVED = "unsolved"
 
 # 使用者对异议的结论（4.3 / 4.10，三种）和「规则没管到或没写清」时这次按哪边算。
 USER_DECISION_REVIEWER = "审核对"
@@ -1610,7 +1496,7 @@ USER_DECISION_RULE_GAP = "规则没管到或没写清"
 COUNTED_SIDE_AUTHOR = "作者"
 COUNTED_SIDE_REVIEWER = "审核"
 
-# 复核的结论（4.10，三种）。审第 2 部分排不出复核模型时这一栏是空的。
+# 复核的结论（4.10，三种），只作参考；排不出复核模型时这一栏是空的。
 RECHECK_AGREE = "同意原判"
 RECHECK_DISAGREE = "不同意原判"
 RECHECK_UNSURE = "拿不准"
@@ -1622,14 +1508,12 @@ BINDING_MEANING = plan_text.BINDING_MEANING
 BLOCK_REASON_MUST_FIX = "还有必须改的问题没改"
 BLOCK_REASON_OBJECTION = "还有异议没定"
 BLOCK_REASON_REJECTED = "那条被驳回的还没改"
-BLOCK_REASON_IMPL = "遗留的实现问题还没解决"
 BLOCK_REASON_LANE = "有一路的回答没通过核对"
 BLOCK_REASON_FILE = "计划文件在审核期间改过"
 
 BLOCK_CODE_MUST_FIX = "must_fix_open"
 BLOCK_CODE_OBJECTION = "objection_pending"
 BLOCK_CODE_REJECTED = "rejected_not_fixed"
-BLOCK_CODE_IMPL = "impl_unsolved"
 BLOCK_CODE_LANE = "lane_invalid"
 BLOCK_CODE_FILE = "file_changed"
 
@@ -1637,16 +1521,13 @@ BLOCK_REASONS_ZH = {
     BLOCK_CODE_MUST_FIX: BLOCK_REASON_MUST_FIX,
     BLOCK_CODE_OBJECTION: BLOCK_REASON_OBJECTION,
     BLOCK_CODE_REJECTED: BLOCK_REASON_REJECTED,
-    BLOCK_CODE_IMPL: BLOCK_REASON_IMPL,
     BLOCK_CODE_LANE: BLOCK_REASON_LANE,
     BLOCK_CODE_FILE: BLOCK_REASON_FILE,
 }
 BLOCK_CODE_ORDER = tuple(BLOCK_REASONS_ZH)
 
 # 表后第 1 条：最新一轮没通过的理由只有这几种时，才可以不重跑三路、重算这一轮。
-TABLE_BLOCK_CODES = frozenset(
-    {BLOCK_CODE_MUST_FIX, BLOCK_CODE_OBJECTION, BLOCK_CODE_REJECTED, BLOCK_CODE_IMPL}
-)
+TABLE_BLOCK_CODES = frozenset({BLOCK_CODE_MUST_FIX, BLOCK_CODE_OBJECTION, BLOCK_CODE_REJECTED})
 
 # 4.9 那张表的行（顺序和表里一样）。
 ROW_NOT_MUST_FIX = "not_must_fix"
@@ -1658,10 +1539,6 @@ ROW_USER_REVIEWER = "user_reviewer_right"
 ROW_USER_AUTHOR = "user_author_right"
 ROW_GAP_AUTHOR = "rule_gap_author_side"
 ROW_GAP_REVIEWER = "rule_gap_reviewer_side"
-ROW_P2_DISAGREE = "part2_checker_disagrees"
-ROW_P2_AGREE = "part2_checker_agrees"
-ROW_P2_UNSURE = "part2_checker_unsure"
-ROW_P2_NO_CHECKER = "part2_no_checker"
 ROW_WAIVED = "waive_confirmed"
 ROW_WAIVE_NOT_CONFIRMED = "waive_not_confirmed"
 ROW_PLACE_CHANGED = "settled_place_changed"
@@ -1681,10 +1558,6 @@ TABLE_ROWS_ZH = {
     ROW_USER_AUTHOR: "必须改：使用者判「作者对」",
     ROW_GAP_AUTHOR: "必须改：使用者判「规则没管到或没写清」且这次算作者一边",
     ROW_GAP_REVIEWER: "必须改：使用者判「规则没管到或没写清」且这次算审核一边",
-    ROW_P2_DISAGREE: "必须改：审第 2 部分时核对明确说和原判相反",
-    ROW_P2_AGREE: "必须改：审第 2 部分时核对和原判一样",
-    ROW_P2_UNSURE: "必须改：审第 2 部分时核对答拿不准",
-    ROW_P2_NO_CHECKER: "必须改：审第 2 部分时排不出复核模型",
     ROW_WAIVED: "必须改：原话放行，核对通过",
     ROW_WAIVE_NOT_CONFIRMED: "必须改：原话放行，核对没通过",
     ROW_PLACE_CHANGED: "必须改：已定或已放行以后那一处的文字被改过，或者挪到了别的小节",
@@ -1745,11 +1618,6 @@ def quote_sections(text: str, quote: str, *, min_quote_chars: int = MIN_QUOTE_CH
     return titles or [""]
 
 
-def impl_check_locator(question_id: str) -> str:
-    """一条实现问题的核对结果记在哪一处。"""
-    return f"impl:{question_id}"
-
-
 @dataclass(frozen=True)
 class ObjectionView:
     """一条意见上最近的那条异议。"""
@@ -1758,7 +1626,6 @@ class ObjectionView:
     status: str
     user_decision: str = ""
     counted_side: str = ""
-    review_verdict: str = ""
 
 
 @dataclass(frozen=True)
@@ -1767,7 +1634,6 @@ class FindingView:
 
     id: int
     review_id: int
-    part: int = 1
     source: str = ""
     kind: str = KIND_VIOLATION
     rule_id: int | None = None
@@ -1793,12 +1659,10 @@ class FindingView:
                 status=str(row.get("objection_status") or ""),
                 user_decision=str(row.get("objection_user_decision") or ""),
                 counted_side=str(row.get("objection_counted_side") or ""),
-                review_verdict=str(row.get("objection_review_verdict") or ""),
             )
         return cls(
             id=int(row["id"]),
             review_id=int(row["review_id"]),
-            part=int(row.get("plan_part") or 1),
             source=str(row.get("source") or ""),
             kind=str(row.get("kind") or ""),
             rule_id=int(row["rule_id"]) if row.get("rule_id") is not None else None,
@@ -1819,7 +1683,6 @@ class FindingView:
 class JudgeInput:
     """判一轮要用的全部材料。"""
 
-    part: int
     review_id: int
     # 每一路有没有效：{哪一路: (有效, 原因)}。
     lanes: Mapping[str, tuple[bool, str]]
@@ -1830,8 +1693,6 @@ class JudgeInput:
     content_sha: str = ""
     # 现在规则库里每一号规则正文的指纹；读不到规则库时是 None。
     rule_hashes: Mapping[str, str] | None = None
-    # 审第 2 部分：第 1 部分留下的实现问题（编号, 正文）。
-    impl_questions: Sequence[tuple[str, str]] = ()
     # 原文件和送审时是不是一致。
     file_unchanged: bool = True
     min_quote_chars: int = MIN_QUOTE_CHARS
@@ -1874,7 +1735,6 @@ class RoundJudgment:
     codes: tuple[str, ...]
     reason: str
     items: tuple[FindingJudgment, ...] = ()
-    unsolved_impl: tuple[str, ...] = ()
 
     @property
     def only_table_blocks(self) -> bool:
@@ -1958,13 +1818,10 @@ def _decided_row(view: FindingView) -> str:
         return ROW_WAIVED
     obj = view.objection
     if obj is not None and obj.status == OBJECTION_STATUS_SETTLED:
-        if view.part == 1:
-            if obj.user_decision == USER_DECISION_AUTHOR:
-                return ROW_USER_AUTHOR
-            if obj.user_decision == USER_DECISION_RULE_GAP and obj.counted_side == COUNTED_SIDE_AUTHOR:
-                return ROW_GAP_AUTHOR
-        elif obj.review_verdict == RECHECK_DISAGREE:
-            return ROW_P2_DISAGREE
+        if obj.user_decision == USER_DECISION_AUTHOR:
+            return ROW_USER_AUTHOR
+        if obj.user_decision == USER_DECISION_RULE_GAP and obj.counted_side == COUNTED_SIDE_AUTHOR:
+            return ROW_GAP_AUTHOR
     # 同一处一并标上的、重报时沿用的。
     return ROW_REQUOTED
 
@@ -1988,33 +1845,19 @@ def _objection_outcome(view: FindingView) -> tuple[str, str, bool] | None:
     """异议「已定」以后照表里哪一行算：返回（行, 挡的种类, 算不算驳回过）；不挡的种类是空串。"""
     obj = view.objection
     assert obj is not None
-    if view.part == 1:
-        if obj.user_decision == USER_DECISION_REVIEWER:
-            # 表：使用者判「审核对」。
-            return ROW_USER_REVIEWER, BLOCK_CODE_REJECTED, True
-        if obj.user_decision == USER_DECISION_AUTHOR:
-            # 表：使用者判「作者对」。
-            return ROW_USER_AUTHOR, "", False
-        if obj.user_decision == USER_DECISION_RULE_GAP:
-            if obj.counted_side == COUNTED_SIDE_AUTHOR:
-                # 表：使用者判「规则没管到」且这次算作者一边。
-                return ROW_GAP_AUTHOR, "", False
-            if obj.counted_side == COUNTED_SIDE_REVIEWER:
-                # 表：使用者判「规则没管到」且这次算审核一边（不算驳回过）。
-                return ROW_GAP_REVIEWER, BLOCK_CODE_MUST_FIX, False
-        return None
-    if obj.review_verdict == RECHECK_DISAGREE:
-        # 表：审第 2 部分时核对明确说和原判相反。
-        return ROW_P2_DISAGREE, "", False
-    if obj.review_verdict == RECHECK_AGREE:
-        # 表：审第 2 部分时核对和原判一样（算驳回过）。
-        return ROW_P2_AGREE, BLOCK_CODE_REJECTED, True
-    if obj.review_verdict == RECHECK_UNSURE:
-        # 表：审第 2 部分时核对答拿不准（算驳回过）。
-        return ROW_P2_UNSURE, BLOCK_CODE_REJECTED, True
-    if not obj.review_verdict:
-        # 表：审第 2 部分时排不出复核模型（不算驳回过，以后可以再提）。
-        return ROW_P2_NO_CHECKER, BLOCK_CODE_MUST_FIX, False
+    if obj.user_decision == USER_DECISION_REVIEWER:
+        # 表：使用者判「审核对」。
+        return ROW_USER_REVIEWER, BLOCK_CODE_REJECTED, True
+    if obj.user_decision == USER_DECISION_AUTHOR:
+        # 表：使用者判「作者对」。
+        return ROW_USER_AUTHOR, "", False
+    if obj.user_decision == USER_DECISION_RULE_GAP:
+        if obj.counted_side == COUNTED_SIDE_AUTHOR:
+            # 表：使用者判「规则没管到」且这次算作者一边。
+            return ROW_GAP_AUTHOR, "", False
+        if obj.counted_side == COUNTED_SIDE_REVIEWER:
+            # 表：使用者判「规则没管到」且这次算审核一边（不算驳回过）。
+            return ROW_GAP_REVIEWER, BLOCK_CODE_MUST_FIX, False
     return None
 
 
@@ -2032,7 +1875,7 @@ def _judge_base(
     if view.status in DECIDED_STATUSES:
         void_row = decision_void_row(view, inp)
         if void_row is None:
-            # 表：使用者判作者一边／核对说和原判相反／原话放行核对通过／没改又被重报 —— 不挡。
+            # 表：使用者判作者一边／原话放行核对通过／没改又被重报 —— 不挡。
             return _free(view, _decided_row(view), view.status)
         # 表：已定或已放行以后那一处改过、规则正文改了、绑意思的结论要重新确认 ——
         # 原来的结论不再适用，按未处理记；重新报出来（它就是本轮的行）才挡。
@@ -2047,10 +1890,10 @@ def _judge_base(
             view, ROW_OBJ_PENDING_CHECK, BLOCK_CODE_OBJECTION, status=FINDING_STATUS_TO_USER
         )
     if obj is not None and obj.status == OBJECTION_STATUS_TO_USER:
-        # 表：有异议停在「待使用者定」（只有审第 1 部分的异议有这一步；审第 2 部分的
-        # 出现这个状态表里没有行，照最保守的算，一样挡）。
-        row = ROW_OBJ_PENDING_USER if view.part == 1 else ROW_NONE
-        return _blocked(view, row, BLOCK_CODE_OBJECTION, status=FINDING_STATUS_TO_USER)
+        # 表：有异议停在「待使用者定」。
+        return _blocked(
+            view, ROW_OBJ_PENDING_USER, BLOCK_CODE_OBJECTION, status=FINDING_STATUS_TO_USER
+        )
     if obj is not None and obj.status == OBJECTION_STATUS_SETTLED:
         outcome = _objection_outcome(view)
         if outcome is None:
@@ -2104,37 +1947,18 @@ def judge_finding(
     return base
 
 
-def unsolved_impl_questions(inp: JudgeInput) -> tuple[str, ...]:
-    """审第 2 部分：遗留的实现问题里，这一轮的核对结果是「没解决」的（没答的也算）。"""
-    if int(inp.part) != 2:
-        return ()
-    results: dict[str, str] = {}
-    for view in inp.findings:
-        if view.kind != KIND_IMPL_CHECK or view.review_id != inp.review_id:
-            continue
-        results[view.locator] = view.status
-    unsolved: list[str] = []
-    for question_id, _text in inp.impl_questions:
-        status = results.get(impl_check_locator(question_id))
-        if status is None or status == FINDING_STATUS_UNSOLVED:
-            unsolved.append(question_id)
-    return tuple(unsolved)
-
-
 def judge_round(inp: JudgeInput) -> RoundJudgment:
     """一轮算不算通过（4.9 第一段）。
 
     要同时满足：三路都有效；没有一条必须改的意见照表挡着（两路正向的 P0、P1 也是必须改
-    的意见，照表判成不挡的已定、已放行不计在里面）；审第 2 部分时遗留的实现问题都不是
-    「没解决」；原文件和送审时一致。
+    的意见，照表判成不挡的已定、已放行不计在里面）；原文件和送审时一致。
     """
-    opinions = [view for view in inp.findings if view.kind != KIND_IMPL_CHECK]
     decided = [
         view
-        for view in opinions
+        for view in inp.findings
         if view.must_fix and view.status in DECIDED_STATUSES and decision_void_row(view, inp) is None
     ]
-    items = tuple(judge_finding(view, inp, decided) for view in opinions)
+    items = tuple(judge_finding(view, inp, decided) for view in inp.findings)
 
     counts: dict[str, int] = {}
     if any(not ok for ok, _why in inp.lanes.values()):
@@ -2142,19 +1966,16 @@ def judge_round(inp: JudgeInput) -> RoundJudgment:
     for item in items:
         if item.blocks:
             counts[item.code] = counts.get(item.code, 0) + 1
-    unsolved = unsolved_impl_questions(inp)
-    if unsolved:
-        counts[BLOCK_CODE_IMPL] = len(unsolved)
     if not inp.file_unchanged:
         counts[BLOCK_CODE_FILE] = 1
 
     codes = tuple(code for code in BLOCK_CODE_ORDER if code in counts)
     if not codes:
-        return RoundJudgment(True, (), "三路都跑完，没有必须改的问题挡着", items, unsolved)
+        return RoundJudgment(True, (), "三路都跑完，没有必须改的问题挡着", items)
     parts = []
     for code in codes:
         text = BLOCK_REASONS_ZH[code]
         if code not in (BLOCK_CODE_FILE,):
             text += f"（{counts[code]} 条）" if code != BLOCK_CODE_LANE else f"（{counts[code]} 路）"
         parts.append(text)
-    return RoundJudgment(False, codes, "没通过：" + "；".join(parts), items, unsolved)
+    return RoundJudgment(False, codes, "没通过：" + "；".join(parts), items)

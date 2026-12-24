@@ -185,8 +185,9 @@ def test_total_switch_off_means_legacy(tmp_path: Path) -> None:
 
 
 def test_plan_reviewed_before_enable_stays_legacy(tmp_path: Path) -> None:
+    """启用前送审过的计划：已经记下的那一行不变，下一次送审第 1 部分走三路，第 2 部分仍是两路。"""
     db = _db(tmp_path)
-    # A row written before the upgrade has no scheme at all: always the old way.
+    # A row written before the upgrade has no scheme at all: it stays as it was written.
     _insert_plan_review(db, task_id="t-legacy-1", scheme=None)
     db.set_plan_gate_settings(enabled=True)
     db.set_plan_gate_scheme("triple")
@@ -194,7 +195,8 @@ def test_plan_reviewed_before_enable_stays_legacy(tmp_path: Path) -> None:
         first = pr.first_plan_review_row(conn, REPO, REL)
         assert first is not None
         assert first["scheme"] is None
-        assert pr.scheme_for_plan(conn, REPO, REL) == "legacy"
+        assert pr.scheme_for_plan(conn, REPO, REL, 1) == "triple"
+        assert pr.scheme_for_plan(conn, REPO, REL, 2) == "legacy"
 
 
 def test_first_submission_after_enable_is_triple(tmp_path: Path) -> None:
@@ -207,20 +209,24 @@ def test_first_submission_after_enable_is_triple(tmp_path: Path) -> None:
 
 
 def test_disable_then_reenable_classification(tmp_path: Path) -> None:
+    """只看现在开没开，不看以前是怎么审的：关了都走两路，再开所有计划的第 1 部分都走三路。"""
     db = _db(tmp_path)
     db.set_plan_gate_settings(enabled=True)
     db.set_plan_gate_scheme("triple")
-    # First submission while enabled: a new plan.
     _insert_plan_review(db, task_id="t-first", scheme="triple")
-    # Switch off: everything runs the old way again.
     db.set_plan_gate_settings(enabled=False)
+    other = "wip/other/plan.md"
     with db.readonly() as conn:
-        assert pr.scheme_for_plan(conn, REPO, REL) == "legacy"
+        assert pr.scheme_for_plan(conn, REPO, REL, 1) == "legacy"
+        assert pr.scheme_for_plan(conn, REPO, other, 1) == "legacy"
     _insert_plan_review(db, task_id="t-second", scheme="legacy")
-    # Switch on again: the plan keeps its classification from the first submission.
+    # First reviewed while the switch was off: no longer locked to the two lanes.
+    _insert_plan_review(db, task_id="t-other", rel=other, scheme="legacy")
     db.set_plan_gate_settings(enabled=True)
     with db.readonly() as conn:
-        assert pr.scheme_for_plan(conn, REPO, REL) == "triple"
+        for rel in (REL, other):
+            assert pr.scheme_for_plan(conn, REPO, rel, 1) == "triple"
+            assert pr.scheme_for_plan(conn, REPO, rel, 2) == "legacy"
 
 
 # ------------------------------------------------------------------ fingerprints
@@ -983,3 +989,351 @@ def test_triple_enable_blockers_uses_same_plan_review_yaml_as_runner(
     blockers = cli_mod._triple_enable_blockers(db, None)
     # 两项使用者必定的数值已在 custom_cfg/plan_review.yaml 里填好，不会再报它们缺失。
     assert not any("exam_max_false_positives" in b or "exam_pass_window_days" in b for b in blockers)
+
+
+# ------------------------------------------------------------------ T28：只有第 1 部分走三路
+
+
+END_LINE = "<!-- plan-part1-end -->\n"
+SNAP_LINE = "### 本计划原则快照（Principle Snapshot — AI 缓存，人可略过）\n"
+
+
+def _turn_triple_on(db: BrokerDB) -> None:
+    db.set_plan_gate_settings(enabled=True)
+    db.set_plan_gate_scheme("triple")
+
+
+def _repo_with_plan(root: Path, text: str) -> tuple[Path, Path]:
+    """临时计划仓和里面的计划文件。返回（仓根, 计划文件）。"""
+    repo = root.resolve()
+    plan = repo / REL
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(text, encoding="utf-8")
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "plan"], cwd=repo, check=True)
+    return repo, plan
+
+
+def _bad_marker_texts() -> dict[str, str]:
+    """第 1 部分结束标记不合法的三种写法。"""
+    good = _plan_text()
+    return {
+        "missing": good.replace(END_LINE, ""),
+        "duplicate": good.replace(END_LINE, END_LINE + END_LINE),
+        "before_snapshot": good.replace(END_LINE, "").replace(SNAP_LINE, END_LINE + SNAP_LINE),
+    }
+
+
+def _set_submitted_path(db: BrokerDB, task_id: str, path: Path) -> None:
+    with db.immediate() as conn:
+        conn.execute("UPDATE plan_reviews SET submitted_path=? WHERE review_task_id=?", (str(path), task_id))
+
+
+def _stored_part1(db: BrokerDB, task_id: str) -> str | None:
+    with db.readonly() as conn:
+        return conn.execute(
+            "SELECT part1_sha256 FROM plan_reviews WHERE review_task_id=?", (task_id,)
+        ).fetchone()[0]
+
+
+def _legacy_part1(
+    db: BrokerDB, task_id: str, repo: Path, *, rel: str = REL, submitted: Path | None = None, **kw: object
+) -> None:
+    """启用前两路审过的一条第 1 部分记录，默认收敛、没存指纹。"""
+    _insert_plan_review(db, task_id=task_id, repo=str(repo), rel=rel, part=1, scheme="legacy", **kw)  # type: ignore[arg-type]
+    _set_submitted_path(db, task_id, submitted if submitted is not None else repo / rel)
+
+
+def test_part2_always_legacy_even_when_triple_enabled(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    _turn_triple_on(db)
+    with db.readonly() as conn:
+        assert pr.scheme_for_plan(conn, REPO, REL, 1) == "triple"
+        assert pr.scheme_for_plan(conn, REPO, REL, 2) == "legacy"
+        assert pr.scheme_for_plan(conn, REPO, REL) == "triple"
+    # 两条写库的路都照部分写 scheme：第 2 部分一律 legacy。
+    repo, plan = _repo_with_plan(tmp_path / "repo", _plan_text())
+    for part, want in ((1, "triple"), (2, "legacy")):
+        tid, turn = db.create_task(
+            role="plan_review",
+            mode="read_only",
+            prompt="审",
+            repo_root=str(repo),
+            workdir=str(repo),
+            target_branch="main",
+            base_oid="abc",
+            plan_review=pr.build_plan_review_binding(REL, part, base_repo_root=repo),
+        )
+        row = db.get_plan_review(tid, turn)
+        assert row is not None and row["scheme"] == want
+        tid2, turn2 = db.create_task(
+            role="plan_review",
+            mode="read_only",
+            prompt="审",
+            repo_root=str(repo),
+            workdir=str(repo),
+            target_branch="main",
+            base_oid="abc",
+        )
+        row2 = db.insert_plan_review_if_absent(
+            task_id=tid2,
+            turn_id=turn2,
+            plan_repo_root=str(repo),
+            plan_rel_path=REL,
+            plan_part=part,
+            submitted_path=str(plan),
+            submitted_body_sha256="x",
+            submitted_has_marker=True,
+        )
+        assert row2["scheme"] == want
+
+
+@pytest.mark.parametrize("scheme", [None, "legacy"])
+def test_pre_enable_converged_part1_recognized_by_state_query(tmp_path: Path, scheme: str | None) -> None:
+    """启用前两路收敛的第 1 部分照认：没存指纹的直接认，存了的比对有没有改过。"""
+    db = _db(tmp_path)
+    repo, plan = _repo_with_plan(tmp_path / "repo", _plan_text())
+    _turn_triple_on(db)
+
+    def _state() -> pr.PlanPartState:
+        with db.readonly() as conn:
+            return pr.query_plan_part_state(conn, str(repo), REL, 1, plan_path=plan)
+
+    assert _state().state == pr.PART_STATE_NOT_REVIEWED
+    assert _state().reason == "第 1 部分没有判出结果的审核记录"
+
+    _insert_plan_review(db, task_id="t-old", repo=str(repo), scheme=scheme)
+    # 没跑成、取消、还在审的旧记录一律跳过。
+    for status in ("failed", "cancelled", "pending", "invalid_declaration", "plan_file_missing"):
+        _insert_plan_review(
+            db, task_id=f"t-{status}", repo=str(repo), scheme=scheme, status=status, converged=0
+        )
+    got = _state()
+    assert got.passed and got.record is not None and got.record["review_task_id"] == "t-old"
+    # 没存指纹：第 1 部分改了也查不出来，照认。
+    plan.write_text(_plan_text(snapshot="口径改了。"), encoding="utf-8")
+    assert _state().passed
+
+    # 存了指纹：没改照认，改过认得出来。
+    plan.write_text(_plan_text(), encoding="utf-8")
+    _insert_plan_review(
+        db, task_id="t-hash", repo=str(repo), scheme=scheme, part1_sha256=pt.part1_sha256(plan.read_bytes())
+    )
+    assert _state().passed
+    plan.write_text(_plan_text(snapshot="口径改了。"), encoding="utf-8")
+    assert _state().state == pr.PART_STATE_CHANGED
+
+
+def test_pre_enable_plan_next_part1_submission_uses_triple(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    repo, plan = _repo_with_plan(tmp_path / "repo", _plan_text())
+    _legacy_part1(db, "t-old", repo, status="not_converged", converged=0)
+    _turn_triple_on(db)
+    tid, turn = db.create_task(
+        role="plan_review",
+        mode="read_only",
+        prompt="审",
+        repo_root=str(repo),
+        workdir=str(repo),
+        target_branch="main",
+        base_oid="abc",
+        plan_review=pr.build_plan_review_binding(str(plan), 1, base_repo_root=repo),
+    )
+    row = db.get_plan_review(tid, turn)
+    assert row is not None and row["scheme"] == "triple"
+
+
+def test_latest_pre_enable_not_converged_overrides_earlier_converged(tmp_path: Path) -> None:
+    """先收敛、后来又审成没收敛的，算没通过；存没存指纹、文件改没改都一样。"""
+    db = _db(tmp_path)
+    repo, plan = _repo_with_plan(tmp_path / "repo", _plan_text())
+    _legacy_part1(db, "t-1", repo)
+    _legacy_part1(db, "t-2", repo, status="not_converged", converged=0, part1_sha256="0" * 64)
+    _turn_triple_on(db)
+    with db.readonly() as conn:
+        state = pr.query_plan_part_state(conn, str(repo), REL, 1, plan_path=plan)
+    assert state.state == pr.PART_STATE_NOT_PASSED
+    assert state.record is not None and state.record["review_task_id"] == "t-2"
+    # 再往后有一条三路判出结果的：两种记录放在一起，还是看最新一条。
+    _insert_plan_review(
+        db, task_id="t-3", repo=str(repo), scheme="triple", part1_sha256=pt.part1_sha256(plan.read_bytes())
+    )
+    with db.readonly() as conn:
+        assert pr.query_plan_part_state(conn, str(repo), REL, 1, plan_path=plan).passed
+
+
+@pytest.mark.parametrize("case", ["good", "missing", "duplicate", "before_snapshot"])
+def test_part1_hash_not_stored_without_unique_end_marker(tmp_path: Path, case: str) -> None:
+    """没有唯一合法的结束标记，两个入口都不存第 1 部分指纹；整份正文的指纹照旧存。"""
+    from agent_broker.config import DEFAULT_CONFIG_YAML
+    from agent_broker.runner import BrokerService
+
+    text = _plan_text() if case == "good" else _bad_marker_texts()[case]
+    repo, plan = _repo_with_plan(tmp_path / "repo", text)
+    want_part1 = pt.part1_sha256(plan.read_bytes()) if case == "good" else None
+    want_norm = pt.body_norm_sha256(plan.read_bytes())
+
+    binding = pr.build_plan_review_binding(REL, 1, base_repo_root=repo)
+    assert (binding.part1_sha256, binding.body_norm_sha256) == (want_part1, want_norm)
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(DEFAULT_CONFIG_YAML, encoding="utf-8")
+    cfg_path.chmod(0o600)
+    svc = BrokerService(config_path=cfg_path, state_dir=tmp_path / "state")
+    tid, _ = svc.db.create_task(
+        role="plan_review",
+        mode="read_only",
+        prompt=f"计划路径：{plan}\n审核部分：1",
+        repo_root=str(repo),
+        workdir=str(repo),
+        target_branch="main",
+        base_oid="abc",
+    )
+    # 第一处写 pending 的插入：任务说明里的固定行。
+    task, turn = svc.db.get_task_and_turn(tid, 1)
+    row, err = svc.ensure_plan_review_before_run(task, turn)
+    assert err is None and row is not None and row["status"] == "pending"
+    assert (row["part1_sha256"], row["body_norm_sha256"]) == (want_part1, want_norm)
+    # 第二处：续审那一轮没再写固定行，沿用上一轮的计划。
+    with svc.db.immediate() as conn:
+        conn.execute("UPDATE turns SET status='completed' WHERE task_id=?", (tid,))
+        conn.execute(
+            "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES (?, 2, '再审一轮', 'queued', ?)",
+            (tid, time.time()),
+        )
+    task, turn = svc.db.get_task_and_turn(tid, 2)
+    row, err = svc.ensure_plan_review_before_run(task, turn)
+    assert err is None and row is not None and int(row["review_turn_id"]) == 2
+    assert (row["part1_sha256"], row["body_norm_sha256"]) == (want_part1, want_norm)
+
+
+# ------------------------------------------------------------------ T28：启用时补记第 1 部分的基线
+
+
+@pytest.mark.parametrize("route", ["enable", "set-scheme"])
+def test_enable_backfills_part1_baseline(route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, exam_passed=True)
+    repo, plan = _repo_with_plan(tmp_path / "plan_repo", _plan_text())
+    _legacy_part1(db, "t-old", repo)
+    if route == "enable":
+        rc, out, err = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
+    else:
+        rc0, out0, _ = _run_plan_gate("enable", state_dir=state_dir)
+        # 写完还不是三路的，不补、输出里也没有这一项。
+        assert rc0 == 0 and "part1_baseline" not in json.loads(out0)
+        assert _stored_part1(db, "t-old") is None
+        rc, out, err = _run_plan_gate("set-scheme", state_dir=state_dir, scheme="triple")
+    assert rc == 0, err
+    baseline = json.loads(out)["part1_baseline"]
+    assert [item["plan"] for item in baseline["filled"]] == [str(plan)] and baseline["skipped"] == []
+    assert _stored_part1(db, "t-old") == pt.part1_sha256(plan.read_bytes())
+
+    # 补记过的：启用后改了第 1 部分，查得出来；只改第 2 部分不算。
+    def _state() -> str:
+        with db.readonly() as conn:
+            return pr.query_plan_part_state(conn, str(repo), REL, 1).state
+
+    plan.write_text(_plan_text(part2="第 2 部分改了。"), encoding="utf-8")
+    assert _state() == pr.PART_STATE_PASSED
+    plan.write_text(_plan_text(snapshot="口径改了。"), encoding="utf-8")
+    assert _state() == pr.PART_STATE_CHANGED
+
+
+def test_baseline_skips_unmarked_missing_or_differing_copies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """三样不全的留空、写明原因、不拦启用；送审那份和主仓那份第 1 部分相同的照补。"""
+    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, exam_passed=True)
+    repo, _plan = _repo_with_plan(tmp_path / "plan_repo", _plan_text())
+    copies = tmp_path / "copies"
+    copies.mkdir()
+
+    def _add(name: str, main: str | None, submitted: str | None, **kw: object) -> str:
+        rel = f"wip/{name}/plan.md"
+        if main is not None:
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(main, encoding="utf-8")
+        copy = copies / f"{name}.md"
+        if submitted is not None:
+            copy.write_text(submitted, encoding="utf-8")
+        _legacy_part1(db, f"t-{name}", repo, rel=rel, submitted=copy, **kw)
+        return str(repo / rel)
+
+    good = _plan_text()
+    bad = _bad_marker_texts()
+    same = _add("same", good, _plan_text(part2="另一份第 2 部分。"))
+    skipped = {
+        _add("nomark", bad["missing"], bad["missing"]),
+        _add("dup", bad["duplicate"], good),
+        _add("before", good, bad["before_snapshot"]),
+        _add("nomain", None, good),
+        _add("nocopy", good, None),
+        _add("differ", good, _plan_text(snapshot="不一样的口径。")),
+    }
+    # 最新一条没收敛的不补，也不算「没补上」；没审过第 1 部分的更不在里面。
+    _add("notconv", good, good, status="not_converged", converged=0)
+
+    rc, out, err = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
+    assert rc == 0, err
+    baseline = json.loads(out)["part1_baseline"]
+    assert [item["plan"] for item in baseline["filled"]] == [same]
+    assert {item["plan"] for item in baseline["skipped"]} == skipped
+    reasons = {Path(item["plan"]).parent.name: item["reason"] for item in baseline["skipped"]}
+    assert all("结束标记" in reasons[name] for name in ("nomark", "dup", "before"))
+    assert all("不在" in reasons[name] for name in ("nomain", "nocopy"))
+    assert "不一样" in reasons["differ"]
+    for name in ("nomark", "dup", "before", "nomain", "nocopy", "differ", "notconv"):
+        assert _stored_part1(db, f"t-{name}") is None, name
+    # 留空的继续照认。
+    with db.readonly() as conn:
+        assert pr.query_plan_part_state(conn, str(repo), "wip/nomark/plan.md", 1).passed
+
+
+def test_baseline_never_overwrites_and_is_repeatable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, exam_passed=True)
+    repo, plan = _repo_with_plan(tmp_path / "plan_repo", _plan_text())
+    _legacy_part1(db, "t-old", repo)
+    assert _run_plan_gate("enable", state_dir=state_dir, scheme="triple")[0] == 0
+    first = _stored_part1(db, "t-old")
+    assert first is not None
+    # 第 1 部分改了以后再敲一次：已经有指纹的不覆盖。
+    plan.write_text(_plan_text(snapshot="口径改了。"), encoding="utf-8")
+    rc, out, _err = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
+    assert rc == 0 and json.loads(out)["part1_baseline"] == {"filled": [], "skipped": []}
+    assert _stored_part1(db, "t-old") == first
+    # 三路审的记录不归它补。
+    _insert_plan_review(db, task_id="t-new", repo=str(repo), scheme="triple")
+    _set_submitted_path(db, "t-new", plan)
+    assert pr.backfill_part1_baseline(db) == {"filled": [], "skipped": []}
+    assert _stored_part1(db, "t-new") is None
+
+
+def test_second_enable_records_content_at_that_moment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """第一次没补上、这期间才补上结束标记的，按第二次那一刻的内容记。"""
+    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, exam_passed=True)
+    repo, plan = _repo_with_plan(tmp_path / "plan_repo", _bad_marker_texts()["missing"])
+    _legacy_part1(db, "t-old", repo)
+    rc, out, _err = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
+    assert rc == 0 and [i["plan"] for i in json.loads(out)["part1_baseline"]["skipped"]] == [str(plan)]
+    assert _stored_part1(db, "t-old") is None
+
+    plan.write_text(_plan_text(snapshot="中间改过的口径。"), encoding="utf-8")
+    rc, out, _err = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
+    assert rc == 0 and [i["plan"] for i in json.loads(out)["part1_baseline"]["filled"]] == [str(plan)]
+    assert _stored_part1(db, "t-old") == pt.part1_sha256(plan.read_bytes())
+
+
+def test_baseline_not_written_when_enable_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, exam_passed=False)
+    repo, _plan = _repo_with_plan(tmp_path / "plan_repo", _plan_text())
+    _legacy_part1(db, "t-old", repo)
+    rc, out, _err = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
+    assert rc != 0 and out == ""
+    assert _stored_part1(db, "t-old") is None
+    # 总开关关着时先记下 triple，不算启用，也不补。
+    rc, out, _err = _run_plan_gate("set-scheme", state_dir=state_dir, scheme="triple")
+    assert rc == 0 and "part1_baseline" not in json.loads(out)
+    assert _stored_part1(db, "t-old") is None

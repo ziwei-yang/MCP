@@ -37,6 +37,7 @@ from agent_broker.rule_dict import classify_rel_path, load_dictionary_for_apply
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from agent_broker.config import PlanReviewSettings
+    from agent_broker.db import BrokerDB
 
 # Standalone marker line separating the reviewed plan body from post-body review records/status.
 PLAN_BODY_END_MARKER = "<!-- plan-body-end：这一行之前是送审的正文，之后的内容不算正文 -->"
@@ -317,10 +318,7 @@ def build_plan_review_binding(
     part = validate_plan_part(plan_part)
     ident = resolve_plan_identity(raw_path, base_repo_root=base_repo_root)
     fp = compute_plan_body_fingerprint(Path(ident.submitted_path))
-    try:
-        prints = compute_plan_fingerprints(Path(ident.submitted_path))
-    except (OSError, UnicodeDecodeError):
-        prints = None
+    part1_sha256, body_norm_sha256 = fingerprints_to_store(Path(ident.submitted_path))
     return PlanReviewBinding(
         plan_repo_root=ident.plan_repo_root,
         plan_rel_path=ident.plan_rel_path,
@@ -328,8 +326,8 @@ def build_plan_review_binding(
         submitted_path=ident.submitted_path,
         body_sha256=fp.sha256,
         has_marker=fp.has_marker,
-        part1_sha256=prints.part1_sha256 if prints else None,
-        body_norm_sha256=prints.body_norm_sha256 if prints else None,
+        part1_sha256=part1_sha256,
+        body_norm_sha256=body_norm_sha256,
     )
 
 
@@ -659,9 +657,34 @@ def evaluate_plan_review_round(
     )
 
 
-def build_plan_review_prompt_section(submitted_path: str, plan_part: int) -> str:
-    """Build the mandatory plan-review target, two questions, and standalone result line instructions."""
+def _impl_questions_section(impl_questions: Sequence[tuple[str, str]]) -> str:
+    """第 1 部分留给第 2 部分核对的实现问题清单，和没解决的怎么举证、怎么定轻重（计划 4.8）。"""
+    listed = "\n".join(f"- {qid}：{' '.join(str(text).split())}" for qid, text in impl_questions)
     return (
+        "\n\n### 第 1 部分留给第 2 部分核对的实现问题\n"
+        "下面是审第 1 部分时记下、留给第 2 部分解决的实现问题。请逐条核对第 2 部分有没有解决，每一条都写到：\n"
+        f"{listed}\n\n"
+        "- **解决了的**：写上编号和第 2 部分哪一节解决的，一句话，不计数。\n"
+        "- **没解决的**：照原有规则报 P0、P1、P2，问题里带上编号，写清三样：\n"
+        "  - ① 查了第 2 部分哪几节；是压根没写，还是写了但不管用（引出那句原句）。\n"
+        "  - ② 照第 2 部分现在的写法做出来，在什么输入、什么状态、什么先后次序下，会一步步走到这一条说的那个问题。\n"
+        "  - ③ 实际后果是什么。\n"
+        "- 三样都写得出的，按后果报 P0 或 P1；写不出第②样的，不许报成 P0、P1，降为 P2，并写明缺哪一步。"
+    )
+
+
+def build_plan_review_prompt_section(
+    submitted_path: str,
+    plan_part: int,
+    *,
+    impl_questions: Sequence[tuple[str, str]] = (),
+) -> str:
+    """Build the mandatory plan-review target, two questions, and standalone result line instructions.
+
+    ``impl_questions`` (id, text) are the questions Part 1 left for Part 2; without any,
+    the section is byte for byte what it always was.
+    """
+    section = (
         f"### Plan Review Target & Mandatory Result Format\n"
         f"- **Plan file to review**: `{submitted_path}`\n"
         f"- **Plan part being reviewed**: 第 {plan_part} 部分 (`plan_part={plan_part}`)\n\n"
@@ -675,6 +698,7 @@ def build_plan_review_prompt_section(submitted_path: str, plan_part: int) -> str
         f"```\n"
         f"示例：`PLAN_REVIEW_RESULT P0=0 P1=0 P2=1 同类问题=有 根源消灭=不适用`"
     )
+    return section + _impl_questions_section(impl_questions) if impl_questions else section
 
 
 def validate_apply_plan_args(
@@ -892,203 +916,72 @@ def compute_plan_body_edits_for_apply(
     return edits
 
 
-# 合入检查里一份计划按哪一套核对（计划 T15）。
-_APPLY_CHECK_LEGACY = "legacy"  # 旧办法：只看第 2 部分最近一轮，按原始字节指纹核对
-_APPLY_CHECK_TRIPLE = "triple"  # 新计划：先查第 1 部分，再查第 2 部分
-# 标记已经退回 legacy，但第 2 部分最近一条有效记录是新审核判的：只查第 2 部分，
-# 仍按 body_norm_sha256 核对。
-_APPLY_CHECK_TRIPLE_PART2 = "triple_part2"
-
-
-def _latest_part2_record_is_triple(
-    conn: sqlite3.Connection,
-    plan_repo_root: str,
-    plan_rel_path: str,
-) -> bool:
-    """第 2 部分最近一条有效记录是不是新审核判出来的。
-
-    新审核只认判出结果的记录（``VERDICT_REVIEW_STATUSES``），旧办法的每一条记录都算一轮。
-    所以：有新审核判出结果的记录，并且它后面没有旧办法的记录，才算是。
-    库还没升级、没有 ``scheme`` 列时一律算不是。
-    """
-    placeholders = ",".join("?" for _ in VERDICT_REVIEW_STATUSES)
-    try:
-        row = conn.execute(
-            "SELECT id FROM plan_reviews "
-            "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=2 AND scheme=? "
-            f"AND status IN ({placeholders}) ORDER BY id DESC LIMIT 1",
-            (plan_repo_root, plan_rel_path, REVIEW_SCHEME_TRIPLE, *VERDICT_REVIEW_STATUSES),
-        ).fetchone()
-        if row is None:
-            return False
-        newer_legacy = conn.execute(
-            "SELECT 1 FROM plan_reviews "
-            "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=2 AND id>? "
-            "AND (scheme IS NULL OR scheme<>?) LIMIT 1",
-            (plan_repo_root, plan_rel_path, int(row[0]), REVIEW_SCHEME_TRIPLE),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return False
-    return newer_legacy is None
-
-
-def _apply_check_mode(
-    conn: sqlite3.Connection,
-    plan_repo_root: str,
-    plan_rel_path: str,
-) -> str:
-    """按 ``scheme_for_plan`` 和第 2 部分最近一条有效记录的 ``scheme`` 定走哪一套核对。"""
-    if scheme_for_plan(conn, plan_repo_root, plan_rel_path) == REVIEW_SCHEME_TRIPLE:
-        return _APPLY_CHECK_TRIPLE
-    if _latest_part2_record_is_triple(conn, plan_repo_root, plan_rel_path):
-        return _APPLY_CHECK_TRIPLE_PART2
-    return _APPLY_CHECK_LEGACY
-
-
-def _evaluate_triple_plan_for_apply(
+def _evaluate_part1_for_apply(
     conn: sqlite3.Connection,
     *,
     ident: CanonicalPlanIdentity,
     main_path: Path,
-    current_fp: PlanBodyFingerprint,
     plan_entry: dict[str, Any],
-    check_part1: bool,
+    prints: PlanFingerprints | None,
     reviewed_summary: str,
 ) -> tuple[str, str] | None:
-    """新办法审的计划的合入检查。
+    """开着新审核时，合入前先查第 1 部分（计划 T15、T28）；所有计划都查，不分新旧。
 
     放行返回 ``None``，并把核对用的记录写进 ``plan_entry``；拦下返回 ``(原因代码, 提示文字)``。
-    每一部分现在是什么状态只读 ``query_plan_part_state`` 的结果（通过、没通过、没审过、内容变过），
-    这里不另写一套判定；通过的那条记录没存指纹、没法核对时按内容变过拦。
+    第 1 部分现在是什么状态只读 ``query_plan_part_state`` 的结果，这里不另写一套判定。三路审的
+    记录没存指纹、没法核对时按内容变过拦；启用前两路收敛的记录没有指纹是正常的，照认。
     """
     root, rel = ident.plan_repo_root, ident.plan_rel_path
-    plan_entry["scheme"] = REVIEW_SCHEME_TRIPLE
-    try:
-        prints: PlanFingerprints | None = compute_plan_fingerprints(main_path)
-    except (OSError, UnicodeDecodeError):
-        prints = None
-    if prints is not None:
-        plan_entry["current_part1_sha256"] = prints.part1_sha256
-        plan_entry["current_body_norm_sha256"] = prints.body_norm_sha256
     current_part1 = prints.part1_sha256[:12] if prints is not None else "unreadable"
-    current_norm = prints.body_norm_sha256[:12] if prints is not None else "unreadable"
 
-    if check_part1:
-        p1_label = f"{root} + {rel} (Part 1)"
-        state1 = query_plan_part_state(conn, root, rel, 1, plan_path=main_path)
-        rec1 = state1.record or {}
-        stored1 = str(rec1.get("part1_sha256") or "")
-        if state1.state == PART_STATE_NOT_REVIEWED:
-            msg = (
-                f"Plan {p1_label} has no Part 1 plan review verdict (没审过); reviews that are still running, "
-                f"failed, cancelled, incomplete or advisory do not count. "
-                f"Next step: run a plan_review task with plan_part=1 for {main_path} until it passes, "
-                f"then run a plan_review task with plan_part=2 until it passes, then re-apply. "
-                f"{reviewed_summary}"
-            )
-            return "part1_not_reviewed", msg
-
-        plan_entry["part1_review_task_id"] = rec1.get("review_task_id")
-        plan_entry["part1_review_turn_id"] = int(rec1.get("review_turn_id") or 0)
-        plan_entry["reviewed_part1_sha256"] = rec1.get("part1_sha256")
-        review1 = f"{rec1.get('review_task_id')} turn {rec1.get('review_turn_id')}"
-
-        if state1.state == PART_STATE_CHANGED or (state1.passed and not stored1):
-            cause1 = (
-                f"Part 1 of plan {p1_label} changed after its latest Part 1 review "
-                f"({review1}, status={rec1.get('status')}). "
-                if stored1
-                else f"Part 1 of plan {p1_label} cannot be matched to its latest Part 1 review "
-                f"({review1}, status={rec1.get('status')}): that record has no Part 1 fingerprint. "
-            )
-            msg = (
-                f"{cause1}"
-                f"Reviewed Part 1 fingerprint={stored1[:12] or 'n/a'}; current Part 1 fingerprint={current_part1} "
-                f"(from main checkout {main_path}; the status line is not counted). "
-                f"Next step: re-submit the updated plan at {main_path} for Part 1 plan_review until it passes, "
-                f"then re-run Part 2 plan_review (its basis changed), then re-apply. "
-                f"{reviewed_summary}"
-            )
-            return "part1_changed_after_review", msg
-
-        if not state1.passed:
-            msg = (
-                f"Plan {p1_label} latest Part 1 review ({review1}) did not pass "
-                f"(没通过; status={rec1.get('status')}, reason={rec1.get('reason') or 'n/a'}); "
-                f"a passed Part 2 review does not lift this. "
-                f"Next step: address the Part 1 review findings and re-run Part 1 plan_review until it passes "
-                f"(re-run Part 2 plan_review as well if the plan body changed), then re-apply. "
-                f"{reviewed_summary}"
-            )
-            return "part1_not_converged", msg
-
-    canon_label = f"{root} + {rel} (Part 2)"
-    state2 = query_plan_part_state(conn, root, rel, 2, plan_path=main_path)
-    rec2 = state2.record or {}
-    stored2 = str(rec2.get("body_norm_sha256") or "")
-    if state2.state == PART_STATE_NOT_REVIEWED:
+    p1_label = f"{root} + {rel} (Part 1)"
+    state1 = query_plan_part_state(conn, root, rel, 1, plan_path=main_path)
+    rec1 = state1.record or {}
+    stored1 = str(rec1.get("part1_sha256") or "")
+    if state1.state == PART_STATE_NOT_REVIEWED:
         msg = (
-            f"Plan {canon_label} has no Part 2 plan review verdict (没审过); reviews that are still running, "
+            f"Plan {p1_label} has no Part 1 plan review verdict (没审过); reviews that are still running, "
             f"failed, cancelled, incomplete or advisory do not count. "
-            f"Next step: run a plan_review task with plan_part=2 for {main_path} until it passes, then re-apply. "
+            f"Next step: run a plan_review task with plan_part=1 for {main_path} until it passes, "
+            f"then run a plan_review task with plan_part=2 until it passes, then re-apply. "
             f"{reviewed_summary}"
         )
-        return "part2_not_reviewed", msg
+        return "part1_not_reviewed", msg
 
-    plan_entry["review_task_id"] = rec2.get("review_task_id")
-    plan_entry["review_turn_id"] = int(rec2.get("review_turn_id") or 0)
-    plan_entry["submitted_path"] = rec2.get("submitted_path")
-    plan_entry["reviewed_body_sha256"] = rec2.get("submitted_body_sha256")
-    plan_entry["reviewed_body_norm_sha256"] = rec2.get("body_norm_sha256")
-    review2 = f"{rec2.get('review_task_id')} turn {rec2.get('review_turn_id')}"
+    plan_entry["part1_review_task_id"] = rec1.get("review_task_id")
+    plan_entry["part1_review_turn_id"] = int(rec1.get("review_turn_id") or 0)
+    plan_entry["reviewed_part1_sha256"] = rec1.get("part1_sha256")
+    review1 = f"{rec1.get('review_task_id')} turn {rec1.get('review_turn_id')}"
 
-    if state2.state == PART_STATE_CHANGED or (state2.passed and not stored2):
-        submitted_src = str(rec2.get("submitted_path") or "")
-        cause = find_matching_plan_body_edit_journal(
-            conn,
-            plan_repo_root=root,
-            plan_rel_path=rel,
-            current_body_sha256=current_fp.sha256,
-            deleted=False,
-        )
-        if not stored2:
-            reason_code = "body_changed_after_review"
-            cause_detail = (
-                f"Plan body for {canon_label} cannot be matched to its latest Part 2 review: "
-                f"that record has no body fingerprint. "
-            )
-        elif cause is not None:
-            reason_code = "body_changed_by_apply"
-            cause_detail = (
-                f"Plan body for {canon_label} was modified by prior apply task {cause['task_id']} "
-                f"(turn {cause['turn_id']}, journal {cause['journal_id']}). "
-            )
-        else:
-            reason_code = "body_changed_after_review"
-            cause_detail = f"Plan body for {canon_label} changed after its latest Part 2 review. "
-        diff_src_hint = (
-            f" Note: reviewed copy ({submitted_src}) differs from main checkout ({main_path}); unify both before re-review."
-            if submitted_src and submitted_src != str(main_path)
-            else ""
+    unverifiable = state1.passed and not stored1 and rec1.get("scheme") == REVIEW_SCHEME_TRIPLE
+    if state1.state == PART_STATE_CHANGED or unverifiable:
+        cause1 = (
+            f"Part 1 of plan {p1_label} changed after its latest Part 1 review "
+            f"({review1}, status={rec1.get('status')}). "
+            if stored1
+            else f"Part 1 of plan {p1_label} cannot be matched to its latest Part 1 review "
+            f"({review1}, status={rec1.get('status')}): that record has no Part 1 fingerprint. "
         )
         msg = (
-            f"{cause_detail}"
-            f"Reviewed fingerprint={stored2[:12] or 'n/a'} (from {submitted_src}, review {review2}); "
-            f"current fingerprint={current_norm} (from main checkout {main_path}; the status line is not counted)."
-            f"{diff_src_hint} "
-            f"Next step: re-submit the updated plan at {main_path} for Part 2 plan_review until it passes, then re-apply. "
+            f"{cause1}"
+            f"Reviewed Part 1 fingerprint={stored1[:12] or 'n/a'}; current Part 1 fingerprint={current_part1} "
+            f"(from main checkout {main_path}; the status line is not counted). "
+            f"Next step: re-submit the updated plan at {main_path} for Part 1 plan_review until it passes, "
+            f"then re-run Part 2 plan_review (its basis changed), then re-apply. "
             f"{reviewed_summary}"
         )
-        return reason_code, msg
+        return "part1_changed_after_review", msg
 
-    if not state2.passed:
+    if not state1.passed:
         msg = (
-            f"Plan {canon_label} latest Part 2 review ({review2}) did not pass "
-            f"(没通过; status={rec2.get('status')}, reason={rec2.get('reason') or 'n/a'}). "
-            f"Next step: address review findings in the plan and re-run Part 2 plan_review until it passes, then re-apply. "
+            f"Plan {p1_label} latest Part 1 review ({review1}) did not pass "
+            f"(没通过; status={rec1.get('status')}, reason={rec1.get('reason') or 'n/a'}); "
+            f"a passed Part 2 review does not lift this. "
+            f"Next step: address the Part 1 review findings and re-run Part 1 plan_review until it passes "
+            f"(re-run Part 2 plan_review as well if the plan body changed), then re-apply. "
             f"{reviewed_summary}"
         )
-        return "review_not_converged", msg
+        return "part1_not_converged", msg
 
     return None
 
@@ -1176,22 +1069,28 @@ def evaluate_plans_for_apply(
             )
             return None, ("missing_body_marker", msg, involved)
 
-        # 新办法审的计划另走一套核对（计划 T15）；旧办法的计划照下面原来的路走。
-        check_mode = _apply_check_mode(conn, ident.plan_repo_root, ident.plan_rel_path)
-        if check_mode != _APPLY_CHECK_LEGACY:
-            triple_rejection = _evaluate_triple_plan_for_apply(
+        # 开着新审核：先查第 1 部分，过了再照下面现有的两路检查查第 2 部分（计划 T28）。
+        # 关着：第 1 部分不查，下面的检查和原来一样。
+        prints: PlanFingerprints | None = None
+        if scheme_for_plan(conn, ident.plan_repo_root, ident.plan_rel_path, 1) == REVIEW_SCHEME_TRIPLE:
+            try:
+                prints = compute_plan_fingerprints(main_path)
+            except (OSError, UnicodeDecodeError):
+                prints = None
+            plan_entry["scheme"] = REVIEW_SCHEME_TRIPLE
+            if prints is not None:
+                plan_entry["current_part1_sha256"] = prints.part1_sha256
+                plan_entry["current_body_norm_sha256"] = prints.body_norm_sha256
+            part1_rejection = _evaluate_part1_for_apply(
                 conn,
                 ident=ident,
                 main_path=main_path,
-                current_fp=current_fp,
                 plan_entry=plan_entry,
-                check_part1=check_mode == _APPLY_CHECK_TRIPLE,
+                prints=prints,
                 reviewed_summary=reviewed_summary,
             )
-            if triple_rejection is not None:
-                return None, (triple_rejection[0], triple_rejection[1], involved)
-            validated.append(plan_entry)
-            continue
+            if part1_rejection is not None:
+                return None, (part1_rejection[0], part1_rejection[1], involved)
 
         latest_p2 = query_latest_plan_review_for_plan(
             conn,
@@ -1243,7 +1142,10 @@ def evaluate_plans_for_apply(
 
         reviewed_sha = str(latest_p2["submitted_body_sha256"] or "")
         completed_sha = str(latest_p2["completed_body_sha256"] or "")
-        if current_fp.sha256 != reviewed_sha or current_fp.sha256 != completed_sha:
+        # 开着新审核时，只改了状态行、或者只补了一行第 1 部分结束标记的，不算改过正文：
+        # 这两样都不进 body_norm_sha256。关着时 prints 是空的，照旧只比原始字节。
+        same_norm_body = prints is not None and latest_p2.get("body_norm_sha256") == prints.body_norm_sha256
+        if not same_norm_body and (current_fp.sha256 != reviewed_sha or current_fp.sha256 != completed_sha):
             submitted_src = str(latest_p2["submitted_path"] or "")
             cause = find_matching_plan_body_edit_journal(
                 conn,
@@ -2104,19 +2006,18 @@ def scheme_for_plan(
     conn: sqlite3.Connection,
     plan_repo_root: str,
     plan_rel_path: str,
+    plan_part: int | None = None,
 ) -> str:
-    """Which way this plan is reviewed (plan 4.2).
+    """Which way this part of this plan is reviewed (plan 4.2).
 
-    The switch decides for everyone: off, everything runs the old way. On, a plan
-    that was never reviewed before is a new plan, and a plan that was first
-    reviewed before the switch was on keeps the old way for good.
+    Only Part 1 ever goes through the three lanes, and only while the switch is on;
+    Part 2 always runs the two lanes. How the plan was reviewed before does not matter.
     """
     if not plan_gate_enabled(conn) or current_scheme(conn) != REVIEW_SCHEME_TRIPLE:
         return REVIEW_SCHEME_LEGACY
-    first = first_plan_review_row(conn, plan_repo_root, plan_rel_path)
-    if first is None:
-        return REVIEW_SCHEME_TRIPLE
-    return REVIEW_SCHEME_TRIPLE if first.get("scheme") == REVIEW_SCHEME_TRIPLE else REVIEW_SCHEME_LEGACY
+    if plan_part is not None and int(plan_part) != 1:
+        return REVIEW_SCHEME_LEGACY
+    return REVIEW_SCHEME_TRIPLE
 
 
 @dataclass(frozen=True)
@@ -2134,6 +2035,20 @@ def compute_plan_fingerprints(path: Path) -> PlanFingerprints:
         part1_sha256=plan_text.part1_sha256(raw),
         body_norm_sha256=plan_text.body_norm_sha256(raw),
     )
+
+
+def fingerprints_to_store(path: Path) -> tuple[str | None, str | None]:
+    """送审时要存的两个指纹：（第 1 部分的, 整份正文的）。
+
+    没有唯一合法的第 1 部分结束标记，第 1 部分的那个就不存：那时它把整份正文都算进去了，
+    以后接着写第 2 部分会被当成「第 1 部分改过」。文件读不出来时两个都不存。
+    """
+    try:
+        prints = compute_plan_fingerprints(path)
+        marked = plan_text.has_unique_part1_end(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return None, None
+    return prints.part1_sha256 if marked else None, prints.body_norm_sha256
 
 
 @dataclass(frozen=True)
@@ -2157,6 +2072,35 @@ class PlanPartState:
         }
 
 
+def _is_pre_triple_row(record: dict[str, Any]) -> bool:
+    """两路审的记录（旧库里升级上来的 ``scheme`` 是空的）。"""
+    return (record.get("scheme") or REVIEW_SCHEME_LEGACY) == REVIEW_SCHEME_LEGACY
+
+
+def latest_part_verdict_row(
+    conn: sqlite3.Connection,
+    plan_repo_root: str,
+    plan_rel_path: str,
+    plan_part: int,
+) -> dict[str, Any] | None:
+    """这一部分最新一条判出结果的记录；还在审、没跑成、取消、缺路、参考意见的一律跳过。
+
+    第 1 部分除了三路的，也认启用前两路判出结果的（收敛、没收敛）：两种放在一起看最新一条。
+    """
+    placeholders = ",".join("?" for _ in VERDICT_REVIEW_STATUSES)
+    wanted = f"(scheme=? AND status IN ({placeholders}))"
+    params: list[Any] = [REVIEW_SCHEME_TRIPLE, *VERDICT_REVIEW_STATUSES]
+    if int(plan_part) == 1:
+        wanted = f"({wanted} OR ((scheme IS NULL OR scheme=?) AND status IN ('converged', 'not_converged')))"
+        params.append(REVIEW_SCHEME_LEGACY)
+    row = conn.execute(
+        "SELECT * FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
+        f"AND {wanted} ORDER BY id DESC LIMIT 1",
+        (plan_repo_root, plan_rel_path, int(plan_part), *params),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
 def query_plan_part_state(
     conn: sqlite3.Connection,
     plan_repo_root: str,
@@ -2167,28 +2111,18 @@ def query_plan_part_state(
 ) -> PlanPartState:
     """The state of one part of one plan: passed, not passed, not reviewed or changed.
 
-    Only the new review's verdict rows count: the latest one that says something.
-    Rows that are still running, failed, cancelled, incomplete or advisory are
-    skipped, and so are the rows of the old way.
+    Only the latest verdict row counts (``latest_part_verdict_row``). A Part 1 that
+    converged under the two lanes before the switch was on is taken as passed; it is
+    compared with the file only when it has a fingerprint.
     """
     part = validate_plan_part(plan_part)
-    placeholders = ",".join("?" for _ in VERDICT_REVIEW_STATUSES)
-    row = conn.execute(
-        "SELECT * FROM plan_reviews "
-        "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? AND scheme=? "
-        f"AND status IN ({placeholders}) ORDER BY id DESC LIMIT 1",
-        (
-            plan_repo_root,
-            plan_rel_path,
-            part,
-            REVIEW_SCHEME_TRIPLE,
-            *VERDICT_REVIEW_STATUSES,
-        ),
-    ).fetchone()
-    if row is None:
-        return PlanPartState(PART_STATE_NOT_REVIEWED, None, "没有新审核判出结果的记录")
-    record = dict(row)
-    passed = str(record.get("status") or "") == "converged" and int(record.get("converged") or 0) == 1
+    record = latest_part_verdict_row(conn, plan_repo_root, plan_rel_path, part)
+    if record is None:
+        return PlanPartState(PART_STATE_NOT_REVIEWED, None, f"第 {part} 部分没有判出结果的审核记录")
+    passed = is_plan_review_converged(record)
+    if not passed and _is_pre_triple_row(record):
+        # 启用前最新一轮没收敛：就是没通过，不管文件后来改没改。
+        return PlanPartState(PART_STATE_NOT_PASSED, record, "没通过")
     stored = record.get("part1_sha256") if part == 1 else record.get("body_norm_sha256")
     if stored:
         target = (
@@ -2206,6 +2140,61 @@ def query_plan_part_state(
     if passed:
         return PlanPartState(PART_STATE_PASSED, record, "通过了")
     return PlanPartState(PART_STATE_NOT_PASSED, record, "没通过")
+
+
+def _part1_baseline_of(submitted: Path, main: Path) -> tuple[str | None, str]:
+    """这份计划现在能不能补记第 1 部分的指纹：（指纹, 不能补的原因）。"""
+    prints: list[str] = []
+    for label, path in (("送审的那份", submitted), ("主仓的那份", main)):
+        if not path.is_file():
+            return None, f"{label}文件不在了：{path}"
+        part1_sha256, body_norm_sha256 = fingerprints_to_store(path)
+        if body_norm_sha256 is None:
+            return None, f"{label}文件读不出来：{path}"
+        if part1_sha256 is None:
+            return None, f"{label}没有唯一合法的第 1 部分结束标记：{path}"
+        prints.append(part1_sha256)
+    if prints[0] != prints[1]:
+        return None, f"送审的那份和主仓的那份第 1 部分不一样：{submitted}"
+    return prints[0], ""
+
+
+def backfill_part1_baseline(db: "BrokerDB") -> dict[str, list[dict[str, Any]]]:
+    """打开三路时，给启用前收敛、没存指纹的第 1 部分记录补记一次指纹（计划 T28）。
+
+    只看每份计划第 1 部分最新一条有效记录。记的是补记这一刻的样子：收敛以后到现在之间改过的
+    查不出来。补不了的留空、继续照认。已经有指纹的不覆盖，靠更新语句自己的条件，不加锁。
+    返回 ``{"filled": [...], "skipped": [...]}``：补了哪几份，没补的哪几份、各因为什么。
+    """
+    with db.readonly() as conn:
+        plans = conn.execute(
+            "SELECT DISTINCT plan_repo_root, plan_rel_path FROM plan_reviews WHERE plan_part=1 "
+            "ORDER BY plan_repo_root, plan_rel_path"
+        ).fetchall()
+        rows = [latest_part_verdict_row(conn, str(root), str(rel), 1) for root, rel in plans]
+
+    filled: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for row in rows:
+        if row is None or not _is_pre_triple_row(row) or not is_plan_review_converged(row):
+            continue
+        if row.get("part1_sha256") is not None:
+            continue
+        main = main_checkout_plan_path(str(row["plan_repo_root"]), str(row["plan_rel_path"]))
+        item: dict[str, Any] = {"plan": str(main), "review_task_id": row["review_task_id"]}
+        part1_sha256, reason = _part1_baseline_of(Path(str(row["submitted_path"])), main)
+        if part1_sha256 is not None:
+            with db.immediate() as conn:
+                changed = conn.execute(
+                    "UPDATE plan_reviews SET part1_sha256=? WHERE id=? AND part1_sha256 IS NULL",
+                    (part1_sha256, int(row["id"])),
+                ).rowcount
+            if changed:
+                filled.append(item)
+                continue
+            reason = "这期间已经有别处补上了指纹，不覆盖"
+        skipped.append({**item, "reason": reason})
+    return {"filled": filled, "skipped": skipped}
 
 
 def exam_lane_status(

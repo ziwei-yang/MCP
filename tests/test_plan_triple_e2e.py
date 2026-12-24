@@ -1,7 +1,7 @@
 """T24：整体验收。
 
 走的是真的送审入口、分路、起子任务、分批和补答、判定、写库、合入检查，以及真实的
-`plan-review object / decide / waive / continue / report / status` 命令；只有模型是假的。
+`plan-review object / decide / waive / continue / status` 命令；只有模型是假的。
 假模型像真模型一样读任务书：从任务书里找这一批要答的编号，去任务书写的规则副本目录里
 读规则正文，再照任务书的格式作答；复核模型和原话核对模型也走真实的 `BrokerRechecker` /
 `dispatch_check_child` 子任务，在进程内由同一个假模型按任务书作答。每个用例都用 pytest
@@ -63,8 +63,6 @@ S_OTHER = "这里写的是大方向上面的几条考虑内容。"
 S_FILENAME = "这里提到了 plan.md 这个文件。"
 S2_OTHER = "第二部分的正文写在这里一共有两句话。"
 S2_BAD = "实现的时候先建表再写数据就可以了。"
-S2_BAD_CHANGED = "实现的时候先核对字段设计再按步骤写入数据。"
-S2_THIRD = "第二部分最后一段讲的是上线之后的核对方式。"
 
 PLAIN_REASON = "这一句外行看得懂，不算夹带技术细节。"
 AUTHOR_REASON = PLAIN_REASON + "\n详细理由：这句话写的是背景和目的，没有夹带实现细节。"
@@ -96,6 +94,8 @@ RULE_TABLE = (
 )
 
 LEGACY_OK = "看起来没问题。\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用"
+LEGACY_P1 = "有一处 P1。\nPLAN_REVIEW_RESULT P0=0 P1=1 P2=0 同类问题=有 根源消灭=不适用"
+END_LINE = "<!-- plan-part1-end -->\n"
 
 # 记进能用名单的模型家族：正向三家（多一家备着换），反方三家；核对题谁都没考（不影响核对池）。
 EXAM_LANES = {
@@ -179,12 +179,12 @@ class Script:
     first_turn_findings: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     # 正向报的规则违反：哪一路 → {编号: 计划原句}
     fwd_rules: dict[str, dict[str, str]] = field(default_factory=dict)
-    # 实现问题的核对结果：问题编号（或 "*"）→（结论，理由，计划原句）
-    impl: dict[str, tuple[str, str, list[str]]] = field(default_factory=dict)
     # 没跑成的 worker → 错误码
     fail: dict[str, str] = field(default_factory=dict)
-    # 旧办法（两路、单路）审核的回答
+    # 两路、单路审核的回答
     legacy_reply: str = LEGACY_OK
+    # 两路每次要作答之前调一下（用来在两路跑到一半时做点什么）
+    on_legacy_reply: Callable[[], None] | None = None
     # 每次有一路要作答之前调一下（用来在三路跑到一半时做点什么）
     on_lane_reply: Callable[["Current"], None] | None = None
     # 异议复核（recheck）怎么答：结论字符串、{finding_id: 结论} 或回调
@@ -527,12 +527,6 @@ class World:
             argv.append("--json")
         return self.run_cli(*argv)
 
-    def cmd_report(self, *, plan: str | None = None, as_json: bool = False) -> tuple[int, str, str]:
-        argv = ["plan-review", "report", "--plan", plan or str(self.plan), "--state-dir", str(self.state_dir)]
-        if as_json:
-            argv.append("--json")
-        return self.run_cli(*argv)
-
     def cmd_status(self, *, plan: str | None = None, as_json: bool = False) -> tuple[int, str, str]:
         argv = ["plan-review", "status", "--state-dir", str(self.state_dir)]
         if plan is not None:
@@ -632,6 +626,8 @@ class World:
         if worker_id in self.script.fail:
             return {"ok": False, "summary": "这一路没跑成", "error_code": self.script.fail[worker_id]}
         if cur is None or not lane:
+            if self.script.on_legacy_reply is not None:
+                self.script.on_legacy_reply()
             return {"ok": True, "reply": self.script.legacy_reply, "session_id": f"s-{worker_id}"}
         if self.script.on_lane_reply is not None:
             self.script.on_lane_reply(cur)
@@ -791,21 +787,6 @@ class World:
                     ensure_ascii=False,
                 )
             )
-        memory = self.sessions.setdefault(cur.child_id, {})
-        parts = prompt.split("## 第 1 部分留下的实现问题", 1)
-        if len(parts) == 2:
-            memory["impl_ids"] = re.findall(r"^- (Q\d+)：", parts[1].split("\n## ", 1)[0], re.MULTILINE)
-        for qid in memory.get("impl_ids") or []:
-            state, reason, quotes = self.script.impl.get(
-                qid, self.script.impl.get("*", ("解决了", "第 2 部分已经写清楚了", []))
-            )
-            lines.append(
-                "IMPL_CHECK "
-                + json.dumps(
-                    {"id": qid, "state": state, "plan_quotes": list(quotes), "reason": reason},
-                    ensure_ascii=False,
-                )
-            )
         counts = {lv: sum(1 for f in findings if f.get("level") == lv) for lv in ("P0", "P1", "P2")}
         lines.append(
             f"PLAN_REVIEW_RESULT P0={counts['P0']} P1={counts['P1']} P2={counts['P2']} 同类问题=有 根源消灭=有"
@@ -935,7 +916,7 @@ def _families(workers: list[str], w: World) -> list[str]:
 
 def test_s1_new_plan_from_first_submission_to_apply(world: World) -> None:
     """退回一次 → 改 → 三路 → 反方补答 → 一路作废换模型 → 审第 1 部分异议交使用者定 → 通过
-    → 点名单模型再审一次且没跑成 → 第 2 部分 → 审第 2 部分异议由复核定 → 合入检查放行。"""
+    → 点名单模型再审一次且没跑成 → 第 2 部分走两路（带着第 1 部分留下的实现问题）→ 合入检查放行。"""
     w = world
     w.enable_triple(with_checkers=True)
     tid, sha = w.write_task()
@@ -1029,31 +1010,26 @@ def test_s1_new_plan_from_first_submission_to_apply(world: World) -> None:
     assert w.part_state(1) == prv.PART_STATE_PASSED
     assert w.apply(tid, sha) == "part2_not_reviewed"
 
-    # 6. 第 2 部分：第 1 部分留下的实现问题由正向第 1 路逐条答；正向第 2 路报一个 P1。
-    w.script = Script(findings={"forward2": [p1_finding(S2_BAD)]})
+    # 6. 第 2 部分走两路：没有反方，两路都收到第 1 部分留下的实现问题；有一轮没收敛，合入拦着。
+    w.script = Script(legacy_reply=LEGACY_P1)
     r3 = w.submit(2)
     assert w.child_errors == []
-    assert r3.row["status"] == "not_converged", r3.row["reason"]
-    assert r3.row["round_no"] == 1  # 第 2 部分的轮次自己数
-    f1_brief = next(p for lane, _wid, p in r3.prompts if lane == "forward1")
-    assert f"Q{question['id']}" in f1_brief
-    check = w.one(r3, kind=pl.KIND_IMPL_CHECK)
-    assert check["status"] != pl.FINDING_STATUS_UNSOLVED
-    p1 = w.one(r3, kind="P1")
+    assert (r3.row["scheme"], r3.row["status"]) == ("legacy", "not_converged"), r3.row["reason"]
+    assert "dual_review" in r3.summary and "triple_review" not in r3.summary
+    assert [lane for lane, _wid, _turn in r3.spawned] == ["", ""]
+    assert len(r3.prompts) == 2
+    for _lane, _wid, prompt in r3.prompts:
+        assert f"- Q{question['id']}：" in prompt and "不许报成 P0、P1，降为 P2" in prompt
+        assert "IMPL_CHECK" not in prompt and "反方" not in prompt
+    # 两路不写三路的表，也不数三路的轮次。
+    assert w.findings(r3) == [] and w.db.get_lane_rows(r3.review_id) == []
+    assert r3.row["round_no"] is None and not r3.row["counts_round"]
     assert w.apply(tid, sha) == "review_not_converged"
 
-    # 7. 真实命令：作者对第 2 部分的 P1 提异议，复核明确说和原判相反：异议成立，重算 → 通过。
-    w.script = Script(recheck_verdict=pl.RECHECK_DISAGREE)
-    ran_p2 = len(w.spawned)
-    rc, out_txt, err_txt = w.cmd_object(p1["id"], as_json=True)
-    assert rc == 0, (out_txt, err_txt)
-    obj_res = json.loads(out_txt)
-    assert obj_res["filed"][0]["upheld"] is True
-    assert obj_res["rejudge"]["rejudged"] is True and obj_res["rejudge"]["passed"] is True
-    assert len(w.spawned) == ran_p2
-    assert w.latest_objection(p1["id"])["status"] == prv.OBJECTION_STATUS_SETTLED
-    assert w.finding(p1["id"])["status"] == ps.FINDING_STATUS_SETTLED
-    assert w.part_state(2) == prv.PART_STATE_PASSED
+    # 7. 第 2 部分再审一轮，两路收敛。
+    w.script = Script()
+    r3 = w.submit(2)
+    assert (r3.row["scheme"], r3.row["status"]) == ("legacy", "converged"), r3.row["reason"]
 
     # 8. 合入检查放行，记下核对用的两条记录。
     assert w.apply(tid, sha) == "applied"
@@ -1102,7 +1078,7 @@ def test_forward_reask_keeps_the_lane(world: World) -> None:
 
 
 def test_s3_flag_closed_in_the_middle_of_a_round(world: World) -> None:
-    """这一轮按开跑时的办法收尾，下一轮走旧办法；再打开，之前的新计划回到三路。"""
+    """这一轮按开跑时的办法收尾，下一轮走两路；再打开，所有计划的第 1 部分都回到三路。"""
     w = world
     w.enable_triple()
     closed: list[str] = []
@@ -1121,7 +1097,7 @@ def test_s3_flag_closed_in_the_middle_of_a_round(world: World) -> None:
     assert len([1 for lane, _wid, _turn in r1.spawned if lane == "adversary"]) >= 2
     assert w.part_state(1) == prv.PART_STATE_PASSED  # 三路审过的记录照样有效
 
-    # 下一轮走旧办法：两路，不做程序检查。
+    # 下一轮走两路，不做程序检查。
     w.script = Script()
     r2 = w.submit(1)
     assert r2.row["scheme"] != "triple" and r2.row["status"] == "converged"
@@ -1133,12 +1109,23 @@ def test_s3_flag_closed_in_the_middle_of_a_round(world: World) -> None:
     rb1 = w.submit(1, rel="wip/b/plan.md")
     assert rb1.row["scheme"] != "triple" and "dual_review" in rb1.summary
 
-    # 再次打开：之前的新计划回到三路，关着期间第一次送审的那份照旧办法。
+    # 再次打开：不分新旧计划，两份的第 1 部分都走三路。
     assert w.gate("set-scheme", scheme="triple") == 0
     r3 = w.submit(1)
     assert r3.row["scheme"] == "triple" and "triple_review" in r3.summary
     rb2 = w.submit(1, rel="wip/b/plan.md")
-    assert rb2.row["scheme"] != "triple" and "dual_review" in rb2.summary
+    assert rb2.row["scheme"] == "triple" and "triple_review" in rb2.summary
+
+
+def test_s3_before_enable_both_parts_run_dual(world: World) -> None:
+    """启用前（标记 legacy）：第 1、2 部分都走两路，照旧能合入。"""
+    w = world
+    tid, sha = w.write_task()
+    for part in (1, 2):
+        r = w.submit(part)
+        assert (r.row["scheme"], r.row["status"]) == ("legacy", "converged")
+        assert "dual_review" in r.summary and "plan_precheck" not in r.result["create"]
+    assert w.apply(tid, sha) == "applied"
 
 
 # ---------------------------------------------------------------------------
@@ -1511,7 +1498,7 @@ def test_s6_two_exam_processes_on_the_same_model(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 场景 2：第六节并存表每一格（排除「规则库已编号、mcp 还是旧代码」那一行）
+# 场景 2：开关各种状态逐格验证，加上在途计划（6.2）
 # ---------------------------------------------------------------------------
 
 
@@ -1770,58 +1757,152 @@ def test_s2_col_flag_off_legacy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     _assert_rule_numbering_and_pasting(w, tmp_path, monkeypatch, "legacy")
 
 
-def test_s2_col_flag_on_legacy_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """并存表第 2 列「标记开着，启用前已送审的计划」：逐格验证。"""
-    started = _record_periodic_spawns(monkeypatch)
-    w = World(tmp_path / "w", monkeypatch)
+def _enable_now(w: World) -> dict[str, Any]:
+    """打开三路，返回启用命令输出里补记基线的那一项。"""
+    w.seed_exams()
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert w.gate("enable", scheme="triple") == 0
+    return json.loads(buf.getvalue())["part1_baseline"]
 
-    # 启用前先送审过一次第 1 部分，让这份计划定性为旧计划。
-    r0 = w.submit(1)
-    assert r0.row["status"] == "converged" and "dual_review" in r0.summary
-    assert started == []
 
-    w.enable_triple()
-    st = _gate_status(w)
-    assert st["enabled"] is True and st["scheme"] == "triple"
-    assert _plan_scheme(w, REL) == "legacy"
-    assert _review_status(w, plan=str(w.plan))["reviews"] == []
+def test_s2_in_flight_1_both_parts_passed_before_enable(world: World) -> None:
+    """状态 1：第 1、2 部分启用前都已通过，启用后直接合入放行，不用重审。"""
+    w = world
+    for part in (1, 2):
+        assert w.submit(part).row["status"] == "converged"
+    tid, sha = w.write_task()
+    _enable_now(w)
+    assert w.apply(tid, sha) == "applied"
 
-    # 送审第 1 部分（改出文件名）：旧计划仍走两路，不做程序检查。
-    w.write_plan(plan_text(purpose=(S_FILENAME, S_THIRD)))
-    r1 = w.submit(1)
-    assert r1.row["scheme"] != "triple" and r1.row["status"] == "converged"
-    assert "dual_review" in r1.summary and "triple_review" not in r1.summary
 
-    # 送审第 2 部分（改了第 1 部分，未走新审核）：旧计划不查第 1 部分，直接两路通过。
-    w.write_plan(plan_text(purpose=(S_FILENAME, S_THIRD_CHANGED)))
+def test_s2_in_flight_2_part1_passed_part2_under_review(world: World) -> None:
+    """状态 2：第 1 部分启用前通过、第 2 部分正在审。跑到一半启用不影响这一轮；下一轮还是两路，审完放行。"""
+    w = world
+    assert w.submit(1).row["status"] == "converged"
+    enabled: list[bool] = []
+
+    def _open_once() -> None:
+        if not enabled:
+            enabled.append(True)
+            _enable_now(w)
+
+    w.script = Script(legacy_reply=LEGACY_P1, on_legacy_reply=_open_once)
+    r1 = w.submit(2)
+    assert enabled and w.scheme() == "triple"
+    assert (r1.row["scheme"], r1.row["status"]) == ("legacy", "not_converged")
+    w.script = Script()
     r2 = w.submit(2)
-    assert r2.row["scheme"] != "triple" and r2.row["status"] == "converged"
-    assert "dual_review" in r2.summary
+    assert (r2.row["scheme"], r2.row["status"]) == ("legacy", "converged")
+    assert "dual_review" in r2.summary and [lane for lane, _w, _t in r2.spawned] == ["", ""]
+    tid, sha = w.write_task()
+    assert w.apply(tid, sha) == "applied"
 
-    # 合入代码：只查第 2 部分（第 1 部分没过三路，但第 2 部分旧办法过了就放行）。
-    tid, sha = w.write_task("print('old_plan_ok')\n")
-    assert w.apply(tid, sha, rel=REL) == "applied"
-    _commit_code_repo(w)
 
-    # 旧 MCP 会话固定行：对旧计划照旧两路，不做程序检查。
-    rf = w.submit(1, fixed_lines=True)
-    assert rf.row["scheme"] != "triple" and rf.row["status"] == "converged"
-    assert "dual_review" in rf.summary
+def test_s2_in_flight_3_part1_never_reviewed(world: World) -> None:
+    """状态 3：第 1 部分没审过就在做第 2 部分。启用后再送第 2 部分、合入都拦；补审第 1 部分三路通过后放行。"""
+    w = world
+    w.script = Script(legacy_reply=LEGACY_P1)
+    assert w.submit(2).row["status"] == "not_converged"
+    w.script = Script()
+    tid, sha = w.write_task()
+    _enable_now(w)
+    back = w.submit(2)
+    assert back.row["status"] == "part1_not_passed" and back.spawned == []
+    assert w.apply(tid, sha) == "part1_not_reviewed"
+    r1 = w.submit(1)
+    assert (r1.row["scheme"], r1.row["status"]) == ("triple", "converged"), r1.row["reason"]
+    assert w.apply(tid, sha) == "review_not_converged"
+    r2 = w.submit(2)
+    assert (r2.row["scheme"], r2.row["status"]) == ("legacy", "converged")
+    assert w.apply(tid, sha) == "applied"
 
-    # 派实现、测试任务：不拦；代码评审：两路。
-    _run_ordinary(w, "implement", "实现旧计划改动")
-    _run_ordinary(w, "test", "补旧计划测试")
-    tid_cr, _ = w.write_task("print('cr_old_plan')\n")
-    _run_code_review(w, tid_cr)
 
-    # 定期考试：新口径（P27）默认关闭，不再在任务结束时起后台考试进程。
-    assert started == []
+@pytest.mark.parametrize("last_round_converges", [True, False])
+def test_s2_in_flight_4_part1_under_review(world: World, last_round_converges: bool) -> None:
+    """状态 4：第 1 部分审到一半。正在跑的两路照常跑完：收敛照认；没收敛的，下一次送审进三路、轮次从 1 数。"""
+    w = world
+    w.script = Script(legacy_reply=LEGACY_P1)
+    assert w.submit(1).row["status"] == "not_converged"
+    enabled: list[bool] = []
 
-    _assert_rule_numbering_and_pasting(w, tmp_path, monkeypatch, "on_old_plan")
+    def _open_once() -> None:
+        if not enabled:
+            enabled.append(True)
+            _enable_now(w)
+
+    w.script = Script(legacy_reply=LEGACY_OK if last_round_converges else LEGACY_P1, on_legacy_reply=_open_once)
+    r1 = w.submit(1)
+    assert enabled and r1.row["scheme"] == "legacy"
+    assert "dual_review" in r1.summary and "triple_review" not in r1.summary
+    w.script = Script()
+    if last_round_converges:
+        assert w.part_state(1) == prv.PART_STATE_PASSED
+    else:
+        assert w.part_state(1) == prv.PART_STATE_NOT_PASSED
+        assert w.submit(2).row["status"] == "part1_not_passed"
+        w.script = Script(adv_violations={"57": S_BAD})
+        t1 = w.submit(1)
+        assert (t1.row["scheme"], t1.row["status"], t1.row["round_no"]) == ("triple", "not_converged", 1)
+        w.script = Script()
+        assert w.submit(1).row["status"] == "converged"
+    r2 = w.submit(2)
+    assert (r2.row["scheme"], r2.row["status"]) == ("legacy", "converged")
+    tid, sha = w.write_task()
+    assert w.apply(tid, sha) == "applied"
+
+
+def test_unmarked_part1_converged_after_u0_then_part2_added_passes_after_enable(world: World) -> None:
+    """在途 5：U0 之后、没有结束标记的第 1 部分两路收敛，再追加第 2 部分；启用后送审第 2 部分和合入都放行。"""
+    w = world
+    unmarked = plan_text().replace(END_LINE, "")
+    body_end = unmarked[unmarked.index("<!-- plan-body-end"):]
+    w.write_plan(unmarked.split("## 第 2 部分")[0] + body_end)
+    r1 = w.submit(1)
+    assert r1.row["status"] == "converged" and r1.row["part1_sha256"] is None
+    w.write_plan(unmarked)
+    baseline = _enable_now(w)
+    assert baseline["filled"] == [] and "结束标记" in baseline["skipped"][0]["reason"]
+    r2 = w.submit(2)
+    assert (r2.row["scheme"], r2.row["status"]) == ("legacy", "converged"), r2.row["reason"]
+    tid, sha = w.write_task()
+    assert w.apply(tid, sha) == "applied"
+
+
+def test_s2_in_flight_6_refused_part2_does_not_void_converged_part2(world: World) -> None:
+    """在途 6：第 2 部分启用前已收敛、第 1 部分没审过，先误送一次第 2 部分被退回；
+    补审通过第 1 部分、正文没变时，原来那条第 2 部分收敛记录还算数。"""
+    w = world
+    r2 = w.submit(2)
+    assert r2.row["status"] == "converged"
+    _enable_now(w)
+    assert w.submit(2).row["status"] == "part1_not_passed"
+    assert w.submit(1).row["status"] == "converged"
+    tid, sha = w.write_task()
+    assert w.apply(tid, sha) == "applied"
+    rc, txt, _ = w.cmd_status(plan=str(w.plan), as_json=True)
+    part2 = json.loads(txt)["parts"][1]
+    assert rc == 0 and (part2["state"], part2["verdict_review_id"]) == (prv.PART_STATE_PASSED, r2.review_id)
+
+
+def test_s2_in_flight_7_baseline_catches_part1_change_after_enable(world: World) -> None:
+    """在途 7：带结束标记、启用时补记过基线的计划，启用后改了第 1 部分查得出来。"""
+    w = world
+    for part in (1, 2):
+        assert w.submit(part).row["status"] == "converged"
+    with w.db.immediate() as conn:  # U0 之前旧代码审的：没有方案、没有指纹
+        conn.execute("UPDATE plan_reviews SET scheme=NULL, part1_sha256=NULL, body_norm_sha256=NULL")
+    baseline = _enable_now(w)
+    assert [item["plan"] for item in baseline["filled"]] == [str(w.plan.resolve())]
+    assert w.part_state(1) == prv.PART_STATE_PASSED
+    w.write_plan(plan_text(purpose=(S_BAD_CHANGED, S_THIRD)))
+    tid, sha = w.write_task()
+    assert w.apply(tid, sha) == "part1_changed_after_review"
+    assert w.submit(2).row["status"] == "part1_not_passed"
 
 
 def test_s2_col_flag_on_new_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """并存表第 3 列「标记开着，新计划」：逐格验证。"""
+    """标记开着、第一次送审的计划：逐格验证。"""
     started = _record_periodic_spawns(monkeypatch)
     w = World(tmp_path / "w", monkeypatch)
     w.enable_triple()
@@ -1851,19 +1932,21 @@ def test_s2_col_flag_on_new_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert "triple_review" in rp1.summary and "dual_review" not in rp1.summary
     assert {lane for lane, _wid, _turn in rp1.spawned} == set(prv.REVIEW_LANES)
 
-    # 状态查询：`plan-review status --plan` 查得到各部分最近一条三路记录（第 1 部分已过，第 2 部分曾被拒）。
+    # 状态查询：第 1 部分最近一轮三路，第 2 部分被退回的那条不算审过。
     rst = _review_status(w, plan=str(w.plan))
-    by_part = {int(r["plan_part"]): r for r in rst["reviews"]}
-    assert by_part[1]["review_id"] == rp1.review_id and by_part[1]["status"] == "converged"
-    assert by_part[2]["review_id"] == rp2_early.review_id and by_part[2]["status"] == "part1_not_passed"
+    assert [(r["plan_part"], r["review_id"], r["status"]) for r in rst["reviews"]] == [(1, rp1.review_id, "converged")]
+    assert [(p["part"], p["state"]) for p in rst["parts"]] == [
+        (1, prv.PART_STATE_PASSED),
+        (2, prv.PART_STATE_NOT_REVIEWED),
+    ]
 
-    # 合入代码：第 1 部分过了、第 2 部分之前只有被拒的 part1_not_passed 记录 → 拦在 review_not_converged。
-    assert w.apply(tid, sha, rel=REL) == "review_not_converged"
+    # 合入代码：第 1 部分过了、第 2 部分还没审过 → 拦在 part2_not_reviewed。
+    assert w.apply(tid, sha, rel=REL) == "part2_not_reviewed"
 
-    # 送审第 2 部分：第 1 部分已过，收并走三路通过；两部分都过后合入放行。
+    # 送审第 2 部分：第 1 部分已过，收并走两路；两部分都过后合入放行。
     rp2 = w.submit(2)
-    assert rp2.row["scheme"] == "triple" and rp2.row["status"] == "converged", rp2.row["reason"]
-    assert "triple_review" in rp2.summary
+    assert rp2.row["scheme"] == "legacy" and rp2.row["status"] == "converged", rp2.row["reason"]
+    assert "dual_review" in rp2.summary and "triple_review" not in rp2.summary
     assert w.apply(tid, sha, rel=REL) == "applied"
     _commit_code_repo(w)
 
@@ -1909,11 +1992,11 @@ def test_s2_col_toggled_off_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     w = World(tmp_path / "w", monkeypatch)
     w.enable_triple()
 
-    # 先在开着期间用三路审完一份新计划的两部分。
+    # 先在开着期间审完一份计划的两部分：第 1 部分三路，第 2 部分两路。
     rp1 = w.submit(1)
     assert rp1.row["scheme"] == "triple" and rp1.row["status"] == "converged"
     rp2 = w.submit(2)
-    assert rp2.row["scheme"] == "triple" and rp2.row["status"] == "converged"
+    assert rp2.row["scheme"] == "legacy" and rp2.row["status"] == "converged"
     assert started == []  # 新口径（P27）：定期考试默认关闭，开着期间也不自动触发
 
     # 关掉标记（回到 legacy）。
@@ -1923,18 +2006,15 @@ def test_s2_col_toggled_off_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert _plan_scheme(w, REL) == "legacy"
     # 状态查询仍能只读看到之前三路审过的记录。
     rst = _review_status(w, plan=str(w.plan))
-    assert len(rst["reviews"]) == 2
+    assert [r["review_id"] for r in rst["reviews"]] == [rp1.review_id]
+    assert [(p["part"], p["state"]) for p in rst["parts"]] == [
+        (1, prv.PART_STATE_PASSED),
+        (2, prv.PART_STATE_PASSED),
+    ]
 
-    # 合入代码：三路审过的记录照样有效，直接放行。
+    # 合入代码：第 2 部分两路审过的记录照样有效，直接放行。
     tid_tri, sha_tri = w.write_task("print('triple_record_still_valid')\n")
     assert w.apply(tid_tri, sha_tri, rel=REL) == "applied"
-    journal = w.db.get_latest_apply_journal_for_turn(tid_tri, 1, applied_only=True)
-    assert journal is not None
-    with w.db.readonly() as conn:
-        raw = conn.execute(
-            "SELECT plan_paths_json FROM apply_journals WHERE journal_id=?", (journal["journal_id"],)
-        ).fetchone()["plan_paths_json"]
-    assert json.loads(raw)[0]["scheme"] == "triple"
     _commit_code_repo(w, "applied_triple")
 
     # 合入代码：只查第 2 部分（另起一份只审第 2 部分的计划，第 1 部分没审过也能合入）。
@@ -1976,8 +2056,8 @@ def test_s2_col_toggled_off_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 def test_s2_single_model_across_coexistence_columns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """并存表「只剩一个模型」一行覆盖全部四列和总开关关：旧办法降为一路能通过，
-    新计划停下告诉使用者（lanes_incomplete）、不算通过。"""
+    """只剩一个模型：两路审核降为一路、能通过；开着时审第 1 部分凑不齐三路，停下告诉使用者
+    （lanes_incomplete）、不算通过，不管这份计划启用前审没审过；第 2 部分照旧降为一路。"""
     _record_periodic_spawns(monkeypatch)
     w = World(tmp_path / "single", monkeypatch, review_workers=["opus_acc01"])
 
@@ -1992,14 +2072,17 @@ def test_s2_single_model_across_coexistence_columns(
     assert r_dis.row["status"] == "converged" and r_dis.row["converged"] == 1
     assert r_dis.row["single_lane_reason"] == prv.SINGLE_LANE_POOL_DEGRADED
 
-    # 3. 标记开着，启用前已送审的旧计划（REL 在第 1 步送审过）：降为一路，能通过。
+    # 3. 标记开着，启用前审过的计划再送第 1 部分：也走三路，凑不齐就停下；以前收敛的结果照认，
+    #    第 2 部分照收，降为一路、能通过。
     w.enable_triple()
-    assert _plan_scheme(w, REL) == "legacy"
     r_old = w.submit(1)
-    assert r_old.row["status"] == "converged" and r_old.row["converged"] == 1
-    assert r_old.row["single_lane_reason"] == prv.SINGLE_LANE_POOL_DEGRADED
+    assert (r_old.row["scheme"], r_old.row["status"]) == ("triple", "lanes_incomplete")
+    assert w.part_state(1) == prv.PART_STATE_PASSED
+    r_p2 = w.submit(2)
+    assert (r_p2.row["scheme"], r_p2.row["status"]) == ("legacy", "converged")
+    assert r_p2.row["single_lane_reason"] == prv.SINGLE_LANE_POOL_DEGRADED
 
-    # 4. 标记开着，新计划：停下告诉使用者，不算通过。
+    # 4. 标记开着，第一次送审的计划：停下告诉使用者，不算通过。
     new_rel = "wip/single_new/plan.md"
     w.write_plan(plan_text(), rel=new_rel)
     assert _plan_scheme(w, new_rel) == "triple"
@@ -2243,7 +2326,7 @@ def test_s4_old_62f3bff_code_opens_upgraded_db(
     rp1 = w.submit(1)
     assert rp1.row["scheme"] == "triple" and rp1.row["status"] == "converged"
     rp2 = w.submit(2)
-    assert rp2.row["scheme"] == "triple" and rp2.row["status"] == "converged"
+    assert rp2.row["scheme"] == "legacy" and rp2.row["status"] == "converged"
 
     rejected_rel = "wip/s4_rejected/plan.md"
     w.write_plan(plan_text(purpose=(S_FILENAME, S_THIRD)), rel=rejected_rel)
@@ -2291,7 +2374,7 @@ def test_s4_old_62f3bff_code_opens_upgraded_db(
     old_rev_row = w.db.get_plan_review(out["rev_tid"], 1)
     assert old_rev_row is not None and old_rev_row["status"] == "converged"
     assert w.db.get_latest_apply_journal_for_turn(out["wtid"], 1, applied_only=True) is not None
-    assert len(w.db.get_lane_rows(rp2.review_id)) == 3
+    assert len(w.db.get_lane_rows(rp1.review_id)) == 3
 
 
 # ---------------------------------------------------------------------------
@@ -2553,7 +2636,7 @@ def test_real_rule_library_pasting_measurement(
 
 
 def test_s1_objection_steps_with_real_commands(world: World) -> None:
-    """场景 1 里异议三处走真实 CLI 入口（object / status / decide / report），并确认复核和原话核对
+    """场景 1 里异议三处走真实 CLI 入口（object / status / decide），并确认复核和原话核对
     子任务不进 plan_lanes、不改轮次。"""
     w = world
     w.enable_triple(with_checkers=True)
@@ -2590,22 +2673,8 @@ def test_s1_objection_steps_with_real_commands(world: World) -> None:
     assert (w.reload(r1)["status"], w.reload(r1)["converged"], w.reload(r1)["round_no"]) == ("converged", 1, 1)
     assert len(w.db.get_lane_rows(r1.review_id)) == lanes_before
 
-    # 3. 第 2 部分：正向第 2 路报 P1 → object 复核「不同意原判」→ 异议成立重算通过 → report 可查。
-    w.script = Script(findings={"forward2": [p1_finding(S2_BAD)]})
-    r2 = w.submit(2)
-    p1 = w.one(r2, kind="P1")
-    w.script = Script(recheck_verdict=pl.RECHECK_DISAGREE)
-    ran2 = len(w.spawned)
-    rc_o2, o2_txt, o2_err = w.cmd_object(p1["id"])
-    assert rc_o2 == 0, (o2_txt, o2_err)
-    assert f"F{p1['id']}" in o2_txt and "已定" in o2_txt
-    assert len(w.spawned) == ran2
-    assert w.reload(r2)["status"] == "converged"
-    rc_rep, rep_txt, _ = w.cmd_report()
-    assert rc_rep == 0 and f"F{p1['id']}" in rep_txt and "异议成立" in rep_txt
     # 复核与原话核对子任务各自跑过，且不进三路记录。
-    assert len(w.recheck_calls) == 2 and len(w.quote_check_calls) == 1
-    assert len(w.db.get_lane_rows(r2.review_id)) == 3
+    assert len(w.recheck_calls) == 1 and len(w.quote_check_calls) == 1
 
 
 def test_s7_part1_objection_always_goes_to_user(world: World) -> None:
@@ -2771,121 +2840,41 @@ def test_s7_user_three_choices(world: World) -> None:
     assert w.reload(rg)["status"] == "converged"
 
 
-def test_s8_part2_objection_decided_by_recheck(world: World) -> None:
-    """审第 2 部分的异议：复核明确说和原判相反才算成立；复核和原判一样、答拿不准、
-    排不出复核模型的都照原判改（意见回到未处理）；其中排不出复核模型的那条不算驳回过，以后可以再提。
-    审第 2 部分的异议不会停在「待使用者定」。"""
+def test_s8_part2_has_no_objection_step(world: World) -> None:
+    """审第 2 部分走两路，不走异议自动处理：object、waive、decide 对第 2 部分的问题直接拒收，
+    continue --part 2 直接拒收，都不派模型、不改库里的状态；report 这个动作没有了。"""
     w = world
     w.enable_triple(with_checkers=True)
-    w.write_plan(plan_text(part2=(S2_OTHER, S2_BAD, S2_THIRD)))
     assert w.submit(1).row["status"] == "converged"
+    w.script = Script(legacy_reply=LEGACY_P1)
+    r2 = w.submit(2)
+    assert "dual_review" in r2.summary and w.findings(r2) == []
 
-    # 一轮里报 4 条必须改问题：57、68、201、以及正向 P1。
-    w.script = Script(
-        adv_violations={"57": S2_BAD, "68": S2_OTHER, "201": S2_THIRD},
-        findings={"forward1": [p1_finding(S2_BAD)]},
+    # 两路自己不写 plan_findings；库里真有第 2 部分的问题时，三个命令也都不收。
+    w.db.insert_plan_findings(
+        r2.review_id,
+        "forward1",
+        [{"kind": "P1", "plan_quote": S2_BAD, "reason": "顺序不对", "must_fix": True, "locator": "x"}],
     )
-    r2 = w.submit(2)
-    assert r2.row["status"] == "not_converged"
-    f_agree = w.one(r2, rule_id=57)
-    f_unsure = w.one(r2, rule_id=68)
-    f_no_chk = w.one(r2, rule_id=201)
-    f_upheld = w.one(r2, kind="P1")
-
-    # 1. 复核「同意原判」→ 照原判改，回到未处理，算驳回过。
-    w.script = Script(recheck_verdict=pl.RECHECK_AGREE)
-    assert w.cmd_object(f_agree["id"])[0] == 0
-    assert w.latest_objection(f_agree["id"])["status"] == prv.OBJECTION_STATUS_SETTLED
-    assert w.finding(f_agree["id"])["status"] == ps.FINDING_STATUS_OPEN
-
-    # 2. 复核「拿不准」→ 照原判改，回到未处理，算驳回过。
-    w.script = Script(recheck_verdict=pl.RECHECK_UNSURE)
-    assert w.cmd_object(f_unsure["id"])[0] == 0
-    assert w.latest_objection(f_unsure["id"])["status"] == prv.OBJECTION_STATUS_SETTLED
-    assert w.finding(f_unsure["id"])["status"] == ps.FINDING_STATUS_OPEN
-
-    # 3. 复核「不同意原判」→ 异议成立（已定），不再挡。
-    w.script = Script(recheck_verdict=pl.RECHECK_DISAGREE)
-    assert w.cmd_object(f_upheld["id"])[0] == 0
-    assert w.latest_objection(f_upheld["id"])["status"] == prv.OBJECTION_STATUS_SETTLED
-    assert w.finding(f_upheld["id"])["status"] == ps.FINDING_STATUS_SETTLED
-
-    # 4. 排不出复核模型 → 照原判改，回到未处理，但不算驳回过，以后能用名单补齐可以再提。
-    w.clear_approved()
-    assert w.cmd_object(f_no_chk["id"])[0] == 0
-    obj_nc = w.latest_objection(f_no_chk["id"])
-    assert obj_nc["status"] == prv.OBJECTION_STATUS_SETTLED
-    assert obj_nc["recheck_state"] == po.RECHECK_STATE_NO_CHECKER
-    assert w.finding(f_no_chk["id"])["status"] == ps.FINDING_STATUS_OPEN
-
-    judged = {it.finding_id: it for it in ptr.judge_review(w.svc, r2.review_id).items}
-    assert judged[f_agree["id"]].rejected is True
-    assert judged[f_unsure["id"]].rejected is True
-    assert judged[f_no_chk["id"]].rejected is False
-    assert judged[f_upheld["id"]].blocks is False
-
-    # 审第 2 部分的异议绝不停在「待使用者定」，也不写询问通知。
-    assert w.notices(po.NOTICE_ASK) == []
-    with w.db.readonly() as conn:
-        waiting = conn.execute(
-            "SELECT COUNT(*) FROM plan_objections WHERE status=?", (prv.OBJECTION_STATUS_TO_USER,)
-        ).fetchone()[0]
-    assert waiting == 0
-
-    # 恢复核对池后，排不出复核模型的那条可以再提并成立；拿不准的那条不能再提。
-    w.seed_checkers()
-    w.script = Script(recheck_verdict=pl.RECHECK_DISAGREE)
-    assert w.cmd_object(f_no_chk["id"])[0] == 0
-    assert w.finding(f_no_chk["id"])["status"] == ps.FINDING_STATUS_SETTLED
-    rc_unsure_again, txt_again, _ = w.cmd_object(f_unsure["id"])
-    assert rc_unsure_again == 1 and "驳回过" in txt_again
-
-
-def test_s8_rejected_unchanged_cannot_be_raised_again_and_user_is_told(world: World) -> None:
-    """驳回过、内容没改的不能再提（命令直接拒绝，不问复核）；改了那一句以后可以再提。
-    每条审第 2 部分的异议事后都报给使用者：带原判怎样发生、作者理由、核对结论；
-    规则缺口的单独标出；报过以后记下「事后报给使用者的时间」。"""
-    w = world
-    w.enable_triple(with_checkers=True)
-    assert w.submit(1).row["status"] == "converged"
-
-    w.script = Script(findings={"forward2": [p1_finding(S2_BAD)]})
-    r1 = w.submit(2)
-    f1 = w.one(r1, kind="P1")
-
-    # 第一次提异议：复核「同意原判」并标「像规则缺口」→ 驳回、记 reported_at、写事后报通知。
-    w.script = Script(recheck_verdict=pl.RECHECK_AGREE, recheck_rule_gap=True)
-    rc, out_txt, err_txt = w.cmd_object(f1["id"])
-    assert rc == 0, (out_txt, err_txt)
-    obj1 = w.latest_objection(f1["id"])
-    assert obj1["reported_at"] is not None and obj1["rule_gap_flag"] == 1
-
-    # 内容没改再提：命令直接拒绝，不再问复核。
-    calls_before = len(w.recheck_calls)
-    rc_dup, dup_txt, _ = w.cmd_object(f1["id"], reason=PLAIN_REASON + "\n换一套说法再提一次。")
-    assert rc_dup == 1 and "驳回过" in dup_txt
-    assert len(w.recheck_calls) == calls_before
-
-    # 改掉那一句后再送审：新报的行可以再提异议，且复核「不同意原判」成立。
-    w.write_plan(plan_text(part2=(S2_OTHER, S2_BAD_CHANGED)))
-    w.script = Script(findings={"forward2": [p1_finding(S2_BAD_CHANGED)]})
-    r2 = w.submit(2)
-    f2 = w.one(r2, kind="P1")
-    w.script = Script(recheck_verdict=pl.RECHECK_DISAGREE)
-    rc_ok, ok_txt, ok_err = w.cmd_object(f2["id"])
-    assert rc_ok == 0, (ok_txt, ok_err)
-    assert w.finding(f2["id"])["status"] == ps.FINDING_STATUS_SETTLED
-    assert w.reload(r2)["status"] == "converged"
-
-    # 事后报（plan-review report 和 plan_notices）带原判怎样发生、作者理由、核对结论，规则缺口单独标出。
-    rc_rep, rep_txt, _ = w.cmd_report()
-    assert rc_rep == 0
-    assert f"F{f1['id']}" in rep_txt and f"F{f2['id']}" in rep_txt
-    assert "先做了后一步" in rep_txt  # 原判怎样发生
-    assert "没有夹带实现细节" in rep_txt  # 作者理由
-    assert pl.RECHECK_AGREE in rep_txt and pl.RECHECK_DISAGREE in rep_txt  # 核对结论
-    assert f"像是规则没管到或者没写清的（复核模型标的）：F{f1['id']}" in rep_txt
-    assert len(w.notices(po.NOTICE_REPORT)) >= 2
+    fid = int(w.one(r2, kind="P1")["id"])
+    quote = "第 2 部分这一条我判作者对，放行。"
+    w.say_user(quote)
+    for run in (
+        lambda: w.cmd_object(fid),
+        lambda: w.cmd_waive(fid, quote),
+        lambda: w.cmd_decide(fid, quote),
+    ):
+        rc, txt, _err = run()
+        assert rc == 1 and "第 2 部分走两路" in txt, txt
+    for argv in (
+        ["continue", "--plan", str(w.plan), "--part", "2", "--quote", quote],
+        ["report", "--plan", str(w.plan)],
+    ):
+        with pytest.raises(SystemExit):
+            w.run_cli("plan-review", *argv, "--state-dir", str(w.state_dir))
+    assert w.recheck_calls == [] and w.quote_check_calls == []
+    assert w.objections_for(fid) == [] and w.finding(fid)["status"] == ps.FINDING_STATUS_OPEN
+    assert w.notices(po.NOTICE_ASK) == [] and w.notices("objection_report") == []
 
 
 def test_s9_table_rows_with_real_commands(world: World) -> None:
@@ -3307,12 +3296,12 @@ def test_s12_only_approved_models_recheck(world: World) -> None:
 
 
 def test_s12_empty_checker_pool_objections(world: World) -> None:
-    """核对池空着时（排不出复核模型）：审第 2 部分的异议都照原判改（不算驳回过，以后可以再提）；
-    审第 1 部分的异议照样交使用者；作者只把理由换个说法重提，仍按「内容没改」处理。"""
+    """核对池空着时（排不出复核模型）：审第 1 部分的异议照样交使用者，写明没有复核结论；
+    作者只把理由换个说法重提，仍按「内容没改」处理。"""
     w = world
     w.enable_triple(with_checkers=False)
 
-    # 1. 审第 1 部分：排不出复核模型时照样交使用者。
+    # 排不出复核模型时照样交使用者，询问里写明没有复核结论。
     w.script = Script(adv_violations={"57": S_BAD})
     r1 = w.submit(1)
     f1 = w.one(r1, rule_id=57)
@@ -3322,6 +3311,7 @@ def test_s12_empty_checker_pool_objections(world: World) -> None:
     assert obj1["status"] == prv.OBJECTION_STATUS_TO_USER
     assert obj1["recheck_state"] == po.RECHECK_STATE_NO_CHECKER
     assert w.recheck_calls == []
+    assert "没有复核结论（排不出复核模型）" in w.notices(po.NOTICE_ASK)[0]["body"]
 
     # 恢复能用名单，让原话核对和后续三路正常跑。
     w.seed_checkers()
@@ -3333,29 +3323,10 @@ def test_s12_empty_checker_pool_objections(world: World) -> None:
     rc_re, re_txt, _ = w.cmd_object(f1["id"], reason="换个大白话再讲一遍。\n把理由彻底换了一套说法。")
     assert rc_re == 1 and "驳回过" in re_txt
 
-    # 改掉第 1 部分通过后进第 2 部分。
+    # 改掉那一句以后通过。
     w.write_plan(plan_text(purpose=(S_BAD_CHANGED, S_THIRD)))
     w.script = Script()
     assert w.submit(1).row["status"] == "converged"
-
-    # 2. 审第 2 部分：排不出复核模型时照原判改，不算驳回过；名单补齐后可以再提。
-    w.script = Script(adv_violations={"57": S2_BAD})
-    r2 = w.submit(2)
-    f2 = w.one(r2, rule_id=57)
-    w.clear_approved()
-    assert w.cmd_object(f2["id"])[0] == 0
-    obj2 = w.latest_objection(f2["id"])
-    assert obj2["status"] == prv.OBJECTION_STATUS_SETTLED
-    assert obj2["recheck_state"] == po.RECHECK_STATE_NO_CHECKER
-    assert w.finding(f2["id"])["status"] == ps.FINDING_STATUS_OPEN
-    judged = {it.finding_id: it for it in ptr.judge_review(w.svc, r2.review_id).items}
-    assert judged[f2["id"]].rejected is False
-
-    w.seed_checkers()
-    w.script = Script(recheck_verdict=pl.RECHECK_DISAGREE)
-    assert w.cmd_object(f2["id"])[0] == 0
-    assert w.finding(f2["id"])["status"] == ps.FINDING_STATUS_SETTLED
-    assert w.reload(r2)["status"] == "converged"
 
 
 # ---------------------------------------------------------------------------
@@ -3365,13 +3336,12 @@ def test_s12_empty_checker_pool_objections(world: World) -> None:
 
 def test_status_lists_pending_check_objections_and_rerun_keeps_one_objection(world: World) -> None:
     """复核派出去没跑成：异议停在「待核对」，plan-review status --plan 把它列出来；
-    程序不自动重跑；再派一次（object --rerun）后 plan_objections 里仍是同一行，跑成后按这一次结论结算。"""
+    程序不自动重跑；再派一次（object --rerun）后 plan_objections 里仍是同一行，跑成后带着这一次的结论交使用者。"""
     w = world
     w.enable_triple(with_checkers=True)
-    assert w.submit(1).row["status"] == "converged"
 
-    w.script = Script(adv_violations={"57": S2_BAD})
-    r2 = w.submit(2)
+    w.script = Script(adv_violations={"57": S_BAD})
+    r2 = w.submit(1)
     f2 = w.one(r2, rule_id=57)
 
     # 1. 第一次提异议：复核没跑成 → 停在「待核对」，挡通过。
@@ -3392,22 +3362,22 @@ def test_status_lists_pending_check_objections_and_rerun_keeps_one_objection(wor
     rc_js, js_txt, _ = w.cmd_status(plan=str(w.plan), as_json=True)
     assert rc_js == 0
     js = json.loads(js_txt)
-    p2_part = next(p for p in js["parts"] if p["part"] == 2)
-    assert any(o["finding_id"] == f2["id"] and o["status"] == prv.OBJECTION_STATUS_PENDING for o in p2_part["pending_objections"])
+    p1_part = next(p for p in js["parts"] if p["part"] == 1)
+    assert any(o["finding_id"] == f2["id"] and o["status"] == prv.OBJECTION_STATUS_PENDING for o in p1_part["pending_objections"])
     assert len(w.recheck_calls) == calls_before  # 只读查状态不会自动重跑复核
 
-    # 3. plan-review object --rerun：仍是原来那一行（不多出一条），跑成后按这一次结论结算通过。
+    # 3. plan-review object --rerun：仍是原来那一行（不多出一条），跑成后带着这一次的结论交使用者。
     w.script = Script(recheck_verdict=pl.RECHECK_DISAGREE)
     rc_rr, rr_txt, rr_err = w.cmd_object(rerun=True, plan=str(w.plan), as_json=True)
     assert rc_rr == 0, (rr_txt, rr_err)
     assert len(w.recheck_calls) == calls_before + 1
     objs_after = w.objections_for(f2["id"])
     assert len(objs_after) == 1 and int(objs_after[0]["id"]) == oid
-    assert objs_after[0]["status"] == prv.OBJECTION_STATUS_SETTLED
+    assert objs_after[0]["status"] == prv.OBJECTION_STATUS_TO_USER
     assert objs_after[0]["recheck_state"] == po.RECHECK_STATE_RAN
     assert objs_after[0]["review_verdict"] == pl.RECHECK_DISAGREE
-    assert w.finding(f2["id"])["status"] == ps.FINDING_STATUS_SETTLED
-    assert w.reload(r2)["status"] == "converged"
+    assert w.finding(f2["id"])["status"] == ps.FINDING_STATUS_TO_USER
+    assert w.reload(r2)["status"] == "not_converged"
 
 
 # ---------------------------------------------------------------------------

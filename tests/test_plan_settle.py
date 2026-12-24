@@ -1,4 +1,4 @@
-"""T12：判定、轮次、实现问题核对。
+"""T12：判定、轮次（只管审第 1 部分的三路）。
 
 判定只照计划 4.9 那张表：表里每一行至少一个用例，用例名照 T12 的对照表。
 不调模型：分路和起子进程换成假的，三路的回答由用例直接给；异议和原话放行
@@ -37,7 +37,6 @@ S_BAD_CHANGED = "这一句话已经改成了外行也看得懂的写法。"
 S_THIRD = "第三句话讲的是做完以后大家怎么验收。"
 S_OTHER = "这里写的是大方向上面的几条考虑内容。"
 S2_BAD = "实现的时候先建表再写数据就可以了。"
-S2_BAD_CHANGED = "实现的时候按顺序一步一步做并且每步都验证。"
 S2_OTHER = "第二部分的正文写在这里一共有两句话。"
 
 RULES = {
@@ -95,17 +94,6 @@ def _forward_reply(ctx: pl.ReviewContext, lane: str, spec: dict[str, Any]) -> st
                 ensure_ascii=False,
             )
         )
-    if lane == "forward1" and not spec.get("skip_impl"):
-        impl = dict(spec.get("impl") or {})
-        for qid, _text in ctx.impl_questions:
-            state, reason, quotes = impl.get(qid, impl.get("*", ("解决了", "第 2 部分已经写清楚了", [])))
-            lines.append(
-                "IMPL_CHECK "
-                + json.dumps(
-                    {"id": qid, "state": state, "plan_quotes": list(quotes), "reason": reason},
-                    ensure_ascii=False,
-                )
-            )
     counts = {level: sum(1 for f in findings if f.get("level") == level) for level in ("P0", "P1", "P2")}
     lines.append(
         f"PLAN_REVIEW_RESULT P0={counts['P0']} P1={counts['P1']} P2={counts['P2']} 同类问题=有 根源消灭=有"
@@ -343,6 +331,19 @@ class Flow:
             )
         return int(cur.lastrowid or 0)
 
+    def put_review(self, *, part: int, scheme: str, status: str) -> dict[str, Any]:
+        """直接往库里摆一条审核记录（连同它的任务和轮次），不走送审。"""
+        tid, turn = self.db.create_task(
+            role="plan_review", mode="read_only", prompt="摆出来的", repo_root=str(self.repo),
+            workdir=str(self.repo), target_branch="main", base_oid="abc",
+        )
+        row = self.db.insert_plan_review_if_absent(
+            task_id=tid, turn_id=turn, plan_repo_root=str(self.repo.resolve()), plan_rel_path=REL, plan_part=part,
+            submitted_path=str(self.plan), submitted_body_sha256="put", submitted_has_marker=True,
+            scheme=scheme, status=status, converged=status == "converged",
+        )
+        return {**row, "task_id": tid}
+
     def objection(self, objection_id: int) -> dict[str, Any]:
         with self.db.readonly() as conn:
             row = conn.execute("SELECT * FROM plan_objections WHERE id=?", (objection_id,)).fetchone()
@@ -464,7 +465,7 @@ def test_p1_without_trigger_not_counted(flow: Flow) -> None:
         findings={"k": pl.Finding(level="P1", plan_quotes=(S_BAD,), what="说不清怎么发生的问题")},
     )
     rows = ptr.finding_rows_from_check(
-        "forward2", check, plan_text=_plan_text(), part=1, book=flow.book
+        "forward2", check, plan_text=_plan_text(), book=flow.book
     )
     assert len(rows) == 1
     assert rows[0]["kind"] == "P1" and rows[0]["must_fix"] == 0
@@ -635,61 +636,6 @@ def test_rule_gap_counted_as_reviewer_side_blocks_until_fixed(flow: Flow) -> Non
     flow.write(_plan_text(purpose=(S_BAD_CHANGED, S_THIRD)))
     third = flow.submit()
     assert _passed(third), third["reason"]
-
-
-# ---------------------------------------------------------------------------
-# 第 10–13 行：审第 2 部分，核对定了
-# ---------------------------------------------------------------------------
-
-
-def _part2_objection(flow: Flow, verdict: str | None, model: str | None = "glm") -> tuple[dict, dict]:
-    flow.pass_part1()
-    first = flow.submit(2, adv={57: S2_BAD})
-    assert first["status"] == "not_converged", first["reason"]
-    finding = flow.one(first, kind="violation")
-    flow.object(
-        finding["id"],
-        status=prv.OBJECTION_STATUS_SETTLED,
-        review_model=model,
-        review_verdict=verdict,
-    )
-    return first, finding
-
-
-def test_part2_checker_disagrees_objection_settled(flow: Flow) -> None:
-    _first, finding = _part2_objection(flow, pl.RECHECK_DISAGREE)
-    flow.settle_author_side(finding["id"])
-    second = flow.submit(2, adv={57: S2_BAD})
-    assert _passed(second), second["reason"]
-    assert flow.verdict(second, finding["id"]).row == pl.ROW_P2_DISAGREE
-
-
-def _assert_part2_blocks_until_fixed(flow: Flow, finding: dict, row_name: str, reason: str, rejected: bool) -> None:
-    second = flow.submit(2)
-    assert second["status"] == "not_converged"
-    assert reason in second["reason"]
-    item = flow.verdict(second, finding["id"])
-    assert item.row == row_name and item.blocks and item.rejected is rejected
-    assert item.status == ps.FINDING_STATUS_OPEN
-    flow.write(_plan_text(part2=(S2_OTHER, S2_BAD_CHANGED)))
-    third = flow.submit(2)
-    assert _passed(third), third["reason"]
-
-
-def test_part2_checker_agrees_objection_blocks_until_fixed(flow: Flow) -> None:
-    _first, finding = _part2_objection(flow, pl.RECHECK_AGREE)
-    _assert_part2_blocks_until_fixed(flow, finding, pl.ROW_P2_AGREE, pl.BLOCK_REASON_REJECTED, True)
-
-
-def test_part2_checker_unsure_objection_blocks_until_fixed(flow: Flow) -> None:
-    _first, finding = _part2_objection(flow, pl.RECHECK_UNSURE)
-    _assert_part2_blocks_until_fixed(flow, finding, pl.ROW_P2_UNSURE, pl.BLOCK_REASON_REJECTED, True)
-
-
-def test_part2_no_checker_model_objection_blocks_until_fixed(flow: Flow) -> None:
-    _first, finding = _part2_objection(flow, None, model=None)
-    # 没核对过的这条不算驳回过，以后可以再提。
-    _assert_part2_blocks_until_fixed(flow, finding, pl.ROW_P2_NO_CHECKER, pl.BLOCK_REASON_MUST_FIX, False)
 
 
 # ---------------------------------------------------------------------------
@@ -1003,38 +949,6 @@ def test_needs_user_round_rejudged_after_objection_settled(flow: Flow) -> None:
     assert flow.ran == []
 
 
-def _part2_with_impl_question(flow: Flow) -> str:
-    part1 = flow.submit(
-        f1={"findings": [{"level": "实现问题", "plan_quotes": [S_THIRD], "what": "验收用的数从哪里取还没说"}]},
-        f2={"findings": [{"level": "实现问题", "plan_quotes": [S_THIRD], "what": "验收用的数，从哪里取还没说。"}]},
-    )
-    assert _passed(part1), part1["reason"]
-    questions = ptr.impl_questions_for_plan(flow.db, str(flow.repo.resolve()), REL)
-    # 两路记下的同一个问题，按归一化后的正文合并成一条。
-    assert len(questions) == 1
-    return questions[0][0]
-
-
-def test_rejudge_same_round_after_impl_question_settled(flow: Flow) -> None:
-    qid = _part2_with_impl_question(flow)
-    first = flow.submit(2, f1={"impl": {qid: ("没解决", "第 2 部分没写数从哪里取", [])}})
-    assert first["status"] == "not_converged"
-    assert pl.BLOCK_REASON_IMPL in first["reason"]
-    check = flow.one(first, kind=pl.KIND_IMPL_CHECK)
-    assert check["status"] == pl.FINDING_STATUS_UNSOLVED
-    # 复核明确说已经解决（T13 的活，这里直接改库）：这条不再记「没解决」。
-    with flow.db.immediate() as conn:
-        conn.execute(
-            "UPDATE plan_findings SET status=? WHERE id=?", (ps.FINDING_STATUS_SETTLED, check["id"])
-        )
-    flow.ran = []
-    result = flow.rejudge(2)
-    assert result["rejudged"] is True and result["passed"] is True
-    row = flow.row(first)
-    assert _passed(row) and row["round_no"] == 1
-    assert flow.ran == []
-
-
 # ---------------------------------------------------------------------------
 # 表后第 2 条：同一处的行一并标
 # ---------------------------------------------------------------------------
@@ -1243,59 +1157,21 @@ def test_file_changed_during_review_not_converged(flow: Flow) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 审第 2 部分：遗留的实现问题逐条核对
+# 实现问题：留给第 2 部分两路核对的清单
 # ---------------------------------------------------------------------------
 
 
-def test_part2_blocks_on_unsolved_impl_question(flow: Flow) -> None:
-    qid = _part2_with_impl_question(flow)
-    first = flow.submit(2, f1={"impl": {qid: ("没解决", "第 2 部分没写数从哪里取", [])}})
-    assert first["status"] == "not_converged"
-    assert pl.BLOCK_REASON_IMPL in first["reason"]
-    assert (first["round_no"], first["counts_round"]) == (1, 1)
-    second = flow.submit(2, f1={"impl": {qid: ("解决了", "第 2 部分写了从库里取", [S2_OTHER])}})
-    assert _passed(second), second["reason"]
-    assert flow.one(second, kind=pl.KIND_IMPL_CHECK)["status"] != pl.FINDING_STATUS_UNSOLVED
-    # 审第 1 部分时它不挡通过（上面 part1 已经通过），任务书里逐条列出来了。
-    ctx = pl.ReviewContext(lane="forward1", part=2, impl_questions=((qid, "验收用的数从哪里取还没说"),))
-    brief = pl.build_forward_brief(ctx)
-    assert qid in brief and "验收用的数从哪里取还没说" in brief
-
-
-def test_part2_impl_check_quote_verified(flow: Flow) -> None:
-    ctx = pl.ReviewContext(
-        lane="forward1",
-        part=2,
-        plan_text=_plan_text(),
-        impl_questions=(("Q1", "验收用的数从哪里取还没说"),),
+def test_impl_questions_from_two_lanes_are_merged(flow: Flow) -> None:
+    """两路记下的同一个问题，按归一化后的正文合并成一条；它不挡第 1 部分通过。"""
+    part1 = flow.submit(
+        f1={"findings": [{"level": "实现问题", "plan_quotes": [S_THIRD], "what": "验收用的数从哪里取还没说"}]},
+        f2={"findings": [{"level": "实现问题", "plan_quotes": [S_THIRD], "what": "验收用的数，从哪里取还没说。"}]},
     )
-    result = "PLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=有"
-
-    def _check(line: str) -> pl.LaneCheck:
-        return pl.evaluate_reply(f"{line}\n{result}", ctx, lane="forward1")
-
-    good = _check('IMPL_CHECK {"id":"Q1","state":"解决了","plan_quotes":["%s"],"reason":"写了"}' % S2_OTHER)
-    assert good.ok, good.reasons_zh()
-    # 引的计划原句对不上：这一条不合格，要补。
-    bad_quote = _check('IMPL_CHECK {"id":"Q1","state":"解决了","plan_quotes":["计划里根本没有的一句话"],"reason":"写了"}')
-    assert not bad_quote.ok and any("计划原句找不到" in r for r in bad_quote.reasons_zh())
-    # 漏答一条：要补。
-    missing = _check("")
-    assert not missing.ok and any("Q1" in r for r in missing.reasons_zh())
-    # 答了清单里没有的编号：不算数。
-    unknown = _check('IMPL_CHECK {"id":"Q9","state":"解决了","plan_quotes":[],"reason":"写了"}')
-    assert not unknown.ok
-    # 另一路正向不用答。
-    assert pl.evaluate_reply(result, ctx, lane="forward2").ok
-
-
-def test_part2_unanswered_impl_question_counts_as_unsolved(flow: Flow) -> None:
-    """正向第 1 路没答的实现问题（核对那一关没拦住时）按「没解决」算。"""
-    _part2_with_impl_question(flow)
-    judged = pl.judge_round(
-        pl.JudgeInput(part=2, review_id=1, lanes={}, findings=(), impl_questions=(("Q1", "x"),))
-    )
-    assert not judged.passed and pl.BLOCK_CODE_IMPL in judged.codes
+    assert _passed(part1), part1["reason"]
+    first = flow.one(part1, source="forward1", kind=pl.KIND_IMPL_QUESTION)
+    assert ptr.impl_questions_for_plan(flow.db, str(flow.repo.resolve()), REL) == [
+        (f"Q{first['id']}", "验收用的数从哪里取还没说")
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1316,33 +1192,27 @@ def test_cases_without_a_table_row_block(flow: Flow) -> None:
         assert item.reason == pl.BLOCK_REASON_MUST_FIX
 
 
-def test_part2_objection_waiting_for_user_blocks(flow: Flow) -> None:
-    """审第 2 部分的异议停在「待使用者定」：表里没有对应行，一律挡。"""
-    flow.pass_part1()
-    first = flow.submit(2, adv={57: S2_BAD})
+def test_unknown_objection_status_blocks(flow: Flow) -> None:
+    """异议状态认不出：表里没有对应行，一律挡。"""
+    first = flow.submit(adv={57: S_BAD})
     finding = flow.one(first, kind="violation")
-    flow.object(finding["id"], status=prv.OBJECTION_STATUS_TO_USER)
-    judgment = flow.judge(first)
+    flow.object(finding["id"], status="认不出的状态")
     item = flow.verdict(first, finding["id"])
-    assert not judgment.passed
     assert item.row == pl.ROW_NONE and item.blocks
     assert item.reason == pl.BLOCK_REASON_OBJECTION
+    assert not flow.judge(first).passed
 
 
-def test_unknown_recheck_verdict_or_objection_status_blocks(flow: Flow) -> None:
-    """审第 2 部分复核结论认不出、或者异议状态认不出：表里没有对应行，一律挡。"""
-    flow.pass_part1()
-    first = flow.submit(2, adv={57: S2_BAD}, f1={"rules": {68: S2_OTHER}})
-    bad_verdict = flow.one(first, source="adversary", kind="violation")
-    bad_status = flow.one(first, source="forward1", kind="violation")
-    flow.object(bad_verdict["id"], status=prv.OBJECTION_STATUS_SETTLED, review_verdict="认不出的结论")
-    flow.object(bad_status["id"], status="认不出的状态")
-    item_v = flow.verdict(first, bad_verdict["id"])
-    assert item_v.row == pl.ROW_NONE and item_v.blocks
-    assert item_v.reason == pl.BLOCK_REASON_MUST_FIX
-    item_s = flow.verdict(first, bad_status["id"])
-    assert item_s.row == pl.ROW_NONE and item_s.blocks
-    assert item_s.reason == pl.BLOCK_REASON_OBJECTION
+def test_diff_base_ignores_dual_rounds_of_the_same_plan(flow: Flow) -> None:
+    """送审差异只和三路自己审过的上一版比：中间关过开关、两路审过的那一版不当基准（4.9）。"""
+    flow.submit(adv={57: S_BAD})
+    flow.write(_plan_text(purpose=(S_BAD, S_THIRD, "这一句是关着的时候改的内容。")))
+    flow.put_review(part=1, scheme="legacy", status="not_converged")
+    flow.write(_plan_text(purpose=(S_BAD_CHANGED, S_THIRD)))
+    second = flow.submit()
+    manifest = ptr.plan_inputs_dir(flow.svc.state_dir) / str(second["id"]) / "manifest.json"
+    diff = json.loads(manifest.read_text(encoding="utf-8"))["lane_context"]["diff_text"]
+    assert f"-{S_BAD}" in diff and f"+{S_BAD_CHANGED}" in diff
 
 
 def test_unreadable_rule_book_voids_rule_bound_decisions(flow: Flow) -> None:
@@ -1483,7 +1353,7 @@ def test_every_status_has_plain_words() -> None:
         text = ptr.STATUS_EXPLAIN_ZH[status]
         assert text.endswith("。") and len(text) >= 8
         assert not any(ch.isascii() and ch.isalpha() for ch in text), text
-    for reason in (pl.BLOCK_REASON_MUST_FIX, pl.BLOCK_REASON_OBJECTION, pl.BLOCK_REASON_REJECTED, pl.BLOCK_REASON_IMPL):
+    for reason in (pl.BLOCK_REASON_MUST_FIX, pl.BLOCK_REASON_OBJECTION, pl.BLOCK_REASON_REJECTED):
         assert reason
 
 

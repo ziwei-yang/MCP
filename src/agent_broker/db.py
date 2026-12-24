@@ -504,14 +504,15 @@ def _plan_review_scheme(
     conn: sqlite3.Connection,
     plan_repo_root: str,
     plan_rel_path: str,
+    plan_part: int,
 ) -> str:
-    """The way this plan is reviewed right now (plan 4.2).
+    """The way this part of this plan is reviewed right now (plan 4.2).
 
-    Legacy unless the new review is switched on and this plan counts as a new one.
+    Legacy unless the new review is switched on and this is Part 1.
     """
     from agent_broker.plan_review import scheme_for_plan
 
-    return scheme_for_plan(conn, plan_repo_root, plan_rel_path)
+    return scheme_for_plan(conn, plan_repo_root, plan_rel_path, int(plan_part))
 
 
 def _read_plan_gate_settings_from_conn(conn: sqlite3.Connection) -> tuple[bool, str | None]:
@@ -612,7 +613,9 @@ def query_latest_plan_review_for_plan(
 ) -> dict[str, Any] | None:
     """Return the latest review round for ``(plan_repo_root, plan_rel_path, plan_part)`` by actual turns.
 
-    First fetches the newest ``plan_reviews`` row (``latest_pr``, ordered by ``id DESC``).
+    First fetches the newest ``plan_reviews`` row (``latest_pr``, ordered by ``id DESC``), skipping
+    ``part1_not_passed`` rows: that submission was returned before any model ran, so it says nothing
+    about Part 2 and must not hide the review before it.
     Then checks whether ANY task previously bound to that ``(plan_repo_root, plan_rel_path, plan_part)``
     has a newer ``turns`` row (``turn_id > max_bound_turn_id``) with no corresponding ``plan_reviews``
     row and ``turns.created_at >= latest_pr.created_at`` (e.g. queued, cancelled before run, failed,
@@ -621,7 +624,7 @@ def query_latest_plan_review_for_plan(
     part = int(plan_part)
     latest_pr_row = conn.execute(
         "SELECT * FROM plan_reviews "
-        "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
+        "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? AND status<>'part1_not_passed' "
         "ORDER BY id DESC LIMIT 1",
         (plan_repo_root, plan_rel_path, part),
     ).fetchone()
@@ -812,7 +815,7 @@ PLAN_OBJECTION_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("recheck_error", "TEXT"),
     ("rule_gap_flag", "INTEGER NOT NULL DEFAULT 0"),  # 复核模型标的「像规则缺口」
     ("rule_change_text", "TEXT"),  # 规则改动说明原文
-    ("reported_at", "REAL"),  # 事后报给使用者的时间
+    ("reported_at", "REAL"),  # 不再写（以前记第 2 部分异议汇报的时间），列留着不删
     ("notice_id", "INTEGER"),  # 交使用者那一次询问（plan_notices 的行）
     ("asked_at", "REAL"),
     ("author_plain", "TEXT"),  # 作者那一句大白话
@@ -1596,7 +1599,7 @@ class BrokerDB:
             # Child fanout sub-tasks (parent_task_id IS NOT NULL) NEVER create rows in plan_reviews.
             if parent_val is None and plan_review is not None:
                 scheme = _plan_review_scheme(
-                    conn, plan_review.plan_repo_root, plan_review.plan_rel_path
+                    conn, plan_review.plan_repo_root, plan_review.plan_rel_path, plan_review.plan_part
                 )
                 conn.execute(
                     "INSERT INTO plan_reviews("
@@ -1739,7 +1742,7 @@ class BrokerDB:
         """Idempotently insert a ``plan_reviews`` row for ``(task_id, turn_id)`` if absent and return it."""
         ts = time.time() if now is None else now
         with self.immediate() as conn:
-            row_scheme = scheme or _plan_review_scheme(conn, plan_repo_root, plan_rel_path)
+            row_scheme = scheme or _plan_review_scheme(conn, plan_repo_root, plan_rel_path, plan_part)
             conn.execute(
                 "INSERT OR IGNORE INTO plan_reviews("
                 "review_task_id, review_turn_id, plan_repo_root, plan_rel_path, plan_part, "

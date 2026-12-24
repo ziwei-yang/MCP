@@ -388,6 +388,13 @@ def _triple_enable_blockers(db: BrokerDB, shared_dict_path: str | None) -> list[
     return list(check.blockers)
 
 
+def _triple_on_after(db: BrokerDB, *, enabled: bool | None = None, scheme: str | None = None) -> bool:
+    """Whether the DB will say "scheme triple and the total switch on" after this write (None: left as it is)."""
+    enabled_after = db.get_plan_gate_settings()[0] if enabled is None else bool(enabled)
+    scheme_after = scheme if scheme is not None else db.get_plan_gate_scheme()
+    return enabled_after and scheme_after == "triple"
+
+
 def _triple_on_blockers_after(
     db: BrokerDB,
     *,
@@ -404,12 +411,24 @@ def _triple_on_blockers_after(
     Empty when the write does not end in that state (the old way is never checked) or
     when the enable check passes.
     """
-    enabled_now, shared_dict_now = db.get_plan_gate_settings()
-    enabled_after = enabled_now if enabled is None else bool(enabled)
-    scheme_after = scheme if scheme is not None else db.get_plan_gate_scheme()
-    if not (enabled_after and scheme_after == "triple"):
+    if not _triple_on_after(db, enabled=enabled, scheme=scheme):
         return []
-    return _triple_enable_blockers(db, shared_dict if shared_dict is not None else shared_dict_now)
+    return _triple_enable_blockers(db, shared_dict if shared_dict is not None else db.get_plan_gate_settings()[1])
+
+
+def _part1_baseline_payload(
+    db: BrokerDB, *, enabled: bool | None = None, scheme: str | None = None
+) -> dict[str, Any]:
+    """The Part 1 baseline of plans that passed before the three lanes were on (plan T28).
+
+    Called after the enable check passed and before the flags are written. Only a write
+    that ends with the three lanes on records it; any other write adds nothing to the output.
+    """
+    if not _triple_on_after(db, enabled=enabled, scheme=scheme):
+        return {}
+    from agent_broker.plan_review import backfill_part1_baseline
+
+    return {"part1_baseline": backfill_part1_baseline(db)}
 
 
 def _cmd_plan_gate(ns: argparse.Namespace) -> int:
@@ -492,6 +511,7 @@ def _cmd_plan_gate(ns: argparse.Namespace) -> int:
             settings["shared_rule_dictionary_path"] = resolved_shared_dict
         if scheme_arg is not None:
             settings["review_scheme"] = scheme_arg
+        baseline = _part1_baseline_payload(db, enabled=True, scheme=scheme_arg)
         enabled, shared_dict = db.set_plan_gate_settings(**settings)
         print(
             json.dumps(
@@ -500,6 +520,7 @@ def _cmd_plan_gate(ns: argparse.Namespace) -> int:
                     "enabled": enabled,
                     "shared_rule_dictionary_path": shared_dict,
                     "db_path": str(db_path),
+                    **baseline,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -513,6 +534,7 @@ def _cmd_plan_gate(ns: argparse.Namespace) -> int:
         blockers = _triple_on_blockers_after(db, scheme=str(scheme_arg))
         if blockers:
             return _err("plan-gate set-scheme triple 还不能开：" + "；".join(blockers))
+        baseline = _part1_baseline_payload(db, scheme=str(scheme_arg))
         db.set_plan_gate_scheme(str(scheme_arg))
         print(
             json.dumps(
@@ -522,6 +544,7 @@ def _cmd_plan_gate(ns: argparse.Namespace) -> int:
                     "enabled": enabled_now,
                     "shared_rule_dictionary_path": shared_dict_now,
                     "db_path": str(db_path),
+                    **baseline,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -551,16 +574,16 @@ _LANE_STATE_ZH = {"final": "最终有效", "replaced": "被换下", "failed": "�
 
 
 def _cmd_plan_review(ns: argparse.Namespace) -> int:
-    """`agent-broker plan-review status [--plan <路径>]`：三路审核的各路情况（T19）。只读打开库，不升级、不改库。
+    """`agent-broker plan-review status [--plan <路径>]`：计划审核的情况（T19、T28）。只读打开库，不升级、不改库。
 
-    带 --plan：这份计划每个部分最近一轮三路审核；不带：全部正在跑的三路审核。
-    各部分的状态、未处理的问题、「父进程已不在」这些由 T12–T14 接着加。
+    带 --plan：这份计划第 1 部分最近一轮三路审核，和两个部分各自的状态；只跑过两路、一条三路
+    记录都没有的计划也一样显示。不带：全部正在跑的第 1 部分三路审核。
     """
     from agent_broker.analytics import SchemaInfo, open_ro, plan_lane_status
 
     action = getattr(ns, "action", "status")
     if action in _PLAN_REVIEW_WRITE_ACTIONS:
-        # T13：提异议、事后报告要写库、要派复核，走完整的服务。
+        # T13：提异议要写库、要派复核，走完整的服务。
         svc = BrokerService(state_dir=_state_dir_arg(ns)) if getattr(ns, "state_dir", None) else BrokerService()
         return _PLAN_REVIEW_WRITE_ACTIONS[action](ns, svc)
     if action != "status":
@@ -571,13 +594,17 @@ def _cmd_plan_review(ns: argparse.Namespace) -> int:
     reviews: list[dict[str, Any]] = []
     pending: list[dict[str, Any]] = []
     overview: dict[str, Any] | None = None
+    has_triple = False
     conn = open_ro(db_path)
     if conn is not None:
         try:
-            reviews = plan_lane_status(conn, SchemaInfo(conn), plan=plan)
+            schema = SchemaInfo(conn)
+            reviews = plan_lane_status(conn, schema, plan=plan)
+            has_triple = bool(reviews)
             pending = _pending_objections_for_status(conn, plan)
-            if reviews:
-                # T14：各部分的状态、未处理的问题、父进程已不在的父轮。没有三路审核记录时不走这里。
+            if has_triple or (plan and schema.has("plan_reviews", "scheme")):
+                # T14：各部分的状态、未处理的问题、父进程已不在的父轮。带 --plan 时没有三路记录也走
+                # 这里；旧版本的库没有 scheme 这一列，照旧走后面那一支，免得查没有的列报错。
                 overview = _plan_review_overview(conn, plan)
                 reviews = overview["reviews"] if plan else overview["running"]
         finally:
@@ -585,7 +612,14 @@ def _cmd_plan_review(ns: argparse.Namespace) -> int:
     if overview is not None:
         if getattr(ns, "as_json", False):
             extra = {k: overview[k] for k in ("stale", "parts", "lines")}
+            if not has_triple and pending:
+                extra["pending_objections"] = pending
             print(json.dumps({"action": "status", "plan": plan, "reviews": reviews, **extra}, ensure_ascii=False, indent=2))
+            return 0
+        if not has_triple:
+            # 只跑过两路，或者一条审核记录都没有。
+            print("\n".join(overview["lines"]) if overview["parts"] else "这份计划没有审核记录。")
+            _print_pending_objections(pending)
             return 0
         if not reviews:
             print("没有正在跑的三路审核。")
@@ -707,8 +741,6 @@ def _plan_review_object(ns: argparse.Namespace, svc: BrokerService, *, rechecker
             print(f"问题 F{row['finding_id']}：没有登记。{row['reason']}")
         if result.get("notice"):
             print(result["notice"])
-        if result.get("rejudge"):
-            print("重算最新一轮：" + str(result["rejudge"].get("reason") or ""))
     return 1 if result["refused"] else 0
 
 
@@ -720,27 +752,8 @@ def _plan_identity(plan: str | None) -> Any:
     return resolve_plan_identity(str(plan), base_repo_root=Path.cwd())
 
 
-def _plan_review_report(ns: argparse.Namespace, svc: BrokerService) -> int:
-    """`plan-review report --plan <路径>`：审第 2 部分期间由核对模型定了的异议，事后报给使用者的那一份（T13）。"""
-    from agent_broker import plan_objection as po
-
-    try:
-        identity = _plan_identity(getattr(ns, "plan", None))
-    except Exception as exc:
-        return _err(f"计划路径认不出来：{exc}")
-    if identity is None:
-        return _err("plan-review report 要给 --plan <路径>")
-    report = po.part2_report(svc.db, identity.plan_repo_root, identity.plan_rel_path)
-    if getattr(ns, "as_json", False):
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-    else:
-        print(report["text"])
-    return 0
-
-
 _PLAN_REVIEW_WRITE_ACTIONS: dict[str, Any] = {
     "object": _plan_review_object,
-    "report": _plan_review_report,
 }
 
 
@@ -787,7 +800,7 @@ def _cmd_plan_review_write(ns: argparse.Namespace) -> int:
     if action in ("waive", "continue") and not (quote or "").strip():
         return _err(f"plan-review {action} 要带 --quote \"<使用者原话>\"")
     if action == "continue" and (not getattr(ns, "plan", None) or getattr(ns, "part", None) is None):
-        return _err("plan-review continue 要带 --plan <路径> --part 1|2")
+        return _err("plan-review continue 要带 --plan <路径> --part 1")
     state_dir = _state_dir_arg(ns)
     db_path = state_dir / "state.db"
     if not db_path.is_file():
@@ -1433,7 +1446,10 @@ def main(argv: list[str] | None = None) -> int:
         dest="scheme",
         choices=("legacy", "triple"),
         default=None,
-        help="Review scheme for new plans: legacy (the old way) or triple (the new three-lane review)",
+        help=(
+            "How Part 1 of every plan is reviewed: legacy (two lanes) or triple (three lanes); "
+            "Part 2 and code reviews always run two lanes"
+        ),
     )
     p_pg.add_argument(
         "--shared-dict",
@@ -1447,12 +1463,14 @@ def main(argv: list[str] | None = None) -> int:
         "plan-review",
         help=(
             "Three-lane plan review: status shows the state of each lane (read-only); "
-            "object, report, waive, continue and decide write the DB "
+            "object, waive, continue and decide write the DB "
             "(object starts a re-check; waive and decide start a model check of the user's own words)"
         ),
     )
-    p_prv.add_argument("action", choices=("status", "object", "decide", "report", "waive", "continue"))
-    p_prv.add_argument("--plan", dest="plan", default=None, help="Plan path; without it, list the reviews still running")
+    p_prv.add_argument("action", choices=("status", "object", "decide", "waive", "continue"))
+    p_prv.add_argument(
+        "--plan", dest="plan", default=None, help="Plan path; without it, list the three-lane reviews still running"
+    )
     p_prv.add_argument("--finding", dest="finding", action="append", default=None, help="Finding ID (object / decide / waive)")
     p_prv.add_argument(
         "--reason-file", dest="reason_file", action="append", default=None,
@@ -1460,7 +1478,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_prv.add_argument("--rerun", dest="rerun", action="store_true", help="object: run the pending rechecks again")
     p_prv.add_argument("--quote", dest="quote", default=None, help="The user's own words, exactly as typed")
-    p_prv.add_argument("--part", dest="part", type=int, choices=(1, 2), default=None, help="Plan part (continue)")
+    p_prv.add_argument("--part", dest="part", type=int, choices=(1,), default=None, help="Plan part (continue): only Part 1 has a round cap")
     p_prv.add_argument(
         "--author-family",
         dest="author_family",

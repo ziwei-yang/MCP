@@ -6,6 +6,7 @@ children run in the same process.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -646,6 +647,169 @@ def test_explicit_worker_is_advisory_only(tmp_path: Path, monkeypatch: pytest.Mo
     assert row["converged"] == 0
     # A point-named model does not take part in the three lanes.
     assert [lane for lane, _wid in spawned] == []
+
+
+# ---------------------------------------------------------------- 审第 2 部分一直是两路（T28）
+
+
+ALL_OK = {
+    wid: {"ok": True, "reply": OK_REPLY}
+    for wid in ("opus_acc01", "neo_acc01", "minimax_acc01", "glm_acc01", "deepseek_acc01", "codex_acc01")
+}
+IMPL_QUESTION = "验收用的数从哪里取还没说"
+
+
+def _capture_prompts(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """记下每个假模型真正收到的任务书。"""
+    got: list[str] = []
+    orig = _MockAdapter.prepare_pinned_execution
+
+    def _wrapped(self: _MockAdapter, *args: Any, **kwargs: Any) -> LaunchPlan:
+        got.append(args[5])
+        return orig(self, *args, **kwargs)
+
+    monkeypatch.setattr(_MockAdapter, "prepare_pinned_execution", _wrapped)
+    return got
+
+
+def _part2_rig(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, impl: bool
+) -> tuple[BrokerService, Path, Path, list[tuple[str, str]], list[str], str]:
+    """开着新审核、第 1 部分三路通过，按需要留下一条实现问题。返回里最后一项是它的编号。"""
+    svc, repo, plan, _ = _setup(tmp_path, monkeypatch, behavior=ALL_OK)
+    spawned: list[tuple[str, str]] = []
+    _fake_child_runner(svc, monkeypatch, spawned)
+    prompts = _capture_prompts(monkeypatch)
+    task = svc.create_task(
+        role="plan_review", prompt="审第 1 部分", workdir=str(repo), plan_path="wip/plan.md", plan_part=1
+    )
+    svc.run_turn(task["task_id"], 1)
+    row = svc.db.get_plan_review(task["task_id"], 1)
+    assert row is not None and (row["scheme"], row["status"]) == ("triple", "converged"), row["reason"]
+    qid = ""
+    if impl:
+        svc.db.insert_plan_findings(
+            int(row["id"]),
+            "forward2",
+            [{"kind": "impl_question", "reason": IMPL_QUESTION, "must_fix": False, "status": "open", "locator": "x"}],
+        )
+        with svc.db.readonly() as conn:
+            fid = conn.execute("SELECT MAX(id) FROM plan_findings").fetchone()[0]
+        qid = f"Q{int(fid)}"
+    spawned.clear()
+    prompts.clear()
+    return svc, repo, plan, spawned, prompts, qid
+
+
+def _submit_part2(svc: BrokerService, repo: Path, **kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    task = svc.create_task(
+        role="plan_review", prompt="审第 2 部分", workdir=str(repo), plan_path="wip/plan.md", plan_part=2, **kwargs
+    )
+    res = svc.run_turn(task["task_id"], 1)
+    row = svc.db.get_plan_review(task["task_id"], 1)
+    assert row is not None
+    return res, dict(row)
+
+
+def test_part2_runs_dual_review_not_triple_when_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, repo, _plan, spawned, _prompts, _qid = _part2_rig(tmp_path, monkeypatch, impl=False)
+    res, row = _submit_part2(svc, repo)
+    assert "dual_review" in res["summary"] and "triple_review" not in res["summary"]
+    assert (row["scheme"], row["status"], row["review_mode"]) == ("legacy", "converged", "dual")
+    # 两个子任务都不是三路里的哪一路：没有反方，也不写三路的表。
+    assert [lane for lane, _wid in spawned] == ["", ""]
+    assert svc.db.get_lane_rows(int(row["id"])) == []
+    # 读结果也不多出三路的字段。
+    assert "review_scheme" not in svc.get_result(row["review_task_id"], 1)["plan_review"]
+
+
+def test_part2_named_worker_not_advisory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """点名单模型审第 2 部分照现有单路结算：能收敛，不落参考意见。"""
+    svc, repo, _plan, spawned, _prompts, _qid = _part2_rig(tmp_path, monkeypatch, impl=False)
+    _res, row = _submit_part2(svc, repo, worker="opus_acc01")
+    assert (row["status"], row["converged"], row["review_mode"]) == ("converged", 1, "single")
+    assert spawned == []
+
+
+def test_run_triple_turn_only_takes_part1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_broker import plan_triple
+
+    svc, repo, _plan, _spawned, _prompts, _qid = _part2_rig(tmp_path, monkeypatch, impl=False)
+    task = svc.create_task(
+        role="plan_review", prompt="审第 2 部分", workdir=str(repo), plan_path="wip/plan.md", plan_part=2
+    )
+    task_row, turn = svc.db.get_task_and_turn(task["task_id"], 1)
+    row = svc.db.get_plan_review(task["task_id"], 1)
+    with pytest.raises(ValueError):
+        plan_triple.run_triple_turn(svc, task_row, turn, row)
+    assert svc.db.get_task_and_turn(task["task_id"], 1)[1]["status"] == "queued"
+
+
+def test_part2_dual_prompt_receives_part1_impl_questions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, repo, _plan, _spawned, prompts, qid = _part2_rig(tmp_path, monkeypatch, impl=True)
+    _submit_part2(svc, repo)
+    assert len(prompts) == 2
+    for prompt in prompts:
+        assert "第 1 部分留给第 2 部分核对的实现问题" in prompt
+        assert f"- {qid}：{IMPL_QUESTION}" in prompt
+        assert "IMPL_CHECK" not in prompt
+    # 开关关着：任务书和从前一样，不带这份清单。
+    svc.db.set_plan_gate_scheme("legacy")
+    prompts.clear()
+    _submit_part2(svc, repo)
+    assert len(prompts) == 2 and all("实现问题" not in p for p in prompts)
+    svc.db.set_plan_gate_scheme("triple")
+    # 审第 1 部分的不带这一节。
+    prompts.clear()
+    task = svc.create_task(
+        role="plan_review", prompt="再审第 1 部分", workdir=str(repo), plan_path="wip/plan.md", plan_part=1
+    )
+    svc.run_turn(task["task_id"], 1)
+    assert prompts and all("第 1 部分留给第 2 部分核对的实现问题" not in p for p in prompts)
+
+
+def test_part2_dual_prompt_unchanged_when_no_impl_questions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """清单为空时，附加段和 T28 之前逐字节相同（指纹取自改之前的代码）。"""
+    from agent_broker.plan_review import build_plan_review_prompt_section
+
+    before = {1: "e7df2f59ad8c932159956a3f47268fabc22cc62838c519a13b928bd1d098891a", 2: "07cb437546c4be70a9b2767b276367ac4fec34c79fb613587e79cf227bddbda4"}
+    for part, sha in before.items():
+        assert hashlib.sha256(build_plan_review_prompt_section("/r/p.md", part).encode()).hexdigest() == sha
+        assert build_plan_review_prompt_section("/r/p.md", part, impl_questions=()) == (
+            build_plan_review_prompt_section("/r/p.md", part)
+        )
+    svc, repo, plan, _spawned, prompts, _qid = _part2_rig(tmp_path, monkeypatch, impl=False)
+    _submit_part2(svc, repo)
+    section = build_plan_review_prompt_section(str(plan.resolve()), 2)
+    assert len(prompts) == 2
+    for prompt in prompts:
+        assert section in prompt and "实现问题" not in prompt
+
+
+def test_part2_dual_prompt_tells_how_to_prove_unsolved_impl_question() -> None:
+    from agent_broker.plan_review import build_plan_review_prompt_section
+
+    base = build_plan_review_prompt_section("/r/p.md", 2)
+    text = build_plan_review_prompt_section(
+        "/r/p.md", 2, impl_questions=(("Q12", IMPL_QUESTION), ("Q15", "第一行\n第二行"))
+    )
+    assert text.startswith(base)
+    extra = text[len(base):]
+    assert f"- Q12：{IMPL_QUESTION}\n" in extra and "- Q15：第一行 第二行\n" in extra
+    # 没解决的要写清三样；写不出第 ② 样的不许报成 P0、P1。
+    for mark in ("①", "②", "③"):
+        assert mark in extra
+    assert "查了第 2 部分哪几节" in extra
+    assert "什么输入、什么状态、什么先后次序" in extra and "一步步走到" in extra
+    assert "实际后果" in extra
+    assert "写不出第②样的，不许报成 P0、P1，降为 P2" in extra
+
 
 # ---------------------------------------------------------------- adapters and GC
 
