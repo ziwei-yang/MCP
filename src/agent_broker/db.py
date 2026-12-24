@@ -381,6 +381,9 @@ CREATE TABLE IF NOT EXISTS plan_objections (
     created_at REAL NOT NULL,
     updated_at REAL,
     counted_side TEXT,
+    rule_change TEXT,
+    rule_effective_from TEXT,
+    decision_binding TEXT,
     plan_part INTEGER,
     recheck_kind TEXT,
     recheck_state TEXT,
@@ -389,10 +392,7 @@ CREATE TABLE IF NOT EXISTS plan_objections (
     recheck_reason TEXT,
     recheck_error TEXT,
     rule_gap_flag INTEGER NOT NULL DEFAULT 0,
-    rule_change TEXT,
     rule_change_text TEXT,
-    rule_effective_round INTEGER,
-    binding TEXT,
     reported_at REAL,
     notice_id INTEGER,
     asked_at REAL,
@@ -796,10 +796,14 @@ def _balance_api_source() -> str:
     return BALANCE_API_SOURCE
 
 
-# T13 (plan 4.3 / 4.10): columns an old plan_objections table gets on upgrade. The
-# same columns are in SCHEMA_SQL for a new database.
-PLAN_OBJECTION_T13_COLUMNS: tuple[tuple[str, str], ...] = (
-    ("plan_part", "INTEGER"),  # 审的是第几部分
+# 计划 4.3 / 4.10：旧库升级时 plan_objections 补齐的全部列（合并 T12 / T13 / T14，每列只加一次，
+# 和上面 SCHEMA_SQL 一一对应）。列名和取值以 T14 接合表为准，T13 多出来的列一并保留。
+PLAN_OBJECTION_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("counted_side", "TEXT"),  # 规则没管到或没写清时这次按哪边算：作者 / 审核
+    ("rule_change", "TEXT"),  # 规则库改动：新号 / 保持原号改写法
+    ("rule_effective_from", "TEXT"),  # 规则改动从哪一轮送审起管
+    ("decision_binding", "TEXT"),  # 结论绑定方式：text / meaning
+    ("plan_part", "INTEGER"),  # 审的是第几部分：1 / 2
     ("recheck_kind", "TEXT"),  # 复核用哪种模板：violation / logic / impl
     ("recheck_state", "TEXT"),  # 复核有没有跑成：跑成 / 没跑成 / 排不出复核模型
     ("recheck_task_id", "TEXT"),
@@ -807,10 +811,7 @@ PLAN_OBJECTION_T13_COLUMNS: tuple[tuple[str, str], ...] = (
     ("recheck_reason", "TEXT"),
     ("recheck_error", "TEXT"),
     ("rule_gap_flag", "INTEGER NOT NULL DEFAULT 0"),  # 复核模型标的「像规则缺口」
-    ("rule_change", "TEXT"),  # 规则库改动：新号 / 保持原号改写法
-    ("rule_change_text", "TEXT"),
-    ("rule_effective_round", "INTEGER"),  # 规则改动从哪一轮送审起管
-    ("binding", "TEXT"),  # 结论绑定方式：text / meaning
+    ("rule_change_text", "TEXT"),  # 规则改动说明原文
     ("reported_at", "REAL"),  # 事后报给使用者的时间
     ("notice_id", "INTEGER"),  # 交使用者那一次询问（plan_notices 的行）
     ("asked_at", "REAL"),
@@ -818,6 +819,8 @@ PLAN_OBJECTION_T13_COLUMNS: tuple[tuple[str, str], ...] = (
     ("user_quote_id", "INTEGER"),
     ("decision_quote", "TEXT"),
 )
+# 保留旧常量名，避免现有引用断掉。
+PLAN_OBJECTION_T13_COLUMNS = PLAN_OBJECTION_EXTRA_COLUMNS
 
 
 class BrokerDBError(RuntimeError):
@@ -937,15 +940,19 @@ class BrokerDB:
                 ):
                     if pr_col not in pr_cols:
                         conn.execute(f"ALTER TABLE plan_reviews ADD COLUMN {pr_col} {pr_type}")
-                # T8: the objection's own state column (pending -> to the user -> settled).
+                # T8 + T12 + T13 + T14：plan_objections 全部升级列合在一处，每列只加一次。
                 obj_cols = {row["name"] for row in conn.execute("PRAGMA table_info(plan_objections)").fetchall()}
                 if "status" not in obj_cols:
                     conn.execute(
                         "ALTER TABLE plan_objections ADD COLUMN status TEXT NOT NULL DEFAULT '待核对'"
                     )
+                    obj_cols.add("status")
+                for obj_col, obj_type in PLAN_OBJECTION_EXTRA_COLUMNS:
+                    if obj_col not in obj_cols:
+                        conn.execute(f"ALTER TABLE plan_objections ADD COLUMN {obj_col} {obj_type}")
+                        obj_cols.add(obj_col)
                 # T14: a user quote records how it binds (rule text fingerprint or the rule's
-                # meaning) and where it came from; a user's decision on an objection records
-                # what was decided. All additive.
+                # meaning) and where it came from. All additive.
                 uq_cols = {row["name"] for row in conn.execute("PRAGMA table_info(user_quotes)").fetchall()}
                 for uq_col, uq_type in (
                     ("binding", "TEXT NOT NULL DEFAULT 'text'"),
@@ -954,20 +961,6 @@ class BrokerDB:
                 ):
                     if uq_col not in uq_cols:
                         conn.execute(f"ALTER TABLE user_quotes ADD COLUMN {uq_col} {uq_type}")
-                # "Which side it counts for this time" is counted_side (added below, read by
-                # the judgment); there is no second column for the same thing.
-                for obj_col in ("rule_change", "rule_effective_from", "decision_binding"):
-                    if obj_col not in obj_cols:
-                        conn.execute(f"ALTER TABLE plan_objections ADD COLUMN {obj_col} TEXT")
-                # T12: what the judgment (plan 4.9) reads. "规则没管到" needs the side it
-                # counts for this time; a settled / waived finding carries what its
-                # conclusion is bound to (rule body fingerprint or the rule's meaning).
-                if "counted_side" not in obj_cols:
-                    conn.execute("ALTER TABLE plan_objections ADD COLUMN counted_side TEXT")
-                # T13: what the objection flow (plan 4.10) records on each objection.
-                for obj_col, obj_type in PLAN_OBJECTION_T13_COLUMNS:
-                    if obj_col not in obj_cols:
-                        conn.execute(f"ALTER TABLE plan_objections ADD COLUMN {obj_col} {obj_type}")
                 pf_cols = {row["name"] for row in conn.execute("PRAGMA table_info(plan_findings)").fetchall()}
                 for pf_col, pf_type in (
                     ("detail_json", "TEXT"),
@@ -3051,15 +3044,16 @@ class BrokerDB:
         lane: str,
         worker_id: str,
         prompt: str,
+        workdir: str | None = None,
+        title: str | None = None,
+        origin: str | None = None,
         now: float | None = None,
     ) -> str:
-        """Create one read-only child task for a check that is not one of the three lanes.
+        """建一个只读的核对／复核子任务（quote_check 或 recheck），它不是三路里的一路。
 
-        Used for the user-quote check (review_lane = quote_check). The child carries
-        review_lane so it can be told apart, and its prompt is the complete taskbook.
-        Unlike add_lane_child this writes no plan_lanes row: the check is not a lane of
-        the round, so it never shows up in the lane status, the lane statistics or the
-        "are all three lanes there" decision.
+        子任务的 review_lane 填 quote_check 或 recheck，prompt 就是完整任务书，runner 原样发出。
+        和 add_lane_child 不同，这里不写 plan_lanes：它不进各路状态、不进三路统计，也不影响
+        「三路齐不齐」的判定。workdir / title / origin 不给就沿用父任务的值。
         """
         ts = time.time() if now is None else now
         with self.immediate() as conn:
@@ -3067,25 +3061,29 @@ class BrokerDB:
             if parent is None:
                 raise BrokerDBError(ErrorCode.PERMISSION_ERROR, f"Unknown task_id {parent_task_id}")
             child_id = f"t-{uuid.uuid4().hex[:10]}"
+            task_repo = str(workdir) if workdir is not None else parent["repo_root"]
+            task_workdir = str(workdir) if workdir is not None else parent["workdir"]
+            task_title = str(title) if title is not None else parent["title"]
             conn.execute(
                 "INSERT INTO tasks("
                 "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
                 "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
-                "title, caller, step, requested_worker, parent_task_id, review_lane, created_at, updated_at"
-                ") VALUES (?, ?, 'read_only', ?, ?, ?, ?, 1, 'none', NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "title, caller, step, requested_worker, parent_task_id, review_lane, origin, created_at, updated_at"
+                ") VALUES (?, ?, 'read_only', ?, ?, ?, ?, 1, 'none', NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     child_id,
                     parent["role"],
-                    parent["repo_root"],
-                    parent["workdir"],
+                    task_repo,
+                    task_workdir,
                     parent["target_branch"],
                     parent["base_oid"],
-                    parent["title"],
+                    task_title,
                     parent["caller"],
                     parent["step"],
                     worker_id,
                     parent_task_id,
                     str(lane),
+                    origin,
                     ts,
                     ts,
                 ),

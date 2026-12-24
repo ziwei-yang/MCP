@@ -365,13 +365,21 @@ def _cmd_mainchat_scan(ns: argparse.Namespace) -> int:
     return 0
 
 
+def _cli_plan_review_settings_path() -> Path:
+    """和 runner.plan_review_settings() 走同一个取法：环境变量 → config.yaml 旁边 → 默认目录。"""
+    from agent_broker.config import plan_review_settings_path
+    from agent_broker.runner import default_config_path
+
+    return plan_review_settings_path(default_config_path())
+
+
 def _triple_enable_blockers(db: BrokerDB, shared_dict_path: str | None) -> list[str]:
     """What is still missing before the new (three-lane) review may be switched on."""
     from agent_broker import plan_review as pr
-    from agent_broker.config import load_plan_review_settings, plan_review_settings_path
+    from agent_broker.config import load_plan_review_settings
     from agent_broker.rule_book import rules_repo_from_dictionary_path
 
-    settings, _warnings = load_plan_review_settings(plan_review_settings_path())
+    settings, _warnings = load_plan_review_settings(_cli_plan_review_settings_path())
     rules_repo = None
     if shared_dict_path:
         rules_repo = rules_repo_from_dictionary_path(Path(shared_dict_path))
@@ -663,6 +671,7 @@ def _plan_review_object(ns: argparse.Namespace, svc: BrokerService, *, rechecker
     """
     from agent_broker import plan_objection as po
 
+    author_family = getattr(ns, "author_family", None)
     if getattr(ns, "rerun", False):
         identity = _plan_identity(getattr(ns, "plan", None))
         result = po.rerun_rechecks(
@@ -670,6 +679,7 @@ def _plan_review_object(ns: argparse.Namespace, svc: BrokerService, *, rechecker
             plan_repo_root=identity.plan_repo_root if identity else None,
             plan_rel_path=identity.plan_rel_path if identity else None,
             rechecker=rechecker,
+            author_family=author_family,
         )
     else:
         findings = [str(f) for f in (getattr(ns, "finding", None) or [])]
@@ -686,7 +696,7 @@ def _plan_review_object(ns: argparse.Namespace, svc: BrokerService, *, rechecker
             except (OSError, UnicodeDecodeError) as exc:
                 return _err(f"理由文件读不出来：{exc}")
             items.append((int(number), reason))
-        result = po.file_objections(svc, items, rechecker=rechecker)
+        result = po.file_objections(svc, items, rechecker=rechecker, author_family=author_family)
     if getattr(ns, "as_json", False):
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
@@ -700,29 +710,6 @@ def _plan_review_object(ns: argparse.Namespace, svc: BrokerService, *, rechecker
         if result.get("rejudge"):
             print("重算最新一轮：" + str(result["rejudge"].get("reason") or ""))
     return 1 if result["refused"] else 0
-
-
-def _plan_review_decide(ns: argparse.Namespace, svc: BrokerService, *, reader: Any = None) -> int:
-    """`plan-review decide --finding <问题 ID> [--quote "<使用者原话>"]`：登记使用者对一条异议的决定（T13）。
-
-    命令里不写选哪一边，由原话核对（T14）读出来。退出码：0 登记了，1 没登记（留在「待使用者定」）。
-    """
-    from agent_broker import plan_objection as po
-
-    number = str(getattr(ns, "finding", "") or "").strip().lstrip("Ff")
-    if not number.isdigit():
-        return _err("plan-review decide 要给 --finding <问题 ID>")
-    result = po.register_user_decision(svc, int(number), quote=getattr(ns, "quote", None), reader=reader)
-    if getattr(ns, "as_json", False):
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-    elif result["decided"]:
-        side = f"，这次按{result['counted_side']}一边算" if result.get("counted_side") else ""
-        print(f"问题 F{number}：已登记使用者的决定「{result['decision']}」{side}。")
-        if result.get("rejudge"):
-            print("重算最新一轮：" + str(result["rejudge"].get("reason") or ""))
-    else:
-        print(f"问题 F{number}：没有登记。{result['reason']}")
-    return 0 if result["decided"] else 1
 
 
 def _plan_identity(plan: str | None) -> Any:
@@ -757,29 +744,27 @@ _PLAN_REVIEW_WRITE_ACTIONS: dict[str, Any] = {
 }
 
 
-
-
 def _plan_review_overview(conn: Any, plan: str | None) -> dict[str, Any]:
     """`plan-review status` 在各路情况之外多显示的部分（T14）。只读。"""
     from agent_broker import user_quotes as uq
-    from agent_broker.config import PlanReviewSettings, load_plan_review_settings, plan_review_settings_path
+    from agent_broker.config import PlanReviewSettings, load_plan_review_settings
 
     try:
-        settings, _warnings = load_plan_review_settings(plan_review_settings_path())
+        settings, _warnings = load_plan_review_settings(_cli_plan_review_settings_path())
     except Exception:
         settings = PlanReviewSettings()
     return uq.status_overview(conn, plan=plan, parent_gone_minutes=settings.parent_gone_minutes)
 
 
 def _cmd_plan_review_write(ns: argparse.Namespace) -> int:
-    """`agent-broker plan-review waive|continue|decide`：使用者原话放行、加一轮、定异议（T14）。
+    """`agent-broker plan-review waive|continue|decide`：使用者原话放行、加一轮、定异议（T14 + T13 统一入口）。
 
     命令里只给原话，不写「使用者已同意」这类结论：原话要在对话记录里对得上，
-    放行和定异议还要由作者以外的一方核对。没成的返回码是 1。
+    放行和定异议还要由作者以外的一方核对（--author-family 必填）。没成的返回码是 1。
     """
     from agent_broker import plan_review as pr
     from agent_broker import user_quotes as uq
-    from agent_broker.config import PlanReviewSettings, load_plan_review_settings, plan_review_settings_path
+    from agent_broker.config import PlanReviewSettings, load_plan_review_settings
     from agent_broker.db import BrokerDB
     from agent_broker.rule_book import rules_repo_from_dictionary_path
 
@@ -788,8 +773,17 @@ def _cmd_plan_review_write(ns: argparse.Namespace) -> int:
     if isinstance(finding, (list, tuple)):
         finding = finding[0] if finding else None
     quote = getattr(ns, "quote", None)
-    if action in ("waive", "decide") and finding is None:
-        return _err(f"plan-review {action} 要带 --finding <问题 ID>")
+    author_family = (getattr(ns, "author_family", None) or "").strip()
+    finding_num: int | None = None
+    if action in ("waive", "decide"):
+        if finding is None:
+            return _err(f"plan-review {action} 要带 --finding <问题 ID>")
+        raw_num = str(finding).strip().lstrip("Ff")
+        if not raw_num.isdigit():
+            return _err(f"问题 ID 认不出来：{finding}")
+        finding_num = int(raw_num)
+        if not author_family:
+            return _err(f"plan-review {action} 必须带 --author-family <作者模型家族>，守住作者以外的一方核对")
     if action in ("waive", "continue") and not (quote or "").strip():
         return _err(f"plan-review {action} 要带 --quote \"<使用者原话>\"")
     if action == "continue" and (not getattr(ns, "plan", None) or getattr(ns, "part", None) is None):
@@ -800,7 +794,7 @@ def _cmd_plan_review_write(ns: argparse.Namespace) -> int:
         return _err(f"找不到库：{db_path}")
     db = BrokerDB(db_path)
     try:
-        settings, _warnings = load_plan_review_settings(plan_review_settings_path())
+        settings, _warnings = load_plan_review_settings(_cli_plan_review_settings_path())
     except Exception:
         settings = PlanReviewSettings()
     _enabled, shared_dict = db.get_plan_gate_settings()
@@ -816,15 +810,17 @@ def _cmd_plan_review_write(ns: argparse.Namespace) -> int:
         state_dir=state_dir,
         config=_load_config_readonly(),
         service_factory=_service,
-        author_family=getattr(ns, "author_family", None),
+        author_family=author_family or None,
         lookback_days=settings.quote_lookback_days,
         rules_repo=rules_repo_from_dictionary_path(Path(shared_dict)) if shared_dict else None,
         settings=settings,
     )
     if action == "waive":
-        out = uq.waive(db, env, finding_id=int(finding), quote=str(quote))
+        assert finding_num is not None
+        out = uq.waive(db, env, finding_id=finding_num, quote=str(quote))
     elif action == "decide":
-        out = uq.decide(db, env, finding_id=int(finding), quote=quote if (quote or "").strip() else None)
+        assert finding_num is not None
+        out = uq.decide(db, env, finding_id=finding_num, quote=quote if (quote or "").strip() else None)
     else:
         try:
             ident = pr.resolve_plan_identity(str(ns.plan), base_repo_root=Path.cwd())
@@ -939,11 +935,11 @@ def _plan_exam_rules_repo(ns: argparse.Namespace, sdir: Path) -> Path | None:
 def _cmd_plan_exam(ns: argparse.Namespace) -> int:
     """plan-exam: line 1 is JSON, the following lines a short Chinese summary. Exit 0 ok, 1 not ok, 2 unusable."""
     from agent_broker import plan_exam as px
-    from agent_broker.config import load_plan_review_settings, plan_review_settings_path
+    from agent_broker.config import load_plan_review_settings
     from agent_broker.db import BrokerDB
 
     sdir = _state_dir_arg(ns)
-    settings, _warnings = load_plan_review_settings(plan_review_settings_path())
+    settings, _warnings = load_plan_review_settings(_cli_plan_review_settings_path())
     action = ns.exam_cmd
 
     if action == "import":

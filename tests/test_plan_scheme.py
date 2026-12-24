@@ -955,3 +955,30 @@ def test_plan_notice_write_function(tmp_path: Path) -> None:
     assert db.mark_plan_notice_delivered(notice_id) is False
     notices2 = db.list_plan_notices()
     assert notices2[0]["delivered_at"] is not None
+
+
+def test_triple_enable_blockers_uses_same_plan_review_yaml_as_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """cli._triple_enable_blockers 和 runner.plan_review_settings() 读的是同一份 plan_review.yaml。"""
+    from agent_broker import cli as cli_mod
+    from agent_broker.config import PLAN_REVIEW_SETTINGS_ENV, plan_review_settings_path
+    from agent_broker.runner import default_config_path
+
+    cfg_dir = tmp_path / "custom_cfg"
+    cfg_dir.mkdir()
+    cfg_path = cfg_dir / "config.yaml"
+    cfg_path.write_text("", encoding="utf-8")
+    pr_yaml = cfg_dir / "plan_review.yaml"
+    pr_yaml.write_text(
+        "exam_max_false_positives: 3\nexam_pass_window_days: 14\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv(PLAN_REVIEW_SETTINGS_ENV, raising=False)
+    monkeypatch.setenv("AGENT_BROKER_CONFIG", str(cfg_path))
+    assert cli_mod._cli_plan_review_settings_path() == plan_review_settings_path(default_config_path()) == pr_yaml
+
+    db = _db(tmp_path)
+    blockers = cli_mod._triple_enable_blockers(db, None)
+    # 两项使用者必定的数值已在 custom_cfg/plan_review.yaml 里填好，不会再报它们缺失。
+    assert not any("exam_max_false_positives" in b or "exam_pass_window_days" in b for b in blockers)

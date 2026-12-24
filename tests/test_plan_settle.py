@@ -1307,13 +1307,70 @@ def test_cases_without_a_table_row_block(flow: Flow) -> None:
     first = flow.submit(adv={57: S_BAD}, f1={"rules": {68: S_OTHER}})
     gap = flow.one(first, source="adversary", kind="violation")
     odd = flow.one(first, source="forward1", kind="violation")
-    # 使用者判「规则没管到」但没定这次按哪边算；异议「已定」却没有使用者的决定。
+    # 使用者判「规则没管到或没写清」但没定这次按哪边算；异议「已定」却没有使用者的决定。
     flow.object(gap["id"], status=prv.OBJECTION_STATUS_SETTLED, user_decision=pl.USER_DECISION_RULE_GAP)
     flow.object(odd["id"], status=prv.OBJECTION_STATUS_SETTLED)
     for row in (gap, odd):
         item = flow.verdict(first, row["id"])
         assert item.row == pl.ROW_NONE and item.blocks
         assert item.reason == pl.BLOCK_REASON_MUST_FIX
+
+
+def test_part2_objection_waiting_for_user_blocks(flow: Flow) -> None:
+    """审第 2 部分的异议停在「待使用者定」：表里没有对应行，一律挡。"""
+    flow.pass_part1()
+    first = flow.submit(2, adv={57: S2_BAD})
+    finding = flow.one(first, kind="violation")
+    flow.object(finding["id"], status=prv.OBJECTION_STATUS_TO_USER)
+    judgment = flow.judge(first)
+    item = flow.verdict(first, finding["id"])
+    assert not judgment.passed
+    assert item.row == pl.ROW_NONE and item.blocks
+    assert item.reason == pl.BLOCK_REASON_OBJECTION
+
+
+def test_unknown_recheck_verdict_or_objection_status_blocks(flow: Flow) -> None:
+    """审第 2 部分复核结论认不出、或者异议状态认不出：表里没有对应行，一律挡。"""
+    flow.pass_part1()
+    first = flow.submit(2, adv={57: S2_BAD}, f1={"rules": {68: S2_OTHER}})
+    bad_verdict = flow.one(first, source="adversary", kind="violation")
+    bad_status = flow.one(first, source="forward1", kind="violation")
+    flow.object(bad_verdict["id"], status=prv.OBJECTION_STATUS_SETTLED, review_verdict="认不出的结论")
+    flow.object(bad_status["id"], status="认不出的状态")
+    item_v = flow.verdict(first, bad_verdict["id"])
+    assert item_v.row == pl.ROW_NONE and item_v.blocks
+    assert item_v.reason == pl.BLOCK_REASON_MUST_FIX
+    item_s = flow.verdict(first, bad_status["id"])
+    assert item_s.row == pl.ROW_NONE and item_s.blocks
+    assert item_s.reason == pl.BLOCK_REASON_OBJECTION
+
+
+def test_unreadable_rule_book_voids_rule_bound_decisions(flow: Flow) -> None:
+    """规则库读不到时，绑了规则（无论 text 还是 meaning）的已定／已放行一律不算已定，再报照挡。"""
+    first = flow.submit(adv={57: S_BAD}, f1={"rules": {68: S_OTHER}})
+    by_text = flow.one(first, source="adversary", kind="violation")
+    by_meaning = flow.one(first, source="forward1", kind="violation")
+    ptr.mark_same_place(
+        flow.db,
+        by_text["id"],
+        ps.FINDING_STATUS_SETTLED,
+        binding=pl.BINDING_TEXT,
+        rule_body_hash=flow.book.rules[57].body_hash,
+    )
+    ptr.mark_same_place(
+        flow.db,
+        by_meaning["id"],
+        ps.FINDING_STATUS_WAIVED,
+        binding=pl.BINDING_MEANING,
+        rule_body_hash=flow.book.rules[68].body_hash,
+    )
+    assert flow.judge(first).passed
+    # 规则库读不到（book=None）：两条绑了规则的结论都不再算数，照挡。
+    unreadable = ptr.judge_review(flow.svc, int(first["id"]), book=None)
+    assert not unreadable.passed
+    items = {item.finding_id: item for item in unreadable.items}
+    assert items[by_text["id"]].row == pl.ROW_RULE_TEXT_CHANGED and items[by_text["id"]].blocks
+    assert items[by_meaning["id"]].row == pl.ROW_MEANING_VOIDED and items[by_meaning["id"]].blocks
 
 
 # ---------------------------------------------------------------------------

@@ -728,11 +728,6 @@ def test_s1_new_plan_from_first_submission_to_apply(world: World) -> None:
     assert recorded["part1_review_task_id"] == r1.task_id and recorded["review_task_id"] == r3.task_id
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="查出的问题 1：plan_triple.run_lanes 在第 1 轮回答没通过核对时直接把这一路记成作废，"
-    "不发补答（计划 4.8：缺的、错的要续同一个会话补答，每批最多 2 次）",
-)
 def test_reask_in_first_batch_keeps_the_lane(world: World) -> None:
     """4.8「补答」：第 1 批答漏了一条，也是续同一个会话补答，不是直接作废换模型。"""
     w = world
@@ -745,11 +740,6 @@ def test_reask_in_first_batch_keeps_the_lane(world: World) -> None:
     assert r.row["status"] == "converged", r.row["reason"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="查出的问题 1（同一处代码）：正向只有一批，第 1 轮回答没通过核对就直接作废，"
-    "所以正向永远得不到补答（计划 4.8：P0、P1 缺「怎么发生」就让它补）",
-)
 def test_forward_reask_keeps_the_lane(world: World) -> None:
     """4.8：正向的 P1 缺「怎么发生」就让它补，补上了这一路照样有效。"""
     w = world

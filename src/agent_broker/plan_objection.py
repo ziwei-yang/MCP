@@ -52,6 +52,7 @@ NOTICE_ASK = "objection_ask"  # 审第 1 部分：请使用者定
 NOTICE_REPORT = "objection_report"  # 审第 2 部分：事后报
 NOTICE_REPEAT = "objection_repeat"  # 驳回过的没排出复核，按同一处处理
 NOTICE_REUSED = "decision_reused"  # 有一条例外被沿用（和 T12 用同一个种类）
+NOTICE_SAME_PLACE_NEW = "same_place_counted_new"  # 换说法的新报没法确认是不是同一处，按新问题计入
 
 OVER_LIMIT_PREFIX = "字数超限｜"
 _LOGIC_KINDS = (pl.KIND_P0, pl.KIND_P1)
@@ -77,6 +78,7 @@ class RecheckRequest:
     # 每条异议的材料：finding_id、template、rule_body、plan_sections、original、author_reason。
     items: tuple[Mapping[str, Any], ...] = ()
     title: str = ""
+    parent_task_id: str | None = None
 
     @property
     def finding_ids(self) -> tuple[int, ...]:
@@ -113,19 +115,32 @@ class BrokerRechecker:
         self.timeout_s = float(timeout_s)
 
     def __call__(self, request: RecheckRequest) -> RecheckReply:
-        # 起子进程、读完整回答沿用考试那一套（T16），只是任务按复核建。
+        # 和 quote_check 走同一条路：有父审核任务时用 db.add_check_child（不写 plan_lanes，
+        # 不进三路统计），review_lane=recheck 在 PROMPT_CARRIED_LANES 里原样发任务书，
+        # 完整回答用 plan_exam.full_reply_text 读回。
         asker = px.BrokerAsker(
             self.service, self.config, request.worker_id, run_child=self._run_child, timeout_s=self.timeout_s
         )
         task_id: str | None = None
         try:
             Path(request.workdir).mkdir(parents=True, exist_ok=True)
-            task_id = self.service.db.create_recheck_task(
-                workdir=request.workdir,
-                prompt=request.prompt,
-                worker_id=request.worker_id,
-                title=request.title or "异议复核",
-            )
+            if request.parent_task_id:
+                task_id = self.service.db.add_check_child(
+                    request.parent_task_id,
+                    lane="recheck",
+                    worker_id=request.worker_id,
+                    prompt=request.prompt,
+                    workdir=request.workdir,
+                    title=request.title or "异议复核",
+                    origin="plan_recheck",
+                )
+            else:
+                task_id = self.service.db.create_recheck_task(
+                    workdir=request.workdir,
+                    prompt=request.prompt,
+                    worker_id=request.worker_id,
+                    title=request.title or "异议复核",
+                )
             asker._run_child(task_id, 1, request.worker_id)
             result = self.service.get_result(task_id, 1)
         except Exception as exc:
@@ -134,7 +149,7 @@ class BrokerRechecker:
             return RecheckReply(
                 ok=False, error_code=str(result.get("error_code") or result.get("status") or "failed"), task_id=task_id
             )
-        text = asker._full_reply(result)
+        text = px.full_reply_text(self.service, request.model, result)
         if not text.strip():
             return RecheckReply(ok=False, error_code="empty_reply", task_id=task_id)
         return RecheckReply(ok=True, text=text, task_id=task_id)
@@ -201,9 +216,16 @@ def pick_recheck_model(
     workers: dict[str, str] = {}
     for worker_id, _family, model in px.exam_candidates(config):
         workers.setdefault(model, worker_id)
-    excluded = {str(f) for f in exclude_families if f}
+    from agent_broker.router import canonical_model_family
+
+    excluded: set[str] = set()
+    for item in exclude_families:
+        raw = str(item or "").strip()
+        if raw:
+            excluded.add(raw)
+            excluded.add(canonical_model_family(raw))
     for family, model in pool:
-        if model not in need or family in excluded:
+        if model not in need or family in excluded or model in excluded:
             continue
         if "fable" in family.lower() or "fable" in model.lower():
             continue
@@ -367,6 +389,7 @@ def _recheck_item(service: Any, entry: Mapping[str, Any], book: Any) -> dict[str
         "original": original_statement(finding),
         "author_reason": str(entry.get("reason") or ""),
         "plan_repo_root": str(finding["plan_repo_root"]),
+        "parent_task_id": str(review.get("review_task_id") or ""),
     }
     if template == "impl":
         questions = dict(
@@ -523,6 +546,8 @@ def ask_same_place(
     service: Any,
     dispatch: _Dispatch,
     pairs: Sequence[tuple[Mapping[str, Any], Sequence[Mapping[str, Any]]]],
+    *,
+    author_family: str | None = None,
 ) -> dict[int, dict[str, Any]]:
     """请复核模型判「是不是同一处」。返回 {新报的问题 ID: {verdict, same_as, why}}。
 
@@ -539,14 +564,16 @@ def ask_same_place(
             "original": original_statement(new),
             "plan_sections": ptr._part_text(review),
             "plan_repo_root": str(new.get("plan_repo_root") or review.get("plan_repo_root") or ""),
+            "parent_task_id": str(review.get("review_task_id") or ""),
             "candidates": [
                 {"finding_id": int(cand["id"]), "original": original_statement(cand)} for cand in candidates
             ],
         }
         groups.setdefault(original_family(service.db, new), []).append(item)
     for family, items in groups.items():
+        excludes = [f for f in (family, author_family) if f]
         picked = (
-            pick_recheck_model(service, "logic", [family], config=dispatch.config) if family is not None else None
+            pick_recheck_model(service, "logic", excludes, config=dispatch.config) if family is not None else None
         )
         if picked is None:
             for item in items:
@@ -554,6 +581,7 @@ def ask_same_place(
                     "verdict": SAME_PLACE_UNSURE, "same_as": None, "why": "这一刻排不出复核模型"
                 }
             continue
+        parent_task_id = next((str(i.get("parent_task_id") or "") for i in items if i.get("parent_task_id")), None)
         reply = dispatch.call(
             RecheckRequest(
                 prompt=build_same_place_prompt(items),
@@ -564,6 +592,7 @@ def ask_same_place(
                 workdir=_recheck_workdir(service, items, TEMPLATE_SAME_PLACE),
                 items=tuple(items),
                 title="异议复核：是不是同一处",
+                parent_task_id=parent_task_id,
             )
         )
         answers = _answers_by_finding(reply.text, [int(i["finding_id"]) for i in items]) if reply.ok else {}
@@ -597,7 +626,14 @@ def _split_reason(reason: str) -> tuple[str, str]:
     return first, text
 
 
-def _refusal(service: Any, dispatch: _Dispatch, finding: dict[str, Any], plain: str) -> str | None:
+def _refusal(
+    service: Any,
+    dispatch: _Dispatch,
+    finding: dict[str, Any],
+    plain: str,
+    *,
+    author_family: str | None = None,
+) -> str | None:
     """这条意见现在能不能提异议；不能就返回一句理由。"""
     db = service.db
     fid = int(finding["id"])
@@ -673,7 +709,7 @@ def _refusal(service: Any, dispatch: _Dispatch, finding: dict[str, Any], plain: 
             and items[int(row["id"])].blocks
         ]
         if candidates:
-            answer = ask_same_place(service, dispatch, [(finding, candidates)])[fid]
+            answer = ask_same_place(service, dispatch, [(finding, candidates)], author_family=author_family)[fid]
             if answer["verdict"] != SAME_PLACE_NO:
                 olds = "、".join(f"F{int(row['id'])}" for row in candidates)
                 db.add_plan_notice(
@@ -691,6 +727,7 @@ def file_objections(
     *,
     rechecker: Rechecker | None = None,
     config: Any = None,
+    author_family: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """登记异议并派复核（`plan-review object`）。items 是（问题 ID, 理由全文）。
@@ -714,7 +751,7 @@ def file_objections(
             refused.append({"finding_id": fid, "reason": "没有这条问题"})
             continue
         plain, full = _split_reason(reason)
-        why = _refusal(service, dispatch, finding, plain)
+        why = _refusal(service, dispatch, finding, plain, author_family=author_family)
         if why is not None:
             refused.append({"finding_id": fid, "reason": why})
             continue
@@ -735,7 +772,7 @@ def file_objections(
                 continue
             cur = conn.execute(
                 "INSERT INTO plan_objections(finding_id, status, author_reason, author_plain, plan_part, "
-                "recheck_kind, binding, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "recheck_kind, decision_binding, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     fid,
                     pr.OBJECTION_STATUS_PENDING,
@@ -756,7 +793,7 @@ def file_objections(
                 )
             batch.append({**entry, "objection_id": int(cur.lastrowid or 0)})
 
-    result = _run_rechecks(service, dispatch, batch, now=ts)
+    result = _run_rechecks(service, dispatch, batch, author_family=author_family, now=ts)
     result["refused"] = refused
     return result
 
@@ -768,6 +805,7 @@ def rerun_rechecks(
     plan_rel_path: str | None = None,
     rechecker: Rechecker | None = None,
     config: Any = None,
+    author_family: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """把停在「待核对」的异议照同一条再派一次复核（主会话做；不另记一条异议）。"""
@@ -787,7 +825,9 @@ def rerun_rechecks(
                 "objection_id": int(row["objection_id"]),
             }
         )
-    result = _run_rechecks(service, _Dispatch(service, rechecker, config), batch, now=now)
+    result = _run_rechecks(
+        service, _Dispatch(service, rechecker, config), batch, author_family=author_family, now=now
+    )
     result["refused"] = []
     return result
 
@@ -797,6 +837,7 @@ def _run_rechecks(
     dispatch: _Dispatch,
     batch: Sequence[Mapping[str, Any]],
     *,
+    author_family: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """派复核、记下结论、照部分结算。返回 {filed, notice, rejudge}。"""
@@ -816,14 +857,18 @@ def _run_rechecks(
 
     outcomes: dict[int, dict[str, Any]] = {}
     for (template, family), group_items in groups.items():
+        excludes = [f for f in (family, author_family) if f]
         picked = (
-            pick_recheck_model(service, template, [family], config=dispatch.config) if family is not None else None
+            pick_recheck_model(service, template, excludes, config=dispatch.config) if family is not None else None
         )
         if picked is None:
             # 排不出复核模型：审第 2 部分照原判改，审第 1 部分照样交使用者。
             for item in group_items:
                 outcomes[int(item["objection_id"])] = {"state": RECHECK_STATE_NO_CHECKER}
             continue
+        parent_task_id = next(
+            (str(i.get("parent_task_id") or "") for i in group_items if i.get("parent_task_id")), None
+        )
         reply = dispatch.call(
             RecheckRequest(
                 prompt=build_recheck_prompt(group_items),
@@ -834,6 +879,7 @@ def _run_rechecks(
                 workdir=_recheck_workdir(service, group_items, template),
                 items=tuple(group_items),
                 title="异议复核：" + "、".join(f"F{int(i['finding_id'])}" for i in group_items),
+                parent_task_id=parent_task_id,
             )
         )
         parsed = parse_recheck_reply(reply.text, group_items) if reply.ok else {}
@@ -961,7 +1007,7 @@ _OBJECTION_SQL = (
     "SELECT o.id AS objection_id, o.status AS status, o.author_reason, o.author_plain, o.plan_part AS obj_part, "
     "o.review_model, o.review_verdict, o.recheck_state, o.recheck_error, o.recheck_kind, o.recheck_reason, "
     "o.rule_gap_flag, o.user_decision, o.counted_side, o.rule_change, o.rule_change_text, "
-    "o.rule_effective_round, o.binding AS obj_binding, o.reported_at, o.notice_id, o.asked_at, "
+    "o.rule_effective_from, o.decision_binding AS obj_binding, o.reported_at, o.notice_id, o.asked_at, "
     "o.created_at AS objected_at, f.id AS finding_id, f.review_id, f.source, f.kind, f.rule_id, f.rule_quote, "
     "f.plan_quote, f.missing_content, f.reason, f.detail_json, f.locator, f.status AS finding_status, "
     "r.plan_repo_root, r.plan_rel_path, r.plan_part "
@@ -1139,6 +1185,7 @@ class DecisionRequest:
     asked_at: float | None  # 这次询问的产生时间；回答要晚于它
     ask_text: str
     quote: str | None  # 没给就读以前存下的那句（T14）
+    author_family: str | None = None
 
 
 @dataclass
@@ -1146,15 +1193,21 @@ class DecisionReading:
     """原话核对读出来的结果。accepted 为假时这条留在「待使用者定」。"""
 
     accepted: bool
-    decision: str = ""  # 审核对／作者对／规则没管到
-    counted_side: str = ""  # 规则没管到时这次按哪边算：作者／审核
+    decision: str = ""  # 审核对／作者对／规则没管到或没写清
+    counted_side: str = ""  # 规则没管到或没写清时这次按哪边算：作者／审核
     rule_change: str = ""  # 新号／保持原号改写法
     rule_change_text: str = ""
-    effective_round: int | None = None  # 不给就是下一轮送审
+    effective_round: int | None = None  # 轮次号（可选；没给 rule_effective_from 时换算成文字）
+    rule_effective_from: str = ""  # 规则改动从哪一轮送审起管（原文字）
     binding: str = ""  # text（默认）／meaning（使用者写明认的是规则的意思）
     quote: str = ""  # 核对过的使用者原话
     user_quote_id: int | None = None
+    check_model: str | None = None
+    check_result: str | None = None
+    side: str | None = None  # author / reviewer / rule_gap
     pending_check: bool = False  # 原话已存，等模型核对
+    notice_id: int | None = None
+    refused: bool = False
     reason: str = ""
 
 
@@ -1209,26 +1262,46 @@ def mark_needs_reconfirm(
         return int(cur.rowcount or 0)
 
 
-def record_decided_char_count(service: Any, finding: Mapping[str, Any]) -> int | None:
-    """字数超过一页的那一条定了或者放行时，记下当时的字数：以后字数超过这个数就不再算已定。"""
+def record_decided_char_count(
+    service_or_db: Any,
+    finding: Mapping[str, Any],
+    *,
+    settings: Any = None,
+) -> int | None:
+    """字数超过一页的那一条定了或者放行时，记下当时的字数：以后字数超过这个数就不再算已定。
+
+    接受 BrokerService 或 BrokerDB；finding 里如果缺 submitted_path 等审核列，自动按 review_id 补查。
+    """
     if not str(finding.get("locator") or "").startswith(OVER_LIMIT_PREFIX):
         return None
+    db = service_or_db.db if hasattr(service_or_db, "db") else service_or_db
+    submitted_path = finding.get("submitted_path")
+    root = finding.get("plan_repo_root")
+    rel = finding.get("plan_rel_path")
+    if (not submitted_path or not root or not rel) and finding.get("review_id") is not None:
+        review = ptr._review_row(db, int(finding["review_id"])) or {}
+        submitted_path = submitted_path or review.get("submitted_path")
+        root = root or review.get("plan_repo_root")
+        rel = rel or review.get("plan_rel_path")
+    if not submitted_path or not root or not rel:
+        return None
     try:
-        limit = int(service.plan_review_settings().part1_char_limit)
+        cfg = settings if settings is not None else service_or_db.plan_review_settings()
+        limit = int(cfg.part1_char_limit)
     except Exception:
         limit = plan_text.PART1_CHAR_LIMIT
     try:
-        text = Path(str(finding["submitted_path"])).read_text(encoding="utf-8")
+        text = Path(str(submitted_path)).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
     count = int(plan_text.evaluate_part1(text, limit=limit).count)
-    with service.db.immediate() as conn:
+    with db.immediate() as conn:
         rows = conn.execute(
             "SELECT f.id, f.detail_json FROM plan_findings f JOIN plan_reviews r ON r.id=f.review_id "
             "WHERE r.plan_repo_root=? AND r.plan_rel_path=? AND f.locator=? AND f.status IN (?, ?)",
             (
-                str(finding["plan_repo_root"]),
-                str(finding["plan_rel_path"]),
+                str(root),
+                str(rel),
                 str(finding["locator"]),
                 ps.FINDING_STATUS_SETTLED,
                 ps.FINDING_STATUS_WAIVED,
@@ -1244,18 +1317,124 @@ def record_decided_char_count(service: Any, finding: Mapping[str, Any]) -> int |
     return count
 
 
+class _AlreadyDecidedError(RuntimeError):
+    """这条异议刚被别处定过了，不再重复登记。"""
+
+
+def record_user_decision(
+    db: Any,
+    *,
+    objection_id: int,
+    finding_id: int,
+    user_decision: str,
+    counted_side: str | None = None,
+    rule_change: str | None = None,
+    rule_change_text: str | None = None,
+    rule_effective_from: str | None = None,
+    binding: str = pl.BINDING_TEXT,
+    rule_body_hash: str | None = None,
+    quote_id: int | None = None,
+    decision_quote: str | None = None,
+    check_model: str | None = None,
+    now: float | None = None,
+    service: Any = None,
+    settings: Any = None,
+    require_to_user: bool = False,
+) -> list[int]:
+    """全仓唯一一处把使用者对异议的决定写进库（一个事务）：更新异议、结算意见、标同一处。
+
+    返回一并标成已定的问题 ID（审核一边时返回空列表）。
+    取值只收 plan_lanes 的常量：user_decision 是 USER_DECISION_*；counted_side 只在
+    「规则没管到或没写清」时填 COUNTED_SIDE_*；binding 是 BINDING_*。
+    """
+    if user_decision not in USER_DECISIONS:
+        raise ValueError(f"认不出的使用者决定：{user_decision}")
+    if user_decision == pl.USER_DECISION_RULE_GAP and counted_side not in COUNTED_SIDES:
+        raise ValueError("规则没管到或没写清要写明这次按哪边算")
+    if binding not in (pl.BINDING_TEXT, pl.BINDING_MEANING):
+        raise ValueError(f"认不出的绑定方式：{binding}")
+    ts = time.time() if now is None else float(now)
+    gap = user_decision == pl.USER_DECISION_RULE_GAP
+    author_side = user_decision == pl.USER_DECISION_AUTHOR or (gap and counted_side == pl.COUNTED_SIDE_AUTHOR)
+    marked: list[int] = []
+    finding_row: dict[str, Any] | None = None
+    obj_notice_id: int | None = None
+    with db.immediate() as conn:
+        found = conn.execute(_FINDING_SQL + "WHERE f.id=?", (int(finding_id),)).fetchone()
+        if found is not None:
+            finding_row = dict(found)
+        obj_row = conn.execute("SELECT notice_id FROM plan_objections WHERE id=?", (int(objection_id),)).fetchone()
+        if obj_row is not None and obj_row["notice_id"] is not None:
+            obj_notice_id = int(obj_row["notice_id"])
+        where_sql = "WHERE id=? AND status=?" if require_to_user else "WHERE id=?"
+        where_params: tuple[Any, ...] = (
+            (int(objection_id), pr.OBJECTION_STATUS_TO_USER) if require_to_user else (int(objection_id),)
+        )
+        cur = conn.execute(
+            "UPDATE plan_objections SET status=?, user_decision=?, counted_side=?, rule_change=?, "
+            "rule_change_text=?, rule_effective_from=?, decision_binding=?, "
+            "user_quote_id=COALESCE(?, user_quote_id), decision_quote=COALESCE(?, decision_quote), "
+            f"updated_at=? {where_sql}",
+            (
+                pr.OBJECTION_STATUS_SETTLED,
+                user_decision,
+                counted_side if gap else None,
+                (str(rule_change) or None) if gap else None,
+                (str(rule_change_text) or None) if gap else None,
+                (str(rule_effective_from) or None) if gap else None,
+                binding,
+                quote_id,
+                pl.redact_credentials(str(decision_quote)).strip() if decision_quote else None,
+                ts,
+                *where_params,
+            ),
+        )
+        if require_to_user and int(cur.rowcount or 0) != 1:
+            raise _AlreadyDecidedError("这条异议刚被别处定过了，不重复登记")
+        if author_side:
+            marked = ptr.mark_same_place_in(
+                conn, int(finding_id), ps.FINDING_STATUS_SETTLED, binding=binding, rule_body_hash=rule_body_hash, now=ts
+            )
+        else:
+            conn.execute(
+                "UPDATE plan_findings SET status=?, updated_at=? WHERE id=?",
+                (ps.FINDING_STATUS_OPEN, ts, int(finding_id)),
+            )
+        if quote_id is not None:
+            conn.execute(
+                "UPDATE user_quotes SET check_model=?, check_result=?, binding=?, rule_body_hash=? WHERE id=?",
+                (check_model, "核对通过", binding, rule_body_hash, int(quote_id)),
+            )
+    if author_side and finding_row is not None:
+        record_decided_char_count(service if service is not None else db, finding_row, settings=settings)
+    if (
+        gap
+        and str(rule_change or "") == RULE_CHANGE_REWRITE
+        and finding_row is not None
+        and finding_row.get("rule_id") is not None
+    ):
+        mark_needs_reconfirm(
+            db,
+            int(finding_row["rule_id"]),
+            exclude_finding_id=int(finding_id),
+            exclude_notice_id=obj_notice_id,
+        )
+    return marked
+
+
 def register_user_decision(
     service: Any,
     finding_id: int,
     *,
     quote: str | None = None,
     reader: DecisionReader | None = None,
+    author_family: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """登记使用者对一条异议的决定（`plan-review decide`）。
+    """登记使用者对一条异议的决定。
 
-    命令里不写选哪一边：由原话核对（T14 的接口）读出来。没核对上、读不出选哪边、没有
-    原话的，这条留在「待使用者定」，什么也不写。定了以后调重算。
+    命令里不写选哪一边：由原话核对（T14 的 `user_quotes.read_decision`）读出来。没核对上、
+    读不出选哪边、没有原话的，这条留在「待使用者定」，什么也不写。三种决定定完后都调重算。
     """
     db = service.db
     ts = time.time() if now is None else now
@@ -1295,6 +1474,7 @@ def register_user_decision(
             asked_at=objection.get("asked_at"),
             ask_text=ask_text,
             quote=quote,
+            author_family=author_family,
         ),
     )
     if not reading.accepted:
@@ -1312,17 +1492,22 @@ def register_user_decision(
         return _no("结论绑定方式认不出来，这条留在「待使用者定」")
 
     counted_side = ""
-    effective_round: int | None = None
+    rule_effective_from: str | None = None
     current_round = _current_round(db, root, rel, part)
     if decision == pl.USER_DECISION_RULE_GAP:
         counted_side = str(reading.counted_side or "")
-        effective_round = current_round + 1 if reading.effective_round is None else int(reading.effective_round)
+        raw_from = str(reading.rule_effective_from or "").strip()
+        effective_round: int | None = None
+        if reading.effective_round is not None:
+            effective_round = int(reading.effective_round)
+        elif not raw_from:
+            effective_round = current_round + 1
         problems = []
         if str(reading.rule_change or "") not in RULE_CHANGES:
             problems.append("规则库怎么改（新要求拿新号，还是保持原号改写法）")
         if counted_side not in COUNTED_SIDES:
             problems.append("这一条这次按哪边算（作者一边还是审核一边）")
-        if effective_round <= current_round:
+        if effective_round is not None and effective_round <= current_round:
             problems.append("规则改动从哪一轮送审起管（正在审的这一轮不重跑，只能从下一轮起）")
         if problems:
             # 三件事读不全：留在「待使用者定」，再问一次。
@@ -1335,61 +1520,31 @@ def register_user_decision(
                     (new_notice, ts, ts, oid, pr.OBJECTION_STATUS_TO_USER),
                 )
             return _no(again, asked_again=True, notice=body)
+        rule_effective_from = raw_from or f"第 {effective_round} 轮送审"
 
-    author_side = decision == pl.USER_DECISION_AUTHOR or (
-        decision == pl.USER_DECISION_RULE_GAP and counted_side == pl.COUNTED_SIDE_AUTHOR
-    )
-    with db.immediate() as conn:
-        # 作者一边的先只写决定，状态由下面「同一处的行一并标」收成已定；审核一边的当场收。
-        cur = conn.execute(
-            "UPDATE plan_objections SET status=?, user_decision=?, counted_side=?, rule_change=?, "
-            "rule_change_text=?, rule_effective_round=?, binding=?, user_quote_id=?, decision_quote=?, "
-            "updated_at=? WHERE id=? AND status=?",
-            (
-                pr.OBJECTION_STATUS_TO_USER if author_side else pr.OBJECTION_STATUS_SETTLED,
-                decision,
-                counted_side or None,
-                (str(reading.rule_change) or None) if decision == pl.USER_DECISION_RULE_GAP else None,
-                (str(reading.rule_change_text) or None) if decision == pl.USER_DECISION_RULE_GAP else None,
-                effective_round,
-                binding,
-                reading.user_quote_id,
-                words,
-                ts,
-                oid,
-                pr.OBJECTION_STATUS_TO_USER,
-            ),
-        )
-        if int(cur.rowcount or 0) != 1:
-            return _no("这条异议刚被别处定过了，不重复登记")
-        if not author_side:
-            # 审核对／规则没管到且这次算审核一边：这条意见回到未处理。
-            conn.execute(
-                "UPDATE plan_findings SET status=?, updated_at=? WHERE id=? AND status=?",
-                (ps.FINDING_STATUS_OPEN, ts, int(finding_id), ps.FINDING_STATUS_TO_USER),
-            )
-    if author_side:
-        book = ptr._load_rule_book(service)
-        ptr.mark_same_place(
+    book = ptr._load_rule_book(service)
+    try:
+        record_user_decision(
             db,
-            int(finding_id),
-            ps.FINDING_STATUS_SETTLED,
+            objection_id=oid,
+            finding_id=int(finding_id),
+            user_decision=decision,
+            counted_side=counted_side or None,
+            rule_change=(str(reading.rule_change) or None) if decision == pl.USER_DECISION_RULE_GAP else None,
+            rule_change_text=(str(reading.rule_change_text) or None) if decision == pl.USER_DECISION_RULE_GAP else None,
+            rule_effective_from=rule_effective_from,
             binding=binding,
             rule_body_hash=_rule_hash(book, finding.get("rule_id")),
+            quote_id=reading.user_quote_id,
+            decision_quote=words,
+            check_model=reading.check_model,
             now=ts,
+            service=service,
+            require_to_user=True,
         )
-        record_decided_char_count(service, finding)
-    if (
-        decision == pl.USER_DECISION_RULE_GAP
-        and str(reading.rule_change) == RULE_CHANGE_REWRITE
-        and finding.get("rule_id") is not None
-    ):
-        mark_needs_reconfirm(
-            db,
-            int(finding["rule_id"]),
-            exclude_finding_id=int(finding_id),
-            exclude_notice_id=int(notice_id) if notice_id is not None else None,
-        )
+    except _AlreadyDecidedError as exc:
+        return _no(str(exc))
+
     rejudged = ptr.rejudge_latest_round(service, root, rel, part)
     return {
         "decided": True,
@@ -1398,7 +1553,7 @@ def register_user_decision(
         "decision": decision,
         "counted_side": counted_side,
         "binding": binding,
-        "rule_effective_round": effective_round,
+        "rule_effective_from": rule_effective_from,
         "rejudge": rejudged,
         "reason": "",
     }
@@ -1416,11 +1571,13 @@ def carry_reworded_decisions(
     *,
     rechecker: Rechecker | None = None,
     config: Any = None,
+    author_family: str | None = None,
 ) -> bool:
     """本轮新报的没有编号的 P0、P1，和以前定过的不是同一处时，交复核判「是不是同一处」。
 
-    复核明确说不是同一处，才当新问题计入；复核判是同一处、拿不准、这一刻排不出复核模型
-    或者没跑成的，沿用原决定、不计入，并写一条 plan_notices 请使用者看一眼（4.10）。
+    只有复核明确判「是同一处」才沿用原决定、不计入，并写一条 plan_notices 请使用者看一眼；
+    排不出复核模型、复核没跑成、复核拿不准的，一律按新问题计入（挡），并写一条通知；
+    复核明确说不是同一处的，按新问题计入（不写通知）。
     有规则编号的违反不走这里：不是同一处就直接当新问题。返回有没有改动（改了要重判）。
     """
     review = ptr._review_row(service.db, int(review_id))
@@ -1454,14 +1611,26 @@ def carry_reworded_decisions(
     ]
     if not new or not decided:
         return False
-    answers = ask_same_place(service, _Dispatch(service, rechecker, config), [(row, decided) for row in new])
+    answers = ask_same_place(
+        service, _Dispatch(service, rechecker, config), [(row, decided) for row in new], author_family=author_family
+    )
     changed = False
     ts = time.time()
+    olds = "、".join(f"F{int(cand['id'])}" for cand in decided)
     for row in new:
         answer = answers[int(row["id"])]
         if answer["verdict"] == SAME_PLACE_NO:
             continue
-        source = rows[int(answer["same_as"])] if answer.get("same_as") else decided[-1]
+        if answer["verdict"] != SAME_PLACE_YES or not answer.get("same_as"):
+            # 保守方向：排不出复核模型、复核没跑成、复核拿不准，一律按新问题计入（挡），并写一条通知。
+            service.db.add_plan_notice(
+                NOTICE_SAME_PLACE_NEW,
+                f"问题 F{int(row['id'])}（{row['kind']}，引的是「{row.get('plan_quote') or ''}」）"
+                f"和以前定过的问题（{olds}）引的不是同一句，{answer['why']}，"
+                "按新问题计入并挡通过；如确属同一处，请提异议或由使用者确认。",
+            )
+            continue
+        source = rows[int(answer["same_as"])]
         with service.db.immediate() as conn:
             conn.execute(
                 "UPDATE plan_findings SET status=?, binding=?, rule_body_hash=?, updated_at=? WHERE id=? AND status=?",
