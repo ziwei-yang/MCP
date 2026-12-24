@@ -511,6 +511,56 @@ def _cmd_plan_gate(ns: argparse.Namespace) -> int:
     return 0
 
 
+_LANE_LABELS_ZH = {"forward1": "正向第一路", "forward2": "正向第二路", "adversary": "反方"}
+_LANE_STATE_ZH = {"final": "最终有效", "replaced": "被换下", "failed": "没跑成", "running": "在跑"}
+
+
+def _cmd_plan_review(ns: argparse.Namespace) -> int:
+    """`agent-broker plan-review status [--plan <路径>]`：三路审核的各路情况（T19）。只读打开库，不升级、不改库。
+
+    带 --plan：这份计划每个部分最近一轮三路审核；不带：全部正在跑的三路审核。
+    各部分的状态、未处理的问题、「父进程已不在」这些由 T12–T14 接着加。
+    """
+    from agent_broker.analytics import SchemaInfo, open_ro, plan_lane_status
+
+    db_path = _state_dir_arg(ns) / "state.db"
+    plan = getattr(ns, "plan", None)
+    reviews: list[dict[str, Any]] = []
+    conn = open_ro(db_path)
+    if conn is not None:
+        try:
+            reviews = plan_lane_status(conn, SchemaInfo(conn), plan=plan)
+        finally:
+            conn.close()
+    if getattr(ns, "as_json", False):
+        print(json.dumps({"action": "status", "plan": plan, "reviews": reviews}, ensure_ascii=False, indent=2))
+        return 0
+    if not reviews:
+        print("这份计划没有三路审核记录。" if plan else "没有正在跑的三路审核。")
+        return 0
+    for rv in reviews:
+        print(
+            f"{rv.get('plan_rel_path') or '?'} 第 {rv.get('plan_part') or '?'} 部分 | "
+            f"审核 #{rv['review_id']}（{rv['review_task_id']} 第 {rv['review_turn_id']} 轮）| "
+            f"状态 {rv.get('status') or '?'}"
+        )
+        for ln in rv["lanes"]:
+            lane = str(ln["lane"])
+            state = str(ln["state"])
+            tail = "，沿用上一次没跑完的那一轮" if ln.get("reused") else f"，补答 {int(ln.get('reask_count') or 0)} 次"
+            print(
+                f"  {lane} {_LANE_LABELS_ZH.get(lane, lane)}：{_LANE_STATE_ZH.get(state, state)}，"
+                f"第 {ln.get('model_index') or '?'} 个模型 {ln.get('model') or '?'}"
+                f"（{ln.get('model_family') or '?'}），子任务 {ln.get('child_task_id') or '-'}{tail}"
+            )
+        seen = {str(ln["lane"]) for ln in rv["lanes"]}
+        for lane in ("forward1", "forward2", "adversary"):
+            if lane not in seen:
+                print(f"  {lane} {_LANE_LABELS_ZH[lane]}：还没有记录")
+        print(f"  被换下 {int(rv.get('replaced_lanes') or 0)} 路")
+    return 0
+
+
 def _cmd_benchmark_list(ns: argparse.Namespace) -> int:
     from agent_broker.benchmark import BENCHMARK_QUESTIONS
 
@@ -861,6 +911,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_pg.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
 
+    p_prv = sub.add_parser("plan-review", help="Three-lane plan review: show the state of each lane (read-only)")
+    p_prv.add_argument("action", choices=("status",))
+    p_prv.add_argument("--plan", dest="plan", default=None, help="Plan path; without it, list the reviews still running")
+    p_prv.add_argument("--json", dest="as_json", action="store_true")
+    p_prv.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
+
     _add_plan_text_parsers(sub)  # listed in --help; dispatched before the worker guard above
 
     ns = parser.parse_args(args_list)
@@ -870,6 +926,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_dashboard(ns)
     if ns.cmd == "plan-gate":
         return _cmd_plan_gate(ns)
+    if ns.cmd == "plan-review":
+        return _cmd_plan_review(ns)
     if ns.cmd == "benchmark" and ns.bm_cmd == "list":
         return _cmd_benchmark_list(ns)
     # Write commands that only need the DB (BrokerDB.immediate()), not the scheduler service.
