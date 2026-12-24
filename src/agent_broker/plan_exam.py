@@ -952,10 +952,11 @@ def program_status(conn: Any, *, version: str | None = None) -> dict[str, Any]:
 
 
 def enable_exam_check(conn: Any, settings: Any = None, *, version: str | None = None) -> dict[str, Any]:
-    """启用前的检查（4.11 的「合格与否」）：缺哪一条都列出来，连同已有成绩。
+    """启用前的检查（第 1 部分 12 步、4.11 的「合格与否」）：缺哪一条都列出来，连同已有成绩。
 
-    程序题全过；考过的模型能排出三个不同家族（两个正向加一个反方），这三个家族都是
-    把整个考期考完的；该判出来的都判出来了、误判没超限。核对题不是启用条件。
+    启用只看两条：程序题全过；考完整个考期并且合格的模型能排出三个不同家族（两个正向加一个
+    反方）。没考过、没考完、考砸的模型不拦启用，只在 `results` 和 `not_used` 清单里列出来，
+    写明为什么没用上。核对题不是启用条件。和 `check_shortage` 是同一个口径。
     """
     limits = FalsePositiveLimits.from_settings(settings)
     blockers: list[str] = []
@@ -970,10 +971,6 @@ def enable_exam_check(conn: Any, settings: Any = None, *, version: str | None = 
     verdicts = all_verdicts(conn, limits, version=version)
     forward = sorted({v.key.family for v in verdicts if v.passed and v.key.lane in FORWARD_LANES})
     adversary = sorted({v.key.family for v in verdicts if v.passed and v.key.lane == LANE_ADVERSARY})
-    for verdict in verdicts:
-        if verdict.passed or verdict.key.lane == LANE_CHECKER:
-            continue
-        blockers.append(f"{verdict.key.label()}：{verdict.reason}")
     arranged = _arrange_three(forward, adversary)
     if arranged is None:
         blockers.append(
@@ -989,6 +986,8 @@ def enable_exam_check(conn: Any, settings: Any = None, *, version: str | None = 
         "families": list(arranged) if arranged else [None, None, None],
         "distinct": arranged is not None,
         "checker_pool": [f"{f}／{m}" for f, m in checker_pool(conn, settings, version=version)],
+        # 没用上的模型（没考过、没考完、考砸的），连同原因一起给使用者看。
+        "not_used": [v.to_dict() for v in verdicts if not v.passed and v.key.lane != LANE_CHECKER],
         "results": [v.to_dict() for v in verdicts],
     }
 
@@ -1148,7 +1147,8 @@ class BrokerAsker:
         self._run_child = run_child or self._run_subprocess
 
     def _run_subprocess(self, task_id: str, turn_id: int, worker_id: str) -> None:
-        cmd = [sys.executable, "-m", "agent_broker.cli", "run", task_id, str(turn_id), "--worker", worker_id]
+        # -B：不写 .pyc，和定期考试的起法一致。
+        cmd = [sys.executable, "-B", "-m", "agent_broker.cli", "run", task_id, str(turn_id), "--worker", worker_id]
         env = dict(os.environ)
         env["AGENT_BROKER_CONFIG"] = str(self.service.config_path)
         env["AGENT_BROKER_STATE_DIR"] = str(self.service.state_dir)
@@ -1633,13 +1633,25 @@ def run_model_exam(
 
     if not report.stopped and _all_done():
         report.advanced = advance_period(db, key, period, now=now_fn(), interval_s=interval_s)
-    elif not report.stopped and not sample and stale and not report.asked:
-        remaining = [t for p, rep in todo if (t := _tag(p.paper, rep)) not in _done_tags(db, key, period)]
-        if all(t.split("#", 1)[0] in stale for t in remaining):
-            # 这一考期里一题都开不了：推后一个考期，别让每个任务收尾都起一个没题可考的进程。
-            # 没有剩下的题也算：已有成绩的题待重新核对，考期进不了下一期，再起进程也没题可考。
+    elif not report.stopped and not sample and not report.asked:
+        # 什么都没开考成：要么还没到期（照常停下），要么这一考期一题都开不了——
+        # 推后一个考期，别让每个任务收尾都起一个没题可考的进程（4.11）。
+        with db.readonly() as conn:
+            fresh = read_due(conn, key)
+        if fresh is None or float(fresh["period_start"]) != period:
+            report.stopped = "考期已经被别的进程推进"
+        elif fresh.get("next_due_at") is not None and float(fresh["next_due_at"]) > now_fn():
+            report.stopped = "还没到期"
+        elif not todo:
             report.postponed = postpone_due(db, key, period, now=now_fn(), interval_s=interval_s)
-            report.stopped = "剩下的题都待重新核对" if remaining else "有成绩的题待重新核对，考期先不往下走"
+            report.stopped = "这一路没有一份题可考"
+        else:
+            remaining = [t for p, rep in todo if (t := _tag(p.paper, rep)) not in _done_tags(db, key, period)]
+            if stale and all(t.split("#", 1)[0] in stale for t in remaining):
+                # 剩下的题全待重新核对，一题都开不了；没有剩下的题也算：
+                # 已有成绩的题待重新核对，考期进不了下一期，再起进程也没题可考。
+                report.postponed = postpone_due(db, key, period, now=now_fn(), interval_s=interval_s)
+                report.stopped = "剩下的题都待重新核对" if remaining else "有成绩的题待重新核对，考期先不往下走"
     return _finish()
 
 
@@ -2072,6 +2084,7 @@ def exam_status(
         "families": check["families"],
         "enable_blockers": check["blockers"],
         "checker_pool": check["checker_pool"],
+        "not_used": check["not_used"],
         "models": models,
         "pending_recheck": read_pending_recheck(state_dir),
         "papers_without_two_family_confirmation": sorted(p.paper for p in listed if p.lacks_confirmation()),
