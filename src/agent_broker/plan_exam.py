@@ -1365,7 +1365,7 @@ def check_shortage(
     body = (
         "能用名单里除 Fable 外的模型排不出三路（需要 3 个不同家族）："
         f"当前可用 {'、'.join(usable) or '没有'}。"
-        "新计划送审会停在三路凑不齐，新审核不会自动关掉。请转告使用者。"
+        "计划第 1 部分送审会停在三路凑不齐，新审核不会自动关掉。请转告使用者。"
     )
     add_notice_once(db, NOTICE_SHORTAGE, body, now=now)
     return body

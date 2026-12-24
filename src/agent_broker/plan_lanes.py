@@ -861,7 +861,7 @@ def build_reask_prompt(
         [
             "",
             "写法和原来一样，一行一条 JSON：",
-            'RULE_ANSWER {"id":"57","verdict":"守住|违反|用不上","rule_quote":"…",'
+            'RULE_ANSWER {"id":"27","verdict":"守住|违反|用不上","rule_quote":"…",'
             '"plan_quotes":["…"],"checked":["目的","逻辑步骤"],"missing":"…","reason":"…"}',
             "",
             "两条硬要求：",
@@ -941,7 +941,7 @@ def _snapshot_lines(items: Sequence[tuple[str, str]], wanted: Sequence[str] | No
 
 ANSWER_FORMAT_ZH = [
     "一行一条 JSON，格式：",
-    'RULE_ANSWER {"id":"57","verdict":"守住|违反|用不上","rule_quote":"…",'
+    'RULE_ANSWER {"id":"27","verdict":"守住|违反|用不上","rule_quote":"…",'
     '"plan_quotes":["…"],"checked":["目的","逻辑步骤"],"missing":"…","reason":"…"}',
     "",
     "结论只有三种：守住、违反、用不上。每种结论要写什么、程序怎么核对：",
@@ -1042,7 +1042,7 @@ FORWARD_FINDING_FORMAT_ZH = [
     "每个问题一行：",
     'REVIEW_FINDING {"level":"P0|P1|P2|实现问题","plan_quotes":["…"],"what":"…",'
     '"trigger":"真实情况下怎么一步步发生","effect":"…"}',
-    'RULE_ANSWER {"id":"57","verdict":"违反","rule_quote":"…","plan_quotes":["…"],'
+    'RULE_ANSWER {"id":"27","verdict":"违反","rule_quote":"…","plan_quotes":["…"],'
     '"checked":["目的","逻辑步骤"],"missing":"…","reason":"…"}',
     "",
     "最后另加一行结果，全文恰有一行，独占一行：",
@@ -1179,7 +1179,7 @@ def build_recheck_brief(
             "再引你依据的原句（规则原句或计划原句）；引的原句要在原文里找得到，对不上算「拿不准」。",
             "",
             "一行一条 JSON：",
-            'RULE_ANSWER {"id":"57","verdict":"同意原判|不同意原判|拿不准",'
+            'RULE_ANSWER {"id":"27","verdict":"同意原判|不同意原判|拿不准",'
             '"rule_quote":"…","plan_quotes":["…"],"reason":"…"}',
             "",
             "违反类要引规则原句；逻辑类不要求规则原句。",
@@ -1357,7 +1357,7 @@ def build_increment_prompt(
             [
                 "",
                 "写法和刚才一样，一行一条 JSON：",
-                'RULE_ANSWER {"id":"57","verdict":"守住|违反|用不上","rule_quote":"…",'
+                'RULE_ANSWER {"id":"27","verdict":"守住|违反|用不上","rule_quote":"…",'
                 '"plan_quotes":["…"],"checked":["目的","逻辑步骤"],"missing":"…","reason":"…"}',
                 "",
                 "引的原句要在原文里找得到：规则原句在那一个编号的正文里找，计划原句在送审的这一部分里找。",

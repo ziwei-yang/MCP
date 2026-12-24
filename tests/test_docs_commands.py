@@ -26,13 +26,12 @@ DOCS = ("README.md", "PLANNER_GUIDE.md")
 
 SKIP_HEADING_WORDS: tuple[str, ...] = ()
 
-# 文档必须写到的新命令（T20 的验收：新计划的写法、几个新命令都要教到）。
+# 文档必须写到的新命令（T20、T29 的验收：几个新命令都要教到）。
 REQUIRED_COMMANDS = {
     ("plan-count",),
     ("plan-check",),
     ("plan-review", "status"),
     ("plan-review", "object"),
-    ("plan-review", "report"),
     ("plan-review", "waive"),
     ("plan-review", "continue"),
     ("plan-review", "decide"),

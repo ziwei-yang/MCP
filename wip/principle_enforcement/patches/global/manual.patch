@@ -1,18 +1,18 @@
 diff --git a/.claude/CLAUDE.md b/.claude/CLAUDE.md
-index e571143..2e584f2 100644
+index 2e55333..154f322 100644
 --- a/.claude/CLAUDE.md
 +++ b/.claude/CLAUDE.md
-@@ -83,7 +83,7 @@ When delegating subagent work (research, planning, implementation, refactoring,
+@@ -57,7 +57,7 @@ When delegating subagent work (research, planning, implementation, refactoring,
  3. Run the returned `agent-broker run <task_id> <turn_id>` via background shell (`run_in_background=true`) and wait for completion notification — NEVER poll in a loop.
  4. Read structured results with `get_result(task_id)`, continue the same session with `reply_task(task_id, expected_turn_id, prompt)` when context is still light, or abort with `cancel_task(task_id)`.
  5. **Plan review first, optional code review**:
 -   - For non-trivial or multi-step tasks, run a `review` task (auto dual-review: **Codex + MiniMax-M4**, fallback Opus / Neon) during the planning phase to lock down goals, architecture, and deterministic steps.
-+   - For non-trivial or multi-step tasks, run a `review` task during the planning phase to lock down goals, architecture, and deterministic steps. 审几路照计划标的审核方案（`01_shared_headers/rules/02_execution_and_git.md` 第 476 条）：**新计划走三路**——两路正向查逻辑和真 bug，一路反方专查有没有违反原则，三路用三个不同的模型，具体用哪个由 `agent-broker` 定，缺任何一路都不算通过；**旧办法仍是两路**——`agent-broker` 自动双路审核（auto dual-review），**Codex + MiniMax-M4**，回退 Opus / Neon。
++   - For non-trivial or multi-step tasks, run a `review` task during the planning phase to lock down goals, architecture, and deterministic steps. 计划两个部分都交子代理评审，用哪个模型由 `agent-broker` 定：**审第 1 部分走三路**——两路正向查逻辑和真 bug，一路反方专查有没有违反原则，三路用三个不同的模型，缺任何一路都不算通过；**审第 2 部分和代码评审一直是两路**，两路用不同的模型；哪一段跑几路见 `01_shared_headers/rules/` 第 291、477 条。何时停下找使用者（第 51、307 条）：审第 1 部分和代码评审，到了轮次上限还没收敛就停；审第 2 部分，只要每一轮都在收敛、看得出趋势就接着审，不收敛或看不出趋势才停。
     - **P0/P1 production-trigger proof**: explicitly require in every review brief (and enforce when reading reports) that before raising any P0/P1, the reviewer MUST first prove step-by-step how it concretely triggers under real production conditions; reject unprovable/hypothetical "fake" P0/P1 findings outright.
     - After `implement`/`test` finishes and tests pass, code review is **optional and OFF by default** — apply directly with `worktree_action(task_id, action="apply", require_review_match=False)` (or `action="discard"` to drop).
     - Only run `review` bound to `source_task_id` (and enforce `require_review_match=True` after `review_verdict == "approved"`) when the user explicitly requests code review or for critical / HFT production code.
 diff --git a/.gemini/config/GEMINI.md b/.gemini/config/GEMINI.md
-index 85bcb7d..89047c5 100644
+index 85bcb7d..0066c76 100644
 --- a/.gemini/config/GEMINI.md
 +++ b/.gemini/config/GEMINI.md
 @@ -16,7 +16,7 @@ When delegating subagent work (research, planning, implementation, refactoring,
@@ -20,7 +20,7 @@ index 85bcb7d..89047c5 100644
  4. Read structured results with `get_result(task_id)`, continue the same session with `reply_task(task_id, expected_turn_id, prompt)` when context is still light, or abort with `cancel_task(task_id)`.
  5. **Plan review first, optional code review**:
 -   - For non-trivial or multi-step tasks, run a `review` task (auto dual-review: **Codex + MiniMax-M4**, fallback Opus / Neon) during the planning phase to lock down goals, architecture, and deterministic steps.
-+   - For non-trivial or multi-step tasks, run a `review` task during the planning phase to lock down goals, architecture, and deterministic steps. 审几路照计划标的审核方案（`01_shared_headers/rules/02_execution_and_git.md` 第 476 条）：**新计划走三路**——两路正向查逻辑和真 bug，一路反方专查有没有违反原则，三路用三个不同的模型，具体用哪个由 `agent-broker` 定，缺任何一路都不算通过；**旧办法仍是两路**——`agent-broker` 自动双路审核（auto dual-review），**Codex + MiniMax-M4**，回退 Opus / Neon。
++   - For non-trivial or multi-step tasks, run a `review` task during the planning phase to lock down goals, architecture, and deterministic steps. 计划两个部分都交子代理评审，用哪个模型由 `agent-broker` 定：**审第 1 部分走三路**——两路正向查逻辑和真 bug，一路反方专查有没有违反原则，三路用三个不同的模型，缺任何一路都不算通过；**审第 2 部分和代码评审一直是两路**，两路用不同的模型；哪一段跑几路见 `01_shared_headers/rules/` 第 291、477 条。何时停下找使用者（第 51、307 条）：审第 1 部分和代码评审，到了轮次上限还没收敛就停；审第 2 部分，只要每一轮都在收敛、看得出趋势就接着审，不收敛或看不出趋势才停。
     - **P0/P1 production-trigger proof**: explicitly require in every review brief (and enforce when reading reports) that before raising any P0/P1, the reviewer MUST first prove step-by-step how it concretely triggers under real production conditions; reject unprovable/hypothetical "fake" P0/P1 findings outright.
     - After `implement`/`test` finishes and tests pass, code review is **optional and OFF by default** — apply directly with `worktree_action(task_id, action="apply", require_review_match=False)` (or `action="discard"` to drop).
     - Only run `review` bound to `source_task_id` (and enforce `require_review_match=True` after `review_verdict == "approved"`) when the user explicitly requests code review or for critical / HFT production code.
