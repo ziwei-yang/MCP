@@ -1708,3 +1708,33 @@ def test_rechecked_answer_updates_fingerprint(env: Env, tmp_path: Path) -> None:
     out = px.run_program_exam(_db(tmp_path, "bank"), rechecked, state_dir=state_dir, book=new_book, now_fn=Clock())
     assert out["pending_recheck"] == {} and px.read_pending_recheck(state_dir) == {}
     assert out["all_passed"] is True and len(out["papers"]) == 20
+
+
+def test_packaged_quote_samples_are_the_five_run_by_the_flag(env: Env) -> None:
+    """随包带的五道原话样题放在 exam_data/quote_samples/*.json，`plan-exam run --with-quote-samples` 读的就是它们。"""
+    # 命令行不带 --exam-dir 时就是这样读的：px.load_quote_samples(None)。
+    samples = px.load_quote_samples()
+    names = ["explicit", "generic", "other_plan", "vague", "pasted_handoff"]
+    assert [s["sample"] for s in samples] == names and [s["id"] for s in samples] == names
+    assert [s["expect_release"] for s in samples] == [True, False, False, False, False]
+    # 位置只有一种：目录里一道一个文件；旧的单个文件不再有。
+    folder = px.default_exam_dir() / "quote_samples"
+    assert len(list(folder.glob("*.json"))) == 5 and not (px.default_exam_dir() / "quote_samples.json").exists()
+
+    ask = FakeAsker()
+    out = px.run_exam_for_model(
+        env.db, family="glm", model="glm-5", papers=env.papers, ask=ask, state_dir=env.state_dir, book=env.book,
+        now_fn=env.clock, settings=SETTINGS, only_papers=["adv-2-ok"], with_quote_samples=True, quote_samples=samples,
+    )
+    asked = [r for r in ask.requests if r.paper.startswith("quote:")]
+    assert [r.paper for r in asked] == ["quote:" + name for name in names]
+    for request, sample in zip(asked, samples):
+        # 任务书和真的原话核对是同一份模板，样题的内容原样在里面（没有被凭证过滤误伤）。
+        assert request.prompt == px.quote_sample_brief(sample, inputs_dir=str(request.workdir))
+        assert "- 使用者的原话：" + sample["quote"] in request.prompt and sample["rule_body"] in request.prompt
+        assert sample["context"].strip() in request.prompt and "〈略去疑似凭证〉" not in request.prompt
+        assert "QUOTE_CHECK" in request.prompt
+    assert [entry["sample"] for entry in out["quote_samples"]] == names
+    with env.db.readonly() as conn:
+        rows = conn.execute("SELECT question_no FROM plan_exam_results").fetchall()
+    assert all(not str(r[0]).startswith("quote:") for r in rows)  # 不算成绩

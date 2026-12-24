@@ -943,6 +943,22 @@ class BrokerDB:
                     conn.execute(
                         "ALTER TABLE plan_objections ADD COLUMN status TEXT NOT NULL DEFAULT '待核对'"
                     )
+                # T14: a user quote records how it binds (rule text fingerprint or the rule's
+                # meaning) and where it came from; a user's decision on an objection records
+                # what was decided. All additive.
+                uq_cols = {row["name"] for row in conn.execute("PRAGMA table_info(user_quotes)").fetchall()}
+                for uq_col, uq_type in (
+                    ("binding", "TEXT NOT NULL DEFAULT 'text'"),
+                    ("rule_body_hash", "TEXT"),
+                    ("source", "TEXT"),
+                ):
+                    if uq_col not in uq_cols:
+                        conn.execute(f"ALTER TABLE user_quotes ADD COLUMN {uq_col} {uq_type}")
+                # "Which side it counts for this time" is counted_side (added below, read by
+                # the judgment); there is no second column for the same thing.
+                for obj_col in ("rule_change", "rule_effective_from", "decision_binding"):
+                    if obj_col not in obj_cols:
+                        conn.execute(f"ALTER TABLE plan_objections ADD COLUMN {obj_col} TEXT")
                 # T12: what the judgment (plan 4.9) reads. "规则没管到" needs the side it
                 # counts for this time; a settled / waived finding carries what its
                 # conclusion is bound to (rule body fingerprint or the rule's meaning).
@@ -3025,6 +3041,58 @@ class BrokerDB:
                     ts,
                     ts,
                 ),
+            )
+            return child_id
+
+    def add_check_child(
+        self,
+        parent_task_id: str,
+        *,
+        lane: str,
+        worker_id: str,
+        prompt: str,
+        now: float | None = None,
+    ) -> str:
+        """Create one read-only child task for a check that is not one of the three lanes.
+
+        Used for the user-quote check (review_lane = quote_check). The child carries
+        review_lane so it can be told apart, and its prompt is the complete taskbook.
+        Unlike add_lane_child this writes no plan_lanes row: the check is not a lane of
+        the round, so it never shows up in the lane status, the lane statistics or the
+        "are all three lanes there" decision.
+        """
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            parent = conn.execute("SELECT * FROM tasks WHERE task_id=?", (parent_task_id,)).fetchone()
+            if parent is None:
+                raise BrokerDBError(ErrorCode.PERMISSION_ERROR, f"Unknown task_id {parent_task_id}")
+            child_id = f"t-{uuid.uuid4().hex[:10]}"
+            conn.execute(
+                "INSERT INTO tasks("
+                "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
+                "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
+                "title, caller, step, requested_worker, parent_task_id, review_lane, created_at, updated_at"
+                ") VALUES (?, ?, 'read_only', ?, ?, ?, ?, 1, 'none', NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    child_id,
+                    parent["role"],
+                    parent["repo_root"],
+                    parent["workdir"],
+                    parent["target_branch"],
+                    parent["base_oid"],
+                    parent["title"],
+                    parent["caller"],
+                    parent["step"],
+                    worker_id,
+                    parent_task_id,
+                    str(lane),
+                    ts,
+                    ts,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES (?, 1, ?, 'queued', ?)",
+                (child_id, prompt, ts),
             )
             return child_id
 

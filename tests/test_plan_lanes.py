@@ -665,3 +665,58 @@ def test_sample_answers_all_pass_and_one_broken_quote_needs_reask():
     check = pl.evaluate_reply(broken, ctx, lane="adversary")
     assert not check.ok
     assert [item.item_id for item in check.invalid] == ["57"]
+
+
+def test_redact_credentials_covers_underscore_tokens_bearer_and_key_blocks() -> None:
+    """凭证样式只在 redact_credentials 一处管：带下划线的 token、bearer 后面的长串、私钥块、JWT 都要滤掉。"""
+    secrets = [
+        "ghp_" + "A1b2" * 9,
+        "github_pat_" + "Zz9" * 10,
+        "Bearer tok_" + "x1Y2" * 8,
+        "sk-" + "Zq9" * 9 + "abcd",
+        "sk_live_" + "a1B2" * 6,
+        "AKIA" + "ABCD1234" * 2,
+        "eyJ" + "hbGciOi" * 2 + "." + "eyJzdWIi" * 2 + "." + "SflKxwRJ" * 2,
+        "sess_" + "a1b2c3" * 5,
+        "Q" * 14 + "7" * 14 + "zz",
+    ]
+    for secret in secrets:
+        cleaned = pl.redact_credentials("前面 " + secret + " 后面")
+        assert pl.REDACTED in cleaned and secret not in cleaned, secret
+        # bearer 这类带一个词头的，词头后面的那一串也不能留下。
+        assert secret.split(" ", 1)[-1] not in cleaned, secret
+    block = "-----BEGIN RSA PRIVATE KEY-----\nMIIEow" + "Ab1" * 20 + "\n-----END RSA PRIVATE KEY-----"
+    cleaned = pl.redact_credentials("钥匙：\n" + block + "\n下一行照常")
+    assert "MIIEow" not in cleaned and "PRIVATE KEY" not in cleaned and "下一行照常" in cleaned
+    header = pl.redact_credentials("Authorization: Basic dXNlcjpwYXNzd29yZA==")
+    assert "dXNlcjpwYXNzd29yZA" not in header and pl.REDACTED in header
+    assert "hunter2-hunter2" not in pl.redact_credentials("password: hunter2-hunter2 已经记下")
+    # 平常的话、文件名、命令原样留着。
+    for plain in (
+        "这份计划可以不写回退办法，覆盖旧文件这一处放行",
+        "见 wip/principle_enforcement/plan.md 的 4.10",
+        "跑 plan-review waive --finding 12 再看 tests/test_user_quotes.py",
+    ):
+        assert pl.redact_credentials(plain) == plain
+
+
+def test_quote_check_brief_wording_and_pass_rule_agree() -> None:
+    """任务书里写的放行条件和程序判的是同一份：前三问答「是」、第 4 问（是不是笼统的同意）答「否」。"""
+    brief = pl.build_quote_check_brief(pl.ReviewContext(lane="quote_check"), quote="这一处放行")
+    assert "四个都要明确回答「是」" not in brief
+    assert "第 1、2、3 问都答「是」" in brief and "第 4 问答「否」" in brief
+    assert "4. 是不是笼统的同意" in brief
+    assert [(key, want) for key, want, _label in pl.QUOTE_CHECK_EXPECTED] == [
+        ("q1", "是"), ("q2", "是"), ("q3", "是"), ("q4", "否"),
+    ]
+    good = {"q1": "是", "q2": "是", "q3": "是", "q4": "否"}
+    assert pl.quote_check_passed(good) == (True, "四个问题都明确")
+    # 四个都答「是」等于说「这是笼统的同意」：不放行。
+    assert pl.quote_check_passed({**good, "q4": "是"})[0] is False
+    for key in good:
+        assert pl.quote_check_passed({**good, key: "拿不准"})[0] is False
+        assert pl.quote_check_passed({k: v for k, v in good.items() if k != key})[0] is False
+    assert pl.quote_check_passed({**good, "q1": "否"})[0] is False
+    assert pl.quote_check_passed(None)[0] is False and pl.quote_check_passed({})[0] is False
+    # 原话核对不是三路里的一路：子任务的 prompt 就是完整任务书。
+    assert pl.PROMPT_CARRIED_LANES == ("quote_check",)

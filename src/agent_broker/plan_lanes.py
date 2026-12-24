@@ -1292,6 +1292,33 @@ def build_recheck_brief(
     return "\n".join(lines)
 
 
+# 原话核对四问各自要答什么才放行（4.10）：前三问答「是」，第 4 问「是不是笼统的同意」答「否」。
+QUOTE_CHECK_EXPECTED = (
+    ("q1", "是", "是不是使用者本人写的"),
+    ("q2", "是", "说的是不是这份计划"),
+    ("q3", "是", "说的是不是这一条"),
+    ("q4", "否", "是不是笼统的同意"),
+)
+
+# 不算三路里的一路、任务书在派子任务时已经整份生成好的路：子任务的 prompt 就是完整任务书，
+# runner 原样发出去，不从冻结清单重新生成；它们不写 plan_lanes，不进三路的统计。
+PROMPT_CARRIED_LANES = ("quote_check",)
+
+
+def quote_check_passed(parsed: Mapping[str, Any] | None) -> tuple[bool, str]:
+    """原话核对的回答放不放行：四问都照 QUOTE_CHECK_EXPECTED 答了才放行。
+
+    没答、答拿不准、答得不一样，都不放行；第二个值写明卡在哪一问。
+    """
+    if not parsed:
+        return False, "核对模型没有给出能读的回答"
+    for key, want, label in QUOTE_CHECK_EXPECTED:
+        answer = str(parsed.get(key) or "").strip()
+        if answer != want:
+            return False, f"核对模型对「{label}」答的是「{answer or '没答'}」"
+    return True, "四个问题都明确"
+
+
 def build_quote_check_brief(
     ctx: ReviewContext,
     *,
@@ -1304,6 +1331,8 @@ def build_quote_check_brief(
     """原话核对的任务书（4.10 的 waive）。
 
     给原话、前后文（已滤凭证）、这一条规则正文、计划标题和相关段落，回答四个问题。
+    哪种回答才放行只有一份写法：QUOTE_CHECK_EXPECTED，任务书里那句话和 quote_check_passed
+    都照它，不会一边写「都答是」、另一边第 4 问要答「否」。
     """
     lines = [
         "# 原话核对的任务书",
@@ -1326,7 +1355,9 @@ def build_quote_check_brief(
         "3. 说的是不是这一条？",
         "4. 是不是笼统的同意（「同意」「可以」「就这样」这类）？",
         "",
-        "四个都要明确回答「是」才放行；有一个拿不准就说拿不准。",
+        "四个问题各答各的，照实答「是」「否」或者「拿不准」，不用管放不放行。",
+        "放行由程序判：第 1、2、3 问都答「是」，并且第 4 问答「否」（不是笼统的同意），才放行；",
+        "有一问答得不一样、答拿不准或者没答，就不放行，转交使用者。拿不准就照实答「拿不准」，不要猜。",
         "",
         "一行一条 JSON：",
         'QUOTE_CHECK {"q1":"是|否|拿不准","q2":"是|否|拿不准","q3":"是|否|拿不准",'
@@ -1517,16 +1548,31 @@ def lane_turn_prompt(
 
 REDACTED = "〈略去疑似凭证〉"
 
+# 全仓只有这一处管凭证样式：存原话、取前后文、写通知、生成任务书（T11、T13、T14）都调它。
+# 顺序有讲究：先整块的（私钥块、bearer 头、authorization 头），再带前缀的 token，最后才是
+# 笼统的长随机串。宁可多略去一段会话 ID、UUID，也不放过一条凭证。
 _CRED_PATTERNS = (
-    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{10,}"),
+    # 私钥块：没有结尾行的，后面的都不要。
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL),
+    # bearer 后面任何长串（tok_…、带下划线、带等号结尾的都算）。
+    re.compile(r"(?i)\bbearer\s+\S{10,}"),
+    # authorization 头：前面可以有一个认证方式的词（Basic、Digest…），后面那一串都略去。
+    re.compile(r"(?i)\bauthorization\s*[:=]\s*(?:[A-Za-z][A-Za-z0-9_\-]*\s+)?(?!〈)\S{6,}"),
     re.compile(r"(?i)\b(?:api[_-]?key|secret|token|password|passwd|pwd)\s*[:=]\s*\S{6,}"),
-    re.compile(r"\b(?:sk|pk|ghp|xox[baprs])-[A-Za-z0-9\-_]{12,}\b"),
+    # 带前缀的 token：前缀后面是连字符、下划线或者直接接正文（sk-…、ghp_…、github_pat_…、AKIA…）。
+    re.compile(r"\b(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|github_pat|glpat|xox[baprs]|AKIA|AIza)[-_]?[A-Za-z0-9\-_]{12,}"),
+    # JWT：三段用点连着。
+    re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),
     re.compile(r"\b[A-Za-z0-9]{28,}\b"),
+    # 带下划线或连字符的长串，里面既有字母又有数字。
+    re.compile(
+        r"(?<![A-Za-z0-9_\-])(?=[A-Za-z0-9_\-]*\d)(?=[A-Za-z0-9_\-]*[A-Za-z])[A-Za-z0-9_\-]{24,}(?![A-Za-z0-9_\-])"
+    ),
 )
 
 
 def redact_credentials(text: str) -> str:
-    """把凭证样式的内容替换掉（4.10）。"""
+    """把凭证样式的内容替换掉（4.10）：密钥、token、bearer 头一类的长随机串。"""
     out = str(text or "")
     for pattern in _CRED_PATTERNS:
         out = pattern.sub(REDACTED, out)

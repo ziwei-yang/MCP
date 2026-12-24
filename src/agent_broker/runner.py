@@ -1252,6 +1252,12 @@ class BrokerService:
 
     def _lane_turn_plan(self, task: dict[str, Any], turn: dict[str, Any]) -> dict[str, Any] | None:
         """What this lane turn sends: the full taskbook, the next batch or a re-ask."""
+        if str(task.get("review_lane") or "").strip() in plan_lanes.PROMPT_CARRIED_LANES:
+            # A check that is not one of the three lanes (the user-quote check): its
+            # complete taskbook was generated when the child was created and is the
+            # turn prompt itself. Rebuilding it from the frozen manifest would send
+            # an empty taskbook without the quote.
+            return None
         context = self._lane_context_for_task(task)
         if context is None:
             return None
@@ -1610,6 +1616,14 @@ class BrokerService:
         finally:
             try:
                 self.maybe_auto_gc()
+            except Exception:
+                pass
+            # 定期再考的到期检查（计划 T18）。新审核关着时它只读两个标记就返回；
+            # 出什么错都不影响这一轮的返回。
+            try:
+                from agent_broker import periodic_exam
+
+                periodic_exam.maybe_start_periodic_exam(self, task_id)
             except Exception:
                 pass
 
@@ -2457,7 +2471,17 @@ class BrokerService:
                 plan_settlement: PlanReviewSettlement | None = None
                 if task.get("parent_task_id"):
                     parent_pr = self._get_parent_current_plan_review(str(task["parent_task_id"]))
-                    if parent_pr is not None and str(parent_pr.get("status") or "") == "pending":
+                    # A user-quote check is a child of the review task but not a lane of the
+                    # round: it leaves no lane result and no plan_lane_turns row, even when
+                    # the parent happens to have a new round running.
+                    is_check_child = (
+                        str(task.get("review_lane") or "").strip() in plan_lanes.PROMPT_CARRIED_LANES
+                    )
+                    if (
+                        parent_pr is not None
+                        and str(parent_pr.get("status") or "") == "pending"
+                        and not is_check_child
+                    ):
                         if final_status == AttemptStatus.COMPLETED:
                             lane_parsed = parse_plan_review_result_line(parsed.final_reply_text)
                             summary_obj["plan_review_lane"] = lane_parsed.to_lane_dict(
