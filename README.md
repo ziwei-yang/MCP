@@ -216,7 +216,7 @@ head -1 "$(command -v agent-broker)"                          # 第一行形如 
 主对话照常用 `create_task` 建一个 `review` 任务并在后台跑，结果用 `get_result` 看。
 
 1. **程序先查第 1 部分**：字数、固定写法、有没有文件名和命令和代码，每一轮都查。没过就退回，这一轮不派任何模型、不占轮次，结论里列出每一处命中的行、词、原因和两条出路：一是照着改掉；二是请使用者给原话放行这一处（见 3.4）。
-2. **三路审核**：两路正向找逻辑问题（`P0`、`P1`），一路反方逐条对着规则查有没有违反。三路要来自三个不同的模型家族，都得是考试考过的模型（见第 4 小节）。
+2. **三路审核**：两路正向找逻辑问题（`P0`、`P1`），一路反方逐条对着规则查有没有违反。三路要来自三个不同的模型家族，都得是考试考过的模型（见第 4 小节）。审核模型第一次回答有漏答、引句对不上或格式不合要求时，程序会续同一个会话让它只补答缺漏的那几条（每批最多补答 2 次），补答用完还不行才换别的模型重跑这一路。
 3. **判定**：三路都有效、两路正向合计没有 `P0` 和 `P1`、没有必须改的意见挡着，这一部分才算通过。结果里有这一轮的状态、一句中文说明（`status_zh`）、要转告使用者的话（`user_notice`）、还没处理的问题清单（`open_findings`）、第几轮（`round_no`）。每种状态接下来怎么办，见 [PLANNER_GUIDE.md](./PLANNER_GUIDE.md) 的状态表。
 4. **第 1 部分通过以后才能送第 2 部分**；两部分都通过，才能合入代码。
 
@@ -227,9 +227,9 @@ head -1 "$(command -v agent-broker)"                          # 第一行形如 
 下面三条命令都由主对话敲，但都只认使用者的原话，命令里不能写「使用者已同意」这类结论。原话指使用者在 Claude 主对话（或 Codex 的终端界面）里亲手打的字；贴进来的文字、提问框里点选或填写的回答、在 `agy` 里说的话都不算。查不到原话时，程序会留一条通知，请使用者在 Claude 主对话里直接打字回答。
 
 ```bash
-agent-broker plan-review waive    --finding <问题 ID> --quote "<使用者原话>"                 # 放行某一条意见
-agent-broker plan-review continue --plan <计划路径> --part 1|2 --quote "<使用者原话>"        # 到轮次上限后多审一轮
-agent-broker plan-review decide   --finding <问题 ID> [--quote "<使用者原话>"]               # 登记使用者对一条异议的决定
+agent-broker plan-review waive    --finding <问题 ID> --author-family <模型家族> --quote "<使用者原话>"                 # 放行某一条意见
+agent-broker plan-review continue --plan <计划路径> --part 1|2 --quote "<使用者原话>"                                   # 到轮次上限后多审一轮
+agent-broker plan-review decide   --finding <问题 ID> --author-family <模型家族> [--quote "<使用者原话>"]               # 登记使用者对一条异议的决定
 ```
 
 | 什么时候 | 敲哪条 | 程序怎么核对 | 会看到什么 |
@@ -238,15 +238,24 @@ agent-broker plan-review decide   --finding <问题 ID> [--quote "<使用者原�
 | 审到轮次上限，使用者说继续 | `plan-review continue` | 只查这句话是使用者亲手打的、时间在程序问过之后。只多给一轮审核，不放行任何问题 | 「登记了」，之后重新送审 |
 | 使用者对一条待他定的异议表了态 | `plan-review decide` | 查原话，再派一个作者以外的模型读出使用者选的是哪一边；读不出就再问一次 | 「定了」；模型一时排不出来是「原话存下了，等模型核对」，之后不带 `--quote` 再敲一次 |
 
-命令成功退出码是 0，没成是 1。放行和定下来的结论只对那一处有效：那一句后来改了、挪到别的小节了，或者对应的规则正文改了，要重新确认。`--author-family <模型家族>` 用来说明计划作者是哪一家的模型，核对的模型不会从这一家里选。
+`plan-review waive` 和 `plan-review decide` 都必须带 `--author-family <模型家族>`（写计划的那个模型的家族），不带会直接报错（退出码 2），因为核对使用者原话的必须是作者以外的一方，程序不会从作者所在的模型家族里选核对模型。命令成功退出码是 0，没成是 1，加 `--json` 输出 JSON。放行和定下来的结论只对那一处有效：那一句后来改了、挪到别的小节了，或者对应的规则正文改了，要重新确认。
 
 #### 3.5 不同意某条意见：提异议
 
-- **做什么**：作者认为某一条意见判错了，可以只对这一条提异议，写明理由。程序另派一个和原判不同家族的模型复核这一条，结论只有三种：同意原判、不同意原判、拿不准。
-- **审第 1 部分的异议，每一条都交使用者定**：复核结论只作参考。使用者对每条给一个结论：审核对（作者照改）、作者对（这条不再计入）、规则没管到或没写清（这时要同时说三件事：规则库怎么改、这一条这次按哪边算、规则改动从哪一轮送审起管）。使用者在 Claude 主对话里直接打字回答，主对话再登记。
-- **审第 2 部分的异议，不找使用者**：复核明确说和原判相反，异议才成立；复核和原判一样、拿不准、或者排不出复核模型，都照原判改。每一条都记下来，这一轮结束后一并报给使用者。
-- 提异议不改这一轮的状态，不退轮次，也不拦接着送审；这一条没定之前仍然挡着通过，别的问题照改照送。被驳回过的，内容没改不能再提。
-- 命令见 `plan-review --help`。
+下面几条命令都由主对话敲（子代理环境里敲不了），加 `--json` 可输出 JSON。
+
+```bash
+agent-broker plan-review object --finding <问题 ID> --reason-file <文件> --author-family <模型家族>          # 对某条意见提异议并派复核
+agent-broker plan-review object --rerun [--plan <计划路径>] --author-family <模型家族>                       # 复核没跑成时，照同一条再派一次
+agent-broker plan-review report --plan <计划路径>                                                            # 审第 2 部分的异议事后报给使用者
+agent-broker plan-review decide --finding <问题 ID> --author-family <模型家族> [--quote "<使用者原话>"]      # 登记使用者对审第 1 部分异议的决定
+```
+
+- **什么时候提、怎么写理由**：作者认为某条必须改的意见判错了，先写一份理由文件——**第一行是一句不带实现细节的大白话**（审第 1 部分时直接给使用者看，带文件名、路径、命令、代码、标识符会被拒收），后面写详细理由——再由主对话敲 `plan-review object` 提交。`--finding` 和 `--reason-file` 可以各给几次一一对应，也可以几条共用一个理由文件，同一次提的几条合并派一次复核。`--author-family` 写计划作者的模型家族，程序会派一个既不在原判家族、也不在作者家族里的模型复核，结论只有三种：同意原判、不同意原判、拿不准。
+- **会看到什么**：每条会打印「异议已登记，现在是『…』（复核：…）」或「没有登记」及原因；全部登记退出码是 0，有没登记的是 1，参数不对是 2。复核没跑成、停在「待核对」时，主对话敲 `plan-review object --rerun` 照同一条再派一次（不另记一条异议），带上 `--plan` 可只重派这一份计划的。
+- **审第 1 部分的异议，每条交使用者定**：复核结论只作参考。主对话把每条的原判、作者理由、复核结论（以及双方各一句不带实现细节的大白话）转告使用者；使用者三选一：审核对（作者照改）、作者对（这条不再计入）、规则没管到或没写清（要同时说清三件事：规则库怎么改、这一条这次按哪边算、规则改动从哪一轮送审起管）。使用者在 Claude 主对话（或 Codex 终端界面）里直接打字回答后，主对话敲 `plan-review decide`（必带 `--author-family`）登记。
+- **审第 2 部分的异议，不找使用者**：复核明确说和原判相反（不同意原判），异议才算成立；复核和原判一样、拿不准、或者排不出复核模型，都照原判改。每一条都会记下来，这一轮结束后主对话敲 `plan-review report --plan <计划路径>` 取出清单（像是规则没管到或没写清的会单独标出），一并报给使用者。
+- **接下来怎么办**：提异议不改这一轮的状态，不退轮次，也不拦接着送审；这一条没定之前仍然挡着通过，别的问题照改照送。被驳回过、内容没改的不能再提。
 
 #### 3.6 轮次上限和计划规模
 
@@ -280,8 +289,8 @@ agent-broker plan-exam import  --from <隔离目录>                            
 
 1. 合入 `mcp` 代码，开关保持旧办法。敲 `agent-broker plan-gate status`，`scheme` 一栏是 `legacy`；照旧审一份计划，行为和以前一样。代码必须先于规则库上线。
 2. 规则库上线：条文带编号，检查表由使用者定稿（表的第一行是「状态：使用者已定」）。
-3. 考试：在隔离目录里依次敲 `plan-exam program`、`plan-exam run`，再用 `plan-exam import` 导入。`agent-broker plan-exam status` 要显示程序题全过、三路排得出来。
-4. 打开：`agent-broker plan-gate enable --scheme triple`（目标仓自己没有规则字典时，加 `--shared-dict <共享字典路径>`）。总开关已经开着、只换办法时，用 `agent-broker plan-gate set-scheme --scheme triple`。命令自己会检查考试成绩和检查表，不满足就报「还不能开」，并列出缺哪一条。
+3. 考试：在隔离目录里依次敲 `plan-exam program`、`plan-exam run`，再用 `plan-exam import` 导入。启用检查在考试这边只看两件事：**程序题全过**、**考完整个考期且合格的模型排得出三个不同家族（两路正向加一路反方）**。没考过、没考完或考砸的模型不拦启用，只会在结果和 `agent-broker plan-exam status` 里列出来并写明原因。
+4. 打开：敲 `agent-broker plan-gate enable --scheme triple`（目标仓自己没有规则字典时，加 `--shared-dict <共享字典路径>`）；总开关已经开着、只换办法时，敲 `agent-broker plan-gate set-scheme --scheme triple`。只要一条命令执行完会进入「总开关开着且方案是 `triple`」的状态，程序就会检查考试成绩、检查表定稿状态和误判限度——包括关掉总开关后库里仍记着 `triple` 再敲 `plan-gate enable` 重新打开，以及开着新办法时敲 `plan-gate enable --shared-dict <共享字典路径>` 更换规则字典。条件不满足就报「还不能开」并列出缺哪一条，不会改动设置。总开关关着时敲 `agent-broker plan-gate set-scheme --scheme triple` 只记方案、不检查也不生效，所有计划仍按旧办法；以后敲 `plan-gate enable` 打开总开关时再统一检查。
 5. 盯着第一份新计划走完两部分：三路、判定、合入都正常。
 
 **关掉新办法**：
@@ -291,7 +300,7 @@ agent-broker plan-exam import  --from <隔离目录>                            
 3. 按旧办法送审一份计划并合入一次，确认和启用前一样。
 4. `agent-broker plan-gate status` 确认 `scheme` 一栏是 `legacy`。
 
-关掉只拨开关：规则编号不退，库里为新办法加的表和列留着（旧办法不读它们），三路审过的记录照样有效，定期考试停下。再打开时照「启用新办法」第 4 步做。`agent-broker plan-gate disable` 关的是总开关：关掉以后合入代码不再查计划审核，所有计划按旧办法。
+关掉只拨开关：规则编号不退，库里为新办法加的表和列留着（旧办法不读它们），三路审过的记录照样有效，定期考试停下。再打开时照「启用新办法」第 4 步做（无论通过 `plan-gate enable` 还是 `plan-gate set-scheme --scheme triple` 重新进入「新办法且开着」，都会再查一次考试和检查表）。`agent-broker plan-gate disable` 关的是总开关：关掉以后合入代码不再查计划审核，所有计划按旧办法。
 
 ---
 
@@ -356,6 +365,12 @@ agent-broker usage-report [--by month|week] [--json]  # 按月/周统计各服�
 agent-broker dashboard --window 30d --snapshot        # 生成离线 HTML 用量与双路效率对比看板
 agent-broker plan-gate status                         # 查看/开关 apply 计划审核门禁
 agent-broker plan-review status --plan <计划路径>     # 新办法：看一份计划各部分的状态和各路审核情况
+agent-broker plan-review object --finding <问题 ID> --reason-file <文件> --author-family <模型家族>          # 新办法：对某条意见提异议并派复核
+agent-broker plan-review object --rerun [--plan <计划路径>] --author-family <模型家族>                       # 新办法：重派没跑成的异议复核
+agent-broker plan-review report --plan <计划路径>                                                            # 新办法：取出审第 2 部分已定异议的事后报告
+agent-broker plan-review waive --finding <问题 ID> --author-family <模型家族> --quote "<使用者原话>"         # 新办法：放行某一条意见
+agent-broker plan-review continue --plan <计划路径> --part 1|2 --quote "<使用者原话>"                        # 新办法：到轮次上限后多审一轮
+agent-broker plan-review decide --finding <问题 ID> --author-family <模型家族> [--quote "<使用者原话>"]      # 新办法：登记使用者对审第 1 部分异议的决定
 agent-broker plan-exam status                         # 新办法：看审核模型的考试成绩和还缺什么
 agent-broker cancel <task_id>                         # 中止任务并清理进程组
 agent-broker apply <task_id> --no-review-check        # 合入 worktree 补丁（或 discard 丢弃）
