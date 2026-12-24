@@ -895,6 +895,20 @@ class BrokerDB:
                     conn.execute(
                         "ALTER TABLE plan_objections ADD COLUMN status TEXT NOT NULL DEFAULT '待核对'"
                     )
+                # T14: a user quote records how it binds (rule text fingerprint or the rule's
+                # meaning) and where it came from; a user's decision on an objection records
+                # what was decided. All additive.
+                uq_cols = {row["name"] for row in conn.execute("PRAGMA table_info(user_quotes)").fetchall()}
+                for uq_col, uq_type in (
+                    ("binding", "TEXT NOT NULL DEFAULT 'text'"),
+                    ("rule_body_hash", "TEXT"),
+                    ("source", "TEXT"),
+                ):
+                    if uq_col not in uq_cols:
+                        conn.execute(f"ALTER TABLE user_quotes ADD COLUMN {uq_col} {uq_type}")
+                for obj_col in ("decision_side", "rule_change", "rule_effective_from", "decision_binding"):
+                    if obj_col not in obj_cols:
+                        conn.execute(f"ALTER TABLE plan_objections ADD COLUMN {obj_col} TEXT")
                 aj_cols = {row["name"] for row in conn.execute("PRAGMA table_info(apply_journals)").fetchall()}
                 for aj_col, aj_type in (
                     ("apply_category", "TEXT"),

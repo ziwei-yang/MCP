@@ -523,15 +523,31 @@ def _cmd_plan_review(ns: argparse.Namespace) -> int:
     """
     from agent_broker.analytics import SchemaInfo, open_ro, plan_lane_status
 
+    if ns.action != "status":
+        return _cmd_plan_review_write(ns)
     db_path = _state_dir_arg(ns) / "state.db"
     plan = getattr(ns, "plan", None)
     reviews: list[dict[str, Any]] = []
+    overview: dict[str, Any] | None = None
     conn = open_ro(db_path)
     if conn is not None:
         try:
             reviews = plan_lane_status(conn, SchemaInfo(conn), plan=plan)
+            if reviews:
+                # T14：各部分的状态、未处理的问题、父进程已不在的父轮。没有三路审核记录时不走这里。
+                overview = _plan_review_overview(conn, plan)
+                reviews = overview["reviews"] if plan else overview["running"]
         finally:
             conn.close()
+    if overview is not None:
+        if getattr(ns, "as_json", False):
+            extra = {k: overview[k] for k in ("stale", "parts", "lines")}
+            print(json.dumps({"action": "status", "plan": plan, "reviews": reviews, **extra}, ensure_ascii=False, indent=2))
+            return 0
+        if not reviews:
+            print("没有正在跑的三路审核。")
+            print("\n".join(overview["lines"]))
+            return 0
     if getattr(ns, "as_json", False):
         print(json.dumps({"action": "status", "plan": plan, "reviews": reviews}, ensure_ascii=False, indent=2))
         return 0
@@ -558,7 +574,89 @@ def _cmd_plan_review(ns: argparse.Namespace) -> int:
             if lane not in seen:
                 print(f"  {lane} {_LANE_LABELS_ZH[lane]}：还没有记录")
         print(f"  被换下 {int(rv.get('replaced_lanes') or 0)} 路")
+    if overview is not None and overview["lines"]:
+        print("\n".join(overview["lines"]))
     return 0
+
+
+def _plan_review_overview(conn: Any, plan: str | None) -> dict[str, Any]:
+    """`plan-review status` 在各路情况之外多显示的部分（T14）。只读。"""
+    from agent_broker import user_quotes as uq
+    from agent_broker.config import PlanReviewSettings, load_plan_review_settings, plan_review_settings_path
+
+    try:
+        settings, _warnings = load_plan_review_settings(plan_review_settings_path())
+    except Exception:
+        settings = PlanReviewSettings()
+    return uq.status_overview(conn, plan=plan, parent_gone_minutes=settings.parent_gone_minutes)
+
+
+def _cmd_plan_review_write(ns: argparse.Namespace) -> int:
+    """`agent-broker plan-review waive|continue|decide`：使用者原话放行、加一轮、定异议（T14）。
+
+    命令里只给原话，不写「使用者已同意」这类结论：原话要在对话记录里对得上，
+    放行和定异议还要由作者以外的一方核对。没成的返回码是 1。
+    """
+    from agent_broker import plan_review as pr
+    from agent_broker import user_quotes as uq
+    from agent_broker.config import PlanReviewSettings, load_plan_review_settings, plan_review_settings_path
+    from agent_broker.db import BrokerDB
+    from agent_broker.rule_book import rules_repo_from_dictionary_path
+
+    action = str(ns.action)
+    finding = getattr(ns, "finding", None)
+    quote = getattr(ns, "quote", None)
+    if action in ("waive", "decide") and finding is None:
+        return _err(f"plan-review {action} 要带 --finding <问题 ID>")
+    if action in ("waive", "continue") and not (quote or "").strip():
+        return _err(f"plan-review {action} 要带 --quote \"<使用者原话>\"")
+    if action == "continue" and (not getattr(ns, "plan", None) or getattr(ns, "part", None) is None):
+        return _err("plan-review continue 要带 --plan <路径> --part 1|2")
+    state_dir = _state_dir_arg(ns)
+    db_path = state_dir / "state.db"
+    if not db_path.is_file():
+        return _err(f"找不到库：{db_path}")
+    db = BrokerDB(db_path)
+    try:
+        settings, _warnings = load_plan_review_settings(plan_review_settings_path())
+    except Exception:
+        settings = PlanReviewSettings()
+    _enabled, shared_dict = db.get_plan_gate_settings()
+
+    def _service() -> BrokerService:
+        svc = BrokerService()
+        if Path(svc.state_dir).resolve() != state_dir.resolve():
+            raise RuntimeError("--state-dir 和调度用的状态目录不是同一个，不派核对子任务")
+        return svc
+
+    env = uq.build_env(
+        db,
+        state_dir=state_dir,
+        config=_load_config_readonly(),
+        service_factory=_service,
+        author_family=getattr(ns, "author_family", None),
+        lookback_days=settings.quote_lookback_days,
+        rules_repo=rules_repo_from_dictionary_path(Path(shared_dict)) if shared_dict else None,
+    )
+    if action == "waive":
+        out = uq.waive(db, env, finding_id=int(finding), quote=str(quote))
+    elif action == "decide":
+        out = uq.decide(db, env, finding_id=int(finding), quote=quote if (quote or "").strip() else None)
+    else:
+        try:
+            ident = pr.resolve_plan_identity(str(ns.plan), base_repo_root=Path.cwd())
+        except Exception as exc:
+            return _err(f"计划路径认不出来：{exc}")
+        out = uq.continue_round(
+            db, env, plan_repo_root=ident.plan_repo_root, plan_rel_path=ident.plan_rel_path,
+            plan_part=int(ns.part), quote=str(quote),
+        )
+    if getattr(ns, "as_json", False):
+        print(json.dumps(out.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print("\n".join(uq.outcome_lines(out)))
+    done = (uq.OUTCOME_RELEASED, uq.OUTCOME_REGISTERED, uq.OUTCOME_DECIDED, uq.OUTCOME_SAVED)
+    return 0 if out.outcome in done else 1
 
 
 def _cmd_benchmark_list(ns: argparse.Namespace) -> int:
@@ -912,8 +1010,17 @@ def main(argv: list[str] | None = None) -> int:
     p_pg.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
 
     p_prv = sub.add_parser("plan-review", help="Three-lane plan review: show the state of each lane (read-only)")
-    p_prv.add_argument("action", choices=("status",))
+    p_prv.add_argument("action", choices=("status", "waive", "continue", "decide"))
     p_prv.add_argument("--plan", dest="plan", default=None, help="Plan path; without it, list the reviews still running")
+    p_prv.add_argument("--finding", dest="finding", type=int, default=None, help="Finding ID (waive, decide)")
+    p_prv.add_argument("--quote", dest="quote", default=None, help="The user's own words, exactly as typed")
+    p_prv.add_argument("--part", dest="part", type=int, choices=(1, 2), default=None, help="Plan part (continue)")
+    p_prv.add_argument(
+        "--author-family",
+        dest="author_family",
+        default=None,
+        help="Model family of the plan's author; the quote checker is never picked from it",
+    )
     p_prv.add_argument("--json", dest="as_json", action="store_true")
     p_prv.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
 
