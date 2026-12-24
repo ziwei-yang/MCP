@@ -647,6 +647,38 @@ def advance_period(db: Any, key: ExamKey, period_start: float, *, now: float, in
         return cur.rowcount == 1
 
 
+def restart_period(db: Any, key: ExamKey, *, now: float | None = None) -> bool:
+    """把这一考期重考一次：从现在起另开一个考期，立即到期（4.11「规则正文改了怎么办」）。
+
+    旧考期的成绩都留着，`last_done_start` 不动，所以重考完之前合格与否照上一个考完的考期算。
+    条件更新：读到的考期已经被别的进程换过，就不再动。
+    """
+    ts = time.time() if now is None else float(now)
+    period = float(ensure_due_row(db, key, now=ts)["period_start"])
+    with db.immediate() as conn:
+        cur = conn.execute(
+            f"UPDATE plan_exam_due SET period_start=?, next_due_at=?, failed_starts=0, failed_paper=NULL, "
+            f"updated_at=? WHERE {_KEY_WHERE} AND period_start=?",
+            (ts, ts, ts, *key.as_tuple(), period),
+        )
+        return cur.rowcount == 1
+
+
+def restart_periods_for_model(
+    db: Any, family: str, model: str, lanes: Sequence[str], *, now: float | None = None
+) -> list[str]:
+    """一个模型点到的几路各另开一个考期；返回换了考期的是哪几路。"""
+    ts = time.time() if now is None else float(now)
+    changed: list[str] = []
+    for lane in lanes:
+        lane_name = _LANE_ALIASES.get(lane, lane)
+        if lane_name not in changed and restart_period(
+            db, ExamKey(lane_name, family, model, taskbook_version()), now=ts
+        ):
+            changed.append(lane_name)
+    return changed
+
+
 def add_notice_once(db: Any, kind: str, body: str, *, now: float | None = None) -> bool:
     """写一条要转告使用者的事；同样内容还有一条没转告的，就不重复写。"""
     ts = time.time() if now is None else float(now)
@@ -1590,10 +1622,11 @@ def run_model_exam(
         report.advanced = advance_period(db, key, period, now=now_fn(), interval_s=interval_s)
     elif not report.stopped and not sample and stale and not report.asked:
         remaining = [t for p, rep in todo if (t := _tag(p.paper, rep)) not in _done_tags(db, key, period)]
-        if remaining and all(t.split("#", 1)[0] in stale for t in remaining):
+        if all(t.split("#", 1)[0] in stale for t in remaining):
             # 这一考期里一题都开不了：推后一个考期，别让每个任务收尾都起一个没题可考的进程。
+            # 没有剩下的题也算：已有成绩的题待重新核对，考期进不了下一期，再起进程也没题可考。
             report.postponed = postpone_due(db, key, period, now=now_fn(), interval_s=interval_s)
-            report.stopped = "剩下的题都待重新核对"
+            report.stopped = "剩下的题都待重新核对" if remaining else "有成绩的题待重新核对，考期先不往下走"
     return _finish()
 
 

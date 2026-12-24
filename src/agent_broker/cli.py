@@ -566,6 +566,13 @@ def _add_plan_exam_parser(sub: Any) -> None:
     p_run.add_argument("--worker", default=None, help="Examine only this worker (default: one process per model)")
     p_run.add_argument("--lanes", default=None, help="Comma-separated: adversary,forward,checker (default: all)")
     p_run.add_argument("--periodic", action="store_true", default=False, help="Periodic re-exam (one pass)")
+    p_run.add_argument(
+        "--restart-period",
+        dest="restart_period",
+        action="store_true",
+        default=False,
+        help="Start a new exam period now and examine it again (after answers were re-checked)",
+    )
     p_status = exam_sub.add_parser("status", help="Show exam results and what is missing")
     _common(p_status, rules=False)
     p_import = exam_sub.add_parser("import", help="Import a result file of an isolated state dir")
@@ -653,12 +660,17 @@ def _cmd_plan_exam(ns: argparse.Namespace) -> int:
     config, _config_warnings = svc.load_config()
     only_papers = [p.strip() for p in ns.papers.split(",") if p.strip()] if ns.papers else None
     lanes = [s.strip() for s in ns.lanes.split(",") if s.strip()] if ns.lanes else list(px.MODEL_LANES)
+    if ns.restart_period and only_papers:
+        return _err("--restart-period 是把整个考期重考一次，不能和 --papers（小样）一起用")
     candidates = px.exam_candidates(config)
     if ns.worker:
         candidates = [c for c in candidates if c[0] == ns.worker]
         if not candidates:
             return _err(f"审核池里没有这个 worker，或者它不参加考试：{ns.worker}")
         worker_id, family, model = candidates[0]
+        if ns.restart_period:
+            # Re-examine the period (plan 4.11, after answers were re-checked): a new period, due at once.
+            px.restart_periods_for_model(svc.db, family, model, lanes)
         out = px.run_exam_for_model(
             svc.db,
             family=family,
@@ -702,6 +714,8 @@ def _cmd_plan_exam(ns: argparse.Namespace) -> int:
             cmd.append("--with-quote-samples")
         if ns.periodic:
             cmd.append("--periodic")
+        if ns.restart_period:
+            cmd.append("--restart-period")
         procs.append((worker_id, subprocess.Popen(cmd, stdin=subprocess.DEVNULL)))
     codes = {worker_id: proc.wait() for worker_id, proc in procs}
     status = px.exam_status(svc.db, state_dir=sdir, settings=settings, papers=papers)

@@ -1607,6 +1607,14 @@ class BrokerService:
                 self.maybe_auto_gc()
             except Exception:
                 pass
+            # 定期再考的到期检查（计划 T18）。新审核关着时它只读两个标记就返回；
+            # 出什么错都不影响这一轮的返回。
+            try:
+                from agent_broker import periodic_exam
+
+                periodic_exam.maybe_start_periodic_exam(self, task_id)
+            except Exception:
+                pass
 
     def _run_dual_review_turn(
         self,
