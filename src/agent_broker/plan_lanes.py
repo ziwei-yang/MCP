@@ -46,6 +46,9 @@ VERDICTS = (VERDICT_KEEP, VERDICT_VIOLATION, VERDICT_NOT_APPLICABLE)
 
 FINDING_LEVELS = ("P0", "P1", "P2", "实现问题")
 IMPL_STATES = ("解决了", "没解决", "用不上")
+IMPL_STATE_UNSOLVED = "没解决"
+# 审第 2 部分时，遗留的实现问题由正向第 1 路逐条答（T12）。
+IMPL_CHECK_LANE = "forward1"
 
 # 「查过哪些地方」认的三种形式（4.8 那张表的备注）。
 WHOLE_PART1 = ("整个第 1 部分", "整个第1部分")
@@ -99,8 +102,7 @@ _EMPTY_REASONS = frozenset(
 
 def norm(text: str) -> str:
     """只留文字和数字的规范化文本（4.5）。"""
-    normalized = unicodedata.normalize("NFKC", str(text or "")).lower()
-    return "".join(ch for ch in normalized if unicodedata.category(ch)[0] in "LN")
+    return plan_text.norm_text(text)
 
 
 def _in_order(parts: Sequence[str], source: str) -> bool:
@@ -165,6 +167,8 @@ class ReviewContext:
     author_note: str = ""
     diff_text: str = ""
     required_ids: tuple[str, ...] = ()
+    # 审第 1 部分各轮记下的实现问题（编号, 正文）；审第 2 部分时正向第 1 路逐条答 IMPL_CHECK。
+    impl_questions: tuple[tuple[str, str], ...] = ()
     min_quote_chars: int = MIN_QUOTE_CHARS
     batch_size: int = DEFAULT_BATCH_SIZE
     max_reasks: int = DEFAULT_MAX_REASKS
@@ -190,6 +194,7 @@ class ReviewContext:
             "author_note": self.author_note,
             "diff_text": self.diff_text,
             "required_ids": list(self.required_ids),
+            "impl_questions": [list(item) for item in self.impl_questions],
             "min_quote_chars": self.min_quote_chars,
             "batch_size": self.batch_size,
             "max_reasks": self.max_reasks,
@@ -217,6 +222,7 @@ class ReviewContext:
             author_note=str(data.get("author_note") or ""),
             diff_text=str(data.get("diff_text") or ""),
             required_ids=tuple(str(x) for x in (data.get("required_ids") or [])),
+            impl_questions=tuple((str(a), str(b)) for a, b in (data.get("impl_questions") or [])),
             min_quote_chars=int(data.get("min_quote_chars") or MIN_QUOTE_CHARS),
             batch_size=int(data.get("batch_size") or DEFAULT_BATCH_SIZE),
             max_reasks=int(data.get("max_reasks") or DEFAULT_MAX_REASKS),
@@ -678,6 +684,8 @@ def check_impl_check(check: ImplCheck, ctx: ReviewContext) -> list[str]:
     problems: list[str] = []
     if not check.id:
         problems.append("没写是哪一条实现问题")
+    elif ctx.impl_questions and check.id not in {qid for qid, _ in ctx.impl_questions}:
+        problems.append("清单里没有这一条实现问题，编号照任务书里列的写")
     if check.state not in IMPL_STATES:
         problems.append(f"状态不对，只能是 {'／'.join(IMPL_STATES)}")
     if not check.reason:
@@ -879,6 +887,16 @@ def evaluate_reply(
         if any(item.item_id == required for item in invalid):
             continue
         invalid.append(InvalidItem("missing", required, reason))
+
+    if lane_name == IMPL_CHECK_LANE and int(ctx.part) == 2:
+        for qid, _text in ctx.impl_questions:
+            if f"impl|{qid}" in st.impl_checks:
+                continue
+            if any(item.kind == "impl_check" and item.item_id == qid for item in invalid):
+                continue
+            invalid.append(
+                InvalidItem("impl_check", qid, "这一条实现问题还没答，用 IMPL_CHECK 答 解决了／没解决／用不上")
+            )
 
     return LaneCheck(
         lane=lane_name,
@@ -1163,6 +1181,12 @@ def build_forward_brief(
             "- 上一轮第 1 部分记下的实现问题，逐条答 IMPL_CHECK（解决了／没解决／用不上）。\n"
             "- 逻辑问题和真 bug 要讲清真实情况下怎么一步步发生（trigger）。"
         )
+        if ctx.lane == IMPL_CHECK_LANE:
+            lines.extend(["", "## 第 1 部分留下的实现问题（逐条答 IMPL_CHECK，编号照下面写）"])
+            if ctx.impl_questions:
+                lines.extend(f"- {qid}：{text}" for qid, text in ctx.impl_questions)
+            else:
+                lines.append("（第 1 部分没有留下实现问题）")
     lines.extend(
         [
             "",
@@ -1374,6 +1398,16 @@ def batch_context(ctx: ReviewContext, batch_no: int) -> ReviewContext:
     return ReviewContext.from_dict({**ctx.to_dict(), "required_ids": ids})
 
 
+def lane_batch_context(ctx: ReviewContext, lane: str, batch_no: int) -> ReviewContext:
+    """核这一路第 batch_no 批回答用的上下文。
+
+    反方按批要求答全；正向不分批，也不要求逐条答（4.8：漏答不算它的错，只核它主动报的）。
+    """
+    if lane == "adversary":
+        return ReviewContext.from_dict({**batch_context(ctx, batch_no).to_dict(), "lane": lane})
+    return ReviewContext.from_dict({**ctx.to_dict(), "required_ids": [], "lane": lane})
+
+
 def build_increment_prompt(
     ctx: ReviewContext,
     lane: str,
@@ -1419,7 +1453,7 @@ def replay_lane(
         is_reask = int(row.get("is_reask") or 0) == 1
         check = evaluate_reply(
             str(row.get("reply_text") or ""),
-            batch_context(ctx, batch_no),
+            lane_batch_context(ctx, lane, batch_no),
             lane=lane,
             state=state,
             is_reask=is_reask,
@@ -1464,7 +1498,8 @@ def lane_turn_prompt(
             }
         return {"kind": "give_up", "batch_no": last_batch, "is_reask": 0, "prompt": ""}
     next_batch = last_batch + 1
-    if next_batch > batch_total(ctx):
+    if lane != "adversary" or next_batch > batch_total(ctx):
+        # 正向不分批，整份回答算一批（4.8）。
         return {"kind": "done", "batch_no": last_batch, "is_reask": 0, "prompt": ""}
     return {
         "kind": "batch",
@@ -1496,3 +1531,578 @@ def redact_credentials(text: str) -> str:
     for pattern in _CRED_PATTERNS:
         out = pattern.sub(REDACTED, out)
     return out
+
+
+# --------------------------------------------------------------------------
+# 判定（4.9 那张表，T12）
+#
+# 一条意见挡不挡这一部分通过，只照 4.9 那张表算。judge_finding 里每个分支对着表里的
+# 一行，分支旁边写着是哪一行；别处不再另写一套判断。
+# --------------------------------------------------------------------------
+
+# plan_findings.kind 的取值（4.3：违反／P0／P1／P2／实现问题；核对结果另记一种）。
+KIND_VIOLATION = "violation"
+KIND_P0 = "P0"
+KIND_P1 = "P1"
+KIND_P2 = "P2"
+KIND_IMPL_QUESTION = "impl_question"
+KIND_IMPL_CHECK = "impl_check"
+
+# 审第 2 部分时实现问题的核对结果记「没解决」（4.3）；别的状态用 FINDING_STATUS_*。
+FINDING_STATUS_UNSOLVED = "unsolved"
+
+# 使用者对异议的结论（4.10，三种）和「规则没管到」时这次按哪边算。
+USER_DECISION_REVIEWER = "审核对"
+USER_DECISION_AUTHOR = "作者对"
+USER_DECISION_RULE_GAP = "规则没管到"
+COUNTED_SIDE_AUTHOR = "作者"
+COUNTED_SIDE_REVIEWER = "审核"
+
+# 复核的结论（4.10，三种）。审第 2 部分排不出复核模型时这一栏是空的。
+RECHECK_AGREE = "同意原判"
+RECHECK_DISAGREE = "不同意原判"
+RECHECK_UNSURE = "拿不准"
+
+BINDING_TEXT = plan_text.BINDING_TEXT
+BINDING_MEANING = plan_text.BINDING_MEANING
+
+# 记录里写的理由（4.9 的表第三列）。
+BLOCK_REASON_MUST_FIX = "还有必须改的问题没改"
+BLOCK_REASON_OBJECTION = "还有异议没定"
+BLOCK_REASON_REJECTED = "那条被驳回的还没改"
+BLOCK_REASON_IMPL = "遗留的实现问题还没解决"
+BLOCK_REASON_LANE = "有一路的回答没通过核对"
+BLOCK_REASON_FILE = "计划文件在审核期间改过"
+
+BLOCK_CODE_MUST_FIX = "must_fix_open"
+BLOCK_CODE_OBJECTION = "objection_pending"
+BLOCK_CODE_REJECTED = "rejected_not_fixed"
+BLOCK_CODE_IMPL = "impl_unsolved"
+BLOCK_CODE_LANE = "lane_invalid"
+BLOCK_CODE_FILE = "file_changed"
+
+BLOCK_REASONS_ZH = {
+    BLOCK_CODE_MUST_FIX: BLOCK_REASON_MUST_FIX,
+    BLOCK_CODE_OBJECTION: BLOCK_REASON_OBJECTION,
+    BLOCK_CODE_REJECTED: BLOCK_REASON_REJECTED,
+    BLOCK_CODE_IMPL: BLOCK_REASON_IMPL,
+    BLOCK_CODE_LANE: BLOCK_REASON_LANE,
+    BLOCK_CODE_FILE: BLOCK_REASON_FILE,
+}
+BLOCK_CODE_ORDER = tuple(BLOCK_REASONS_ZH)
+
+# 表后第 1 条：最新一轮没通过的理由只有这几种时，才可以不重跑三路、重算这一轮。
+TABLE_BLOCK_CODES = frozenset(
+    {BLOCK_CODE_MUST_FIX, BLOCK_CODE_OBJECTION, BLOCK_CODE_REJECTED, BLOCK_CODE_IMPL}
+)
+
+# 4.9 那张表的行（顺序和表里一样）。
+ROW_NOT_MUST_FIX = "not_must_fix"
+ROW_NEW_REPORT = "new_no_objection"
+ROW_OLD_NOT_REPORTED = "old_not_reported"
+ROW_OBJ_PENDING_CHECK = "objection_pending_check"
+ROW_OBJ_PENDING_USER = "objection_pending_user"
+ROW_USER_REVIEWER = "user_reviewer_right"
+ROW_USER_AUTHOR = "user_author_right"
+ROW_GAP_AUTHOR = "rule_gap_author_side"
+ROW_GAP_REVIEWER = "rule_gap_reviewer_side"
+ROW_P2_DISAGREE = "part2_checker_disagrees"
+ROW_P2_AGREE = "part2_checker_agrees"
+ROW_P2_UNSURE = "part2_checker_unsure"
+ROW_P2_NO_CHECKER = "part2_no_checker"
+ROW_WAIVED = "waive_confirmed"
+ROW_WAIVE_NOT_CONFIRMED = "waive_not_confirmed"
+ROW_PLACE_CHANGED = "settled_place_changed"
+ROW_REQUOTED = "settled_requoted"
+ROW_RULE_TEXT_CHANGED = "settled_rule_text_changed"
+ROW_MEANING_VOIDED = "meaning_binding_voided"
+# 表里没有对应的行：照最保守的（挡）算。
+ROW_NONE = "no_table_row"
+
+TABLE_ROWS_ZH = {
+    ROW_NOT_MUST_FIX: "不必改：P2、标了不必改的违反、留给第 2 部分的实现问题",
+    ROW_NEW_REPORT: "必须改：本轮新报，作者没提异议",
+    ROW_OLD_NOT_REPORTED: "必须改：以前各轮报过，作者没提异议，本轮没人重报",
+    ROW_OBJ_PENDING_CHECK: "必须改：有异议停在「待核对」",
+    ROW_OBJ_PENDING_USER: "必须改：有异议停在「待使用者定」",
+    ROW_USER_REVIEWER: "必须改：使用者判「审核对」",
+    ROW_USER_AUTHOR: "必须改：使用者判「作者对」",
+    ROW_GAP_AUTHOR: "必须改：使用者判「规则没管到」且这次算作者一边",
+    ROW_GAP_REVIEWER: "必须改：使用者判「规则没管到」且这次算审核一边",
+    ROW_P2_DISAGREE: "必须改：审第 2 部分时核对明确说和原判相反",
+    ROW_P2_AGREE: "必须改：审第 2 部分时核对和原判一样",
+    ROW_P2_UNSURE: "必须改：审第 2 部分时核对答拿不准",
+    ROW_P2_NO_CHECKER: "必须改：审第 2 部分时排不出复核模型",
+    ROW_WAIVED: "必须改：原话放行，核对通过",
+    ROW_WAIVE_NOT_CONFIRMED: "必须改：原话放行，核对没通过",
+    ROW_PLACE_CHANGED: "必须改：已定或已放行以后那一处的文字被改过，或者挪到了别的小节",
+    ROW_REQUOTED: "必须改：已定或已放行以后那一处没改又被重报",
+    ROW_RULE_TEXT_CHANGED: "必须改：已定或已放行以后规则正文改了、结论还没重新确认",
+    ROW_MEANING_VOIDED: "必须改：绑规则意思的结论，规则换号或者意思可能变了，还没重新确认",
+    ROW_NONE: "表里没有对应的行，照最保守的算：挡",
+}
+
+# 状态取值和送审入口检查（T9）、异议（T8 的常量）用同一份。放在这里才引，是因为那两个
+# 模块不引本模块，不会绕成圈。
+from agent_broker.plan_review import (  # noqa: E402
+    OBJECTION_STATUS_PENDING,
+    OBJECTION_STATUS_SETTLED,
+    OBJECTION_STATUS_TO_USER,
+)
+from agent_broker.plan_submission import (  # noqa: E402
+    FINDING_STATUS_OPEN,
+    FINDING_STATUS_SETTLED,
+    FINDING_STATUS_TO_USER,
+    FINDING_STATUS_WAIVED,
+)
+
+DECIDED_STATUSES = (FINDING_STATUS_SETTLED, FINDING_STATUS_WAIVED)
+
+
+def plan_sections(text: str) -> list[tuple[str, str]]:
+    """把计划切成一节一节：（最近一级小节标题, 这一节的文字，标题那一行也在里面）。
+
+    代码块里的井号行不算标题；第一个标题之前的文字归在空标题下面。
+    """
+    sections: list[tuple[str, list[str]]] = [("", [])]
+    fence: str | None = None
+    for line in str(text or "").splitlines():
+        stripped = line.strip()
+        if fence is None and (stripped.startswith("```") or stripped.startswith("~~~")):
+            fence = stripped[:3]
+        elif fence is not None:
+            if stripped.startswith(fence):
+                fence = None
+        else:
+            match = re.match(r"^#{1,6}\s+(.+?)\s*$", stripped)
+            if match:
+                sections.append((match.group(1).strip(), []))
+        sections[-1][1].append(line)
+    return [(title, "\n".join(lines)) for title, lines in sections if title or any(lines)]
+
+
+def quote_sections(text: str, quote: str, *, min_quote_chars: int = MIN_QUOTE_CHARS) -> list[str]:
+    """被引的那一句在哪几个小节里（4.10：同一句在别的小节出现算另一处）。
+
+    哪一节都对不上（比如引句跨了两节）时归在空标题下面。
+    """
+    titles: list[str] = []
+    for title, body in plan_sections(text):
+        if quote_found(quote, body, min_quote_chars=min_quote_chars) and title not in titles:
+            titles.append(title)
+    return titles or [""]
+
+
+def impl_check_locator(question_id: str) -> str:
+    """一条实现问题的核对结果记在哪一处。"""
+    return f"impl:{question_id}"
+
+
+@dataclass(frozen=True)
+class ObjectionView:
+    """一条意见上最近的那条异议。"""
+
+    id: int
+    status: str
+    user_decision: str = ""
+    counted_side: str = ""
+    review_verdict: str = ""
+
+
+@dataclass(frozen=True)
+class FindingView:
+    """判定要看的一条意见：plan_findings 的一行，加上它那一轮和它身上的异议、放行记录。"""
+
+    id: int
+    review_id: int
+    part: int = 1
+    source: str = ""
+    kind: str = KIND_VIOLATION
+    rule_id: int | None = None
+    plan_quote: str = ""
+    must_fix: bool = False
+    locator: str = ""
+    status: str = FINDING_STATUS_OPEN
+    binding: str = BINDING_TEXT
+    rule_body_hash: str = ""
+    needs_reconfirm: bool = False
+    # 它那一轮送审的内容指纹：说「计划里没写」的那一类靠它看作者后来改没改内容。
+    round_sha: str = ""
+    objection: ObjectionView | None = None
+    # 有过原话放行的记录，但这条没有被放行（核对没通过）。
+    waive_attempted: bool = False
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> "FindingView":
+        objection = None
+        if row.get("objection_id") is not None:
+            objection = ObjectionView(
+                id=int(row["objection_id"]),
+                status=str(row.get("objection_status") or ""),
+                user_decision=str(row.get("objection_user_decision") or ""),
+                counted_side=str(row.get("objection_counted_side") or ""),
+                review_verdict=str(row.get("objection_review_verdict") or ""),
+            )
+        return cls(
+            id=int(row["id"]),
+            review_id=int(row["review_id"]),
+            part=int(row.get("plan_part") or 1),
+            source=str(row.get("source") or ""),
+            kind=str(row.get("kind") or ""),
+            rule_id=int(row["rule_id"]) if row.get("rule_id") is not None else None,
+            plan_quote=str(row.get("plan_quote") or ""),
+            must_fix=bool(int(row.get("must_fix") or 0)),
+            locator=str(row.get("locator") or ""),
+            status=str(row.get("status") or FINDING_STATUS_OPEN),
+            binding=str(row.get("binding") or BINDING_TEXT),
+            rule_body_hash=str(row.get("rule_body_hash") or ""),
+            needs_reconfirm=bool(int(row.get("needs_reconfirm") or 0)),
+            round_sha=str(row.get("round_sha") or ""),
+            objection=objection,
+            waive_attempted=bool(int(row.get("waive_attempts") or 0)),
+        )
+
+
+@dataclass(frozen=True)
+class JudgeInput:
+    """判一轮要用的全部材料。"""
+
+    part: int
+    review_id: int
+    # 每一路有没有效：{哪一路: (有效, 原因)}。
+    lanes: Mapping[str, tuple[bool, str]]
+    # 这份计划这一部分各轮记下的意见，本轮的也在里面。
+    findings: Sequence[FindingView]
+    # 这一轮送审的这一部分的正文，和它的内容指纹。
+    plan_text: str = ""
+    content_sha: str = ""
+    # 现在规则库里每一号规则正文的指纹；读不到规则库时是 None。
+    rule_hashes: Mapping[str, str] | None = None
+    # 审第 2 部分：第 1 部分留下的实现问题（编号, 正文）。
+    impl_questions: Sequence[tuple[str, str]] = ()
+    # 原文件和送审时是不是一致。
+    file_unchanged: bool = True
+    min_quote_chars: int = MIN_QUOTE_CHARS
+
+
+@dataclass(frozen=True)
+class FindingJudgment:
+    """一条意见照表判下来的结果。"""
+
+    finding_id: int
+    row: str  # 表里的哪一行
+    status: str  # 照表这条意见记成什么状态
+    blocks: bool = False
+    code: str = ""  # 挡的话是哪一种
+    reason: str = ""  # 挡的话记录里写什么理由
+    rejected: bool = False  # 这条算不算驳回过（内容没改不能再提）
+    base_row: str = ""  # 原话放行没核对上时：照原来的哪一行算
+    inherits_from: int | None = None  # 同一处已定或已放行：沿用的是哪一条的结论
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "finding_id": self.finding_id,
+            "row": self.row,
+            "row_zh": TABLE_ROWS_ZH.get(self.row, self.row),
+            "status": self.status,
+            "blocks": self.blocks,
+            "code": self.code,
+            "reason": self.reason,
+            "rejected": self.rejected,
+            "base_row": self.base_row,
+            "inherits_from": self.inherits_from,
+        }
+
+
+@dataclass(frozen=True)
+class RoundJudgment:
+    """一轮判下来的结果。"""
+
+    passed: bool
+    codes: tuple[str, ...]
+    reason: str
+    items: tuple[FindingJudgment, ...] = ()
+    unsolved_impl: tuple[str, ...] = ()
+
+    @property
+    def only_table_blocks(self) -> bool:
+        """没通过的理由是不是只有表里说「挡」的那几种（表后第 1 条）。"""
+        return bool(self.codes) and set(self.codes) <= TABLE_BLOCK_CODES
+
+
+def _blocked(view: FindingView, row: str, code: str, *, rejected: bool = False, status: str = "") -> FindingJudgment:
+    return FindingJudgment(
+        finding_id=view.id,
+        row=row,
+        status=status or FINDING_STATUS_OPEN,
+        blocks=True,
+        code=code,
+        reason=BLOCK_REASONS_ZH[code],
+        rejected=rejected,
+    )
+
+
+def _free(view: FindingView, row: str, status: str, **extra: Any) -> FindingJudgment:
+    return FindingJudgment(finding_id=view.id, row=row, status=status, **extra)
+
+
+def place_still_there(view: FindingView, inp: JudgeInput) -> bool:
+    """这条意见指的那一处，在这一轮送审的正文里还在不在（「作者改掉它引的那一句」的反面）。
+
+    - 引了计划原句的：那一句规范化后还在原来那个小节里，就还在。
+    - 说计划里没写的那一类：作者把那部分内容补上就算改掉；程序看不出补没补，只认
+      「正文和报这条意见的那一轮一样」算没改，正文变了就按这一轮新报的行算。
+    - 程序退回的：命中所在的那一行还在正文里，就还在。
+    """
+    place = plan_text.parse_place(view.locator)
+    if place is None:
+        sentence = view.locator.split("｜", 1)[1] if "｜" in view.locator else ""
+        if not sentence.strip():
+            return False
+        return any(
+            re.sub(r"\s+", " ", line).strip() == sentence for line in inp.plan_text.splitlines()
+        )
+    if place["kind"] == plan_text.PLACE_KIND_MISSING:
+        return bool(view.round_sha) and view.round_sha == inp.content_sha
+    for title, body in plan_sections(inp.plan_text):
+        if plan_text.norm_text(title) != place.get("section", ""):
+            continue
+        if view.plan_quote:
+            if quote_found(view.plan_quote, body, min_quote_chars=inp.min_quote_chars):
+                return True
+        elif place.get("quote") and place["quote"] in norm(body):
+            return True
+    return False
+
+
+def decision_void_row(view: FindingView, inp: JudgeInput) -> str | None:
+    """一条已定或已放行的意见，它的结论现在还适不适用；不适用时返回表里的那一行。"""
+    holds = plan_text.decision_binding_holds(
+        binding=view.binding,
+        rule_id=view.rule_id,
+        bound_hash=view.rule_body_hash,
+        needs_reconfirm=view.needs_reconfirm,
+        rule_hashes=inp.rule_hashes,
+    )
+    if not holds:
+        # 表：绑 meaning 的结论，规则换号或者意思可能变了／规则正文改了、结论还没重新确认。
+        return ROW_MEANING_VOIDED if view.binding == BINDING_MEANING else ROW_RULE_TEXT_CHANGED
+    if view.binding == BINDING_MEANING or view.review_id == inp.review_id:
+        # 认规则的意思的，计划这一段的文字改了也一样继续有效（4.10）。
+        return None
+    place = plan_text.parse_place(view.locator)
+    if place is not None and place["kind"] == plan_text.PLACE_KIND_MISSING:
+        # 说计划里没写的那一类：只要那份内容仍然没写就继续有效，不按正文变没变算。
+        return None
+    if not place_still_there(view, inp):
+        # 表：已定或已放行以后那一处的文字被改过，或者挪到了别的小节。
+        return ROW_PLACE_CHANGED
+    return None
+
+
+def _decided_row(view: FindingView) -> str:
+    """一条还适用的已定、已放行，是照表里哪一行定下来的。"""
+    if view.status == FINDING_STATUS_WAIVED:
+        return ROW_WAIVED
+    obj = view.objection
+    if obj is not None and obj.status == OBJECTION_STATUS_SETTLED:
+        if view.part == 1:
+            if obj.user_decision == USER_DECISION_AUTHOR:
+                return ROW_USER_AUTHOR
+            if obj.user_decision == USER_DECISION_RULE_GAP and obj.counted_side == COUNTED_SIDE_AUTHOR:
+                return ROW_GAP_AUTHOR
+        elif obj.review_verdict == RECHECK_DISAGREE:
+            return ROW_P2_DISAGREE
+    # 同一处一并标上的、重报时沿用的。
+    return ROW_REQUOTED
+
+
+def _same_place_as_decision(new: FindingView, decided: FindingView) -> bool:
+    """本轮新报的这一条，和一条已定、已放行的是不是同一处。"""
+    if plan_text.same_place(new.locator, decided.locator):
+        return True
+    if decided.binding != BINDING_MEANING:
+        return False
+    # 认规则的意思的：同一号规则、同一个小节里再报，文字改了也算（4.10）。
+    a, b = plan_text.parse_place(new.locator), plan_text.parse_place(decided.locator)
+    if a is None or b is None or not a.get("rule") or a.get("rule") != b.get("rule"):
+        return False
+    if a["kind"] != b["kind"]:
+        return False
+    return a["kind"] == plan_text.PLACE_KIND_MISSING or a.get("section", "") == b.get("section", "")
+
+
+def _objection_outcome(view: FindingView) -> tuple[str, str, bool] | None:
+    """异议「已定」以后照表里哪一行算：返回（行, 挡的种类, 算不算驳回过）；不挡的种类是空串。"""
+    obj = view.objection
+    assert obj is not None
+    if view.part == 1:
+        if obj.user_decision == USER_DECISION_REVIEWER:
+            # 表：使用者判「审核对」。
+            return ROW_USER_REVIEWER, BLOCK_CODE_REJECTED, True
+        if obj.user_decision == USER_DECISION_AUTHOR:
+            # 表：使用者判「作者对」。
+            return ROW_USER_AUTHOR, "", False
+        if obj.user_decision == USER_DECISION_RULE_GAP:
+            if obj.counted_side == COUNTED_SIDE_AUTHOR:
+                # 表：使用者判「规则没管到」且这次算作者一边。
+                return ROW_GAP_AUTHOR, "", False
+            if obj.counted_side == COUNTED_SIDE_REVIEWER:
+                # 表：使用者判「规则没管到」且这次算审核一边（不算驳回过）。
+                return ROW_GAP_REVIEWER, BLOCK_CODE_MUST_FIX, False
+        return None
+    if obj.review_verdict == RECHECK_DISAGREE:
+        # 表：审第 2 部分时核对明确说和原判相反。
+        return ROW_P2_DISAGREE, "", False
+    if obj.review_verdict == RECHECK_AGREE:
+        # 表：审第 2 部分时核对和原判一样（算驳回过）。
+        return ROW_P2_AGREE, BLOCK_CODE_REJECTED, True
+    if obj.review_verdict == RECHECK_UNSURE:
+        # 表：审第 2 部分时核对答拿不准（算驳回过）。
+        return ROW_P2_UNSURE, BLOCK_CODE_REJECTED, True
+    if not obj.review_verdict:
+        # 表：审第 2 部分时排不出复核模型（不算驳回过，以后可以再提）。
+        return ROW_P2_NO_CHECKER, BLOCK_CODE_MUST_FIX, False
+    return None
+
+
+def _judge_base(
+    view: FindingView,
+    inp: JudgeInput,
+    decided: Sequence[FindingView],
+) -> FindingJudgment:
+    current = view.review_id == inp.review_id
+
+    # 表第 1 行：不必改的，不管它现在是什么状态都不挡。
+    if not view.must_fix:
+        return _free(view, ROW_NOT_MUST_FIX, view.status)
+
+    if view.status in DECIDED_STATUSES:
+        void_row = decision_void_row(view, inp)
+        if void_row is None:
+            # 表：使用者判作者一边／核对说和原判相反／原话放行核对通过／没改又被重报 —— 不挡。
+            return _free(view, _decided_row(view), view.status)
+        # 表：已定或已放行以后那一处改过、规则正文改了、绑意思的结论要重新确认 ——
+        # 原来的结论不再适用，按未处理记；重新报出来（它就是本轮的行）才挡。
+        if current:
+            return _blocked(view, void_row, BLOCK_CODE_MUST_FIX)
+        return _free(view, void_row, FINDING_STATUS_OPEN)
+
+    obj = view.objection
+    if obj is not None and obj.status == OBJECTION_STATUS_PENDING:
+        # 表：有异议停在「待核对」。
+        return _blocked(
+            view, ROW_OBJ_PENDING_CHECK, BLOCK_CODE_OBJECTION, status=FINDING_STATUS_TO_USER
+        )
+    if obj is not None and obj.status == OBJECTION_STATUS_TO_USER:
+        # 表：有异议停在「待使用者定」（只有审第 1 部分的异议有这一步；审第 2 部分的
+        # 出现这个状态表里没有行，照最保守的算，一样挡）。
+        row = ROW_OBJ_PENDING_USER if view.part == 1 else ROW_NONE
+        return _blocked(view, row, BLOCK_CODE_OBJECTION, status=FINDING_STATUS_TO_USER)
+    if obj is not None and obj.status == OBJECTION_STATUS_SETTLED:
+        outcome = _objection_outcome(view)
+        if outcome is None:
+            # 表里没有对应的行（异议已定却看不出定的是哪一边）：照最保守的算，挡。
+            return _blocked(view, ROW_NONE, BLOCK_CODE_MUST_FIX)
+        row, code, rejected = outcome
+        if not code:
+            return _free(view, row, FINDING_STATUS_SETTLED)
+        # 回到未处理、仍是必须改的意见：作者改掉它引的那一句以前一直挡着，没人重报也挡。
+        if current or place_still_there(view, inp):
+            return _blocked(view, row, code, rejected=rejected)
+        return _free(view, row, FINDING_STATUS_OPEN, rejected=rejected)
+    if obj is not None:
+        # 异议的状态认不出来：表里没有对应的行，照最保守的算，挡。
+        return _blocked(view, ROW_NONE, BLOCK_CODE_OBJECTION, status=FINDING_STATUS_TO_USER)
+
+    if not current:
+        # 表：以前各轮报过，作者没提异议，本轮没人重报 —— 不挡，靠下一轮重报来挡。
+        return _free(view, ROW_OLD_NOT_REPORTED, FINDING_STATUS_OPEN)
+    for other in decided:
+        if other.id != view.id and _same_place_as_decision(view, other):
+            # 表：已定或已放行以后那一处没改又被重报 —— 记已定或已放行，不再重判，不计入。
+            return _free(view, ROW_REQUOTED, other.status, inherits_from=other.id)
+    # 表：本轮新报，作者没提异议。
+    return _blocked(view, ROW_NEW_REPORT, BLOCK_CODE_MUST_FIX)
+
+
+def judge_finding(
+    view: FindingView,
+    inp: JudgeInput,
+    decided: Sequence[FindingView] = (),
+) -> FindingJudgment:
+    """一条意见照 4.9 那张表判：记成什么状态、挡不挡、理由写什么。
+
+    decided 是这份计划这一部分里结论还适用的已定、已放行的意见（认同一处用）。
+    """
+    base = _judge_base(view, inp, decided)
+    if view.waive_attempted and view.status != FINDING_STATUS_WAIVED and view.must_fix:
+        # 表：原话放行，核对没通过 —— 不放行，意见保留原来那个状态，挡不挡照原来那一行算。
+        return FindingJudgment(
+            finding_id=base.finding_id,
+            row=ROW_WAIVE_NOT_CONFIRMED,
+            status=base.status,
+            blocks=base.blocks,
+            code=base.code,
+            reason=base.reason,
+            rejected=base.rejected,
+            base_row=base.row,
+            inherits_from=base.inherits_from,
+        )
+    return base
+
+
+def unsolved_impl_questions(inp: JudgeInput) -> tuple[str, ...]:
+    """审第 2 部分：遗留的实现问题里，这一轮的核对结果是「没解决」的（没答的也算）。"""
+    if int(inp.part) != 2:
+        return ()
+    results: dict[str, str] = {}
+    for view in inp.findings:
+        if view.kind != KIND_IMPL_CHECK or view.review_id != inp.review_id:
+            continue
+        results[view.locator] = view.status
+    unsolved: list[str] = []
+    for question_id, _text in inp.impl_questions:
+        status = results.get(impl_check_locator(question_id))
+        if status is None or status == FINDING_STATUS_UNSOLVED:
+            unsolved.append(question_id)
+    return tuple(unsolved)
+
+
+def judge_round(inp: JudgeInput) -> RoundJudgment:
+    """一轮算不算通过（4.9 第一段）。
+
+    要同时满足：三路都有效；没有一条必须改的意见照表挡着（两路正向的 P0、P1 也是必须改
+    的意见，照表判成不挡的已定、已放行不计在里面）；审第 2 部分时遗留的实现问题都不是
+    「没解决」；原文件和送审时一致。
+    """
+    opinions = [view for view in inp.findings if view.kind != KIND_IMPL_CHECK]
+    decided = [
+        view
+        for view in opinions
+        if view.must_fix and view.status in DECIDED_STATUSES and decision_void_row(view, inp) is None
+    ]
+    items = tuple(judge_finding(view, inp, decided) for view in opinions)
+
+    counts: dict[str, int] = {}
+    if any(not ok for ok, _why in inp.lanes.values()):
+        counts[BLOCK_CODE_LANE] = sum(1 for ok, _why in inp.lanes.values() if not ok)
+    for item in items:
+        if item.blocks:
+            counts[item.code] = counts.get(item.code, 0) + 1
+    unsolved = unsolved_impl_questions(inp)
+    if unsolved:
+        counts[BLOCK_CODE_IMPL] = len(unsolved)
+    if not inp.file_unchanged:
+        counts[BLOCK_CODE_FILE] = 1
+
+    codes = tuple(code for code in BLOCK_CODE_ORDER if code in counts)
+    if not codes:
+        return RoundJudgment(True, (), "三路都跑完，没有必须改的问题挡着", items, unsolved)
+    parts = []
+    for code in codes:
+        text = BLOCK_REASONS_ZH[code]
+        if code not in (BLOCK_CODE_FILE,):
+            text += f"（{counts[code]} 条）" if code != BLOCK_CODE_LANE else f"（{counts[code]} 路）"
+        parts.append(text)
+    return RoundJudgment(False, codes, "没通过：" + "；".join(parts), items, unsolved)

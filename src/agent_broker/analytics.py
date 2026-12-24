@@ -1656,8 +1656,26 @@ def _dual_pairs(ctx: _Ctx) -> list[dict[str, Any]]:
     for a in ctx.attempts():
         by_task[str(a["task_id"])].append(a)
 
-    out: list[dict[str, Any]] = []
+    # 三路的子任务：每一轮只取两路正向最终有效的当一对；反方和被换下的不参与。
+    lane_kids: set[str] = set()
+    if "review_lane" in schema.cols("tasks"):
+        lane_kids = {str(x[0]) for x in conn.execute(
+            "SELECT task_id FROM tasks WHERE COALESCE(review_lane, '') != ''")}
+    triple_fwd: dict[str, list[set[str]]] = defaultdict(list)
+    if lane_kids:
+        for (tp, _turn), tr in extract_triple_rounds(conn, schema).items():
+            ids = {str(tr["final"][lane]["child_task_id"]) for lane in TRIPLE_PAIR_LANES if lane in tr["final"]}
+            if tr["review_mode"] == "triple" and len(ids) == 2:
+                triple_fwd[tp].append(ids)
+    candidates: list[tuple[str, list[dict[str, Any]]]] = []
     for pid, kids in sorted(children.items()):
+        if any(str(k["task_id"]) in lane_kids for k in kids):
+            candidates.extend((pid, [k for k in kids if str(k["task_id"]) in ids]) for ids in triple_fwd.get(pid, []))
+        else:
+            candidates.append((pid, kids))
+
+    out: list[dict[str, Any]] = []
+    for pid, kids in candidates:
         if pid in bench_parents or len(kids) != 2:
             continue
         routes = []
@@ -2970,6 +2988,138 @@ def _dual_side(
     }
 
 
+TRIPLE_LANES = ("forward1", "forward2", "adversary")
+# 两路正向的任务书一样，能当一对比；反方的任务不同，不参与配对。
+TRIPLE_PAIR_LANES = ("forward1", "forward2")
+_LANE_UNFINISHED = frozenset({"running", "pending"})
+
+
+def _triple_lane_rows(lanes_json: Any, lane_rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """一轮三路里每一路的每一次执行，各标一个 state。
+
+    final：这一路最终有效的那一次。先看这一轮结算时记下的 lanes_json，没记的看 plan_lanes 里最后一个 valid。
+    replaced：被换下的（没跑成或回答没通过核对，后面换了模型，或这一路另有最终有效的一次）。
+    failed：没跑成，后面也没有模型顶上。running：还在跑。
+    沿用上一次没跑完那一轮的路，在这一轮的 plan_lanes 里没有行，只出现在 lanes_json 里，标 reused。
+    """
+    try:
+        items = json.loads(lanes_json) if isinstance(lanes_json, str) and lanes_json else []
+    except ValueError:
+        items = []
+    settled: dict[str, Mapping[str, Any]] = {}
+    for it in items if isinstance(items, list) else []:
+        if isinstance(it, dict) and it.get("lane") in TRIPLE_LANES and it.get("valid"):
+            settled[str(it["lane"])] = it
+    by_lane: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in lane_rows:
+        child = _load_json(_get(r, "result_json")).get("child_task_id")
+        by_lane[str(_get(r, "lane") or "")].append({
+            "lane": str(_get(r, "lane") or ""),
+            "model_index": int(_get(r, "model_index") or 1),
+            "model_family": _get(r, "model_family"),
+            "model": _get(r, "model"),
+            "child_task_id": str(child) if child else None,
+            "status": str(_get(r, "status") or ""),
+            "reask_count": int(_get(r, "reask_count") or 0),
+            "reused": False,
+        })
+    out: list[dict[str, Any]] = []
+    for lane in TRIPLE_LANES:
+        rows = sorted(by_lane.get(lane, []), key=lambda d: d["model_index"])
+        want = str(settled[lane].get("child_task_id") or "") if lane in settled else ""
+        final = next((d for d in rows if want and d["child_task_id"] == want), None)
+        if final is None and want:
+            st = settled[lane]
+            final = {
+                "lane": lane, "model_index": int(st.get("model_index") or 1), "model_family": st.get("model_family"),
+                "model": st.get("model_id") or st.get("model"), "child_task_id": want, "status": "valid",
+                "reask_count": 0, "reused": True,
+            }
+            rows.insert(0, final)
+        if final is None:
+            final = next((d for d in reversed(rows) if d["status"] == "valid"), None)
+        for i, d in enumerate(rows):
+            if d is final:
+                d["state"] = "final"
+            elif d["status"] in _LANE_UNFINISHED:
+                d["state"] = "running"
+            elif final is not None or i < len(rows) - 1:
+                d["state"] = "replaced"
+            else:
+                d["state"] = "failed"
+        out.extend(rows)
+    return out
+
+
+def extract_triple_rounds(conn: sqlite3.Connection, schema: SchemaInfo) -> dict[tuple[str, int], dict[str, Any]]:
+    """三路审核的每一轮，按（父任务，父轮次）取：各路每次执行的情况、最终有效的各路、被换下几路。
+
+    只读。判出结果的轮次 review_mode 是 triple；还没判出结果的看 scheme 是 triple。
+    旧库没有这些列和表时返回空，调用方照旧办法算。
+    """
+    out: dict[tuple[str, int], dict[str, Any]] = {}
+    if not schema.has("plan_reviews", "id", "review_task_id", "review_turn_id", "review_mode"):
+        return out
+    where = "p.review_mode = 'triple'"
+    if "scheme" in schema.cols("plan_reviews"):
+        where += " OR (p.scheme = 'triple' AND p.review_mode IS NULL)"
+    info_cols = ("scheme", "status", "lanes_json", "plan_repo_root", "plan_rel_path", "plan_part", "created_at",
+                 "completed_at")
+    sel = ", ".join(_col(schema, "plan_reviews", c, "p") for c in info_cols)
+    reviews = _cursor(conn).execute(
+        f"SELECT p.id, p.review_task_id, p.review_turn_id, p.review_mode, {sel} FROM plan_reviews p "
+        f"WHERE {where} ORDER BY p.id"
+    ).fetchall()
+    if not reviews:
+        return out
+    lane_rows: dict[int, list[Any]] = defaultdict(list)
+    if schema.has("plan_lanes", "review_id", "lane", "status"):
+        lsel = ", ".join(_col(schema, "plan_lanes", c, "l")
+                         for c in ("model_index", "model_family", "model", "reask_count", "result_json"))
+        for r in _cursor(conn).execute(f"SELECT l.review_id, l.lane, l.status, {lsel} FROM plan_lanes l"):
+            lane_rows[int(r["review_id"])].append(r)
+    for p in reviews:
+        lanes = _triple_lane_rows(p["lanes_json"], lane_rows.get(int(p["id"]), ()))
+        out[(str(p["review_task_id"]), int(p["review_turn_id"]))] = {
+            "review_id": int(p["id"]),
+            "review_task_id": str(p["review_task_id"]),
+            "review_turn_id": int(p["review_turn_id"]),
+            "review_mode": p["review_mode"],
+            **{c: p[c] for c in info_cols if c != "lanes_json"},
+            "lanes": lanes,
+            "final": {d["lane"]: d for d in lanes if d["state"] == "final"},
+            "replaced_lanes": sum(1 for d in lanes if d["state"] == "replaced"),
+        }
+    return out
+
+
+def plan_lane_status(
+    conn: sqlite3.Connection, schema: SchemaInfo, *, plan: str | None = None
+) -> list[dict[str, Any]]:
+    """`plan-review status` 要显示的各路情况。只读，不改库。
+
+    带 plan（计划的相对路径或文件路径）：这份计划每个部分最近一轮三路审核。
+    不带：全部还没判出结果（正在跑）的三路审核。
+    """
+    rounds = sorted(extract_triple_rounds(conn, schema).values(), key=lambda r: r["review_id"])
+    if plan is None:
+        picked = [r for r in rounds if str(r["status"] or "") == "pending"]
+    else:
+        want = str(plan)
+        try:
+            want_abs: Path | None = Path(want).expanduser().resolve()
+        except OSError:
+            want_abs = None
+        latest: dict[tuple[str, str, Any], dict[str, Any]] = {}
+        for r in rounds:
+            root, rel = str(r["plan_repo_root"] or ""), str(r["plan_rel_path"] or "")
+            if want != rel and (want_abs is None or want_abs != Path(root, rel)):
+                continue
+            latest[(root, rel, r["plan_part"])] = r
+        picked = [latest[k] for k in sorted(latest, key=lambda k: (k[0], k[1], int(k[2] or 0)))]
+    return [{k: v for k, v in r.items() if k != "final"} for r in picked]
+
+
 def extract_dual_review_pairs(
     conn: sqlite3.Connection, schema: SchemaInfo, *, since: float | None = None, until: float | None = None
 ) -> dict[str, Any]:
@@ -2978,8 +3128,12 @@ def extract_dual_review_pairs(
     先按父审核轮次把两条子任务配成同题（优先父轮 summary_json.reports[].child_task_id，
     老数据回退同 parent_task_id 且同秒 created_at），每条子任务严格只取 turn_id = 1 的实际执行；
     配好之后再按无序模型对归一化。绝不跨轮混配。
+
+    三路审核的轮次取两路正向最终有效的子任务当一对（任务书一样）；反方任务不同，不参与；
+    被换下的子任务不进配对，单独计数（triple_replaced_lanes）。
     """
-    out: dict[str, Any] = {"pairs": [], "degraded_single_count": 0, "missing_model_pairs": 0, "parent_rounds": 0}
+    out: dict[str, Any] = {"pairs": [], "degraded_single_count": 0, "missing_model_pairs": 0, "parent_rounds": 0,
+                           "triple_rounds": 0, "triple_unpaired_rounds": 0, "triple_replaced_lanes": 0}
     if not schema.has("turns", "task_id", "turn_id") or not schema.has("tasks", "task_id", "role"):
         return out
     tcols = schema.cols("tasks")
@@ -2989,9 +3143,12 @@ def extract_dual_review_pairs(
     if "parent_task_id" in tcols:
         for r in _cursor(conn).execute(
             f"SELECT task_id, parent_task_id, {_col(schema, 'tasks', 'created_at')}, "
-            f"{_col(schema, 'tasks', 'model_id')} FROM tasks WHERE parent_task_id IS NOT NULL"
+            f"{_col(schema, 'tasks', 'model_id')}, {_col(schema, 'tasks', 'review_lane')} "
+            "FROM tasks WHERE parent_task_id IS NOT NULL"
         ):
             children[str(r["parent_task_id"])].append(dict(r))
+    triple = {k: v for k, v in extract_triple_rounds(conn, schema).items() if v["review_mode"] == "triple"}
+    seen_triple_pairs: set[frozenset[str]] = set()
 
     bench_tasks: set[str] = set()
     if "origin" in tcols:
@@ -3035,13 +3192,27 @@ def extract_dual_review_pairs(
         if pid in bench_tasks:
             continue
         summ = _load_json(p["summary_json"])
+        rounds: list[list[tuple[str, Mapping[str, Any]]]] = []
+        tr = triple.get((pid, pturn))
+        if tr is not None:
+            out["triple_rounds"] += 1
+            out["triple_replaced_lanes"] += tr["replaced_lanes"]
+            fwd = [tr["final"].get(lane) for lane in TRIPLE_PAIR_LANES]
+            ids = [str(f["child_task_id"]) for f in fwd if f and f.get("child_task_id")]
+            # 缺一路正向凑不成一对；两路都是沿用上一轮的，那一对已经算过，不重复算。
+            if len(ids) != 2 or frozenset(ids) in seen_triple_pairs:
+                out["triple_unpaired_rounds"] += 1
+                continue
+            seen_triple_pairs.add(frozenset(ids))
+            rounds.append([(str(f["child_task_id"]), {"model_id": f.get("model")}) for f in fwd if f])
+        elif isinstance(summ.get("triple_review"), dict):
+            continue  # 摘要说是三路，但没有判出结果的记录：不能按两路的老办法去猜
         dual = summ.get("dual_review") if isinstance(summ.get("dual_review"), dict) else {}
         if bool(dual.get("degraded_to_single")):
             out["degraded_single_count"] += 1
             continue
         reps = summ.get("reports") if isinstance(summ.get("reports"), list) else None
-        rounds: list[list[tuple[str, Mapping[str, Any]]]] = []
-        if reps is not None:
+        if reps is not None and not rounds:
             items = [(str(rp["child_task_id"]), rp) for rp in reps
                      if isinstance(rp, dict) and rp.get("child_task_id")]
             if items:
@@ -3050,7 +3221,7 @@ def extract_dual_review_pairs(
             groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
             for k in children.get(pid, []):
                 c = _f(k.get("created_at"))
-                if c is None:
+                if c is None or k.get("review_lane"):  # 三路的子任务不按「同一秒建的两个」去配
                     continue
                 groups[int(round(c))].append(k)
             for g in sorted(groups):
@@ -3308,6 +3479,15 @@ def compute_q2(ctx: "_Ctx") -> Section:
         Metric("track_b_series", len(series), "series", "ok", len(series), win,
                "标定题附表；缺失绝不影响 Q2 主表状态"),
     ]
+    if res["triple_rounds"]:  # 没有三路数据时不加这几项，输出和以前一样
+        metrics.extend([
+            Metric("triple_rounds_total", res["triple_rounds"], "rounds", "ok", res["triple_rounds"], win,
+                   "三路审核轮次；两路正向当一对进主表，反方不参与"),
+            Metric("triple_unpaired_rounds", res["triple_unpaired_rounds"], "rounds", "ok",
+                   res["triple_unpaired_rounds"], win, "缺一路正向，或两路正向都是沿用上一轮的，没有新的一对"),
+            Metric("triple_replaced_lanes", res["triple_replaced_lanes"], "lanes", "ok",
+                   res["triple_replaced_lanes"], win, "三路里被换下的子任务，不进配对，单独计数"),
+        ])
     return make_section(2, Q2_TITLE, metrics, rows, METHODOLOGY_DOCS[2])
 
 
@@ -4061,6 +4241,7 @@ def compute_plan_gates(
         total_rounds = 0
         dual_rounds = 0
         single_rounds = 0
+        triple_keys: list[tuple[str, int]] = []
         for r in pr_rows:
             key = (str(r["review_task_id"]), int(r["review_turn_id"]))
             if key in seen_rounds:
@@ -4070,6 +4251,8 @@ def compute_plan_gates(
             mode = str(r["review_mode"] or "")
             if mode == "dual":
                 dual_rounds += 1
+            elif mode == "triple":
+                triple_keys.append(key)
             elif mode == "single":
                 single_rounds += 1
                 reason_key = str(r["single_lane_reason"] or "unspecified")
@@ -4097,6 +4280,12 @@ def compute_plan_gates(
             "single_lane_by_reason": dict(sorted(reason_counts.items())),
             "single_lane_rows": single_rows,
         }
+        if triple_keys:  # 没有三路数据时不加这两项，输出和以前一样
+            tri = extract_triple_rounds(conn, schema)
+            result["plan_reviews"]["triple_rounds"] = len(triple_keys)
+            result["plan_reviews"]["triple_replaced_lanes"] = sum(
+                tri[k]["replaced_lanes"] for k in triple_keys if k in tri
+            )
 
     # 2. Mechanical batch applies (strictly one row per applied journal; hook check supplements NULL apply_category)
     has_aj_base = schema.has("apply_journals", "journal_id", "task_id", "turn_id", "status")

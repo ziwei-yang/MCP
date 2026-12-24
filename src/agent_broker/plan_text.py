@@ -15,10 +15,11 @@ cannot be detected here by design; the opposing reviewer checks that.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Mapping
 
 PART1_CHAR_LIMIT = 3000
 PART1_END_MARKER = "<!-- plan-part1-end -->"
@@ -583,3 +584,111 @@ def evaluate_part1(text: str, *, limit: int | None = None) -> Part1Report:
         hits=check_part1(text),
         problems=parts.problems,
     )
+
+
+# ---------------------------------------------------------------------------
+# 同一处的定位（计划 4.10）
+#
+# 送审入口检查（T9）和判定（T12）认「是不是同一处」都用这里的 same_place，只有这一份。
+#
+# 定位串有三种：
+# - 引了计划原句的：规则编号 + 被引的那一句规范化后的文本 + 这一句所在的最近一级小节标题；
+#   没有编号的 P0、P1，编号那一栏是空的。
+# - 说计划里没写某内容的：规则编号 + 没写的是什么（missing）。
+# - 程序退回的：「命中的词｜所在那一句」这种普通字符串，整串一样才是同一处。
+# ---------------------------------------------------------------------------
+
+PLACE_PREFIX = "place:"
+PLACE_KIND_QUOTE = "quote"
+PLACE_KIND_MISSING = "missing"
+
+# 结论绑的是什么（4.10）：默认绑规则正文的指纹，使用者写明「认的是规则的意思」的绑意思。
+BINDING_TEXT = "text"
+BINDING_MEANING = "meaning"
+
+
+def norm_text(text: str) -> str:
+    """只留文字和数字的规范化文本（4.5）；核对引文和认同一处用同一套。"""
+    normalized = unicodedata.normalize("NFKC", str(text or "")).lower()
+    return "".join(ch for ch in normalized if unicodedata.category(ch)[0] in "LN")
+
+
+def _place(kind: str, rule: Any, **fields: str) -> str:
+    payload = {"kind": kind, "rule": str(rule if rule is not None else "").strip()}
+    payload.update(fields)
+    return PLACE_PREFIX + json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+
+def quote_place(rule: Any, quote: str, section: str) -> str:
+    """一处引了计划原句的意见的定位：规则编号 + 那一句 + 所在的最近一级小节标题。"""
+    return _place(PLACE_KIND_QUOTE, rule, quote=norm_text(quote), section=norm_text(section))
+
+
+def missing_place(rule: Any, missing: str) -> str:
+    """说计划里没写某内容的那一类的定位：规则编号 + 没写的是什么。"""
+    return _place(PLACE_KIND_MISSING, rule, missing=norm_text(missing))
+
+
+def parse_place(locator: Any) -> dict[str, str] | None:
+    """把定位串拆开；程序退回那种普通字符串返回 None。"""
+    text = str(locator or "")
+    if not text.startswith(PLACE_PREFIX):
+        return None
+    try:
+        data = json.loads(text[len(PLACE_PREFIX):])
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("kind") not in (PLACE_KIND_QUOTE, PLACE_KIND_MISSING):
+        return None
+    return {str(key): str(value if value is not None else "") for key, value in data.items()}
+
+
+def same_place(a: Any, b: Any) -> bool:
+    """两条意见是不是同一处（4.10）。
+
+    规则编号一样、所在小节一样、引的那一句规范化后一样才是同一处；同一个违规这一轮引
+    半句、下一轮引整句时，一句包含另一句只在同一小节里算同一处。同一句在别的小节出现、
+    同一段里另一句的同号违反，都是另一处。说计划里没写的那一类，编号和没写的是什么都
+    一样才是同一处。程序退回的按整串比。
+    """
+    if not a or not b:
+        return False
+    pa, pb = parse_place(a), parse_place(b)
+    if pa is None or pb is None:
+        return pa is None and pb is None and str(a) == str(b)
+    if pa["kind"] != pb["kind"] or pa.get("rule", "") != pb.get("rule", ""):
+        return False
+    if pa["kind"] == PLACE_KIND_MISSING:
+        return bool(pa.get("missing")) and pa.get("missing") == pb.get("missing")
+    qa, qb = pa.get("quote", ""), pb.get("quote", "")
+    if not qa or not qb or pa.get("section", "") != pb.get("section", ""):
+        return False
+    return qa == qb or qa in qb or qb in qa
+
+
+def decision_binding_holds(
+    *,
+    binding: Any,
+    rule_id: Any,
+    bound_hash: Any,
+    needs_reconfirm: Any,
+    rule_hashes: Mapping[str, str] | None,
+) -> bool:
+    """一条已定或已放行的结论，照它绑的东西看还算不算数（4.10）。
+
+    - 标了「要重新确认」的不算数。
+    - 绑规则正文的（默认）：规则正文的指纹和定的时候不一样，或者这一号规则没了，不算数。
+    - 认规则的意思的：正文改了照样算数；规则换号（这一号没了）就不算数。
+    读不到规则库（rule_hashes 是 None）、这条没有规则编号、定的时候没记指纹，都没法比，按算数处理。
+    """
+    if int(needs_reconfirm or 0):
+        return False
+    rule = str(rule_id if rule_id is not None else "").strip()
+    if not rule or rule_hashes is None:
+        return True
+    current = rule_hashes.get(rule)
+    if str(binding or BINDING_TEXT) == BINDING_MEANING:
+        return current is not None
+    if not bound_hash:
+        return True
+    return current is not None and str(current) == str(bound_hash)

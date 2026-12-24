@@ -360,7 +360,11 @@ CREATE TABLE IF NOT EXISTS plan_findings (
     locator TEXT,
     status TEXT NOT NULL DEFAULT 'open',
     created_at REAL NOT NULL,
-    updated_at REAL
+    updated_at REAL,
+    detail_json TEXT,
+    binding TEXT,
+    rule_body_hash TEXT,
+    needs_reconfirm INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_plan_findings_review
@@ -375,7 +379,8 @@ CREATE TABLE IF NOT EXISTS plan_objections (
     review_verdict TEXT,
     user_decision TEXT,
     created_at REAL NOT NULL,
-    updated_at REAL
+    updated_at REAL,
+    counted_side TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_plan_objections_finding
@@ -896,6 +901,20 @@ class BrokerDB:
                     conn.execute(
                         "ALTER TABLE plan_objections ADD COLUMN status TEXT NOT NULL DEFAULT '待核对'"
                     )
+                # T12: what the judgment (plan 4.9) reads. "规则没管到" needs the side it
+                # counts for this time; a settled / waived finding carries what its
+                # conclusion is bound to (rule body fingerprint or the rule's meaning).
+                if "counted_side" not in obj_cols:
+                    conn.execute("ALTER TABLE plan_objections ADD COLUMN counted_side TEXT")
+                pf_cols = {row["name"] for row in conn.execute("PRAGMA table_info(plan_findings)").fetchall()}
+                for pf_col, pf_type in (
+                    ("detail_json", "TEXT"),
+                    ("binding", "TEXT"),
+                    ("rule_body_hash", "TEXT"),
+                    ("needs_reconfirm", "INTEGER NOT NULL DEFAULT 0"),
+                ):
+                    if pf_col not in pf_cols:
+                        conn.execute(f"ALTER TABLE plan_findings ADD COLUMN {pf_col} {pf_type}")
                 # T16: which paper the failed-start counter of an exam belongs to.
                 due_cols = {row["name"] for row in conn.execute("PRAGMA table_info(plan_exam_due)").fetchall()}
                 if "failed_paper" not in due_cols:
@@ -3096,9 +3115,16 @@ class BrokerDB:
         "not passed" is never reused.
         """
         with self.readonly() as conn:
+            # An incomplete round that was followed by a round judged with all
+            # three lanes is over: resubmitting the same content after a "not
+            # passed" means all three lanes look again (plan 4.9).
             rows = conn.execute(
-                "SELECT * FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
-                "AND status='lanes_incomplete' ORDER BY id DESC",
+                "SELECT * FROM plan_reviews r WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
+                "AND status='lanes_incomplete' AND NOT EXISTS ("
+                "SELECT 1 FROM plan_reviews n WHERE n.plan_repo_root=r.plan_repo_root "
+                "AND n.plan_rel_path=r.plan_rel_path AND n.plan_part=r.plan_part AND n.id>r.id "
+                "AND n.review_mode='triple' AND n.status IN ('converged','not_converged','needs_user')"
+                ") ORDER BY id DESC",
                 (str(plan_repo_root), str(plan_rel_path), int(plan_part)),
             ).fetchall()
         for row in rows:
@@ -3128,6 +3154,237 @@ class BrokerDB:
             if reusable:
                 return reusable
         return []
+
+    # --- Judgment, rounds, implementation questions (plan T12) ---
+
+    def get_lane_turns_for_task(self, task_id: str) -> list[dict[str, Any]]:
+        """The stored answers of one lane child, oldest first, whichever round stored them.
+
+        A lane reused from an unfinished round keeps its answers under that round.
+        """
+        with self.readonly() as conn:
+            rows = conn.execute(
+                "SELECT * FROM plan_lane_turns WHERE task_id=? ORDER BY id ASC", (str(task_id),)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def insert_plan_findings(
+        self,
+        review_id: int,
+        source: str,
+        rows: list[dict[str, Any]],
+        *,
+        now: float | None = None,
+    ) -> int:
+        """Write what one lane reported in one round into plan_findings.
+
+        One lane is written once per round: when rows of this lane already exist
+        for this round nothing is written again.
+        """
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            existing = conn.execute(
+                "SELECT 1 FROM plan_findings WHERE review_id=? AND source=? LIMIT 1",
+                (int(review_id), str(source)),
+            ).fetchone()
+            if existing is not None:
+                return 0
+            for row in rows:
+                conn.execute(
+                    "INSERT INTO plan_findings("
+                    "review_id, source, kind, rule_id, rule_quote, plan_quote, checked_places, "
+                    "missing_content, reason, must_fix, locator, status, created_at, "
+                    "detail_json, rule_body_hash"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        int(review_id),
+                        str(source),
+                        str(row.get("kind") or ""),
+                        row.get("rule_id"),
+                        row.get("rule_quote"),
+                        row.get("plan_quote"),
+                        row.get("checked_places"),
+                        row.get("missing_content"),
+                        row.get("reason"),
+                        1 if row.get("must_fix") else 0,
+                        row.get("locator"),
+                        str(row.get("status") or "open"),
+                        ts,
+                        row.get("detail_json"),
+                        row.get("rule_body_hash"),
+                    ),
+                )
+            return len(rows)
+
+    def list_plan_findings_for_plan(
+        self,
+        plan_repo_root: str,
+        plan_rel_path: str,
+        plan_part: int,
+    ) -> list[dict[str, Any]]:
+        """Every finding of one plan part, all rounds, with what the judgment needs.
+
+        Each row carries the part and the content fingerprint of its round, the
+        newest objection on it and how many waive records point at it.
+        """
+        with self.readonly() as conn:
+            rows = conn.execute(
+                "SELECT f.*, r.plan_part AS plan_part, "
+                "CASE WHEN r.plan_part=1 THEN r.part1_sha256 ELSE r.body_norm_sha256 END AS round_sha, "
+                "o.id AS objection_id, o.status AS objection_status, "
+                "o.user_decision AS objection_user_decision, "
+                "o.counted_side AS objection_counted_side, "
+                "o.review_verdict AS objection_review_verdict, "
+                "(SELECT COUNT(*) FROM user_quotes q WHERE q.purpose='waive' AND q.finding_id=f.id) "
+                "AS waive_attempts "
+                "FROM plan_findings f JOIN plan_reviews r ON r.id=f.review_id "
+                "LEFT JOIN plan_objections o ON o.id="
+                "(SELECT MAX(o2.id) FROM plan_objections o2 WHERE o2.finding_id=f.id) "
+                "WHERE r.plan_repo_root=? AND r.plan_rel_path=? AND r.plan_part=? ORDER BY f.id ASC",
+                (str(plan_repo_root), str(plan_rel_path), int(plan_part)),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_plan_review_scale(
+        self,
+        review_id: int,
+        *,
+        wrote_large: bool,
+    ) -> str:
+        """Decide and store the plan scale of one round: 'large' or 'normal' (plan 4.9).
+
+        Once a round wrote "large" before the cap was reached, later rounds keep
+        it. Writing it only after the cap was reached does not count.
+        """
+        with self.immediate() as conn:
+            row = conn.execute("SELECT * FROM plan_reviews WHERE id=?", (int(review_id),)).fetchone()
+            if row is None:
+                return "normal"
+            plan = (row["plan_repo_root"], row["plan_rel_path"])
+            remembered = conn.execute(
+                "SELECT 1 FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? "
+                "AND scheme='triple' AND plan_scale='large' AND id<? LIMIT 1",
+                (*plan, int(review_id)),
+            ).fetchone()
+            scale = "normal"
+            if remembered is not None:
+                scale = "large"
+            elif wrote_large:
+                last_passed = self._last_passed_review_id(conn, row)
+                cap_hit = conn.execute(
+                    "SELECT 1 FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
+                    "AND scheme='triple' AND status='needs_user' AND id<? AND id>? LIMIT 1",
+                    (*plan, int(row["plan_part"]), int(review_id), last_passed),
+                ).fetchone()
+                scale = "normal" if cap_hit is not None else "large"
+            conn.execute("UPDATE plan_reviews SET plan_scale=? WHERE id=?", (scale, int(review_id)))
+            return scale
+
+    @staticmethod
+    def _last_passed_review_id(conn: sqlite3.Connection, row: Any) -> int:
+        """The newest earlier round of this plan part that passed (0 when there is none)."""
+        found = conn.execute(
+            "SELECT MAX(id) AS id FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? "
+            "AND plan_part=? AND scheme='triple' AND status='converged' AND id<?",
+            (row["plan_repo_root"], row["plan_rel_path"], int(row["plan_part"]), int(row["id"])),
+        ).fetchone()
+        return int(found["id"]) if found is not None and found["id"] is not None else 0
+
+    def finalize_triple_round(
+        self,
+        task_id: str,
+        turn_id: int,
+        *,
+        complete: bool,
+        passed: bool,
+        cap_normal: int,
+        cap_large: int,
+        build: Any,
+        primary_worker_info: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Close one round of the three-lane review in one transaction (plan 4.9).
+
+        The round number is counted here, inside the transaction that writes it:
+        only a round with three valid lanes that did not pass adds one; a missing
+        lane, an advisory review and a program rejection never do; a pass resets
+        the count. At the cap the round ends as needs_user.
+
+        build(status, round_no, counts_round, cap, plan_scale) returns
+        (PlanReviewSettlement, summary dict, user notice).
+        """
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            row = conn.execute(
+                "SELECT * FROM plan_reviews WHERE review_task_id=? AND review_turn_id=?",
+                (task_id, int(turn_id)),
+            ).fetchone()
+            if row is None:
+                return None
+            scale = str(row["plan_scale"] or "normal")
+            cap = int(cap_large) if scale == "large" else int(cap_normal)
+            round_no: int | None = None
+            counts = 0
+            if not complete:
+                status = "lanes_incomplete"
+            else:
+                last_passed = self._last_passed_review_id(conn, row)
+                counted = conn.execute(
+                    "SELECT COUNT(*) AS n FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? "
+                    "AND plan_part=? AND scheme='triple' AND counts_round=1 AND id<? AND id>?",
+                    (
+                        row["plan_repo_root"],
+                        row["plan_rel_path"],
+                        int(row["plan_part"]),
+                        int(row["id"]),
+                        last_passed,
+                    ),
+                ).fetchone()
+                round_no = int(counted["n"]) + 1
+                if passed:
+                    status = "converged"
+                else:
+                    counts = 1
+                    status = "needs_user" if round_no >= cap else "not_converged"
+            settlement, summary, user_notice = build(status, round_no, counts, cap, scale)
+            cur = conn.execute(
+                "UPDATE turns SET status=?, summary_json=?, error_code=NULL, ended_at=? "
+                "WHERE task_id=? AND turn_id=? AND status IN ('starting','running','cancelling')",
+                (
+                    AttemptStatus.COMPLETED.value,
+                    json.dumps(summary, ensure_ascii=False),
+                    ts,
+                    task_id,
+                    int(turn_id),
+                ),
+            )
+            if cur.rowcount != 1:
+                return None
+            if primary_worker_info:
+                conn.execute(
+                    "UPDATE tasks SET worker_id=?, account_id=?, driver=?, model_id=?, updated_at=? WHERE task_id=?",
+                    (
+                        primary_worker_info.get("worker_id"),
+                        primary_worker_info.get("account_id"),
+                        primary_worker_info.get("driver"),
+                        primary_worker_info.get("model_id"),
+                        ts,
+                        task_id,
+                    ),
+                )
+            self._settle_pending_plan_review(conn, task_id, int(turn_id), now=ts, settlement=settlement)
+            conn.execute(
+                "UPDATE plan_reviews SET round_no=?, counts_round=?, plan_scale=?, user_notice=? WHERE id=?",
+                (round_no, counts, scale, user_notice, int(row["id"])),
+            )
+            return {
+                "status": status,
+                "round_no": round_no,
+                "counts_round": counts,
+                "cap": cap,
+                "plan_scale": scale,
+                "summary": summary,
+            }
 
     def finalize_dual_review_turn(
         self,

@@ -21,8 +21,8 @@ from agent_broker.cli import main as cli_main
 
 REPO = Path(__file__).resolve().parents[1]
 FIXTURE = REPO / "tests" / "fixtures" / "plan_text" / "current_part1.md"
-# Fixed copy of plan lines 1-100 (Part 1 through the plan-part1-end marker) at commit 10dfeb9.
-FIXTURE_SHA256 = "6d18b37ca8d38e3d64c0dd0234dfa78a067c6b363ad187a611d2c3516b5d544a"
+# Fixed copy of plan lines 1-101 (Part 1 through the plan-part1-end marker) at commit fadc995.
+FIXTURE_SHA256 = "f63ffb0466a47a46960fa0655a1c8da5ea9f5ba0e8584570d63380201199908b"
 PREV_DRAFT_SHA12 = ("703ae204262d", "9fb28d8672ff")
 
 SNAP = "### 本计划原则快照（Principle Snapshot — AI 缓存，人可略过）"
@@ -92,7 +92,7 @@ def test_current_part1_passes() -> None:
     assert hashlib.sha256(raw).hexdigest() == FIXTURE_SHA256
     text = raw.decode("utf-8")
     report = pt.evaluate_part1(text)
-    assert report.count == 2997
+    assert report.count == 3000
     assert report.hits == []
     assert report.problems == ()
     assert report.ok is True
@@ -473,8 +473,8 @@ def _run_cli(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict,
 def test_cli_plan_count_current_plan_fixture(capsys: pytest.CaptureFixture[str]) -> None:
     code, payload, line = _run_cli(capsys, "plan-count", str(FIXTURE))
     assert code == 0
-    assert payload["count"] == 2997 and payload["limit"] == 3000 and payload["over_limit"] is False
-    assert "2997" in line
+    assert payload["count"] == 3000 and payload["limit"] == 3000 and payload["over_limit"] is False
+    assert "3000" in line
 
 
 def test_cli_plan_check_pass_and_reject(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -523,7 +523,7 @@ def test_cli_works_inside_worker_and_reads_workspace_source(tmp_path: Path) -> N
         timeout=60,
     )
     assert proc.returncode == 0, proc.stderr
-    assert json.loads(proc.stdout.splitlines()[0])["count"] == 2997
+    assert json.loads(proc.stdout.splitlines()[0])["count"] == 3000
     # Scheduling commands stay forbidden inside a worker.
     proc = subprocess.run(
         [sys.executable, "-B", "-m", "agent_broker.cli", "status"],

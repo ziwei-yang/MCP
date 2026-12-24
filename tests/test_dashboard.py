@@ -1146,3 +1146,198 @@ def test_q2_new_columns_have_display_units() -> None:
         assert unit(col) == "usd4", col
     assert unit("cost_ratio_avg") == "x"
     assert unit("weekly_capacity_tokens_a") == "tokens" and unit("weekly_capacity_tokens_b") == "tokens"
+
+
+# ---------------------------------------------------------------------------
+# T19：三路审核的数据进来不出错、不被当成两路；没有三路数据时输出不变
+# ---------------------------------------------------------------------------
+
+_PG_NOW = 1_797_000_000.0
+_PG_LEGACY_KEYS = {"total_rounds", "dual_rounds", "single_lane_rounds", "single_lane_by_reason", "single_lane_rows"}
+_Q2_LEGACY_METRICS = ["dual_pair_max_token_pairs", "dual_rounds_total", "degraded_single_count",
+                      "missing_model_pairs", "track_b_series"]
+
+
+def _pg_task(conn: sqlite3.Connection, tid: str, *, at: float, parent: str | None = None, lane: str | None = None,
+             status: str = "completed", model: str | None = None) -> None:
+    conn.execute(
+        "INSERT INTO tasks(task_id, role, mode, repo_root, workdir, target_branch, base_oid, parent_task_id, "
+        "review_lane, created_at, updated_at) VALUES (?,'plan_review','read_only','/r','/r','main','a',?,?,?,?)",
+        (tid, parent, lane, at, at),
+    )
+    aid = None
+    if model is not None:
+        aid = f"a-{tid}"
+        conn.execute(
+            "INSERT INTO attempts(attempt_id, task_id, turn_id, status, worker_id, account_id, driver, "
+            "quota_scope_id, model_id, pool_name, tier_name, config_generation, runner_pid, runner_start_time, "
+            "lease_expires_at, started_at, ended_at, input_tokens, cache_read_tokens, cache_write_tokens, "
+            "output_tokens, token_status) VALUES (?,?,1,?,'w','acc','claude','claude:h:default',?,'p','t',1,1,'x',"
+            "?,?,?,0,0,0,1000,'recorded')",
+            (aid, tid, status, model, at, at, at + 50),
+        )
+    conn.execute(
+        "INSERT INTO turns(task_id, turn_id, prompt, status, active_attempt_id, created_at, ended_at) "
+        "VALUES (?,1,'p',?,?,?,?)",
+        (tid, status, aid, at, at + 60),
+    )
+
+
+def _pg_review(conn: sqlite3.Connection, tid: str, mode: str | None, *, at: float, reason: str | None = None,
+               status: str = "converged", scheme: str | None = None, rel: str = "wip/a/plan.md") -> int:
+    cur = conn.execute(
+        "INSERT INTO plan_reviews(review_task_id, review_turn_id, plan_repo_root, plan_rel_path, plan_part, "
+        "submitted_path, submitted_body_sha256, submitted_has_marker, review_mode, single_lane_reason, status, "
+        "converged, lanes_json, created_at, completed_at) VALUES (?,1,'/r',?,2,?,'sha',1,?,?,?,?,'[]',?,?)",
+        (tid, rel, f"/r/{rel}", mode, reason, status, 1 if status == "converged" else 0, at,
+         None if status == "pending" else at + 60),
+    )
+    rid = int(cur.lastrowid or 0)
+    if scheme is not None:
+        conn.execute("UPDATE plan_reviews SET scheme=? WHERE id=?", (scheme, rid))
+    return rid
+
+
+def _pg_lane(conn: sqlite3.Connection, rid: int, parent: str, lane: str, index: int, model: str, status: str, *,
+             at: float) -> str:
+    """一路的一次执行：子任务加 plan_lanes 的一行。status 是 valid / failed / running。"""
+    cid = f"{parent}-{lane}-{index}"
+    task_status = {"valid": "completed", "failed": "failed"}.get(status, "running")
+    _pg_task(conn, cid, at=at, parent=parent, lane=lane, status=task_status, model=model)
+    conn.execute(
+        "INSERT INTO plan_lanes(review_id, lane, model_index, model_family, model, reask_count, status, "
+        "result_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (rid, lane, index, model.split("-")[0], model, 1 if status == "valid" and lane == "adversary" else 0, status,
+         None if status == "running" else json.dumps({"child_task_id": cid}), at, at + 50),
+    )
+    return cid
+
+
+def _pg_dual_only_db(db_path: Path) -> None:
+    BrokerDB(db_path)
+    conn = sqlite3.connect(db_path)
+    try:
+        _pg_task(conn, "t-dual", at=_PG_NOW - 300.0)
+        _pg_review(conn, "t-dual", "dual", at=_PG_NOW - 300.0)
+        for i, model in enumerate(("claude-x", "gpt-y")):  # 同一秒建的两个子任务：旧办法的两路
+            _pg_task(conn, f"t-dual-c{i}", at=_PG_NOW - 300.0, parent="t-dual", model=model)
+        _pg_task(conn, "t-single", at=_PG_NOW - 200.0)
+        _pg_review(conn, "t-single", "single", at=_PG_NOW - 200.0, reason="pool_degraded")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _pg_add_triple(db_path: Path) -> None:
+    """一轮跑完的三路（正向第二路换过一次模型）和一轮还在跑的三路。"""
+    conn = sqlite3.connect(db_path)
+    try:
+        at = _PG_NOW - 100.0
+        _pg_task(conn, "t-tri", at=at)
+        rid = _pg_review(conn, "t-tri", "triple", at=at, scheme="triple")
+        final = {
+            "forward1": _pg_lane(conn, rid, "t-tri", "forward1", 1, "claude-x", "valid", at=at),
+            "replaced": _pg_lane(conn, rid, "t-tri", "forward2", 1, "glm-z", "failed", at=at),
+            "forward2": _pg_lane(conn, rid, "t-tri", "forward2", 2, "gpt-y", "valid", at=at + 20.0),
+            "adversary": _pg_lane(conn, rid, "t-tri", "adversary", 1, "gemini-w", "valid", at=at),
+        }
+        lanes = [{"lane": lane, "child_task_id": final[lane], "valid": True} for lane in ("forward1", "forward2", "adversary")]
+        conn.execute("UPDATE plan_reviews SET lanes_json=? WHERE id=?", (json.dumps(lanes), rid))
+        _pg_task(conn, "t-run", at=_PG_NOW - 30.0, status="running")
+        rid2 = _pg_review(conn, "t-run", None, at=_PG_NOW - 30.0, status="pending", scheme="triple", rel="wip/b/plan.md")
+        _pg_lane(conn, rid2, "t-run", "forward1", 1, "claude-x", "running", at=_PG_NOW - 30.0)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _pg_report(db_path: Path, tmp_path: Path) -> dict[str, Any]:
+    return build_report(db_path, since=_PG_NOW - 3600.0, until=_PG_NOW + 60.0,
+                        tier_schedule_path=tmp_path / "none.yaml")
+
+
+def _q2_metric_keys(rep: dict[str, Any]) -> list[str]:
+    (q2,) = [s for s in rep["sections"] if s["question"] == 2]
+    return [m["key"] for m in q2["metrics"]]
+
+
+def test_dual_only_output_unchanged(tmp_path: Path) -> None:
+    db_path = tmp_path / "state.db"
+    _pg_dual_only_db(db_path)
+    rep = _pg_report(db_path, tmp_path)
+
+    # 没有三路数据：字段、指标、页面文字都和加三路之前一样
+    pr = rep["plan_gates"]["plan_reviews"]
+    assert set(pr) == _PG_LEGACY_KEYS
+    assert (pr["total_rounds"], pr["dual_rounds"], pr["single_lane_rounds"]) == (2, 1, 1)
+    assert _q2_metric_keys(rep) == _Q2_LEGACY_METRICS
+    term, page = render_terminal(rep), render_html(rep)
+    assert "  单路计划审核：1 轮（总计划审核 2 轮，双路 1 轮） — pool_degraded(审核池自动降级)=1" in term.splitlines()
+    assert "（共 2 轮，双路 1 轮，按顶层审核轮次计一次）" in page
+    assert "三路" not in term and "三路" not in page and "triple" not in report_json_text(rep)
+
+    # 三路数据进来：不出错，两路和单路的数不变，三路单独报
+    _pg_add_triple(db_path)
+    rep3 = _pg_report(db_path, tmp_path)
+    pr3 = rep3["plan_gates"]["plan_reviews"]
+    assert (pr3["total_rounds"], pr3["dual_rounds"], pr3["single_lane_rounds"]) == (4, 1, 1)
+    assert (pr3["triple_rounds"], pr3["triple_replaced_lanes"]) == (1, 1)  # 还在跑的那轮没有判出结果，不算三路轮次
+    (q2,) = [s for s in rep3["sections"] if s["question"] == 2]
+    assert {m["key"]: m["value"] for m in q2["metrics"]}["degraded_single_count"] == 0
+    term3, page3 = render_terminal(rep3), render_html(rep3)
+    assert "双路 1 轮，三路 1 轮" in term3 and "双路 1 轮，三路 1 轮" in page3
+    assert page3.count('<section class="q') == 7  # 不加新的一节
+    assert page3.count("<table") == _appendix_body(page3).count("<table")
+    assert not FORBIDDEN.search(page3)
+    for q, lines in _blocks(term3).items():
+        assert 3 <= len(lines) <= 8, (q, lines)
+
+
+def report_json_text(rep: dict[str, Any]) -> str:
+    return dashboard_mod.report_to_json(rep)
+
+
+def test_lane_status_in_cli_output(cli_env: Path, monkeypatch, capsys) -> None:
+    db = cli_env / "state.db"
+    _pg_dual_only_db(db)
+    _pg_add_triple(db)
+    before = _sha(db)
+    _no_service(monkeypatch)  # 只读命令：不起 BrokerService，也不开会升级库的 BrokerDB
+
+    # 带 --plan：这份计划的各路情况，被换下的那一次单独标出来
+    assert cli.main(["plan-review", "status", "--plan", "wip/a/plan.md"]) == 0
+    out = capsys.readouterr().out
+    assert "wip/a/plan.md" in out and "wip/b/plan.md" not in out
+    lane_lines = {lane: [ln for ln in out.splitlines() if ln.strip().startswith(lane)]
+                  for lane in ("forward1", "forward2", "adversary")}
+    assert len(lane_lines["forward1"]) == 1 and "claude-x" in lane_lines["forward1"][0]
+    assert "最终有效" in lane_lines["forward1"][0]
+    assert len(lane_lines["forward2"]) == 2
+    assert "glm-z" in lane_lines["forward2"][0] and "被换下" in lane_lines["forward2"][0]
+    assert "gpt-y" in lane_lines["forward2"][1] and "最终有效" in lane_lines["forward2"][1]
+    assert "gemini-w" in lane_lines["adversary"][0] and "补答 1 次" in lane_lines["adversary"][0]
+    assert "被换下 1 路" in out
+
+    # 不带 --plan：只列正在跑的三路审核
+    assert cli.main(["plan-review", "status"]) == 0
+    out = capsys.readouterr().out
+    assert "wip/b/plan.md" in out and "wip/a/plan.md" not in out
+    assert "在跑" in out
+
+    assert cli.main(["plan-review", "status", "--plan", "wip/a/plan.md", "--json"]) == 0
+    (review,) = json.loads(capsys.readouterr().out)["reviews"]
+    assert review["review_task_id"] == "t-tri" and review["replaced_lanes"] == 1
+    assert [(r["lane"], r["model"], r["state"]) for r in review["lanes"]] == [
+        ("forward1", "claude-x", "final"), ("forward2", "glm-z", "replaced"),
+        ("forward2", "gpt-y", "final"), ("adversary", "gemini-w", "final"),
+    ]
+    assert _sha(db) == before  # 只显示，不改库
+
+    # 没有库、旧库：照常返回，不建库
+    db.unlink()
+    assert cli.main(["plan-review", "status"]) == 0
+    assert "没有正在跑的三路审核" in capsys.readouterr().out
+    assert not db.exists()
+    _legacy_db(db)
+    assert cli.main(["plan-review", "status", "--plan", "wip/a/plan.md"]) == 0
+    assert "没有三路审核记录" in capsys.readouterr().out
