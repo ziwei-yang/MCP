@@ -1612,7 +1612,8 @@ class PlanReviewSettings:
     """Values the new (three-lane) plan review reads; the old way needs none of them."""
 
     part1_char_limit: int = 3000
-    # Adversary: wrong answers allowed per hundred answers. None = the user has not decided yet.
+    # Adversary: wrong answers allowed per hundred answers. None counts as 0. Only the score shown by
+    # `plan-exam status` depends on it; it never keeps the new review from being switched on.
     exam_max_false_positives: float | None = None
     # Forward and checker: wrong items allowed per pass (plan §10 starts both at 1). Set them
     # with the mapping form of exam_max_false_positives; a plain number sets the adversary only.
@@ -1675,8 +1676,7 @@ def load_plan_review_settings(
     """Read the optional plan_review.yaml. Missing file -> defaults; bad values -> defaults + warnings.
 
     The file is optional on purpose: without it the new review keeps its documented
-    default values, and the two values the user must decide stay unset (the new review
-    cannot be switched on until they are set).
+    default values, and nothing in it is needed to switch the new review on.
     """
     defaults = PlanReviewSettings()
     if path is None:

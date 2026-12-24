@@ -1,7 +1,7 @@
-# T23 宿主全局文件补丁清单（T29 重新生成）
+# T23 宿主全局文件补丁清单（T29 做，T27 对着规则仓新的最后一个提交重新生成）
 
 基线：`~/.claude/CLAUDE.md`（md5 `2c9dd6dd34ab4ec748dced1c5465b2ee`）和 `~/.gemini/config/GEMINI.md`（md5 `4fb33ac93a8d430b66be29c664bbee0e`）的现内容。
-规则仓：`01_shared_headers` 的 `feat/rule-numbers` 分支，提交 `11bfd84`（有效 177 条，下一个新号 501）。规则以后再改，两份补丁都要对着新的最后一个提交重新生成。
+规则仓：`01_shared_headers` 的 `feat/rule-numbers` 分支，提交 `f51e016`（有效 177 条，下一个新号 501）。规则以后再改，两份补丁都要对着新的最后一个提交重新生成。
 补丁在临时副本上生成，两个原文件都没动。
 
 ## sync.patch（跑 `sync_rules.sh` 产生的那一处改动）

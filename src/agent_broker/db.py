@@ -806,8 +806,8 @@ PLAN_OBJECTION_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("rule_change", "TEXT"),  # 规则库改动：新号 / 保持原号改写法
     ("rule_effective_from", "TEXT"),  # 规则改动从哪一轮送审起管
     ("decision_binding", "TEXT"),  # 结论绑定方式：text / meaning
-    ("plan_part", "INTEGER"),  # 审的是第几部分：1 / 2
-    ("recheck_kind", "TEXT"),  # 复核用哪种模板：violation / logic / impl
+    ("plan_part", "INTEGER"),  # 审的是第几部分：现在只记 1（第 2 部分没有异议这一步）
+    ("recheck_kind", "TEXT"),  # 复核用哪种模板：violation / logic
     ("recheck_state", "TEXT"),  # 复核有没有跑成：跑成 / 没跑成 / 排不出复核模型
     ("recheck_task_id", "TEXT"),
     ("recheck_family", "TEXT"),

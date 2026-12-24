@@ -2142,7 +2142,7 @@ def load_quote_samples(exam_dir: Path | str | None = None) -> list[dict[str, Any
     全仓只有这一个读法，`plan-exam run --with-quote-samples` 和 user_quotes 都用它。
     每道题有 quote、context、rule_body、plan_title、plan_sections；expect 是四问的标准答案，
     expect_release 是照 plan_lanes.quote_check_passed 算出来该不该放行。样题里的对话都是编的。
-    上线前在 T25 用真实模型各跑一遍，结果由 T26 写进成绩单，不算成绩。
+    还没用真实模型跑过；使用者要求时手动带 `--with-quote-samples` 跑，结果只进结果文件，不算成绩。
     """
     root = (Path(exam_dir) if exam_dir is not None else default_exam_dir()) / "quote_samples"
     samples: list[dict[str, Any]] = []
