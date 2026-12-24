@@ -1036,7 +1036,7 @@ def _cmd_plan_exam(ns: argparse.Namespace) -> int:
 
     procs: list[tuple[str, Any]] = []
     for worker_id, _family, _model in candidates:
-        cmd = [sys.executable, "-m", "agent_broker.cli", "plan-exam", "run", "--worker", worker_id,
+        cmd = [sys.executable, "-B", "-m", "agent_broker.cli", "plan-exam", "run", "--worker", worker_id,
                "--rules-ref", ns.rules_ref, "--rules-repo", str(rules_repo), "--state-dir", str(sdir),
                "--lanes", ",".join(lanes)]
         if ns.exam_dir:
