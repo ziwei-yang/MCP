@@ -514,8 +514,10 @@ def gate_submission(
     """送审入口检查：这一轮能不能收下。
 
     task/turn/pr 分别是任务行、轮次行和这一轮的 plan_reviews 行。
-    pr 是 None、角色不是送审角色、父任务有值，都不检查。审第 1 部分时状态不是 pending
-    （固定行写错、文件读不出来、已经有结果）的直接退回，库里保留原来的状态和原因。
+    pr 是 None、角色不是送审角色、父任务有值，都不检查。审第 1 部分时，审核记录不是
+    pending（固定行写错、文件读不出来，或者留着别的状态）而轮次还在排队的，在这里退回，
+    库里保留原来的状态和原因。已经跑完的一轮不在这里退回：走三路的由 run_triple_turn
+    开头「只认领 pending」的防线挡下，返回失败，不派模型。
     record=False 时只算不写（create_task 的回执用）。
     """
     ts = time.time() if now is None else now

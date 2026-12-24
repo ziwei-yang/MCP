@@ -1362,3 +1362,30 @@ def test_other_non_pending_part1_review_does_not_enter_triple(
         res = svc.run_turn(tid, 1)
         assert spawned == [], (status, spawned)
         _assert_entry_refused(svc, res, tid, 1, status, "上次留下的原因")
+
+
+def _db_dump(svc: BrokerService) -> list[str]:
+    with svc.db.readonly() as conn:
+        return list(conn.iterdump())
+
+
+def test_finished_part1_round_rerun_fails_without_running_models_or_db_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """已经跑完的一轮又被敲了一次：返回失败，不派模型、不改库，也不说成「退回」。"""
+    svc, repo, _plan, _rules, spawned = _rig(tmp_path, monkeypatch)
+    _res, row = _submit_part1(svc, repo)
+    tid = str(row["review_task_id"])
+    assert row["status"] == "converged", row["reason"]
+    assert svc.db.get_task_and_turn(tid, 1)[1]["status"] == "completed"
+    assert spawned
+    spawned.clear()
+    before = _db_dump(svc)
+
+    res = svc.run_turn(tid, 1)
+    assert (res["status"], res.get("error_code")) == ("failed", ErrorCode.PERMISSION_ERROR.value), res
+    assert spawned == [], spawned
+    assert _db_dump(svc) == before  # 整个库逐行比，审核记录、轮次、各路、通知都在里面
+    said = json.dumps(res, ensure_ascii=False)
+    for word in ("退回", "没通过", "未通过"):
+        assert word not in said, said
