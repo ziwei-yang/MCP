@@ -380,7 +380,25 @@ CREATE TABLE IF NOT EXISTS plan_objections (
     user_decision TEXT,
     created_at REAL NOT NULL,
     updated_at REAL,
-    counted_side TEXT
+    counted_side TEXT,
+    plan_part INTEGER,
+    recheck_kind TEXT,
+    recheck_state TEXT,
+    recheck_task_id TEXT,
+    recheck_family TEXT,
+    recheck_reason TEXT,
+    recheck_error TEXT,
+    rule_gap_flag INTEGER NOT NULL DEFAULT 0,
+    rule_change TEXT,
+    rule_change_text TEXT,
+    rule_effective_round INTEGER,
+    binding TEXT,
+    reported_at REAL,
+    notice_id INTEGER,
+    asked_at REAL,
+    author_plain TEXT,
+    user_quote_id INTEGER,
+    decision_quote TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_plan_objections_finding
@@ -778,6 +796,30 @@ def _balance_api_source() -> str:
     return BALANCE_API_SOURCE
 
 
+# T13 (plan 4.3 / 4.10): columns an old plan_objections table gets on upgrade. The
+# same columns are in SCHEMA_SQL for a new database.
+PLAN_OBJECTION_T13_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("plan_part", "INTEGER"),  # 审的是第几部分
+    ("recheck_kind", "TEXT"),  # 复核用哪种模板：violation / logic / impl
+    ("recheck_state", "TEXT"),  # 复核有没有跑成：跑成 / 没跑成 / 排不出复核模型
+    ("recheck_task_id", "TEXT"),
+    ("recheck_family", "TEXT"),
+    ("recheck_reason", "TEXT"),
+    ("recheck_error", "TEXT"),
+    ("rule_gap_flag", "INTEGER NOT NULL DEFAULT 0"),  # 复核模型标的「像规则缺口」
+    ("rule_change", "TEXT"),  # 规则库改动：新号 / 保持原号改写法
+    ("rule_change_text", "TEXT"),
+    ("rule_effective_round", "INTEGER"),  # 规则改动从哪一轮送审起管
+    ("binding", "TEXT"),  # 结论绑定方式：text / meaning
+    ("reported_at", "REAL"),  # 事后报给使用者的时间
+    ("notice_id", "INTEGER"),  # 交使用者那一次询问（plan_notices 的行）
+    ("asked_at", "REAL"),
+    ("author_plain", "TEXT"),  # 作者那一句大白话
+    ("user_quote_id", "INTEGER"),
+    ("decision_quote", "TEXT"),
+)
+
+
 class BrokerDBError(RuntimeError):
     def __init__(self, code: ErrorCode, message: str):
         super().__init__(message)
@@ -906,6 +948,10 @@ class BrokerDB:
                 # conclusion is bound to (rule body fingerprint or the rule's meaning).
                 if "counted_side" not in obj_cols:
                     conn.execute("ALTER TABLE plan_objections ADD COLUMN counted_side TEXT")
+                # T13: what the objection flow (plan 4.10) records on each objection.
+                for obj_col, obj_type in PLAN_OBJECTION_T13_COLUMNS:
+                    if obj_col not in obj_cols:
+                        conn.execute(f"ALTER TABLE plan_objections ADD COLUMN {obj_col} {obj_type}")
                 pf_cols = {row["name"] for row in conn.execute("PRAGMA table_info(plan_findings)").fetchall()}
                 for pf_col, pf_type in (
                     ("detail_json", "TEXT"),
@@ -2810,6 +2856,40 @@ class BrokerDB:
                 ") VALUES (?, ?, 'read_only', ?, ?, '', '', 1, 'none', NULL, NULL, NULL, "
                 "?, 'plan-exam', NULL, ?, NULL, 'plan_exam', ?, ?)",
                 (task_id, str(role), str(workdir), str(workdir), title, str(worker_id), ts, ts),
+            )
+            conn.execute(
+                "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES (?, 1, ?, 'queued', ?)",
+                (task_id, str(prompt), ts),
+            )
+        return task_id
+
+    def create_recheck_task(
+        self,
+        *,
+        workdir: str,
+        prompt: str,
+        worker_id: str,
+        title: str | None = None,
+        now: float | None = None,
+    ) -> str:
+        """Create one read-only recheck task (plan 4.10) and its first queued turn.
+
+        A recheck looks at one objection batch only. It has no parent review turn,
+        so the rows are written directly, the way create_exam_task does it. The
+        task carries review_lane = recheck and origin = plan_recheck.
+        """
+        ts = time.time() if now is None else now
+        task_id = f"t-{uuid.uuid4().hex[:10]}"
+        with self.immediate() as conn:
+            conn.execute(
+                "INSERT INTO tasks("
+                "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
+                "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
+                "title, caller, step, requested_worker, parent_task_id, review_lane, origin, "
+                "created_at, updated_at"
+                ") VALUES (?, 'review', 'read_only', ?, ?, '', '', 1, 'none', NULL, NULL, NULL, "
+                "?, 'plan-review', NULL, ?, NULL, 'recheck', 'plan_recheck', ?, ?)",
+                (task_id, str(workdir), str(workdir), title, str(worker_id), ts, ts),
             )
             conn.execute(
                 "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES (?, 1, ?, 'queued', ?)",

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 import time
 from typing import Any
@@ -523,20 +524,32 @@ def _cmd_plan_review(ns: argparse.Namespace) -> int:
     """
     from agent_broker.analytics import SchemaInfo, open_ro, plan_lane_status
 
+    action = getattr(ns, "action", "status")
+    if action in _PLAN_REVIEW_WRITE_ACTIONS:
+        # T13：提异议、登记使用者决定、事后报告要写库、要派复核，走完整的服务。
+        svc = BrokerService(state_dir=_state_dir_arg(ns)) if getattr(ns, "state_dir", None) else BrokerService()
+        return _PLAN_REVIEW_WRITE_ACTIONS[action](ns, svc)
+
     db_path = _state_dir_arg(ns) / "state.db"
     plan = getattr(ns, "plan", None)
     reviews: list[dict[str, Any]] = []
+    pending: list[dict[str, Any]] = []
     conn = open_ro(db_path)
     if conn is not None:
         try:
             reviews = plan_lane_status(conn, SchemaInfo(conn), plan=plan)
+            pending = _pending_objections_for_status(conn, plan)
         finally:
             conn.close()
     if getattr(ns, "as_json", False):
-        print(json.dumps({"action": "status", "plan": plan, "reviews": reviews}, ensure_ascii=False, indent=2))
+        payload: dict[str, Any] = {"action": "status", "plan": plan, "reviews": reviews}
+        if pending:
+            payload["pending_objections"] = pending
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     if not reviews:
         print("这份计划没有三路审核记录。" if plan else "没有正在跑的三路审核。")
+        _print_pending_objections(pending)
         return 0
     for rv in reviews:
         print(
@@ -558,7 +571,147 @@ def _cmd_plan_review(ns: argparse.Namespace) -> int:
             if lane not in seen:
                 print(f"  {lane} {_LANE_LABELS_ZH[lane]}：还没有记录")
         print(f"  被换下 {int(rv.get('replaced_lanes') or 0)} 路")
+    _print_pending_objections(pending)
     return 0
+
+
+def _pending_objections_for_status(conn: Any, plan: str | None) -> list[dict[str, Any]]:
+    """`plan-review status` 顺带列出还没定的异议（T13）。只读；没有异议时什么都不多显示。"""
+    try:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='plan_objections'"
+        ).fetchone()
+        if has_table is None:
+            return []
+        from agent_broker import plan_objection as po
+
+        rows = po.pending_objections_conn(conn)
+    except sqlite3.Error:
+        return []
+    if plan:
+        wanted = {str(plan)}
+        try:
+            wanted.add(str(Path(plan).expanduser().resolve()))
+        except OSError:
+            pass
+        rows = [
+            r
+            for r in rows
+            if r["plan_rel_path"] in wanted or f"{r['plan_repo_root']}/{r['plan_rel_path']}" in wanted
+        ]
+    return rows
+
+
+def _print_pending_objections(pending: list[dict[str, Any]]) -> None:
+    if not pending:
+        return
+    from agent_broker import plan_objection as po
+
+    print(po.format_pending(pending))
+
+
+def _plan_review_object(ns: argparse.Namespace, svc: BrokerService, *, rechecker: Any = None) -> int:
+    """`plan-review object --finding <问题 ID> --reason-file <文件>`：提异议并派复核（T13）。
+
+    --finding 和 --reason-file 可以各给几次，一一对应（只给一个理由文件就几条共用），同一次
+    提的几条合成一次复核。`--rerun` 把停在「待核对」的异议照同一条再派一次。
+    退出码：0 都登记了，1 有没登记的，2 参数不对。
+    """
+    from agent_broker import plan_objection as po
+
+    if getattr(ns, "rerun", False):
+        identity = _plan_identity(getattr(ns, "plan", None))
+        result = po.rerun_rechecks(
+            svc,
+            plan_repo_root=identity.plan_repo_root if identity else None,
+            plan_rel_path=identity.plan_rel_path if identity else None,
+            rechecker=rechecker,
+        )
+    else:
+        findings = [str(f) for f in (getattr(ns, "finding", None) or [])]
+        files = [str(f) for f in (getattr(ns, "reason_file", None) or [])]
+        if not findings or not files or len(files) not in (1, len(findings)):
+            return _err("plan-review object 要给 --finding 和 --reason-file（一一对应，或者几条共用一个理由文件）")
+        items: list[tuple[int, str]] = []
+        for index, raw in enumerate(findings):
+            number = raw.strip().lstrip("Ff")
+            if not number.isdigit():
+                return _err(f"问题 ID 认不出来：{raw}")
+            try:
+                reason = Path(files[index if len(files) > 1 else 0]).expanduser().read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                return _err(f"理由文件读不出来：{exc}")
+            items.append((int(number), reason))
+        result = po.file_objections(svc, items, rechecker=rechecker)
+    if getattr(ns, "as_json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        for row in result["filed"]:
+            verdict = row.get("review_verdict") or row.get("recheck_state") or ""
+            print(f"问题 F{row['finding_id']}：异议已登记，现在是「{row['status']}」（复核：{verdict}）")
+        for row in result["refused"]:
+            print(f"问题 F{row['finding_id']}：没有登记。{row['reason']}")
+        if result.get("notice"):
+            print(result["notice"])
+        if result.get("rejudge"):
+            print("重算最新一轮：" + str(result["rejudge"].get("reason") or ""))
+    return 1 if result["refused"] else 0
+
+
+def _plan_review_decide(ns: argparse.Namespace, svc: BrokerService, *, reader: Any = None) -> int:
+    """`plan-review decide --finding <问题 ID> [--quote "<使用者原话>"]`：登记使用者对一条异议的决定（T13）。
+
+    命令里不写选哪一边，由原话核对（T14）读出来。退出码：0 登记了，1 没登记（留在「待使用者定」）。
+    """
+    from agent_broker import plan_objection as po
+
+    number = str(getattr(ns, "finding", "") or "").strip().lstrip("Ff")
+    if not number.isdigit():
+        return _err("plan-review decide 要给 --finding <问题 ID>")
+    result = po.register_user_decision(svc, int(number), quote=getattr(ns, "quote", None), reader=reader)
+    if getattr(ns, "as_json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif result["decided"]:
+        side = f"，这次按{result['counted_side']}一边算" if result.get("counted_side") else ""
+        print(f"问题 F{number}：已登记使用者的决定「{result['decision']}」{side}。")
+        if result.get("rejudge"):
+            print("重算最新一轮：" + str(result["rejudge"].get("reason") or ""))
+    else:
+        print(f"问题 F{number}：没有登记。{result['reason']}")
+    return 0 if result["decided"] else 1
+
+
+def _plan_identity(plan: str | None) -> Any:
+    if not plan:
+        return None
+    from agent_broker.plan_review import resolve_plan_identity
+
+    return resolve_plan_identity(str(plan), base_repo_root=Path.cwd())
+
+
+def _plan_review_report(ns: argparse.Namespace, svc: BrokerService) -> int:
+    """`plan-review report --plan <路径>`：审第 2 部分期间由核对模型定了的异议，事后报给使用者的那一份（T13）。"""
+    from agent_broker import plan_objection as po
+
+    try:
+        identity = _plan_identity(getattr(ns, "plan", None))
+    except Exception as exc:
+        return _err(f"计划路径认不出来：{exc}")
+    if identity is None:
+        return _err("plan-review report 要给 --plan <路径>")
+    report = po.part2_report(svc.db, identity.plan_repo_root, identity.plan_rel_path)
+    if getattr(ns, "as_json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(report["text"])
+    return 0
+
+
+_PLAN_REVIEW_WRITE_ACTIONS: dict[str, Any] = {
+    "object": _plan_review_object,
+    "decide": _plan_review_decide,
+    "report": _plan_review_report,
+}
 
 
 def _cmd_benchmark_list(ns: argparse.Namespace) -> int:
@@ -1076,8 +1229,15 @@ def main(argv: list[str] | None = None) -> int:
     p_pg.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
 
     p_prv = sub.add_parser("plan-review", help="Three-lane plan review: show the state of each lane (read-only)")
-    p_prv.add_argument("action", choices=("status",))
+    p_prv.add_argument("action", choices=("status", "object", "decide", "report"))
     p_prv.add_argument("--plan", dest="plan", default=None, help="Plan path; without it, list the reviews still running")
+    p_prv.add_argument("--finding", dest="finding", action="append", default=None, help="Finding ID (object / decide)")
+    p_prv.add_argument(
+        "--reason-file", dest="reason_file", action="append", default=None,
+        help="object: the author's reason; line 1 is one plain sentence",
+    )
+    p_prv.add_argument("--rerun", dest="rerun", action="store_true", help="object: run the pending rechecks again")
+    p_prv.add_argument("--quote", dest="quote", default=None, help="decide: the user's own words")
     p_prv.add_argument("--json", dest="as_json", action="store_true")
     p_prv.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
 

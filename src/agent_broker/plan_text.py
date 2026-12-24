@@ -517,6 +517,29 @@ def check_part1(text: str) -> list[Hit]:
     return hits
 
 
+def strip_code_tokens(line: str, placeholder: str = "") -> tuple[str, list[str]]:
+    """一行文字里的文件名、路径、命令、代码样的词：（换成占位以后的这一行, 找到的词）。
+
+    用的是 check_part1 那一套规则；异议询问里那一句大白话带没带实现细节靠它看（4.10）。
+    """
+    text = unicodedata.normalize("NFKC", str(line or ""))
+    taken: list[tuple[int, int]] = []
+    for kind, pattern in _RULES:
+        for m in pattern.finditer(text):
+            s, e = m.span()
+            token = m.group(0).strip()
+            if not token or not _accept(kind, token, text):
+                continue
+            if any(s < te and ts < e for ts, te in taken):
+                continue
+            taken.append((s, e))
+    taken.sort()
+    tokens = [text[s:e].strip() for s, e in taken]
+    for s, e in reversed(taken):
+        text = text[:s] + placeholder + text[e:]
+    return text, tokens
+
+
 # ---------------------------------------------------------------- report
 
 

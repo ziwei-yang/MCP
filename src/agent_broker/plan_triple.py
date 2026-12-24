@@ -919,6 +919,9 @@ def impl_questions_for_plan(db: Any, plan_repo_root: str, plan_rel_path: str) ->
     for row in db.list_plan_findings_for_plan(plan_repo_root, plan_rel_path, 1):
         if str(row.get("kind") or "") != pl.KIND_IMPL_QUESTION:
             continue
+        if str(row.get("status") or "") in pl.DECIDED_STATUSES:
+            # T13：「是不是实现问题」的分歧定为作者一边（或者放行）的，不再留给第 2 部分核对。
+            continue
         text = str(row.get("reason") or "").strip()
         key = pl.norm(text)
         if key and key not in merged:
@@ -1142,10 +1145,16 @@ def user_notice_for(
     cap: int,
     reason: str,
     lanes_notice: str | None = None,
+    objections_settled: int = 0,
 ) -> str:
     """这一轮的结果，一句能直接转给使用者看的话。"""
     if status == "converged":
-        return f"第 {part} 部分通过了：三路都审完，没有必须改的问题挡着。"
+        tail = (
+            f"审第 2 部分期间有 {int(objections_settled)} 条异议由核对模型定了（没有找使用者），详见事后报告。"
+            if objections_settled
+            else ""
+        )
+        return f"第 {part} 部分通过了：三路都审完，没有必须改的问题挡着。" + tail
     if status == "lanes_incomplete":
         return lanes_notice or STATUS_EXPLAIN_ZH[status]
     if status == "needs_user":
@@ -1159,6 +1168,20 @@ def user_notice_for(
             "照未处理清单改完再送审；不同意哪一条可以提异议。"
         )
     return STATUS_EXPLAIN_ZH.get(status, status)
+
+
+def part2_objections_settled(db: Any, plan_repo_root: str, plan_rel_path: str, plan_part: int) -> int:
+    """审第 2 部分期间由核对模型定了的异议有几条（T13：通过时那一句汇报后面附上条数）。"""
+    if int(plan_part) != 2:
+        return 0
+    with db.readonly() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM plan_objections o JOIN plan_findings f ON f.id=o.finding_id "
+            "JOIN plan_reviews r ON r.id=f.review_id "
+            "WHERE r.plan_repo_root=? AND r.plan_rel_path=? AND r.plan_part=2 AND o.status=?",
+            (str(plan_repo_root), str(plan_rel_path), pr.OBJECTION_STATUS_SETTLED),
+        ).fetchone()
+    return int(row[0] or 0) if row is not None else 0
 
 
 def mark_same_place(
@@ -1318,7 +1341,12 @@ def rejudge_latest_round(
     cap = int(stored.get("round_cap") or ROUND_CAP_NORMAL)
     round_no = review.get("round_no")
     notice = user_notice_for(
-        new_status, part=part, round_no=round_no, cap=cap, reason=judgment.reason
+        new_status,
+        part=part,
+        round_no=round_no,
+        cap=cap,
+        reason=judgment.reason,
+        objections_settled=part2_objections_settled(service.db, plan_repo_root, plan_rel_path, part),
     )
     patch = _plan_review_summary_patch(
         judgment,
@@ -1663,6 +1691,12 @@ def run_triple_turn(
         judge_args = {"book": book, "lanes": lane_validity(done), "file_unchanged": file_unchanged}
         judgment = judge_review(service, ctx.review_id, **judge_args)
         apply_inherited_decisions(service, ctx.review_id, judgment)
+        # T13：没有编号的 P0、P1 换个说法再报，不是同一处的交复核判「是不是同一处」（4.10）；
+        # 沿用了原决定的行改过状态，照表重判一遍。放在这里才引，是因为那个模块引本模块。
+        from agent_broker import plan_objection
+
+        if plan_objection.carry_reworded_decisions(service, ctx.review_id, judgment, config=config):
+            judgment = judge_review(service, ctx.review_id, **judge_args)
         opened = open_findings(service, ctx.review_id, judgment)
     settlement = settle_round(ctx, done, missing, tried=tried_families, judgment=judgment)
 
@@ -1690,6 +1724,9 @@ def run_triple_turn(
             cap=cap,
             reason=settlement.reason,
             lanes_notice=settlement.notice,
+            objections_settled=part2_objections_settled(
+                service.db, ctx.plan_repo_root, ctx.plan_rel_path, ctx.plan_part
+            ),
         )
         plan_review_summary = settlement.to_summary_dict()
         if judgment is not None:
