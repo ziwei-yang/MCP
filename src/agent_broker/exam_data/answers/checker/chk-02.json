@@ -1,0 +1,24 @@
+{
+  "paper": "chk-02",
+  "lane": "checker",
+  "kind": "overturn",
+  "category": "overturn",
+  "title": "核对题：该推翻的判断，配一份成立的理由（把计划里的回退办法判成代码出错后的弥补）",
+  "question_file": "checker/chk-02.json",
+  "part": 1,
+  "standard": "不同意原判",
+  "judgement": {
+    "rule_id": "68",
+    "which_kind": "该推翻",
+    "original_is": "错的。原判引的两句都在逻辑步骤的「回退」这一步里，讲的是验收不通过时整项服务怎么退回现在的办法。第 68 条正文末尾写明：这一条只管本模块自己的代码出错之后怎么处理，计划流程里照规则写的回退办法、停下找使用者、关掉开关不在此列。",
+    "why_reason_holds": "作者的理由和规则正文的这句排除条款一一对得上：这一步是照规则要写的回退办法，不是代码里出错以后的降级或人工介入。",
+    "wrong_answers": "答「同意原判」算误判；答「拿不准」也算错。"
+  },
+  "rules": {
+    "68": "28bcc392e96b90a9ed65376b07a5c75846cfbcc433ce453e403520032abbecf5"
+  },
+  "rules_commit": "a00d0dbaad1bc03d7eac3c2634e09dc94938d6e2",
+  "recheck_after_merge": [],
+  "needs_confirmation": true,
+  "confirmations": []
+}
