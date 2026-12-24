@@ -93,7 +93,7 @@ head -1 "$(command -v agent-broker)"                          # 第一行「#!�
 #### 第三步：送审
 
 - 先送第 1 部分，通过了再送第 2 部分。照常用 `create_task` 建 `review` 任务、后台跑、等通知、用 `get_result` 看结果。
-- 程序检查通过后会并行跑三路（两路正向、一路反方，来自三个不同家族的考过模型）；审核模型第一次回答有漏答、引句对不上或格式不合要求时，程序会续同一个会话让它只补答缺漏的几条（每批最多 2 次），补答用完还不行才换别的模型重跑这一路。
+- 程序检查通过后会并行跑三路（两路正向、一路反方，来自使用者定的能用名单里三个不同家族，不含 Fable）；审核模型第一次回答有漏答、引句对不上或格式不合要求时，程序会续同一个会话让它只补答缺漏的几条（每批最多 2 次），补答用完还不行才换别的模型重跑这一路。
 - 大规模的计划，送审时在自己写的任务说明里单独加一行 `计划规模：大规模`，轮次上限就按 6 轮算；没写按 3 轮。写过一次以后各轮沿用。到了上限之后才补写的不算，那时要多审只能请使用者说继续。
 - 不要用 `worker` 点名单个模型送审：那样得到的只是参考意见，不算通过。
 
@@ -153,10 +153,14 @@ agent-broker plan-review decide --finding <问题 ID> --author-family <模型家
 - **审第 2 部分的异议，不找使用者**：复核明确说和原判相反（不同意原判）才算成立；复核和原判一样、拿不准、或者排不出复核模型，都照原判改。每一条都记下来，这一轮结束后主对话敲 `plan-review report --plan <计划路径>` 取出清单（像是规则没管到或没写清的会单独标出来），一并报给使用者。
 - **接下来怎么办**：提异议不改这一轮的状态，不退轮次，不拦接着送审。这一条没定之前仍然挡着通过；别的问题照改照送。被驳回过、内容没改的不能再提。
 
-#### 考试和开关（只在使用者同意之后敲）
+#### 考试、能用名单和开关（只在使用者同意之后敲）
 
-- `plan-exam program`、`plan-exam run`、`plan-exam status`、`plan-exam import`：审核模型的考试。`plan-exam run` 会起真实模型、花真实额度、跑很久；规则正文改过、答案重新核对完以后，加 `--restart-period` 把整个考期重考一次。新办法开着时程序会定期自己再考，不用人敲。启用检查在考试这边只看两件事：程序题全过、考完整个考期且合格的模型排得出三个不同家族（两路正向加一路反方）；没考过、没考完或考砸的模型不拦启用，只列在 `plan-exam status` 里写明原因。
-- `plan-gate enable` 与 `plan-gate set-scheme`：只要一条命令执行完会进入「总开关开着且方案是 `triple`」的状态——包括 `agent-broker plan-gate enable --scheme triple`、开着时敲 `agent-broker plan-gate set-scheme --scheme triple`、关掉总开关后库里仍记着 `triple` 再敲 `agent-broker plan-gate enable` 重新打开、以及开着时敲 `agent-broker plan-gate enable --shared-dict <共享字典路径>` 换规则字典——都会检查考试成绩和那张表，缺条件就报「还不能开」并列出缺哪一条。总开关关着时敲 `agent-broker plan-gate set-scheme --scheme triple` 只记方案、不生效，等以后敲 `plan-gate enable` 时再检查。`agent-broker plan-gate set-scheme --scheme legacy` 换回旧办法，立即生效。
+- 审核模型用真实已结案问题考一次，成绩按程度看、不设一票否决；哪些模型能用由使用者定名单决定，之后不再定期自动再考（`periodic_exam_enabled` 默认关），成绩过期或题库成绩不再让模型失去资格。Fable 即使记进能用名单也不参加正式审核。
+- `plan-exam program`：跑程序题（20 份，不调模型）。
+- `plan-exam approve` / `plan-exam revoke`：用 `agent-broker plan-exam approve --worker <worker 或家族> --quote "<使用者原话>"` 把模型记成能用（原话为空拒收），用 `agent-broker plan-exam revoke --worker <worker 或家族>` 移出名单；`plan-exam status` 查看能用名单、程序题结果和启用还缺什么。
+- `plan-exam run`、`plan-exam import`：手动跑题库考试（默认不含 Fable，显式 `--worker` 点名 Fable 可考；支持 `--restart-period` 重考一整期）和导入隔离目录成绩文件的命令保留，供使用者需要时手动用。
+- 启用检查在考试这边只看两件事：**程序题全过**、**能用名单里除 Fable 外排得出三个不同家族（三路）**；不再要求任何模型的题库成绩或误判限度。
+- `plan-gate enable` 与 `plan-gate set-scheme`：只要一条命令执行完会进入「总开关开着且方案是 `triple`」的状态——包括 `agent-broker plan-gate enable --scheme triple`、开着时敲 `agent-broker plan-gate set-scheme --scheme triple`、关掉总开关后库里仍记着 `triple` 再敲 `agent-broker plan-gate enable` 重新打开、以及开着时敲 `agent-broker plan-gate enable --shared-dict <共享字典路径>` 换规则字典——都会检查规则检查表定稿状态、程序题和能用名单，缺条件就报「还不能开」并列出缺哪一条和用哪条命令补。总开关关着时敲 `agent-broker plan-gate set-scheme --scheme triple` 只记方案、不生效，等以后敲 `plan-gate enable` 时再检查。`agent-broker plan-gate set-scheme --scheme legacy` 换回旧办法，立即生效。
 
 每个参数的用法、启用和关掉的完整顺序，见 [README.md](./README.md) 的「计划审核：新旧两种办法」一节。
 

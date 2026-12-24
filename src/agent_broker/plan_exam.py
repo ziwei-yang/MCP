@@ -78,6 +78,32 @@ TRIGGER_IMPORT = "import"
 
 RESULT_FILE_NAME = "results.json"
 RECHECK_FILE_NAME = "pending_recheck.json"
+APPROVED_FILE_NAME = "approved_models.json"
+SOURCE_USER_DECISION = "user_decision"
+
+# 命令行里常见的短名或家族名 → 统一家族名。
+_FAMILY_ALIASES: dict[str, str] = {
+    "fable": "claude-fable",
+    "claude-fable": "claude-fable",
+    "opus": "claude-opus",
+    "claude-opus": "claude-opus",
+    "sonnet": "claude-sonnet",
+    "claude-sonnet": "claude-sonnet",
+    "haiku": "claude-haiku",
+    "claude-haiku": "claude-haiku",
+    "neon": "gemini-neon",
+    "gemini-neon": "gemini-neon",
+    "argon": "gemini-argon",
+    "gemini-argon": "gemini-argon",
+    "minimax": "minimax",
+    "glm": "glm",
+    "deepseek": "deepseek",
+    "codex": "gpt",
+    "gpt": "gpt",
+    "kimi": "kimi",
+    "qwen": "qwen",
+    "volcengine": "volcengine",
+}
 
 
 class ExamDataError(ValueError):
@@ -873,31 +899,331 @@ def all_verdicts(conn: Any, limits: FalsePositiveLimits, *, version: str | None 
     ]
 
 
-def passed_models_by_lane(
-    conn: Any, settings: Any = None, *, version: str | None = None
-) -> dict[str, list[str]]:
-    """分路用：每一路考过的模型型号。没考过的新型号、旧版本任务书下的成绩都不在里面。"""
-    limits = FalsePositiveLimits.from_settings(settings)
-    forward: list[str] = []
-    adversary: list[str] = []
-    for verdict in all_verdicts(conn, limits, version=version):
-        if not verdict.passed:
+# --------------------------------------------------------------------------
+# 使用者定的能用名单（P27：存在状态目录的 plan_exam/approved_models.json，不加锁）
+# --------------------------------------------------------------------------
+
+
+def approved_models_path(state_dir: Path | str) -> Path:
+    """使用者定的能用名单在状态目录里的位置（在 results.json 旁边）。"""
+    return exam_state_dir(state_dir) / APPROVED_FILE_NAME
+
+
+def _state_dir_from_conn(conn: Any) -> Path | None:
+    """从 SQLite 连接反推 state_dir（库文件 state.db 所在的目录）。内存库返回 None。"""
+    if conn is None:
+        return None
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+    except Exception:
+        return None
+    for row in rows:
+        try:
+            name = str(row[1])
+            db_file = str(row[2] or "")
+        except Exception:
             continue
-        if verdict.key.lane in FORWARD_LANES and verdict.key.model not in forward:
-            forward.append(verdict.key.model)
-        elif verdict.key.lane == LANE_ADVERSARY and verdict.key.model not in adversary:
-            adversary.append(verdict.key.model)
-    return {"forward1": list(forward), "forward2": list(forward), "adversary": adversary}
+        if name == "main" and db_file:
+            return Path(db_file).resolve().parent
+    return None
 
 
-def checker_pool(conn: Any, settings: Any = None, *, version: str | None = None) -> list[tuple[str, str]]:
-    """核对池：考过核对题的（家族，型号）。空着时审第 2 部分的异议都照原判改。"""
-    limits = FalsePositiveLimits.from_settings(settings)
-    return [
-        (v.key.family, v.key.model)
-        for v in all_verdicts(conn, limits, version=version)
-        if v.passed and v.key.lane == LANE_CHECKER
-    ]
+def is_fable_name(family: str, model: str | None = None) -> bool:
+    """只要家族名或型号名里带 fable，就按 Fable 排除出正式计划审核。"""
+    return "fable" in str(family or "").lower() or "fable" in str(model or "").lower()
+
+
+def canonical_family_or_alias(raw: str) -> str:
+    """把 worker 型号、家族名或常见简称（如 opus、neon、fable、codex）归一成家族名。"""
+    from agent_broker.router import canonical_model_family
+
+    text = str(raw or "").strip()
+    low = text.lower()
+    if low in _FAMILY_ALIASES:
+        return _FAMILY_ALIASES[low]
+    return canonical_model_family(text)
+
+
+def resolve_approval_target(raw: str, *, config: Any = None) -> tuple[str, str | None, str | None]:
+    """把 `--worker <worker 或家族>` 解析成 (family, model, worker_id)。
+
+    - 命中配置里的 worker_id：记下对应的 family、具体 model 和 worker_id；
+    - 命中家族简称或家族名：model 为 None（整个家族都能用）；
+    - 看起来是具体型号（如 MiniMax-M4、claude-opus-5-6）：记下 family 和具体 model。
+    """
+    from agent_broker.router import canonical_model_family
+
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("模型或家族名不能为空")
+    workers = getattr(config, "workers", None) if config is not None else None
+    if isinstance(workers, Mapping) and text in workers:
+        worker = workers[text]
+        model = str(worker.model)
+        return canonical_model_family(model), model, text
+    low = text.lower()
+    if low in _FAMILY_ALIASES:
+        return _FAMILY_ALIASES[low], None, None
+    family = canonical_model_family(text)
+    if family != low:
+        return family, text, None
+    return family, None, None
+
+
+@dataclass(frozen=True)
+class ApprovedModel:
+    """能用名单里的一条记录（来源是使用者决定，连同原话和时间）。"""
+
+    key: str
+    family: str
+    model: str | None
+    worker: str | None
+    input: str
+    source: str
+    quote: str
+    approved_at: float
+
+    @property
+    def is_fable(self) -> bool:
+        return is_fable_name(self.family, self.model)
+
+    def token(self) -> str:
+        """给路由和核对池匹配用的名字：有具体型号就用型号，否则用家族名。"""
+        return self.model if self.model else self.family
+
+    def to_dict(self) -> dict[str, Any]:
+        excluded = self.is_fable
+        return {
+            "key": self.key,
+            "family": self.family,
+            "model": self.model,
+            "worker": self.worker,
+            "input": self.input,
+            "source": self.source,
+            "source_zh": "使用者决定" if self.source == SOURCE_USER_DECISION else self.source,
+            "quote": self.quote,
+            "approved_at": self.approved_at,
+            "formal_review_excluded": excluded,
+            "status_zh": "能用，但不参加正式审核" if excluded else "能用",
+        }
+
+
+def _approved_key(family: str, model: str | None) -> str:
+    return f"{family}/{model}" if model else family
+
+
+def _split_targets(targets: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    for raw in targets:
+        for part in str(raw or "").split(","):
+            item = part.strip()
+            if item:
+                out.append(item)
+    return out
+
+
+def read_approved_models(state_dir: Path | str | None) -> list[ApprovedModel]:
+    """读能用名单；文件不存在或损坏时返回空表。"""
+    if state_dir is None:
+        return []
+    path = approved_models_path(state_dir)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    raw_items = data.get("models")
+    if not isinstance(raw_items, list):
+        return []
+    out: list[ApprovedModel] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        family = str(item.get("family") or "").strip()
+        if not family:
+            continue
+        model_raw = item.get("model")
+        model = str(model_raw).strip() if model_raw not in (None, "") else None
+        worker_raw = item.get("worker")
+        worker = str(worker_raw).strip() if worker_raw not in (None, "") else None
+        key = str(item.get("key") or _approved_key(family, model))
+        out.append(
+            ApprovedModel(
+                key=key,
+                family=family,
+                model=model,
+                worker=worker,
+                input=str(item.get("input") or worker or model or family),
+                source=str(item.get("source") or SOURCE_USER_DECISION),
+                quote=str(item.get("quote") or ""),
+                approved_at=float(item.get("approved_at") or 0.0),
+            )
+        )
+    return out
+
+
+def _write_approved_models(state_dir: Path | str, entries: Sequence[ApprovedModel]) -> Path:
+    path = approved_models_path(state_dir)
+    payload = {
+        "format": 1,
+        "models": [
+            {
+                "key": e.key,
+                "family": e.family,
+                "model": e.model,
+                "worker": e.worker,
+                "input": e.input,
+                "source": e.source,
+                "quote": e.quote,
+                "approved_at": e.approved_at,
+            }
+            for e in entries
+        ],
+    }
+    _write_json_atomic(path, payload)
+    return path
+
+
+def approve_models(
+    state_dir: Path | str,
+    targets: Sequence[str],
+    *,
+    quote: str,
+    config: Any = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """把点到的模型或家族记成「能用」，连同使用者原话和时间写入名单文件。原话为空拒收。"""
+    clean_quote = str(quote or "").strip()
+    if not clean_quote:
+        raise ValueError("使用者原话不能为空，请用 --quote 写明原话")
+    items = _split_targets(targets)
+    if not items:
+        raise ValueError("至少要指定一个 --worker（worker 名、型号或家族名）")
+    ts = time.time() if now is None else float(now)
+    existing = {e.key: e for e in read_approved_models(state_dir)}
+    order = list(existing.keys())
+    approved_now: list[ApprovedModel] = []
+    for raw in items:
+        family, model, worker_id = resolve_approval_target(raw, config=config)
+        key = _approved_key(family, model)
+        entry = ApprovedModel(
+            key=key,
+            family=family,
+            model=model,
+            worker=worker_id,
+            input=raw,
+            source=SOURCE_USER_DECISION,
+            quote=clean_quote,
+            approved_at=ts,
+        )
+        if key not in existing:
+            order.append(key)
+        existing[key] = entry
+        approved_now.append(entry)
+    all_entries = [existing[k] for k in order]
+    path = _write_approved_models(state_dir, all_entries)
+    return {
+        "path": str(path),
+        "approved": [e.to_dict() for e in approved_now],
+        "models": [e.to_dict() for e in all_entries],
+    }
+
+
+def revoke_models(
+    state_dir: Path | str,
+    targets: Sequence[str],
+    *,
+    config: Any = None,
+) -> dict[str, Any]:
+    """把点到的模型或家族从能用名单里移掉，改回「不能用」。"""
+    items = _split_targets(targets)
+    if not items:
+        raise ValueError("至少要指定一个 --worker（worker 名、型号或家族名）")
+    current = read_approved_models(state_dir)
+    removed: list[ApprovedModel] = []
+    not_found: list[str] = []
+    kept = list(current)
+    for raw in items:
+        family, model, worker_id = resolve_approval_target(raw, config=config)
+        key = _approved_key(family, model)
+        matched: list[ApprovedModel] = []
+        remaining: list[ApprovedModel] = []
+        for entry in kept:
+            hit = (
+                entry.key == key
+                or (worker_id is not None and entry.worker == worker_id)
+                or (model is not None and entry.model == model)
+                or (model is None and entry.family == family)
+                or (entry.model is None and entry.family == family)
+            )
+            if hit:
+                matched.append(entry)
+            else:
+                remaining.append(entry)
+        if matched:
+            removed.extend(matched)
+            kept = remaining
+        else:
+            not_found.append(raw)
+    path = _write_approved_models(state_dir, kept)
+    return {
+        "path": str(path),
+        "removed": [e.to_dict() for e in removed],
+        "not_found": not_found,
+        "models": [e.to_dict() for e in kept],
+    }
+
+
+def _ordered_families_for_lane(families: Iterable[str], lane: str) -> list[str]:
+    """按现有排路偏好（LANE_PRIORITY_FAMILIES）排序，其余按字母序排在后面。"""
+    from agent_broker.router import LANE_PRIORITY_FAMILIES
+
+    pref = LANE_PRIORITY_FAMILIES.get(lane, ())
+    unique = sorted(set(families))
+    return sorted(unique, key=lambda f: (pref.index(f) if f in pref else len(pref), f))
+
+
+def passed_models_by_lane(
+    conn: Any,
+    settings: Any = None,
+    *,
+    version: str | None = None,
+    state_dir: Path | str | None = None,
+) -> dict[str, list[str]]:
+    """分路用：能用名单里除 Fable 外可进三路的型号或家族（不再看题库成绩和到期时间）。"""
+    _ = settings, version
+    sdir = Path(state_dir) if state_dir is not None else _state_dir_from_conn(conn)
+    tokens: list[str] = []
+    for entry in read_approved_models(sdir):
+        if entry.is_fable:
+            continue
+        tok = entry.token()
+        if tok not in tokens:
+            tokens.append(tok)
+    return {"forward1": list(tokens), "forward2": list(tokens), "adversary": list(tokens)}
+
+
+def checker_pool(
+    conn: Any,
+    settings: Any = None,
+    *,
+    version: str | None = None,
+    state_dir: Path | str | None = None,
+) -> list[tuple[str, str]]:
+    """核对池：能用名单里除 Fable 外的（家族，型号或家族名）。"""
+    _ = settings, version
+    sdir = Path(state_dir) if state_dir is not None else _state_dir_from_conn(conn)
+    out: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in read_approved_models(sdir):
+        if entry.is_fable:
+            continue
+        pair = (entry.family, entry.token())
+        if pair not in seen:
+            seen.add(pair)
+            out.append(pair)
+    return out
 
 
 def pick_checker(
@@ -905,10 +1231,11 @@ def pick_checker(
     settings: Any = None,
     *,
     exclude_families: Iterable[str] = (),
+    state_dir: Path | str | None = None,
 ) -> tuple[str, str] | None:
     """从核对池里挑一个不在排除名单里的；排不出来返回 None。"""
     excluded = {str(f) for f in exclude_families}
-    for family, model in checker_pool(conn, settings):
+    for family, model in checker_pool(conn, settings, state_dir=state_dir):
         if family not in excluded and "fable" not in family.lower():
             return family, model
     return None
@@ -951,59 +1278,95 @@ def program_status(conn: Any, *, version: str | None = None) -> dict[str, Any]:
     }
 
 
-def enable_exam_check(conn: Any, settings: Any = None, *, version: str | None = None) -> dict[str, Any]:
-    """启用前的检查（第 1 部分 12 步、4.11 的「合格与否」）：缺哪一条都列出来，连同已有成绩。
+def enable_exam_check(
+    conn: Any,
+    settings: Any = None,
+    *,
+    version: str | None = None,
+    state_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """启用前的检查（P27、第 1 部分 12 步）：只看两条——程序题全过；能用名单除 Fable 外排得出三路。
 
-    启用只看两条：程序题全过；考完整个考期并且合格的模型能排出三个不同家族（两个正向加一个
-    反方）。没考过、没考完、考砸的模型不拦启用，只在 `results` 和 `not_used` 清单里列出来，
-    写明为什么没用上。核对题不是启用条件。和 `check_shortage` 是同一个口径。
+    模型的题库成绩不再作为启用条件；已有成绩读得到就一并带出来作参考展示。
     """
     limits = FalsePositiveLimits.from_settings(settings)
+    sdir = Path(state_dir) if state_dir is not None else _state_dir_from_conn(conn)
     blockers: list[str] = []
     program = program_status(conn, version=version)
     if program["period_start"] is None:
-        blockers.append("程序题还没考")
+        blockers.append("程序题还没考（请先跑 agent-broker plan-exam program --rules-ref <分支或提交>）")
     elif program["failed"]:
-        blockers.append("程序题没全过：" + "、".join(program["failed"]))
+        blockers.append(
+            "程序题没全过："
+            + "、".join(program["failed"])
+            + "（修完再跑 agent-broker plan-exam program --rules-ref <分支或提交>）"
+        )
     elif not program["ok"]:
-        blockers.append(f"程序题没考全：考了 {program['papers']} 份，应考 {program['expected_papers']} 份")
+        blockers.append(
+            f"程序题没考全：考了 {program['papers']} 份，应考 {program['expected_papers']} 份"
+            "（请补跑 agent-broker plan-exam program --rules-ref <分支或提交>）"
+        )
 
-    verdicts = all_verdicts(conn, limits, version=version)
-    forward = sorted({v.key.family for v in verdicts if v.passed and v.key.lane in FORWARD_LANES})
-    adversary = sorted({v.key.family for v in verdicts if v.passed and v.key.lane == LANE_ADVERSARY})
+    approved = read_approved_models(sdir)
+    usable_families = _ordered_families_for_lane((e.family for e in approved if not e.is_fable), "forward1")
+    forward = _ordered_families_for_lane(usable_families, "forward1")
+    adversary = _ordered_families_for_lane(usable_families, "adversary")
     arranged = _arrange_three(forward, adversary)
     if arranged is None:
-        blockers.append(
-            "考完整个考期并且合格的模型排不出三个不同家族（两个正向加一个反方）："
-            f"正向合格 {'、'.join(forward) or '没有'}；反方合格 {'、'.join(adversary) or '没有'}"
-        )
+        if not usable_families:
+            if any(e.is_fable for e in approved):
+                blockers.append(
+                    "能用名单里除 Fable 外没有可用模型（Fable 不参加正式审核），排不出三路（需要 3 个不同家族）。"
+                    '请用 agent-broker plan-exam approve --worker <模型或家族> --quote "<使用者原话>" 登记能用的模型'
+                )
+            else:
+                blockers.append(
+                    "还没有登记能用的审核模型，排不出三路（需要 3 个不同家族，不含 Fable）。"
+                    '请用 agent-broker plan-exam approve --worker <模型或家族> --quote "<使用者原话>" 登记'
+                )
+        else:
+            blockers.append(
+                f"能用名单里除 Fable 外只有 {len(usable_families)} 个家族（{'、'.join(usable_families)}），"
+                "排不出三路（需要 3 个不同家族）。"
+                '请用 agent-broker plan-exam approve --worker <模型或家族> --quote "<使用者原话>" 补登记能用的模型'
+            )
+
+    verdicts = all_verdicts(conn, limits, version=version)
     return {
         "ok": not blockers,
         "blockers": blockers,
         "program": program,
         "program_ok": bool(program["ok"]),
+        "approved_models": [e.to_dict() for e in approved],
+        "usable_families": list(usable_families),
         "lanes": {"forward1": list(forward), "forward2": list(forward), "adversary": list(adversary)},
         "families": list(arranged) if arranged else [None, None, None],
         "distinct": arranged is not None,
-        "checker_pool": [f"{f}／{m}" for f, m in checker_pool(conn, settings, version=version)],
-        # 没用上的模型（没考过、没考完、考砸的），连同原因一起给使用者看。
+        "checker_pool": [f"{f}／{m}" for f, m in checker_pool(conn, settings, version=version, state_dir=sdir)],
+        # 已有题库成绩只作参考展示，不影响能不能用。
         "not_used": [v.to_dict() for v in verdicts if not v.passed and v.key.lane != LANE_CHECKER],
         "results": [v.to_dict() for v in verdicts],
     }
 
 
-def check_shortage(db: Any, settings: Any = None, *, now: float | None = None) -> str | None:
-    """没考过的当场换下，剩下的重新算能不能排出三路；排不出来就写一条通知。"""
-    limits = FalsePositiveLimits.from_settings(settings)
+def check_shortage(
+    db: Any,
+    settings: Any = None,
+    *,
+    now: float | None = None,
+    state_dir: Path | str | None = None,
+) -> str | None:
+    """按能用名单（不含 Fable）重算能不能排出三路；排不出来就写一条通知。"""
     with db.readonly() as conn:
-        verdicts = all_verdicts(conn, limits)
-    forward = sorted({v.key.family for v in verdicts if v.passed and v.key.lane in FORWARD_LANES})
-    adversary = sorted({v.key.family for v in verdicts if v.passed and v.key.lane == LANE_ADVERSARY})
+        sdir = Path(state_dir) if state_dir is not None else _state_dir_from_conn(conn)
+    usable = _ordered_families_for_lane((e.family for e in read_approved_models(sdir) if not e.is_fable), "forward1")
+    forward = _ordered_families_for_lane(usable, "forward1")
+    adversary = _ordered_families_for_lane(usable, "adversary")
     if _arrange_three(forward, adversary) is not None:
         return None
     body = (
-        "考试之后考过的模型排不出三路（两个正向加一个反方，三个不同家族）："
-        f"正向合格 {'、'.join(forward) or '没有'}；反方合格 {'、'.join(adversary) or '没有'}。"
+        "能用名单里除 Fable 外的模型排不出三路（需要 3 个不同家族）："
+        f"当前可用 {'、'.join(usable) or '没有'}。"
         "新计划送审会停在三路凑不齐，新审核不会自动关掉。请转告使用者。"
     )
     add_notice_once(db, NOTICE_SHORTAGE, body, now=now)
@@ -1542,9 +1905,6 @@ def run_model_exam(
             report.verdict = model_verdict(conn, key, limits)
         if export:
             export_results(db, state_dir)
-        if was_passed and not report.verdict.passed:
-            # 原来考过的模型这次被换下：当场重新算能不能排出三路，排不出来就写通知。
-            check_shortage(db, settings, now=now_fn())
         return report
 
     # 启动时先查这一考期是不是已经全部考完：考完了直接推进考期后退出，不派任何模型。
@@ -2048,6 +2408,26 @@ def import_results(
 # --------------------------------------------------------------------------
 
 
+def _read_result_file_summary(state_dir: Path | str) -> dict[str, Any] | None:
+    """读状态目录里已有的成绩文件（读得到就用于展示，不作判断依据）。"""
+    path = result_file_path(state_dir)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    results = data.get("results") if isinstance(data.get("results"), list) else []
+    papers = data.get("papers") if isinstance(data.get("papers"), list) else []
+    return {
+        "path": str(path),
+        "results_count": len(results),
+        "papers_count": len(papers),
+    }
+
+
 def exam_status(
     db: Any,
     *,
@@ -2055,10 +2435,10 @@ def exam_status(
     settings: Any = None,
     papers: Sequence[Paper] | None = None,
 ) -> dict[str, Any]:
-    """`plan-exam status` 的内容：程序题、每个模型考到哪、合格与否、待重新核对、待确认的题。"""
+    """`plan-exam status` 的内容：程序题、能用名单、三路排布、已有题库成绩（仅供参考）。"""
     limits = FalsePositiveLimits.from_settings(settings)
     with db.readonly() as conn:
-        check = enable_exam_check(conn, settings)
+        check = enable_exam_check(conn, settings, state_dir=state_dir)
         models: list[dict[str, Any]] = []
         for key in all_keys(conn):
             if key.lane == LANE_PROGRAM:
@@ -2080,10 +2460,15 @@ def exam_status(
     return {
         "taskbook_version": taskbook_version(),
         "program": check["program"],
+        "approved_models_file": str(approved_models_path(state_dir)),
+        "approved_models": check["approved_models"],
+        "usable_families": check["usable_families"],
         "can_arrange_three_lanes": check["distinct"],
         "families": check["families"],
         "enable_blockers": check["blockers"],
         "checker_pool": check["checker_pool"],
+        "periodic_exam_enabled": bool(getattr(settings, "periodic_exam_enabled", False)),
+        "result_file": _read_result_file_summary(state_dir),
         "not_used": check["not_used"],
         "models": models,
         "pending_recheck": read_pending_recheck(state_dir),
@@ -2096,6 +2481,16 @@ def exam_status(
     }
 
 
+def _format_ts(ts: Any) -> str:
+    try:
+        val = float(ts)
+    except (TypeError, ValueError):
+        return "-"
+    if val <= 0:
+        return "-"
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(val))
+
+
 def format_status(status: Mapping[str, Any]) -> str:
     """状态的中文几行（命令行第二段输出）。"""
     program = status.get("program") or {}
@@ -2103,15 +2498,41 @@ def format_status(status: Mapping[str, Any]) -> str:
         "程序题："
         + ("全过" if program.get("ok") else "没全过或没考")
         + f"（考了 {program.get('papers', 0)} 份）",
-        "三路：" + ("排得出来" if status.get("can_arrange_three_lanes") else "排不出来"),
-        "核对池：" + ("、".join(status.get("checker_pool") or []) or "空着（审第 2 部分的异议都照原判改）"),
     ]
-    for model in status.get("models") or []:
-        lines.append(
-            f"- {model.get('lane')}／{model.get('model_family')}／{model.get('model')}："
-            + ("考过" if model.get("passed") else "没考过")
-            + f"（{model.get('reason')}）"
-        )
+    approved = status.get("approved_models") or []
+    if not approved:
+        lines.append("能用名单（使用者决定）：空着")
+    else:
+        lines.append("能用名单（使用者决定）：")
+        for item in approved:
+            label = str(item.get("family") or "")
+            if item.get("model"):
+                label += f"／{item.get('model')}"
+            if item.get("worker"):
+                label += f"（{item.get('worker')}）"
+            status_zh = str(item.get("status_zh") or ("能用，但不参加正式审核" if item.get("formal_review_excluded") else "能用"))
+            source_zh = str(item.get("source_zh") or item.get("source") or "使用者决定")
+            quote = str(item.get("quote") or "")
+            when = _format_ts(item.get("approved_at"))
+            lines.append(f"- {label}：{status_zh}（来源：{source_zh}；原话：「{quote}」；时间：{when}）")
+    families = [f for f in (status.get("families") or []) if f]
+    three_detail = f"（{'／'.join(families)}）" if families else ""
+    lines.append("三路：" + ("排得出来" + three_detail if status.get("can_arrange_three_lanes") else "排不出来"))
+    lines.append("核对池：" + ("、".join(status.get("checker_pool") or []) or "空着（审第 2 部分的异议都照原判改）"))
+    lines.append("定期再考：" + ("开" if status.get("periodic_exam_enabled") else "关（默认停用）"))
+    models = status.get("models") or []
+    if models:
+        lines.append("已有题库成绩（仅供参考，不影响能不能用）：")
+        for model in models:
+            lines.append(
+                f"- {model.get('lane')}／{model.get('model_family')}／{model.get('model')}："
+                + ("考过" if model.get("passed") else "没考过")
+                + f"（{model.get('reason')}）"
+            )
+    else:
+        rf = status.get("result_file")
+        if isinstance(rf, Mapping) and rf.get("results_count"):
+            lines.append(f"已有成绩文件（仅供参考，不影响能不能用）：{rf.get('path')}（{rf.get('results_count')} 条记录）")
     pending = status.get("pending_recheck") or {}
     if pending:
         lines.append("待重新核对的题：" + "、".join(sorted(pending)))
@@ -2146,6 +2567,40 @@ def exam_candidates(config: Any, role_name: str = "review") -> list[tuple[str, s
             seen.add(worker.model)
             out.append((worker_id, canonical_model_family(worker.model), worker.model))
     return out
+
+
+def resolve_exam_worker(
+    config: Any, requested: str, role_name: str = "review"
+) -> tuple[str, str, str] | None:
+    """`plan-exam run --worker <worker>` 的目标解析：审核池 worker，或显式点名的 Fable worker。
+
+    默认名单（`exam_candidates`）仍然不含 Fable；只有在命令里显式点名时才允许考 Fable。
+    """
+    from agent_broker.router import canonical_model_family, is_fable_worker, resolve_fable_workers
+
+    raw = str(requested or "").strip()
+    if not raw:
+        return None
+    for cand in exam_candidates(config, role_name=role_name):
+        if cand[0] == raw:
+            return cand
+    role = config.roles.get(role_name)
+    pool = config.pools.get(role.pool) if role is not None else None
+    pool_workers = {wid for tier in getattr(pool, "tiers", ()) or () for wid in tier.workers}
+    worker = config.workers.get(raw)
+    if worker is not None and getattr(worker, "enabled", True):
+        if raw in pool_workers or is_fable_worker(worker):
+            return (raw, canonical_model_family(worker.model), worker.model)
+    alias = "fable" if raw.lower() == "claude-fable" else raw
+    for wid in resolve_fable_workers(config, alias):
+        w = config.workers.get(wid)
+        if w is not None and getattr(w, "enabled", True):
+            return (wid, canonical_model_family(w.model), w.model)
+    if raw.lower() in ("fable", "claude-fable"):
+        for wid, w in sorted(config.workers.items()):
+            if getattr(w, "enabled", True) and is_fable_worker(w):
+                return (wid, canonical_model_family(w.model), w.model)
+    return None
 
 
 def blackout_until_for(config: Any, worker_id: str) -> Callable[[ExamKey, float], float | None]:

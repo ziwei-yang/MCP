@@ -149,15 +149,14 @@ def _insert_exam_results(
     families: tuple[str, ...] = ("claude", "gemini", "glm"),
     period: float = 1_700_000_000.0,
 ) -> None:
-    # A passed exam is a finished exam period under the current taskbook version (plan 4.11).
+    # 新口径（P27）：程序题全过 + 使用者定能用名单（除 Fable 外排得出三路）。
     from agent_broker import plan_exam
 
     plan_exam.write_result(db, plan_exam.program_key(), period, "q1", 1, passed=True, now=period)
-    for lane, family in zip(("forward1", "forward2", "adversary"), families):
-        key = plan_exam.ExamKey(lane, family, f"{family}-model", plan_exam.taskbook_version())
-        plan_exam.ensure_due_row(db, key, now=period)
-        plan_exam.write_result(db, key, period, "q1", 1, passed=True, now=period)
-        plan_exam.advance_period(db, key, period, now=period, interval_s=14 * 86400.0)
+    with db.readonly() as conn:
+        sdir = plan_exam._state_dir_from_conn(conn)
+    assert sdir is not None
+    plan_exam.approve_models(sdir, list(families), quote="测试批准这几个家族", now=period)
 
 
 # ------------------------------------------------------------------ scheme marker
@@ -530,12 +529,14 @@ def test_reenable_with_stored_triple_is_checked_again(tmp_path: Path, monkeypatc
     assert _run_plan_gate("enable", state_dir=state_dir)[0] == 0
     assert _run_plan_gate("disable", state_dir=state_dir)[0] == 0
 
-    # A condition is gone meanwhile (the false-positive limit is no longer set).
-    yaml_path.write_text("part1_char_limit: 3000\n", encoding="utf-8")
+    # A condition is gone meanwhile (one approved family is revoked, leaving fewer than 3).
+    from agent_broker import plan_exam
+
+    plan_exam.revoke_models(state_dir, ["glm"])
     rc, out, err = _run_plan_gate("enable", state_dir=state_dir)
     assert rc != 0
     assert out == ""
-    assert "exam_max_false_positives" in err
+    assert "排不出三路" in err and "plan-exam approve" in err
     flags = _gate_flags(state_dir)
     assert flags["plan_gate.enabled"] == "0"
     assert flags[PLAN_GATE_REVIEW_SCHEME_FLAG_KEY] == "triple"

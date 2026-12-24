@@ -200,8 +200,7 @@ def pick_recheck_model(
 ) -> tuple[str, str, str] | None:
     """挑复核模型：（家族, 型号, worker）；排不出来返回 None。
 
-    违反类从「考过反方、也考过核对题」的模型里选，逻辑类和实现问题类从「考过正向、也
-    考过核对题」的模型里选；家族不能和原判相同，不能是 Fable。
+    从使用者定的能用名单里选（不看题库成绩）；家族不能和原判或作者相同，永远不是 Fable。
     """
     try:
         settings = service.plan_review_settings()
@@ -214,8 +213,10 @@ def pick_recheck_model(
     if config is None:
         config, _warnings = service.load_config()
     workers: dict[str, str] = {}
-    for worker_id, _family, model in px.exam_candidates(config):
+    by_family: dict[str, tuple[str, str]] = {}
+    for worker_id, fam, model in px.exam_candidates(config):
         workers.setdefault(model, worker_id)
+        by_family.setdefault(fam, (model, worker_id))
     from agent_broker.router import canonical_model_family
 
     excluded: set[str] = set()
@@ -225,13 +226,16 @@ def pick_recheck_model(
             excluded.add(raw)
             excluded.add(canonical_model_family(raw))
     for family, model in pool:
-        if model not in need or family in excluded or model in excluded:
+        if (model not in need and family not in need) or family in excluded or model in excluded:
             continue
         if "fable" in family.lower() or "fable" in model.lower():
             continue
         worker_id = workers.get(model)
         if worker_id is not None:
             return family, model, worker_id
+        if model == family and family in by_family:
+            resolved_model, resolved_wid = by_family[family]
+            return family, resolved_model, resolved_wid
     return None
 
 
