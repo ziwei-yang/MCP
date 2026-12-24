@@ -1086,6 +1086,11 @@ class BrokerService:
                 "created_at": pr["created_at"],
                 "completed_at": pr["completed_at"],
             }
+            if str(pr.get("scheme") or "") == REVIEW_SCHEME_TRIPLE:
+                # 新审核的记录多返回几项（T12）；旧办法的记录一个字段都不多。
+                from agent_broker.plan_triple import result_fields
+
+                out["plan_review"].update(result_fields(self.db, dict(pr), sdict))
         rejs = self.db.list_plan_apply_rejections(tid_str, tnum)
         if rejs:
             formatted_rejs: list[dict[str, Any]] = []
@@ -1605,6 +1610,14 @@ class BrokerService:
         finally:
             try:
                 self.maybe_auto_gc()
+            except Exception:
+                pass
+            # 定期再考的到期检查（计划 T18）。新审核关着时它只读两个标记就返回；
+            # 出什么错都不影响这一轮的返回。
+            try:
+                from agent_broker import periodic_exam
+
+                periodic_exam.maybe_start_periodic_exam(self, task_id)
             except Exception:
                 pass
 

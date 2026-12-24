@@ -307,23 +307,31 @@ def _insert_exam_results(
     svc: BrokerService,
     exam_lanes: dict[str, list[str]] | None = None,
 ) -> None:
-    """The exam passed for the model families of each lane (plan 4.11)."""
-    ts = time.time()
+    """The exam passed for the model families of each lane (plan 4.11).
+
+    Passing means a finished exam period under the current taskbook version, per
+    model id: every model of the family in the config gets one.
+    """
+    from agent_broker import plan_exam
+    from agent_broker.router import canonical_model_family
+
     period = 1_700_000_000.0
     lanes = exam_lanes or {
         "forward1": ["claude-opus"],
         "forward2": ["gemini-neon"],
         "adversary": ["minimax", "glm", "deepseek", "gpt"],
     }
-    with svc.db.immediate() as conn:
-        for lane, families in lanes.items():
-            for family in families:
-                conn.execute(
-                    "INSERT INTO plan_exam_results(lane, model_family, model, taskbook_version, period_start,"
-                    " question_no, repeat_no, rules_commit, expected, actual, passed, reason, created_at)"
-                    " VALUES (?, ?, ?, 'v1', ?, 'q1', 1, 'abc', 'ok', 'ok', 1, '', ?)",
-                    (lane, family, f"{family}-model", period, ts),
-                )
+    cfg, _ = svc.load_config()
+    models: dict[str, set[str]] = {}
+    for worker in cfg.workers.values():
+        models.setdefault(canonical_model_family(worker.model), set()).add(worker.model)
+    for lane, families in lanes.items():
+        for family in families:
+            for model in sorted(models.get(family) or {f"{family}-model"}):
+                key = plan_exam.ExamKey(lane, family, model, plan_exam.taskbook_version())
+                plan_exam.ensure_due_row(svc.db, key, now=period)
+                plan_exam.write_result(svc.db, key, period, "q1", 1, passed=True, now=period)
+                plan_exam.advance_period(svc.db, key, period, now=period, interval_s=14 * 86400.0)
 
 
 def _fake_child_runner(

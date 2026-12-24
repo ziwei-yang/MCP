@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -31,7 +32,9 @@ from typing import Any
 
 from agent_broker import plan_lanes as pl
 from agent_broker import plan_review as pr
+from agent_broker import plan_submission as ps
 from agent_broker import plan_text
+from agent_broker import plan_text as pt
 from agent_broker import rule_book as rb
 from agent_broker.models import AttemptStatus, BrokerConfig, ErrorCode
 from agent_broker.router import canonical_model_family, route_lanes
@@ -60,6 +63,31 @@ LANE_LABELS = {
     "forward1": "正向第一路",
     "forward2": "正向第二路",
     "adversary": "反方",
+}
+
+# 轮次上限（4.9）：常规 3 轮、大规模 6 轮。作者在自己写的任务说明里写一行
+# 「计划规模：大规模」才按 6 轮算。
+ROUND_CAP_NORMAL = 3
+ROUND_CAP_LARGE = 6
+PLAN_SCALE_NORMAL = "normal"
+PLAN_SCALE_LARGE = "large"
+_PLAN_SCALE_LARGE_RE = re.compile(r"^\s*计划规模\s*[：:]\s*大规模\s*$", re.MULTILINE)
+
+# 「再送过审」不看这几种记录（4.9：点名单模型的、没跑成的、取消的一律看不到）。
+_INVISIBLE_STATUSES = ("advisory", "failed", "cancelled")
+
+# 每种状态一句能直接转给使用者看的话（T12 验收）。
+STATUS_EXPLAIN_ZH = {
+    "converged": "这一部分通过了。",
+    "not_converged": "这一部分没通过，照未处理清单改完再送审；不同意哪一条可以提异议。",
+    "needs_user": "审到轮次上限还没通过，等使用者说继续还是先停下。",
+    "precheck_rejected": "程序检查没过，这一轮没有派任何模型，改完再送审。",
+    "part1_not_passed": "第 1 部分还没通过，第 2 部分先不审。",
+    "lanes_incomplete": "三路没凑齐，这一轮不算数，模型恢复以后重新送审同一内容。",
+    "advisory": "这是点名单个模型给的参考意见，不算通过，也不占轮次。",
+    "pending": "这一轮还在审，结果没出来。",
+    "failed": "这一轮没跑成，不算数，重新送审就行。",
+    "cancelled": "这一轮被取消了，不算数。",
 }
 
 
@@ -142,11 +170,15 @@ class TripleSettlement:
         }
 
 
-def exam_passed_families(conn: Any) -> dict[str, list[str]]:
-    """The model families that passed the exam for each lane (plan 4.11)."""
-    status = pr.exam_lane_status(conn)
-    lanes = status.get("lanes") or {}
-    return {str(lane): list(families or []) for lane, families in lanes.items()}
+def exam_passed_families(conn: Any, settings: Any = None) -> dict[str, list[str]]:
+    """The models that passed the exam for each lane (plan 4.11).
+
+    The lists hold model ids, not families: a new model id of a passed family has
+    to pass the exam itself before it may enter a lane.
+    """
+    from agent_broker import plan_exam
+
+    return plan_exam.passed_models_by_lane(conn, settings)
 
 
 def plan_inputs_dir(state_dir: Path | str) -> Path:
@@ -229,6 +261,7 @@ def build_lane_context(
     batch_size: int = pl.DEFAULT_BATCH_SIZE,
     max_reasks: int = pl.DEFAULT_MAX_REASKS,
     lane: str = "adversary",
+    impl_questions: tuple[tuple[str, str], ...] = (),
 ) -> pl.ReviewContext:
     """The context one lane needs: what to read, what to answer, what the program knows."""
     inputs = ctx.inputs_dir
@@ -272,6 +305,7 @@ def build_lane_context(
             [rule_id for rule_id, _ in rule_ids]
             + [item_id for item_id, _ in pl.snapshot_items(plan_text_content)]
         ),
+        impl_questions=tuple(impl_questions),
         batch_size=batch_size,
         max_reasks=max_reasks,
     )
@@ -696,12 +730,16 @@ def settle_round(
     *,
     tried: dict[str, list[str]],
     validity: dict[str, tuple[bool, str]] | None = None,
+    judgment: pl.RoundJudgment | None = None,
 ) -> TripleSettlement:
-    """Judge the round: missing lane -> lanes_incomplete, otherwise the lanes decide.
+    """Judge the round: missing lane -> lanes_incomplete, otherwise plan 4.9 decides.
 
-    The full judgment of plan 4.9 (the table of what blocks a round) is T12's
-    job; this is the T10 level: three valid lanes and no blocking issue in the
-    lanes that answered.
+    Whether a complete round passes is decided by the table of plan 4.9 only
+    (pl.judge_round); nothing here judges on its own. judgment is what the
+    table said about the findings stored for this round. Without one (no
+    finding was stored) the same function judges the lanes alone. Whether a
+    round that did not pass ends as needs_user is decided when the round is
+    written, together with its round number.
     """
     lanes = [done[lane].to_lane_dict() for lane in LANES if lane in done]
     if missing:
@@ -722,36 +760,690 @@ def settle_round(
             notice=reason + "。这一轮不算轮次，模型恢复后重新送审同一内容即可只跑缺的路。",
         )
 
-    blocking: list[str] = []
-    for lane in LANES:
-        outcome = done[lane]
-        if validity is not None and lane in validity:
-            ok, why = validity[lane]
-            if not ok:
-                blocking.append(f"{lane}：{why or '这一路的回答没通过核对'}")
-                continue
-        if not outcome.valid:
-            blocking.append(f"{lane}：{outcome.reason or '这一路没跑成'}")
-            continue
-        parsed = pr.parse_plan_review_result_line(outcome.reply_text)
-        if not parsed.valid:
-            blocking.append(f"{lane}：{parsed.reason or '回答没法核对'}")
-            continue
-        if parsed.p0 or parsed.p1:
-            blocking.append(f"{lane}：{parsed.reason}")
-    if blocking:
-        return TripleSettlement(
-            status="not_converged",
-            converged=False,
-            reason="; ".join(blocking),
-            lanes=lanes,
+    if judgment is None:
+        judgment = pl.judge_round(
+            pl.JudgeInput(
+                part=ctx.plan_part,
+                review_id=ctx.review_id,
+                lanes=lane_validity(done, validity),
+                findings=(),
+            )
         )
+    reason = judgment.reason
+    if pl.BLOCK_CODE_LANE in judgment.codes:
+        whys = [
+            f"{lane}：{why or '这一路的回答没通过核对'}"
+            for lane, (ok, why) in lane_validity(done, validity).items()
+            if not ok
+        ]
+        reason += "（" + "；".join(whys) + "）"
     return TripleSettlement(
-        status="converged",
-        converged=True,
-        reason="三路都跑完，都没有必须改的问题",
+        status="converged" if judgment.passed else "not_converged",
+        converged=judgment.passed,
+        reason=reason,
         lanes=lanes,
     )
+
+
+def lane_validity(
+    done: dict[str, LaneOutcome],
+    validity: dict[str, tuple[bool, str]] | None = None,
+) -> dict[str, tuple[bool, str]]:
+    """Whether each lane is valid: {lane: (valid, why not)}."""
+    out: dict[str, tuple[bool, str]] = {}
+    for lane in LANES:
+        outcome = done.get(lane)
+        if outcome is None:
+            continue
+        ok, why = outcome.valid, outcome.reason or ("" if outcome.valid else "这一路没跑成")
+        if validity is not None and lane in validity:
+            checked_ok, checked_why = validity[lane]
+            if not checked_ok:
+                ok, why = False, checked_why or "这一路的回答没通过核对"
+        out[lane] = (ok, why)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 意见写库、实现问题、判定、同一处一并标、重算（T12）
+# ---------------------------------------------------------------------------
+
+
+def finding_rows_from_check(
+    lane: str,
+    check: pl.LaneCheck,
+    *,
+    plan_text: str,
+    part: int,
+    book: rb.RuleBook | None,
+    min_quote_chars: int = pl.MIN_QUOTE_CHARS,
+) -> list[dict[str, Any]]:
+    """把一路核对合格的回答变成 plan_findings 的行。
+
+    - 判违反的 RULE_ANSWER：引了几句计划原句就记几行，每一句各算一处；没引原句的按
+      「编号 + 没写的是什么」记一行。违反了要不要改照规则库那张表，审核模型自己写的
+      轻重不算数；表里没列的规则按必须改算。
+    - REVIEW_FINDING：P0、P1 带了「怎样一步步发生」才是必须改的，拿不出的不计入；
+      P2 和实现问题不必改。
+    - IMPL_CHECK（只在审第 2 部分、正向第 1 路）：答「没解决」的记「没解决」。
+    """
+    rows: list[dict[str, Any]] = []
+
+    def _detail(raw: Any, **extra: Any) -> str:
+        payload = dict(raw) if isinstance(raw, dict) else {}
+        payload.update(extra)
+        payload["lane"] = lane
+        return json.dumps(payload, ensure_ascii=False)
+
+    def _per_quote(base: dict[str, Any], rule: str, quotes: tuple[str, ...]) -> None:
+        for quote in quotes:
+            for section in pl.quote_sections(plan_text, quote, min_quote_chars=min_quote_chars):
+                rows.append(
+                    {
+                        **base,
+                        "plan_quote": quote,
+                        "locator": pt.quote_place(rule, quote, section),
+                    }
+                )
+
+    for answer in check.answers.values():
+        if answer.verdict != pl.VERDICT_VIOLATION:
+            continue
+        rule_id = int(answer.id) if answer.id.isdigit() else None
+        must_fix = True
+        body_hash: str | None = None
+        if rule_id is not None and book is not None:
+            must_fix = bool(rb.table_row_for(book, rule_id).must_fix)
+            rule = book.rules.get(rule_id)
+            body_hash = rule.body_hash if rule is not None else None
+        base = {
+            "kind": pl.KIND_VIOLATION,
+            "rule_id": rule_id,
+            "rule_quote": answer.rule_quote or None,
+            "checked_places": "、".join(answer.checked) or None,
+            "missing_content": answer.missing or None,
+            "reason": answer.reason or None,
+            "must_fix": must_fix,
+            "status": ps.FINDING_STATUS_OPEN,
+            "detail_json": _detail(answer.raw, item_id=answer.id),
+            "rule_body_hash": body_hash,
+        }
+        if answer.plan_quotes:
+            _per_quote(base, answer.id, answer.plan_quotes)
+        else:
+            rows.append({**base, "locator": pt.missing_place(answer.id, answer.missing)})
+
+    kinds = {"P0": pl.KIND_P0, "P1": pl.KIND_P1, "P2": pl.KIND_P2, "实现问题": pl.KIND_IMPL_QUESTION}
+    for finding in check.findings.values():
+        kind = kinds.get(finding.level)
+        if kind is None:
+            continue
+        base = {
+            "kind": kind,
+            "rule_id": None,
+            "reason": finding.what or None,
+            # 正向的 P0、P1 必须带「怎样一步步发生」，拿不出的不计入。
+            "must_fix": kind in (pl.KIND_P0, pl.KIND_P1) and bool(finding.trigger.strip()),
+            "status": ps.FINDING_STATUS_OPEN,
+            "detail_json": _detail(finding.raw),
+        }
+        if finding.plan_quotes:
+            _per_quote(base, "", finding.plan_quotes)
+        else:
+            rows.append({**base, "locator": pt.missing_place("", finding.what)})
+
+    if int(part) == 2 and lane == pl.IMPL_CHECK_LANE:
+        for item in check.impl_checks.values():
+            unsolved = item.state == pl.IMPL_STATE_UNSOLVED
+            rows.append(
+                {
+                    "kind": pl.KIND_IMPL_CHECK,
+                    "rule_id": None,
+                    "plan_quote": item.plan_quotes[0] if item.plan_quotes else None,
+                    "reason": item.reason or None,
+                    "must_fix": False,
+                    "locator": pl.impl_check_locator(item.id),
+                    "status": pl.FINDING_STATUS_UNSOLVED if unsolved else ps.FINDING_STATUS_SETTLED,
+                    "detail_json": _detail(item.raw),
+                }
+            )
+    return rows
+
+
+def impl_questions_for_plan(db: Any, plan_repo_root: str, plan_rel_path: str) -> list[tuple[str, str]]:
+    """第 1 部分各轮记下的实现问题，按归一化后的正文合并（T12）。
+
+    返回（编号, 正文）；编号用最早记下它的那一行的问题 ID，前面加 Q。
+    """
+    merged: dict[str, tuple[str, str]] = {}
+    for row in db.list_plan_findings_for_plan(plan_repo_root, plan_rel_path, 1):
+        if str(row.get("kind") or "") != pl.KIND_IMPL_QUESTION:
+            continue
+        text = str(row.get("reason") or "").strip()
+        key = pl.norm(text)
+        if key and key not in merged:
+            merged[key] = (f"Q{int(row['id'])}", text)
+    return list(merged.values())
+
+
+def record_lane_findings(
+    service: Any,
+    ctx: TripleContext,
+    done: dict[str, LaneOutcome],
+    lane_context: pl.ReviewContext | None,
+    book: rb.RuleBook | None,
+) -> None:
+    """把三路的回答和意见写进 plan_findings（一路在一轮里只写一次）。"""
+    if lane_context is None:
+        return
+    for lane in LANES:
+        outcome = done.get(lane)
+        if outcome is None or not outcome.valid:
+            continue
+        check: pl.LaneCheck | None = None
+        turns = service.db.get_lane_turns_for_task(outcome.child_task_id) if outcome.child_task_id else []
+        turns = [row for row in turns if str(row.get("lane") or "") == lane]
+        if turns:
+            check = pl.replay_lane(lane_context, lane, turns)
+        elif outcome.reply_text:
+            check = pl.evaluate_reply(
+                outcome.reply_text, pl.lane_batch_context(lane_context, lane, 1), lane=lane
+            )
+        if check is None:
+            continue
+        rows = finding_rows_from_check(
+            lane,
+            check,
+            plan_text=lane_context.plan_text,
+            part=ctx.plan_part,
+            book=book,
+            min_quote_chars=lane_context.min_quote_chars,
+        )
+        service.db.insert_plan_findings(ctx.review_id, lane, rows)
+
+
+def _review_row(db: Any, review_id: int) -> dict[str, Any] | None:
+    with db.readonly() as conn:
+        row = conn.execute("SELECT * FROM plan_reviews WHERE id=?", (int(review_id),)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def _part_text(review: dict[str, Any]) -> str:
+    """这一轮送审的这一部分的正文：读冻结副本，读不到再读送审时的原文件。"""
+    for candidate in (review.get("plan_copy_path"), review.get("submitted_path")):
+        if not candidate:
+            continue
+        try:
+            text = Path(str(candidate)).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        parts = plan_text.split_plan(text)
+        if int(review.get("plan_part") or 1) == 1:
+            return parts.front + parts.snapshot
+        return parts.front + parts.snapshot + parts.part2
+    return ""
+
+
+def _content_sha(review: dict[str, Any]) -> str:
+    key = "part1_sha256" if int(review.get("plan_part") or 1) == 1 else "body_norm_sha256"
+    return str(review.get(key) or "")
+
+
+_BOOK_UNSET: Any = object()
+
+
+def judge_review(
+    service: Any,
+    review_id: int,
+    *,
+    book: Any = _BOOK_UNSET,
+    lanes: dict[str, tuple[bool, str]] | None = None,
+    file_unchanged: bool = True,
+) -> pl.RoundJudgment:
+    """照 4.9 那张表判一轮：材料全从库里和冻结副本里取，不跑模型。
+
+    结算这一轮、重算这一轮、查这一轮每条意见挡不挡，都走这里。
+    """
+    review = _review_row(service.db, review_id)
+    if review is None:
+        raise ValueError(f"没有这条审核记录：{review_id}")
+    if book is _BOOK_UNSET:
+        book = _load_rule_book(service)
+    part = int(review.get("plan_part") or 1)
+    root, rel = str(review["plan_repo_root"]), str(review["plan_rel_path"])
+    views = [
+        pl.FindingView.from_row(row)
+        for row in service.db.list_plan_findings_for_plan(root, rel, part)
+    ]
+    try:
+        min_quote_chars = int(service.plan_review_settings().min_quote_chars)
+    except Exception:
+        min_quote_chars = pl.MIN_QUOTE_CHARS
+    return pl.judge_round(
+        pl.JudgeInput(
+            part=part,
+            review_id=int(review_id),
+            lanes=dict(lanes or {}),
+            findings=views,
+            plan_text=_part_text(review),
+            content_sha=_content_sha(review),
+            # 规则库读不到时给空表：绑了规则的结论没法确认，照最保守的算（不算已定）。
+            rule_hashes=(
+                {str(rule_id): rule.body_hash for rule_id, rule in book.rules.items()}
+                if book is not None
+                else {}
+            ),
+            impl_questions=impl_questions_for_plan(service.db, root, rel) if part == 2 else (),
+            file_unchanged=file_unchanged,
+            min_quote_chars=min_quote_chars,
+        )
+    )
+
+
+def apply_inherited_decisions(service: Any, review_id: int, judgment: pl.RoundJudgment) -> None:
+    """本轮新报的行和已定、已放行的是同一处：直接标成同样的状态，不再重判（4.10）。
+
+    没有编号的 P0、P1 被沿用时写一条 plan_notices，请使用者看一眼是不是新问题。
+    """
+    inherited = [
+        item
+        for item in judgment.items
+        if item.row == pl.ROW_REQUOTED and item.inherits_from is not None
+    ]
+    if not inherited:
+        return
+    notices: list[str] = []
+    ts = time.time()
+    with service.db.immediate() as conn:
+        for item in inherited:
+            row = conn.execute("SELECT * FROM plan_findings WHERE id=?", (item.finding_id,)).fetchone()
+            source = conn.execute(
+                "SELECT binding, rule_body_hash FROM plan_findings WHERE id=?", (item.inherits_from,)
+            ).fetchone()
+            if row is None or source is None or int(row["review_id"]) != int(review_id):
+                continue
+            if str(row["status"]) == item.status:
+                continue
+            conn.execute(
+                "UPDATE plan_findings SET status=?, binding=?, rule_body_hash=?, updated_at=? WHERE id=?",
+                (item.status, source["binding"], source["rule_body_hash"], ts, item.finding_id),
+            )
+            if row["rule_id"] is None and str(row["kind"]) in (pl.KIND_P0, pl.KIND_P1):
+                notices.append(
+                    f"有一条例外被沿用：问题 {item.finding_id}（{row['kind']}，引的是「{row['plan_quote'] or ''}」）"
+                    f"和以前定过的问题 {item.inherits_from} 是同一处，这一轮没有计入。请看一眼是不是新问题。"
+                )
+    for body in notices:
+        service.db.add_plan_notice("decision_reused", body)
+
+
+def open_findings(service: Any, review_id: int, judgment: pl.RoundJudgment) -> list[dict[str, Any]]:
+    """这一轮的未处理问题清单（带问题 ID）：照表挡着的意见，加上「没解决」的实现问题。"""
+    review = _review_row(service.db, review_id)
+    if review is None:
+        return []
+    rows = {
+        int(row["id"]): row
+        for row in service.db.list_plan_findings_for_plan(
+            str(review["plan_repo_root"]), str(review["plan_rel_path"]), int(review["plan_part"])
+        )
+    }
+    out: list[dict[str, Any]] = []
+    for item in judgment.items:
+        row = rows.get(item.finding_id)
+        if not item.blocks or row is None:
+            continue
+        out.append(
+            {
+                "id": item.finding_id,
+                "review_id": int(row["review_id"]),
+                "source": row.get("source"),
+                "kind": row.get("kind"),
+                "rule_id": row.get("rule_id"),
+                "plan_quote": row.get("plan_quote"),
+                "missing": row.get("missing_content"),
+                "what": row.get("reason"),
+                "status": item.status,
+                "reason": item.reason,
+                "row": item.row,
+                "row_zh": pl.TABLE_ROWS_ZH.get(item.row, item.row),
+            }
+        )
+    for row in rows.values():
+        if (
+            int(row["review_id"]) == int(review_id)
+            and str(row.get("kind") or "") == pl.KIND_IMPL_CHECK
+            and str(row.get("status") or "") == pl.FINDING_STATUS_UNSOLVED
+        ):
+            out.append(
+                {
+                    "id": int(row["id"]),
+                    "review_id": int(review_id),
+                    "source": row.get("source"),
+                    "kind": pl.KIND_IMPL_CHECK,
+                    "rule_id": None,
+                    "plan_quote": row.get("plan_quote"),
+                    "missing": None,
+                    "what": row.get("reason"),
+                    "status": pl.FINDING_STATUS_UNSOLVED,
+                    "reason": pl.BLOCK_REASON_IMPL,
+                    "row": "",
+                    "row_zh": "审第 2 部分时遗留的实现问题还是「没解决」",
+                }
+            )
+    return out
+
+
+def user_notice_for(
+    status: str,
+    *,
+    part: int,
+    round_no: int | None,
+    cap: int,
+    reason: str,
+    lanes_notice: str | None = None,
+) -> str:
+    """这一轮的结果，一句能直接转给使用者看的话。"""
+    if status == "converged":
+        return f"第 {part} 部分通过了：三路都审完，没有必须改的问题挡着。"
+    if status == "lanes_incomplete":
+        return lanes_notice or STATUS_EXPLAIN_ZH[status]
+    if status == "needs_user":
+        return (
+            f"第 {part} 部分已经审了 {round_no} 轮还没通过，到了上限（{cap} 轮）。{reason}。"
+            "请使用者定：说继续就再审一轮，不说就先停在这里。请在主对话里直接打字回答。"
+        )
+    if status == "not_converged":
+        return (
+            f"第 {part} 部分第 {round_no} 轮没通过（上限 {cap} 轮）。{reason}。"
+            "照未处理清单改完再送审；不同意哪一条可以提异议。"
+        )
+    return STATUS_EXPLAIN_ZH.get(status, status)
+
+
+def mark_same_place(
+    db: Any,
+    finding_id: int,
+    status: str,
+    *,
+    binding: str | None = None,
+    rule_body_hash: str | None = None,
+    now: float | None = None,
+) -> list[int]:
+    """定为作者一边或者放行时，把同一处的行一并标成同样的状态（4.9 表后第 2 条）。
+
+    status 是「已定」（作者一边）或者「已放行」。这份计划这一部分各轮里和这一条同一处
+    （4.10）的行，还没定的一并标上；这些行上挂着的待定异议（待核对、待使用者定）一并
+    收成「已定」。binding、rule_body_hash 给了就记下结论绑的是什么（绑规则正文的指纹，
+    或者认规则的意思）；规则正文改了以后重新确认，也是再调一次这个函数。
+    返回动过的问题 ID。全部在一个事务里做完。
+    """
+    if status not in (ps.FINDING_STATUS_SETTLED, ps.FINDING_STATUS_WAIVED):
+        raise ValueError("只能标成已定或者已放行")
+    ts = time.time() if now is None else now
+    touched: list[int] = []
+    with db.immediate() as conn:
+        target = conn.execute(
+            "SELECT f.id, f.locator, r.plan_repo_root, r.plan_rel_path, r.plan_part "
+            "FROM plan_findings f JOIN plan_reviews r ON r.id=f.review_id WHERE f.id=?",
+            (int(finding_id),),
+        ).fetchone()
+        if target is None:
+            raise ValueError(f"没有这条问题：{finding_id}")
+        rows = conn.execute(
+            "SELECT f.id, f.locator, f.status FROM plan_findings f JOIN plan_reviews r ON r.id=f.review_id "
+            "WHERE r.plan_repo_root=? AND r.plan_rel_path=? AND r.plan_part=? ORDER BY f.id ASC",
+            (target["plan_repo_root"], target["plan_rel_path"], int(target["plan_part"])),
+        ).fetchall()
+        for row in rows:
+            is_target = int(row["id"]) == int(target["id"])
+            if not is_target and not plan_text.same_place(row["locator"], target["locator"]):
+                continue
+            undecided = str(row["status"]) in (ps.FINDING_STATUS_OPEN, ps.FINDING_STATUS_TO_USER)
+            new_status = status if (is_target or undecided) else str(row["status"])
+            sets = ["status=?", "needs_reconfirm=0", "updated_at=?"]
+            params: list[Any] = [new_status, ts]
+            if binding is not None:
+                sets.append("binding=?")
+                params.append(binding)
+            if rule_body_hash is not None:
+                sets.append("rule_body_hash=?")
+                params.append(rule_body_hash)
+            params.append(int(row["id"]))
+            conn.execute(f"UPDATE plan_findings SET {', '.join(sets)} WHERE id=?", params)
+            conn.execute(
+                "UPDATE plan_objections SET status=?, updated_at=? WHERE finding_id=? AND status IN (?, ?)",
+                (
+                    pr.OBJECTION_STATUS_SETTLED,
+                    ts,
+                    int(row["id"]),
+                    pr.OBJECTION_STATUS_PENDING,
+                    pr.OBJECTION_STATUS_TO_USER,
+                ),
+            )
+            touched.append(int(row["id"]))
+    return touched
+
+
+def _plan_review_summary_patch(
+    judgment: pl.RoundJudgment,
+    *,
+    status: str,
+    reason: str,
+    round_no: int | None,
+    counts_round: int,
+    cap: int,
+    plan_scale: str,
+    user_notice: str,
+    opened: list[dict[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "status": status,
+        "converged": status == "converged",
+        "reason": reason,
+        "round_no": round_no,
+        "counts_round": bool(counts_round),
+        "round_cap": cap,
+        "plan_scale": plan_scale,
+        "block_codes": list(judgment.codes),
+        "block_reasons": [pl.BLOCK_REASONS_ZH[code] for code in judgment.codes],
+        "open_findings": opened,
+        "user_notice": user_notice,
+    }
+
+
+def rejudge_latest_round(
+    service: Any,
+    plan_repo_root: str,
+    plan_rel_path: str,
+    plan_part: int,
+) -> dict[str, Any]:
+    """重算最新那一轮（4.9 表后第 1 条）：不重跑三路，不加轮次。
+
+    使用者定完、核对完或者原话放行以后调。三条都满足才重算：最新一轮没通过的理由只有
+    表里说「挡」的那几种（到了上限、等使用者的那一轮也算）；计划文件的指纹和那一轮
+    送审时一样；这之后没有再送过审。重算用库里存的意见；通过了就把这一行改成通过，
+    没通过就只更新理由。有一条不满足就不重算，结论在下一轮生效。
+    """
+    part = int(plan_part)
+    marks = ",".join("?" for _ in _INVISIBLE_STATUSES)
+    latest_sql = (
+        "SELECT * FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
+        f"AND status NOT IN ({marks}) ORDER BY id DESC LIMIT 1"
+    )
+    latest_params = (str(plan_repo_root), str(plan_rel_path), part, *_INVISIBLE_STATUSES)
+
+    def _refuse(why: str) -> dict[str, Any]:
+        return {"rejudged": False, "passed": False, "reason": why}
+
+    with service.db.readonly() as conn:
+        found = conn.execute(latest_sql, latest_params).fetchone()
+    if found is None:
+        return _refuse("这份计划这一部分还没有审核记录")
+    review = dict(found)
+    review_id = int(review["id"])
+    judged_round = (
+        str(review.get("scheme") or "") == pr.REVIEW_SCHEME_TRIPLE
+        and str(review.get("status") or "") in ("not_converged", "needs_user")
+        and int(review.get("counts_round") or 0) == 1
+    )
+    if not judged_round:
+        return _refuse("最新一次送审不是三路判过、没通过的一轮，不重算")
+
+    task_id, turn_id = str(review["review_task_id"]), int(review["review_turn_id"])
+    _task, turn = service.db.get_task_and_turn(task_id, turn_id)
+    try:
+        summary = json.loads(turn["summary_json"]) if turn["summary_json"] else {}
+    except (TypeError, ValueError):
+        summary = {}
+    if not isinstance(summary, dict):
+        summary = {}
+    stored = summary.get("plan_review") if isinstance(summary.get("plan_review"), dict) else {}
+    codes = set(stored.get("block_codes") or [])
+    if not codes or not codes <= pl.TABLE_BLOCK_CODES:
+        return _refuse("这一轮没通过还有别的原因，不重算；改完重新送审")
+
+    try:
+        prints = pr.compute_plan_fingerprints(Path(str(review["submitted_path"])))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return _refuse("计划文件读不出来，不重算")
+    current = prints.part1_sha256 if part == 1 else prints.body_norm_sha256
+    if not _content_sha(review) or current != _content_sha(review):
+        return _refuse("计划文件在这一轮送审之后改过，不重算，结论在下一轮生效")
+
+    judgment = judge_review(service, review_id)
+    apply_inherited_decisions(service, review_id, judgment)
+    opened = open_findings(service, review_id, judgment)
+    new_status = "converged" if judgment.passed else str(review["status"])
+    cap = int(stored.get("round_cap") or ROUND_CAP_NORMAL)
+    round_no = review.get("round_no")
+    notice = user_notice_for(
+        new_status, part=part, round_no=round_no, cap=cap, reason=judgment.reason
+    )
+    patch = _plan_review_summary_patch(
+        judgment,
+        status=new_status,
+        reason=judgment.reason,
+        round_no=round_no,
+        counts_round=0 if judgment.passed else 1,
+        cap=cap,
+        plan_scale=str(review.get("plan_scale") or PLAN_SCALE_NORMAL),
+        user_notice=notice,
+        opened=opened,
+    )
+    summary["plan_review"] = {**stored, **patch}
+    with service.db.immediate() as conn:
+        # 在写的这个事务里再看一遍：还是最新一次送审、状态没被别人改过，才写。
+        again = conn.execute(latest_sql, latest_params).fetchone()
+        if again is None or int(again["id"]) != review_id or str(again["status"]) != str(review["status"]):
+            return _refuse("这一轮之后又送过审，不重算，结论在下一轮生效")
+        conn.execute(
+            "UPDATE plan_reviews SET status=?, converged=?, reason=?, counts_round=?, user_notice=? "
+            "WHERE id=? AND status=?",
+            (
+                new_status,
+                1 if judgment.passed else 0,
+                judgment.reason,
+                0 if judgment.passed else 1,
+                notice,
+                review_id,
+                str(review["status"]),
+            ),
+        )
+        conn.execute(
+            "UPDATE turns SET summary_json=? WHERE task_id=? AND turn_id=?",
+            (json.dumps(summary, ensure_ascii=False), task_id, turn_id),
+        )
+    return {
+        "rejudged": True,
+        "passed": judgment.passed,
+        "status": new_status,
+        "reason": judgment.reason,
+        "review_id": review_id,
+    }
+
+
+def result_fields(db: Any, review: dict[str, Any], summary: dict[str, Any] | None) -> dict[str, Any]:
+    """get_result 多返回的字段（只有新审核的记录才有）。
+
+    review_scheme、每一路的模型和状态、未处理问题清单（带 ID）、第几轮、还缺什么、user_notice。
+    """
+    review_id = int(review["id"])
+    stored = (summary or {}).get("plan_review") if isinstance(summary, dict) else None
+    stored = stored if isinstance(stored, dict) else {}
+
+    lane_models: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in db.get_lane_rows(review_id):
+        seen.add(str(row.get("lane") or ""))
+        lane_models.append(
+            {
+                "lane": row.get("lane"),
+                "model_index": row.get("model_index"),
+                "model_family": row.get("model_family"),
+                "model": row.get("model"),
+                "status": row.get("status"),
+                "reused": False,
+            }
+        )
+    try:
+        settled_lanes = json.loads(review.get("lanes_json") or "[]")
+    except (TypeError, ValueError):
+        settled_lanes = []
+    for lane in settled_lanes if isinstance(settled_lanes, list) else []:
+        if not isinstance(lane, dict) or str(lane.get("lane") or "") in seen:
+            continue
+        # 从上一次没跑完的那一轮沿用过来的路。
+        lane_models.append(
+            {
+                "lane": lane.get("lane"),
+                "model_index": lane.get("model_index"),
+                "model_family": lane.get("model_family"),
+                "model": lane.get("model_id"),
+                "status": "valid" if lane.get("valid") else lane.get("status"),
+                "reused": True,
+            }
+        )
+
+    # 未处理清单是结算（或者重算）那一刻照表算出来的；之后被标成已定、已放行的不再列。
+    opened: list[dict[str, Any]] = []
+    listed = [item for item in (stored.get("open_findings") or []) if isinstance(item, dict)]
+    ids = [int(item["id"]) for item in listed if item.get("id") is not None]
+    live: dict[int, str] = {}
+    if ids:
+        marks = ",".join("?" for _ in ids)
+        with db.readonly() as conn:
+            for row in conn.execute(
+                f"SELECT id, status FROM plan_findings WHERE id IN ({marks})", ids
+            ).fetchall():
+                live[int(row["id"])] = str(row["status"])
+    for item in listed:
+        status_now = live.get(int(item["id"])) if item.get("id") is not None else None
+        if status_now in (ps.FINDING_STATUS_SETTLED, ps.FINDING_STATUS_WAIVED):
+            continue
+        opened.append(item)
+
+    status = str(review.get("status") or "")
+    missing: list[str] = []
+    if status == "lanes_incomplete":
+        absent = [lane for lane in LANES if lane not in {str(l.get("lane")) for l in settled_lanes if isinstance(l, dict)}]
+        missing = [f"缺 {lane}（{LANE_LABELS.get(lane, lane)}）这一路" for lane in absent]
+    elif status != "converged":
+        missing = [str(text) for text in (stored.get("block_reasons") or [])]
+        if not missing and review.get("reason"):
+            missing = [str(review["reason"])]
+    counts = review.get("counts_round")
+    return {
+        "review_scheme": pr.REVIEW_SCHEME_TRIPLE,
+        "lane_models": lane_models,
+        "open_findings": opened,
+        "round_no": review.get("round_no"),
+        "counts_round": bool(counts) if counts is not None else None,
+        "plan_scale": review.get("plan_scale"),
+        "missing": missing,
+        "user_notice": review.get("user_notice") or STATUS_EXPLAIN_ZH.get(status),
+        "status_zh": STATUS_EXPLAIN_ZH.get(status),
+    }
 
 
 def _load_rule_book(service: Any) -> rb.RuleBook | None:
@@ -833,6 +1525,12 @@ def _build_round_lane_context(
         diff_text=_diff_against_previous(service, ctx, plan_copy),
         batch_size=batch_size,
         max_reasks=max_reasks,
+        # 审第 2 部分：第 1 部分各轮留下的实现问题，由正向第 1 路逐条答。
+        impl_questions=(
+            tuple(impl_questions_for_plan(service.db, ctx.plan_repo_root, ctx.plan_rel_path))
+            if ctx.plan_part == 2
+            else ()
+        ),
     )
     return pl.ReviewContext.from_dict(
         {**context.to_dict(), "min_quote_chars": min_quote_chars}
@@ -871,6 +1569,13 @@ def run_triple_turn(
     book = _load_rule_book(service)
     design_path = pl.locate_design_principles(ctx.plan_repo_root)
     plan_copy = freeze_plan_copy(ctx, book=book, design_principles_path=design_path)
+    # 规模（4.9）：作者在自己写的任务说明里写了「计划规模：大规模」才按 6 轮算；
+    # 到上限之前写过一次就记住，到了上限之后才补写的不算。
+    service.db.set_plan_review_scale(
+        ctx.review_id,
+        wrote_large=bool(_PLAN_SCALE_LARGE_RE.search(str(turn.get("prompt") or ""))),
+    )
+    prints = None
     try:
         prints = pr.compute_plan_fingerprints(ctx.submitted_path)
         service.db.set_plan_review_inputs(
@@ -892,8 +1597,12 @@ def run_triple_turn(
     tried_families: dict[str, list[str]] = {}
     tried_workers: dict[str, list[str]] = {}
 
+    try:
+        exam_settings = service.plan_review_settings()
+    except Exception:
+        exam_settings = None
     with service.db.readonly() as conn:
-        passed = exam_passed_families(conn)
+        passed = exam_passed_families(conn, settings=exam_settings)
 
     attempts: list[dict[str, Any]] = []
     while True:
@@ -935,34 +1644,92 @@ def run_triple_turn(
             break
 
     missing = [lane for lane in LANES if lane not in done]
-    settlement = settle_round(ctx, done, missing, tried=tried_families)
+    judgment: pl.RoundJudgment | None = None
+    opened: list[dict[str, Any]] = []
+    if not missing:
+        # 三路齐了：把各路的回答和意见写进库，再照 4.9 那张表判。
+        record_lane_findings(service, ctx, done, lane_context, book)
+        file_unchanged = False
+        if prints is not None:
+            try:
+                now_prints = pr.compute_plan_fingerprints(ctx.submitted_path)
+                file_unchanged = (
+                    now_prints.part1_sha256 == prints.part1_sha256
+                    if ctx.plan_part == 1
+                    else now_prints.body_norm_sha256 == prints.body_norm_sha256
+                )
+            except (OSError, UnicodeDecodeError, ValueError):
+                file_unchanged = False
+        judge_args = {"book": book, "lanes": lane_validity(done), "file_unchanged": file_unchanged}
+        judgment = judge_review(service, ctx.review_id, **judge_args)
+        apply_inherited_decisions(service, ctx.review_id, judgment)
+        opened = open_findings(service, ctx.review_id, judgment)
+    settlement = settle_round(ctx, done, missing, tried=tried_families, judgment=judgment)
 
     if settlement.status == "lanes_incomplete" and settlement.notice:
         service.db.add_plan_notice("lanes_incomplete", settlement.notice)
     if not missing:
         mark_plan_copy_complete(ctx.state_dir, ctx.review_id)
 
-    summary_obj: dict[str, Any] = {
-        "triple_review": {
-            "mode": "triple",
-            "lanes": list(LANES),
-            "missing_lanes": list(missing),
-            "attempts": attempts,
-            "notice": settlement.notice,
-        },
-        "plan_review": settlement.to_summary_dict(),
-    }
+    # 旧列也补全（旧代码读升级过的库不缺数据）：收尾时原文件的正文指纹和有没有结尾标记。
+    completed_sha: str | None = None
+    completed_marker: bool | None = None
+    try:
+        body_print = pr.compute_plan_body_fingerprint(ctx.submitted_path)
+        completed_sha, completed_marker = body_print.sha256, body_print.has_marker
+    except Exception:
+        completed_sha, completed_marker = None, None
 
-    plan_settlement = pr.PlanReviewSettlement(
-        review_mode="triple",
-        single_lane_reason=None,
-        status=settlement.status,
-        converged=settlement.converged,
-        reason=settlement.reason,
-        completed_body_sha256=None,
-        completed_has_marker=None,
-        lanes=tuple(settlement.lanes),
-    )
+    def _build(
+        status: str, round_no: int | None, counts_round: int, cap: int, scale: str
+    ) -> tuple[pr.PlanReviewSettlement, dict[str, Any], str]:
+        notice = user_notice_for(
+            status,
+            part=ctx.plan_part,
+            round_no=round_no,
+            cap=cap,
+            reason=settlement.reason,
+            lanes_notice=settlement.notice,
+        )
+        plan_review_summary = settlement.to_summary_dict()
+        if judgment is not None:
+            plan_review_summary.update(
+                _plan_review_summary_patch(
+                    judgment,
+                    status=status,
+                    reason=settlement.reason,
+                    round_no=round_no,
+                    counts_round=counts_round,
+                    cap=cap,
+                    plan_scale=scale,
+                    user_notice=notice,
+                    opened=opened,
+                )
+            )
+        else:
+            plan_review_summary.update({"plan_scale": scale, "user_notice": notice})
+        built_summary: dict[str, Any] = {
+            "triple_review": {
+                "mode": "triple",
+                "lanes": list(LANES),
+                "missing_lanes": list(missing),
+                "attempts": attempts,
+                "notice": settlement.notice,
+            },
+            "plan_review": plan_review_summary,
+        }
+        built_settlement = pr.PlanReviewSettlement(
+            review_mode="triple",
+            single_lane_reason=None,
+            status=status,
+            converged=status == "converged",
+            reason=settlement.reason,
+            completed_body_sha256=completed_sha,
+            completed_has_marker=completed_marker,
+            lanes=tuple(settlement.lanes),
+        )
+        return built_settlement, built_summary, notice
+
     primary = next((done[lane] for lane in LANES if lane in done), None)
     primary_worker_info = None
     if primary is not None:
@@ -975,16 +1742,22 @@ def run_triple_turn(
                 "driver": account.driver,
                 "model_id": worker.model,
             }
-    service.db.finalize_dual_review_turn(
+    # 轮次在写库的同一个事务里数：只有三路都有效、判为没通过的一轮才加 1，到上限记
+    # needs_user；缺路不算，通过后清零。
+    closed = service.db.finalize_triple_round(
         task_id,
         turn_id,
-        status=AttemptStatus.COMPLETED,
-        summary=summary_obj,
+        complete=not missing,
+        passed=bool(judgment is not None and judgment.passed),
+        cap_normal=ROUND_CAP_NORMAL,
+        cap_large=ROUND_CAP_LARGE,
+        build=_build,
         primary_worker_info=primary_worker_info,
-        error_code=None,
-        review_verdict=None,
-        plan_review_settlement=plan_settlement,
     )
+    summary_obj: dict[str, Any] = closed["summary"] if closed else {}
+    if closed and closed["status"] == "needs_user":
+        # 到上限要问使用者继不继续：每次询问都写一条通知（4.10 的 continue 比的是它的产生时间）。
+        service.db.add_plan_notice("needs_user", str(summary_obj["plan_review"].get("user_notice") or ""))
     return {
         "task_id": task_id,
         "turn_id": turn_id,

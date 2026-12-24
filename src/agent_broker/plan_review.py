@@ -2208,48 +2208,16 @@ def query_plan_part_state(
     return PlanPartState(PART_STATE_NOT_PASSED, record, "没通过")
 
 
-def _latest_period_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The rows of the most recent exam period, per lane."""
-    latest: dict[str, float] = {}
-    for r in rows:
-        lane = str(r.get("lane") or "")
-        period = float(r.get("period_start") or 0.0)
-        if lane not in latest or period > latest[lane]:
-            latest[lane] = period
-    return [
-        r
-        for r in rows
-        if float(r.get("period_start") or 0.0) == latest.get(str(r.get("lane") or ""))
-    ]
+def exam_lane_status(conn: sqlite3.Connection, settings: "PlanReviewSettings | None" = None) -> dict[str, Any]:
+    """The exam verdict of plan 4.11: program papers, passed families, what is still missing.
 
+    A family counts only when its model finished a whole exam period with nothing
+    missed and the false positives within the limit; it is not "the first passed
+    family of each lane".
+    """
+    from agent_broker import plan_exam
 
-def exam_lane_status(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Which lanes have exam-passed models in the most recent exam period."""
-    rows = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT lane, model_family, model, period_start, passed FROM plan_exam_results ORDER BY id DESC"
-        ).fetchall()
-    ]
-    latest = _latest_period_rows(rows)
-    program_rows = [r for r in latest if str(r.get("lane")) == "program"]
-    lanes: dict[str, list[str]] = {}
-    families: list[str | None] = []
-    for lane in REVIEW_LANES:
-        passed = [
-            str(r.get("model_family"))
-            for r in latest
-            if str(r.get("lane")) == lane and int(r.get("passed") or 0) == 1
-        ]
-        lanes[lane] = passed
-        families.append(passed[0] if passed else None)
-    distinct = all(f is not None for f in families) and len(set(families)) == len(REVIEW_LANES)
-    return {
-        "program_ok": bool(program_rows) and all(int(r.get("passed") or 0) == 1 for r in program_rows),
-        "lanes": lanes,
-        "families": families,
-        "distinct": distinct,
-    }
+    return plan_exam.enable_exam_check(conn, settings)
 
 
 @dataclass(frozen=True)
@@ -2270,8 +2238,11 @@ def check_triple_enable_preconditions(
     """Everything that has to be in place before the new review may be switched on.
 
     The table has to be final (its first line is exactly the approved status), the
-    exam has to have passed for the program and for three different model families,
-    and the user has to have set the false-positive limit.
+    user has to have set the false-positive limit, and the exam has to pass the
+    verdict of plan 4.11: every program paper passed, and the models that finished a
+    whole exam period with nothing missed and the false positives within the limit
+    can fill three different families (two forward, one adversary). The checker
+    exam is not a condition. Every missing item is listed.
     """
     blockers: list[str] = []
     if settings.exam_max_false_positives is None:
@@ -2286,12 +2257,6 @@ def check_triple_enable_preconditions(
         else:
             if not book.ready_for_triple:
                 blockers.append("规则仓的检查表还没定稿（第一行要是「状态：使用者已定」）")
-    exam = exam_lane_status(conn)
-    if not exam["program_ok"]:
-        blockers.append("程序那一路的考试还没全过")
-    for lane in REVIEW_LANES:
-        if not exam["lanes"].get(lane):
-            blockers.append(f"{lane} 这一路没有考过的模型")
-    if not exam["distinct"]:
-        blockers.append("三路要三个不同的模型家族，现在排不出来")
+    exam = exam_lane_status(conn, settings)
+    blockers.extend("考试：" + str(item) for item in exam["blockers"])
     return TripleEnableCheck(ok=not blockers, blockers=tuple(blockers), exam=exam)
