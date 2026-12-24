@@ -919,6 +919,9 @@ def impl_questions_for_plan(db: Any, plan_repo_root: str, plan_rel_path: str) ->
     for row in db.list_plan_findings_for_plan(plan_repo_root, plan_rel_path, 1):
         if str(row.get("kind") or "") != pl.KIND_IMPL_QUESTION:
             continue
+        if str(row.get("status") or "") in pl.DECIDED_STATUSES:
+            # T13：「是不是实现问题」的分歧定为作者一边（或者放行）的，不再留给第 2 部分核对。
+            continue
         text = str(row.get("reason") or "").strip()
         key = pl.norm(text)
         if key and key not in merged:
@@ -1142,10 +1145,16 @@ def user_notice_for(
     cap: int,
     reason: str,
     lanes_notice: str | None = None,
+    objections_settled: int = 0,
 ) -> str:
     """这一轮的结果，一句能直接转给使用者看的话。"""
     if status == "converged":
-        return f"第 {part} 部分通过了：三路都审完，没有必须改的问题挡着。"
+        tail = (
+            f"审第 2 部分期间有 {int(objections_settled)} 条异议由核对模型定了（没有找使用者），详见事后报告。"
+            if objections_settled
+            else ""
+        )
+        return f"第 {part} 部分通过了：三路都审完，没有必须改的问题挡着。" + tail
     if status == "lanes_incomplete":
         return lanes_notice or STATUS_EXPLAIN_ZH[status]
     if status == "needs_user":
@@ -1159,6 +1168,20 @@ def user_notice_for(
             "照未处理清单改完再送审；不同意哪一条可以提异议。"
         )
     return STATUS_EXPLAIN_ZH.get(status, status)
+
+
+def part2_objections_settled(db: Any, plan_repo_root: str, plan_rel_path: str, plan_part: int) -> int:
+    """审第 2 部分期间由核对模型定了的异议有几条（T13：通过时那一句汇报后面附上条数）。"""
+    if int(plan_part) != 2:
+        return 0
+    with db.readonly() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM plan_objections o JOIN plan_findings f ON f.id=o.finding_id "
+            "JOIN plan_reviews r ON r.id=f.review_id "
+            "WHERE r.plan_repo_root=? AND r.plan_rel_path=? AND r.plan_part=2 AND o.status=?",
+            (str(plan_repo_root), str(plan_rel_path), pr.OBJECTION_STATUS_SETTLED),
+        ).fetchone()
+    return int(row[0] or 0) if row is not None else 0
 
 
 def mark_same_place(
@@ -1178,50 +1201,69 @@ def mark_same_place(
     或者认规则的意思）；规则正文改了以后重新确认，也是再调一次这个函数。
     返回动过的问题 ID。全部在一个事务里做完。
     """
+    with db.immediate() as conn:
+        return mark_same_place_in(
+            conn, finding_id, status, binding=binding, rule_body_hash=rule_body_hash, now=now
+        )
+
+
+def mark_same_place_in(
+    conn: Any,
+    finding_id: int,
+    status: str,
+    *,
+    binding: str | None = None,
+    rule_body_hash: str | None = None,
+    now: float | None = None,
+) -> list[int]:
+    """mark_same_place 的本体，在调用方已经开好的写事务里做。
+
+    原话放行要把「消息 → 计划」的唯一键和标状态放进同一个事务（4.10），所以单独留这个入口；
+    「同一处」怎么认只有这里和 plan_text.same_place 一套。
+    """
     if status not in (ps.FINDING_STATUS_SETTLED, ps.FINDING_STATUS_WAIVED):
         raise ValueError("只能标成已定或者已放行")
     ts = time.time() if now is None else now
     touched: list[int] = []
-    with db.immediate() as conn:
-        target = conn.execute(
-            "SELECT f.id, f.locator, r.plan_repo_root, r.plan_rel_path, r.plan_part "
-            "FROM plan_findings f JOIN plan_reviews r ON r.id=f.review_id WHERE f.id=?",
-            (int(finding_id),),
-        ).fetchone()
-        if target is None:
-            raise ValueError(f"没有这条问题：{finding_id}")
-        rows = conn.execute(
-            "SELECT f.id, f.locator, f.status FROM plan_findings f JOIN plan_reviews r ON r.id=f.review_id "
-            "WHERE r.plan_repo_root=? AND r.plan_rel_path=? AND r.plan_part=? ORDER BY f.id ASC",
-            (target["plan_repo_root"], target["plan_rel_path"], int(target["plan_part"])),
-        ).fetchall()
-        for row in rows:
-            is_target = int(row["id"]) == int(target["id"])
-            if not is_target and not plan_text.same_place(row["locator"], target["locator"]):
-                continue
-            undecided = str(row["status"]) in (ps.FINDING_STATUS_OPEN, ps.FINDING_STATUS_TO_USER)
-            new_status = status if (is_target or undecided) else str(row["status"])
-            sets = ["status=?", "needs_reconfirm=0", "updated_at=?"]
-            params: list[Any] = [new_status, ts]
-            if binding is not None:
-                sets.append("binding=?")
-                params.append(binding)
-            if rule_body_hash is not None:
-                sets.append("rule_body_hash=?")
-                params.append(rule_body_hash)
-            params.append(int(row["id"]))
-            conn.execute(f"UPDATE plan_findings SET {', '.join(sets)} WHERE id=?", params)
-            conn.execute(
-                "UPDATE plan_objections SET status=?, updated_at=? WHERE finding_id=? AND status IN (?, ?)",
-                (
-                    pr.OBJECTION_STATUS_SETTLED,
-                    ts,
-                    int(row["id"]),
-                    pr.OBJECTION_STATUS_PENDING,
-                    pr.OBJECTION_STATUS_TO_USER,
-                ),
-            )
-            touched.append(int(row["id"]))
+    target = conn.execute(
+        "SELECT f.id, f.locator, r.plan_repo_root, r.plan_rel_path, r.plan_part "
+        "FROM plan_findings f JOIN plan_reviews r ON r.id=f.review_id WHERE f.id=?",
+        (int(finding_id),),
+    ).fetchone()
+    if target is None:
+        raise ValueError(f"没有这条问题：{finding_id}")
+    rows = conn.execute(
+        "SELECT f.id, f.locator, f.status FROM plan_findings f JOIN plan_reviews r ON r.id=f.review_id "
+        "WHERE r.plan_repo_root=? AND r.plan_rel_path=? AND r.plan_part=? ORDER BY f.id ASC",
+        (target["plan_repo_root"], target["plan_rel_path"], int(target["plan_part"])),
+    ).fetchall()
+    for row in rows:
+        is_target = int(row["id"]) == int(target["id"])
+        if not is_target and not plan_text.same_place(row["locator"], target["locator"]):
+            continue
+        undecided = str(row["status"]) in (ps.FINDING_STATUS_OPEN, ps.FINDING_STATUS_TO_USER)
+        new_status = status if (is_target or undecided) else str(row["status"])
+        sets = ["status=?", "needs_reconfirm=0", "updated_at=?"]
+        params: list[Any] = [new_status, ts]
+        if binding is not None:
+            sets.append("binding=?")
+            params.append(binding)
+        if rule_body_hash is not None:
+            sets.append("rule_body_hash=?")
+            params.append(rule_body_hash)
+        params.append(int(row["id"]))
+        conn.execute(f"UPDATE plan_findings SET {', '.join(sets)} WHERE id=?", params)
+        conn.execute(
+            "UPDATE plan_objections SET status=?, updated_at=? WHERE finding_id=? AND status IN (?, ?)",
+            (
+                pr.OBJECTION_STATUS_SETTLED,
+                ts,
+                int(row["id"]),
+                pr.OBJECTION_STATUS_PENDING,
+                pr.OBJECTION_STATUS_TO_USER,
+            ),
+        )
+        touched.append(int(row["id"]))
     return touched
 
 
@@ -1252,6 +1294,65 @@ def _plan_review_summary_patch(
     }
 
 
+def _latest_round_query(plan_repo_root: str, plan_rel_path: str, part: int) -> tuple[str, tuple[Any, ...]]:
+    """最新一次送审：点名单模型、没跑成、取消的记录不算送过审。"""
+    marks = ",".join("?" for _ in _INVISIBLE_STATUSES)
+    sql = (
+        "SELECT * FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
+        f"AND status NOT IN ({marks}) ORDER BY id DESC LIMIT 1"
+    )
+    return sql, (str(plan_repo_root), str(plan_rel_path), int(part), *_INVISIBLE_STATUSES)
+
+
+def rejudge_ready(db: Any, plan_repo_root: str, plan_rel_path: str, plan_part: int) -> dict[str, Any]:
+    """重算之前程序数得出来的那几条（4.9 表后第 1 条），只有这一处写，别处不另写一套。
+
+    返回 {"ok", "reason", "review"}。三条都满足才是 ok：最新一次送审是三路判过、没通过的
+    一轮（到了上限、等使用者的那一轮也算）；这之后没有再送过审（在跑的也算送过）；计划
+    文件的指纹和那一轮送审时一样。这里不看意见、不判「挡不挡」：没通过的理由是不是只有
+    表里说挡的那几种、重算以后通不通过，都在 rejudge_latest_round 里照表判。
+    原话放行、登记使用者决定（user_quotes）和复核（T13）要不要调重算，都先问这里。
+    """
+    part = int(plan_part)
+    sql, params = _latest_round_query(plan_repo_root, plan_rel_path, part)
+
+    def _no(why: str, review: dict[str, Any] | None = None) -> dict[str, Any]:
+        return {"ok": False, "reason": why, "review": review}
+
+    with db.readonly() as conn:
+        found = conn.execute(sql, params).fetchone()
+        earlier = None
+        if found is not None:
+            earlier = conn.execute(
+                "SELECT id FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
+                "AND scheme=? AND status IN ('not_converged', 'needs_user') AND id<? LIMIT 1",
+                (str(plan_repo_root), str(plan_rel_path), part, pr.REVIEW_SCHEME_TRIPLE, int(found["id"])),
+            ).fetchone()
+    if found is None:
+        return _no("这份计划这一部分还没有审核记录")
+    review = dict(found)
+    status = str(review.get("status") or "")
+    judged_round = (
+        str(review.get("scheme") or "") == pr.REVIEW_SCHEME_TRIPLE
+        and status in ("not_converged", "needs_user")
+        and int(review.get("counts_round") or 0) == 1
+    )
+    if not judged_round:
+        if status == "converged":
+            return _no("最新一轮已经通过了，不用重算", review)
+        if earlier is not None:
+            return _no("这之后已经有新一轮送审，不重算，结论在下一轮生效", review)
+        return _no("最新一次送审不是三路判过、没通过的一轮，不重算", review)
+    try:
+        prints = pr.compute_plan_fingerprints(Path(str(review["submitted_path"])))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return _no("计划文件读不出来，不重算", review)
+    current = prints.part1_sha256 if part == 1 else prints.body_norm_sha256
+    if not _content_sha(review) or current != _content_sha(review):
+        return _no("计划文件在这一轮送审之后改过，不重算，结论在下一轮生效", review)
+    return {"ok": True, "reason": "", "review": review}
+
+
 def rejudge_latest_round(
     service: Any,
     plan_repo_root: str,
@@ -1266,29 +1367,16 @@ def rejudge_latest_round(
     没通过就只更新理由。有一条不满足就不重算，结论在下一轮生效。
     """
     part = int(plan_part)
-    marks = ",".join("?" for _ in _INVISIBLE_STATUSES)
-    latest_sql = (
-        "SELECT * FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
-        f"AND status NOT IN ({marks}) ORDER BY id DESC LIMIT 1"
-    )
-    latest_params = (str(plan_repo_root), str(plan_rel_path), part, *_INVISIBLE_STATUSES)
+    latest_sql, latest_params = _latest_round_query(plan_repo_root, plan_rel_path, part)
 
     def _refuse(why: str) -> dict[str, Any]:
         return {"rejudged": False, "passed": False, "reason": why}
 
-    with service.db.readonly() as conn:
-        found = conn.execute(latest_sql, latest_params).fetchone()
-    if found is None:
-        return _refuse("这份计划这一部分还没有审核记录")
-    review = dict(found)
+    ready = rejudge_ready(service.db, plan_repo_root, plan_rel_path, part)
+    if not ready["ok"]:
+        return _refuse(str(ready["reason"]))
+    review = dict(ready["review"])
     review_id = int(review["id"])
-    judged_round = (
-        str(review.get("scheme") or "") == pr.REVIEW_SCHEME_TRIPLE
-        and str(review.get("status") or "") in ("not_converged", "needs_user")
-        and int(review.get("counts_round") or 0) == 1
-    )
-    if not judged_round:
-        return _refuse("最新一次送审不是三路判过、没通过的一轮，不重算")
 
     task_id, turn_id = str(review["review_task_id"]), int(review["review_turn_id"])
     _task, turn = service.db.get_task_and_turn(task_id, turn_id)
@@ -1303,14 +1391,6 @@ def rejudge_latest_round(
     if not codes or not codes <= pl.TABLE_BLOCK_CODES:
         return _refuse("这一轮没通过还有别的原因，不重算；改完重新送审")
 
-    try:
-        prints = pr.compute_plan_fingerprints(Path(str(review["submitted_path"])))
-    except (OSError, UnicodeDecodeError, ValueError):
-        return _refuse("计划文件读不出来，不重算")
-    current = prints.part1_sha256 if part == 1 else prints.body_norm_sha256
-    if not _content_sha(review) or current != _content_sha(review):
-        return _refuse("计划文件在这一轮送审之后改过，不重算，结论在下一轮生效")
-
     judgment = judge_review(service, review_id)
     apply_inherited_decisions(service, review_id, judgment)
     opened = open_findings(service, review_id, judgment)
@@ -1318,7 +1398,12 @@ def rejudge_latest_round(
     cap = int(stored.get("round_cap") or ROUND_CAP_NORMAL)
     round_no = review.get("round_no")
     notice = user_notice_for(
-        new_status, part=part, round_no=round_no, cap=cap, reason=judgment.reason
+        new_status,
+        part=part,
+        round_no=round_no,
+        cap=cap,
+        reason=judgment.reason,
+        objections_settled=part2_objections_settled(service.db, plan_repo_root, plan_rel_path, part),
     )
     patch = _plan_review_summary_patch(
         judgment,
@@ -1663,6 +1748,12 @@ def run_triple_turn(
         judge_args = {"book": book, "lanes": lane_validity(done), "file_unchanged": file_unchanged}
         judgment = judge_review(service, ctx.review_id, **judge_args)
         apply_inherited_decisions(service, ctx.review_id, judgment)
+        # T13：没有编号的 P0、P1 换个说法再报，不是同一处的交复核判「是不是同一处」（4.10）；
+        # 沿用了原决定的行改过状态，照表重判一遍。放在这里才引，是因为那个模块引本模块。
+        from agent_broker import plan_objection
+
+        if plan_objection.carry_reworded_decisions(service, ctx.review_id, judgment, config=config):
+            judgment = judge_review(service, ctx.review_id, **judge_args)
         opened = open_findings(service, ctx.review_id, judgment)
     settlement = settle_round(ctx, done, missing, tried=tried_families, judgment=judgment)
 
@@ -1690,6 +1781,9 @@ def run_triple_turn(
             cap=cap,
             reason=settlement.reason,
             lanes_notice=settlement.notice,
+            objections_settled=part2_objections_settled(
+                service.db, ctx.plan_repo_root, ctx.plan_rel_path, ctx.plan_part
+            ),
         )
         plan_review_summary = settlement.to_summary_dict()
         if judgment is not None:

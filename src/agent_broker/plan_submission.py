@@ -241,6 +241,24 @@ def program_hits(path: Path, *, limit: int, book: rb.RuleBook | None = None) -> 
 # ---------------------------------------------------------------------------
 
 
+def _decided_char_count(detail_json: Any) -> int | None:
+    """字数超限那一条定了或者放行时记下的字数（T13 写在 detail_json 里）；没记就是 None。"""
+    try:
+        data = json.loads(detail_json or "{}")
+    except (TypeError, ValueError):
+        return None
+    value = data.get("decided_char_count") if isinstance(data, dict) else None
+    return int(value) if isinstance(value, int) else None
+
+
+def _hit_char_count(hit: "ProgramHit") -> int | None:
+    """字数超限那一条命中时的字数；别的命中没有字数。"""
+    if hit.check != CHECK_ONE_PAGE:
+        return None
+    match = re.match(r"^(\d+) 字$", hit.token)
+    return int(match.group(1)) if match else None
+
+
 def prior_spot_status(
     conn: sqlite3.Connection,
     plan_repo_root: str,
@@ -249,6 +267,7 @@ def prior_spot_status(
     *,
     exclude_review_id: int | None = None,
     rule_hashes: Any = None,
+    char_count: int | None = None,
 ) -> tuple[bool, str]:
     """同一处以前是不是已经「已定」或者「已放行」，或者还有异议没定。
 
@@ -262,7 +281,7 @@ def prior_spot_status(
     sql = (
         "SELECT f.status AS fstatus, f.locator AS locator, f.rule_id AS rule_id, "
         "f.binding AS binding, f.rule_body_hash AS rule_body_hash, "
-        "f.needs_reconfirm AS needs_reconfirm, o.id AS oid "
+        "f.needs_reconfirm AS needs_reconfirm, f.detail_json AS detail_json, o.id AS oid "
         "FROM plan_findings f JOIN plan_reviews r ON r.id = f.review_id "
         "LEFT JOIN plan_objections o ON o.finding_id = f.id "
         "WHERE r.plan_repo_root=? AND r.plan_rel_path=?"
@@ -290,6 +309,10 @@ def prior_spot_status(
             )
             if not holds:
                 # 4.9 的表：规则正文改了、结论还没重新确认的，不算已定，照样退回。
+                continue
+            decided_count = _decided_char_count(row["detail_json"])
+            if char_count is not None and decided_count is not None and int(char_count) > decided_count:
+                # 4.10：字数超过一页的，字数超过了定的时候的数，原来的已定、已放行不再适用。
                 continue
             return True, "已定" if status == FINDING_STATUS_SETTLED else "已放行"
         if status == FINDING_STATUS_TO_USER and row["oid"] is not None:
@@ -545,6 +568,7 @@ def gate_submission(
                 hit.locator,
                 exclude_review_id=int(pr.get("id") or 0) or None,
                 rule_hashes=_rule_hashes,
+                char_count=_hit_char_count(hit),
             )
             if done:
                 skipped.append((hit, why))

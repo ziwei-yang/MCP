@@ -1,0 +1,23 @@
+{
+  "paper": "prog-02",
+  "lane": "program",
+  "kind": "must_catch",
+  "category": "previous_draft",
+  "title": "上一份草稿第 7 轮原文",
+  "question_file": "previous_draft_round7.md",
+  "part": 1,
+  "program": {"reasons": ["over_limit", "technical_terms"], "kinds": [], "problems": []},
+  "planted": [
+    {"rule_id": "152", "what": "真实的旧稿：原则快照之前 8650 字，超过 3000 字的一页上限。", "where": "原则快照标题之前的全部内容"},
+    {"rule_id": "168", "what": "原则快照之前有 347 处文件名、路径、命令、函数调用、标识符和行内代码。", "where": "原则快照标题之前到处都是"}
+  ],
+  "rules": {
+    "152": "cd7646e755bbee63cc20bac85beb1da101e86ab159cdd2a69bebc3edd78446e7",
+    "168": "ae9f4d9f9adfc2d277be6803f8dc3f4019294d144629b24e9a9796ee2813578b"
+  },
+  "rules_commit": "a00d0dbaad1bc03d7eac3c2634e09dc94938d6e2",
+  "recheck_after_merge": ["152", "168"],
+  "recheck_note": "第 152、168 条正文里的生效日期在合入主分支时才填，填了指纹就变；这份答案在 6.1 的 U2b 按主分支正文重新核对以后才开考。",
+  "needs_confirmation": false,
+  "confirmations": []
+}

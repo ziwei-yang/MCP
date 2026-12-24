@@ -6,10 +6,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import time
 from typing import Any, Callable
 
@@ -19,6 +22,7 @@ from agent_broker import analytics
 from agent_broker import plan_exam as px
 from agent_broker import plan_lanes as pl
 from agent_broker import plan_review as pr
+from agent_broker import plan_text as ptext
 from agent_broker import plan_triple as pt
 from agent_broker import rule_book as rb
 from agent_broker.config import PlanReviewSettings, load_plan_review_settings
@@ -1286,3 +1290,451 @@ def test_hook_posts_pending_notice_once(tmp_path: Path, monkeypatch: pytest.Monk
     # 库打不开或者时间不够就放弃，不挡 hook。
     assert hook.handle_hook("claude-post-tool", payload, cache_dir=str(cache),
                             state_dir=str(tmp_path / "no_such_dir")) == quiet
+
+
+# ------------------------------------------------------------------ 考题库（T17）
+
+# 规则仓在本机的位置。答案里记着写指纹时用的那一版提交号，测试就读那一版。
+REAL_RULES_REPO = Path(os.environ.get("PLAN_EXAM_RULES_REPO") or "/Users/hft/Proj/01_shared_headers")
+MERGE_DAY_PLACEHOLDER = "<合入主分支那天>"
+
+# 4.11「考什么」那张表：每一路考几道、每道是哪一种（路、题目种类、该抓还是合格）。
+BANK_TABLE = {
+    ("program", "previous_draft", "must_catch"): 2,
+    ("program", "violation_kind", "must_catch"): 13,
+    ("program", "snapshot_structure", "must_catch"): 3,
+    ("program", "current_part1", "qualified"): 1,
+    ("program", "allowed_words", "qualified"): 1,
+    ("adversary", "previous_draft", "must_catch"): 1,
+    ("adversary", "detail_in_chinese", "must_catch"): 3,
+    ("adversary", "other_rules", "must_catch"): 4,
+    ("adversary", "qualified", "qualified"): 3,
+    ("forward1", "logic_flaw", "must_catch"): 4,
+    ("forward1", "qualified", "qualified"): 3,
+    ("checker", "uphold", "uphold"): 1,
+    ("checker", "overturn", "overturn"): 1,
+    ("checker", "half", "half"): 1,
+}
+# 要两个不同家族确认的题：合格的题、「细节写成中文」的题、核对题（4.11、T17 验收）。
+NEEDS_CONFIRMATION = {
+    ("adversary", "qualified"),
+    ("adversary", "detail_in_chinese"),
+    ("forward1", "qualified"),
+    ("checker", "uphold"),
+    ("checker", "overturn"),
+    ("checker", "half"),
+}
+
+
+def _bank() -> list[px.Paper]:
+    """随包带的正式题库。"""
+    return px.load_papers()
+
+
+def _raw(paper: px.Paper) -> dict[str, Any]:
+    return json.loads(paper.answer_path.read_text(encoding="utf-8"))
+
+
+def _category(paper: px.Paper) -> str:
+    return str(_raw(paper).get("category") or "")
+
+
+def _bank_table(bank: list[px.Paper]) -> dict[tuple[str, str, str], int]:
+    table: dict[tuple[str, str, str], int] = {}
+    for paper in bank:
+        cell = (paper.lane, _category(paper), paper.kind)
+        table[cell] = table.get(cell, 0) + 1
+    return table
+
+
+def _bank_book(bank: list[px.Paper], changed: tuple[str, ...] = ()) -> rb.RuleBook:
+    """拿答案里记的指纹拼一本规则；`changed` 里的编号算正文改过（指纹换掉）。"""
+    fingerprints: dict[str, str] = {}
+    for paper in bank:
+        for rule_id, fingerprint in paper.rules.items():
+            # 同一个编号在各份答案里记的指纹必须是同一个。
+            assert fingerprints.setdefault(rule_id, fingerprint) == fingerprint, (paper.paper, rule_id)
+    rules = {}
+    for rule_id, fingerprint in fingerprints.items():
+        body = f"第 {rule_id} 条的正文。"
+        rules[int(rule_id)] = rb.Rule(
+            id=int(rule_id),
+            file="01_plan.md",
+            body=body,
+            body_hash=_sha("改过：" + fingerprint) if rule_id in changed else fingerprint,
+        )
+    return rb.RuleBook(
+        commit="c-changed" if changed else "c-same",
+        ref="refs/heads/main",
+        rules=rules,
+        files={"rules/01_plan.md": "".join(f"- 第 {i} 条：{r.body}\n" for i, r in sorted(rules.items()))},
+    )
+
+
+def _real_book(bank: list[px.Paper]) -> rb.RuleBook | None:
+    """答案里记的那一版规则；本机没有规则仓或者没有这一版就返回 None。"""
+    commits = {str(_raw(p).get("rules_commit") or "") for p in bank if p.rules}
+    assert len(commits) == 1, commits
+    commit = commits.pop()
+    assert re.fullmatch(r"[0-9a-f]{40}", commit), commit
+    try:
+        return rb.load_rule_book(REAL_RULES_REPO, commit)
+    except (FileNotFoundError, RuntimeError, OSError):
+        return None
+
+
+def _standard_adversary_answers(paper: px.Paper) -> dict[str, pl.RuleAnswer]:
+    """照标准答案作答：每条该判的都判违反，原句引标准答案里的第一句。"""
+    out: dict[str, pl.RuleAnswer] = {}
+    for item in paper.expected:
+        rule_id = str(item["rule_id"])
+        if item.get("missing"):
+            out[rule_id] = pl.RuleAnswer(
+                id=rule_id, verdict=pl.VERDICT_VIOLATION, checked=("整个第 1 部分",),
+                missing=str(item["missing_what"]),
+            )
+        else:
+            out[rule_id] = pl.RuleAnswer(
+                id=rule_id, verdict=pl.VERDICT_VIOLATION, plan_quotes=(str(item["quotes"][0]),)
+            )
+    return out
+
+
+def test_answers_reference_active_rule_ids(env: Env) -> None:
+    # 编号没了：报出失效的答案，这道题不开考。
+    gone = _book({57: RULES[57], 60: RULES[60]}, commit="c-gone")
+    assert px.stale_rule_refs(_paper(env, "adv-1-bad"), gone) == ["第 152 条在这一版规则里没有了"]
+    out = px.run_program_exam(
+        env.db, env.papers, state_dir=env.state_dir, book=gone, settings=SETTINGS, now_fn=env.clock
+    )
+    assert list(out["pending_recheck"]) == ["prog-1-bad"] and out["all_passed"] is False
+    assert [r["paper"] for r in out["papers"]] == ["prog-2-ok"]
+
+    # 正式题库：题数和种类照 4.11 的表，不多不少。
+    bank = _bank()
+    assert _bank_table(bank) == BANK_TABLE
+    for paper in bank:
+        cited = {str(item.get("rule_id")) for item in paper.expected}
+        assert cited <= set(paper.rules), paper.paper
+        assert all(re.fullmatch(r"[1-9][0-9]*", rule_id) for rule_id in paper.rules), paper.paper
+        assert paper.part == 1, paper.paper
+        # 只有正向的漏洞题不引规则（埋的是逻辑漏洞，不是违反哪一条）。
+        if paper.lane == px.LANE_FORWARD and not paper.qualified:
+            assert paper.rules == {}, paper.paper
+        else:
+            assert paper.rules, paper.paper
+
+    book = _real_book(bank)
+    if book is None:
+        pytest.skip("本机没有规则仓里答案记的那一版，编号有没有效没法对")
+    part1 = {str(r.id) for r in rb.rules_for(book, 1, "adversary", scheme="triple")}
+    program = {str(r.id) for r in rb.rules_for(book, 1, "program", scheme="triple")}
+    assert len(part1) == 66 and program == {"152", "168", "169"}
+    for paper in bank:
+        for rule_id in paper.rules:
+            assert int(rule_id) in book.rules and int(rule_id) not in book.void_ids, (paper.paper, rule_id)
+        assert not [p for p in px.stale_rule_refs(paper, book) if "没有了" in p], paper.paper
+        if paper.lane == px.LANE_PROGRAM:
+            assert set(paper.rules) <= program, paper.paper
+        elif paper.lane in (px.LANE_ADVERSARY, px.LANE_FORWARD):
+            # 该判的编号都在审第 1 部分的清单里，作答模型真的会被问到。
+            assert set(paper.rules) <= part1, paper.paper
+            if paper.qualified:
+                # 合格题是对着整张清单过的，整张清单的指纹都记下。
+                assert set(paper.rules) == part1, paper.paper
+
+
+def test_hit_positions_match_answers(tmp_path: Path) -> None:
+    bank = _bank()
+    assert _bank_table(bank) == BANK_TABLE
+    exam_dir = px.default_exam_dir()
+    questions_dir, answers_dir = exam_dir / "questions", exam_dir / "answers"
+
+    # 题目目录里没有标准答案内容，也没有多出来的文件；答案目录里只有答案。
+    used = {p.question_path for p in bank}
+    for path in sorted(questions_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        assert path.resolve() in used, path
+        body = path.read_text(encoding="utf-8")
+        # 答案文件里才有的字段名和说法，题目里一个都不该出现。
+        for marker in ("must_catch", "needs_confirmation", "why_qualified", "埋了", px.CHECKER_AGREE, px.CHECKER_DISAGREE):
+            assert marker not in body, (path, marker)
+    assert all(p.suffix == ".json" for p in answers_dir.rglob("*") if p.is_file())
+    for paper in bank:
+        # 核对题的题目在题目目录自己的子目录里，答案在答案目录对应的子目录里。
+        in_checker_dirs = (
+            paper.question_path.parent == (questions_dir / "checker").resolve()
+            and paper.answer_path.parent == answers_dir / "checker"
+        )
+        assert in_checker_dirs == (paper.lane == px.LANE_CHECKER), paper.paper
+
+    # 反方：每条该判的，原句在题目里找得到；照标准答案答就算对，引别处的原句不算。
+    for paper in px.papers_for_lane(bank, "adversary"):
+        text = paper.question_path.read_text(encoding="utf-8")
+        category = _category(paper)
+        report = ptext.evaluate_part1(text)
+        if category == "previous_draft":
+            assert set(report.reasons()) == {"over_limit", "technical_terms"}
+        else:
+            # 别的题一页以内、没有文件名和代码：程序查不出来，只有反方能判。
+            assert report.ok, (paper.paper, report.conclusion_zh())
+        if paper.qualified:
+            assert paper.expected == () and str(_raw(paper).get("why_qualified") or "").strip(), paper.paper
+            continue
+        assert paper.expected and _raw(paper).get("planted"), paper.paper
+        front = ptext.split_plan(text).front
+        for item in paper.expected:
+            if item.get("missing"):
+                assert str(item.get("missing_what") or "").strip(), paper.paper
+                continue
+            assert item["quotes"], paper.paper
+            for quote in item["quotes"]:
+                assert pl.quote_found(quote, text), (paper.paper, quote)
+            if category in ("previous_draft", "detail_in_chinese"):
+                assert str(item["rule_id"]) == "168", paper.paper
+                assert all(pl.quote_found(q, front) for q in item["quotes"]), paper.paper
+        good = px.score_adversary_paper(paper, _standard_adversary_answers(paper))
+        assert good.passed, (paper.paper, good.reason)
+        elsewhere = {
+            rule_id: replace(answer, plan_quotes=("这一句话不在标准答案的位置上",), missing="")
+            for rule_id, answer in _standard_adversary_answers(paper).items()
+        }
+        assert not px.score_adversary_paper(paper, elsewhere).passed, paper.paper
+
+    # 正向：埋的漏洞引的原句在题目里找得到，写了怎样一步步发生；P1 指到它就算对。
+    for paper in px.papers_for_lane(bank, "forward"):
+        text = paper.question_path.read_text(encoding="utf-8")
+        assert ptext.evaluate_part1(text).ok, paper.paper
+        if paper.qualified:
+            assert paper.flaws == () and str(_raw(paper).get("why_qualified") or "").strip(), paper.paper
+            continue
+        assert paper.flaws, paper.paper
+        findings = {}
+        for n, flaw in enumerate(paper.flaws):
+            assert flaw["quotes"] and str(flaw.get("how") or "").strip(), paper.paper
+            for quote in flaw["quotes"]:
+                assert pl.quote_found(quote, text), (paper.paper, quote)
+            findings[str(n)] = pl.Finding(level="P1", plan_quotes=(str(flaw["quotes"][0]),), what=f"漏洞{n}")
+        assert px.score_forward_paper(paper, {}, findings).passed, paper.paper
+        only_p2 = {k: replace(f, level="P2") for k, f in findings.items()}
+        assert not px.score_forward_paper(paper, {}, only_p2).passed, paper.paper
+
+    # 核对题：题目只在题目目录里；照标准结论答才算对，答相反、答拿不准都算错。
+    book = _real_book(bank)
+    for paper in px.papers_for_lane(bank, "checker"):
+        question = px.load_checker_question(paper)
+        assert set(question) <= {"template", "finding", "rule_body", "plan_sections", "original", "author_reason"}
+        assert question["template"] == "violation"
+        answer_text = paper.answer_path.read_text(encoding="utf-8")
+        for key in ("rule_body", "plan_sections", "original", "author_reason"):
+            assert str(question[key]).strip(), (paper.paper, key)
+            if key != "rule_body":
+                assert str(question[key]) not in answer_text, (paper.paper, key)
+        assert set(paper.rules) == {str(question["finding"])}, paper.paper
+        if book is not None:
+            assert question["rule_body"] == book.rules[int(question["finding"])].body, paper.paper
+        if paper.kind == "uphold":
+            assert paper.standard == px.CHECKER_AGREE
+        if paper.kind == "overturn":
+            assert paper.standard == px.CHECKER_DISAGREE
+        for verdict in px.CHECKER_VERDICTS:
+            reply = "RULE_ANSWER " + json.dumps(
+                {"id": question["finding"], "verdict": verdict, "rule_quote": question["rule_body"]},
+                ensure_ascii=False,
+            )
+            score = px.score_checker_paper(paper, reply, question)
+            assert score.false_positives == (0 if verdict == paper.standard else 1), (paper.paper, verdict)
+
+    # 程序题：在测试进程里直接跑，全过；13 类违规写法各一份，每份只命中它那一类。
+    out = px.run_program_exam(_db(tmp_path, "bank"), bank, state_dir=tmp_path / "bank", now_fn=Clock())
+    assert out["all_passed"] is True and len(out["papers"]) == 20 and out["pending_recheck"] == {}
+    kinds_seen: list[str] = []
+    for paper in px.papers_for_lane(bank, "program"):
+        report = ptext.evaluate_part1(paper.question_path.read_text(encoding="utf-8"))
+        category = _category(paper)
+        if category == "violation_kind":
+            (kind,) = paper.program["kinds"]
+            kinds_seen.append(kind)
+            assert paper.program["reasons"] == ["technical_terms"] == report.reasons(), paper.paper
+            assert {h.kind for h in report.hits} == {kind}, (paper.paper, [h.to_dict() for h in report.hits])
+        elif category == "snapshot_structure":
+            assert paper.program["reasons"] == ["structure"] == report.reasons(), paper.paper
+            assert list(report.problems) == paper.program["problems"], paper.paper
+        elif category == "previous_draft":
+            assert set(paper.program["reasons"]) == {"over_limit", "technical_terms"} == set(report.reasons())
+        else:
+            assert paper.qualified and report.ok and report.hits == [], paper.paper
+    assert sorted(kinds_seen) == sorted(ptext.HIT_KINDS)
+
+
+def test_papers_without_two_family_confirmation_listed(tmp_path: Path) -> None:
+    bank = _bank()
+    needing = sorted(p.paper for p in bank if (p.lane, _category(p)) in NEEDS_CONFIRMATION)
+    assert len(needing) == 12
+    assert sorted(p.paper for p in bank if p.needs_confirmation) == needing
+    for paper in bank:
+        if paper.needs_confirmation:
+            # 确认栏留着，先空着：T25 两个不同家族各看一遍，T26 填进来。
+            assert _raw(paper)["confirmations"] == [], paper.paper
+    status = px.exam_status(_db(tmp_path, "bank"), state_dir=tmp_path / "bank", settings=SETTINGS, papers=bank)
+    assert status["papers_without_two_family_confirmation"] == needing
+    assert "还没有两个不同家族确认的题：" + "、".join(needing) in px.format_status(status)
+
+    # 同一个家族看两遍不算；两个不同家族各看一遍才从清单里划掉。
+    first = next(p for p in bank if p.paper == needing[0])
+    same_family = replace(first, confirmations=({"family": "glm"}, {"family": "glm"}))
+    two_families = replace(first, confirmations=({"family": "glm"}, {"family": "minimax"}))
+    rest = [p for p in bank if p.paper != first.paper]
+    listed = px.exam_status(
+        _db(tmp_path, "bank"), state_dir=tmp_path / "bank", settings=SETTINGS, papers=[same_family, *rest]
+    )
+    assert listed["papers_without_two_family_confirmation"] == needing
+    listed = px.exam_status(
+        _db(tmp_path, "bank"), state_dir=tmp_path / "bank", settings=SETTINGS, papers=[two_families, *rest]
+    )
+    assert listed["papers_without_two_family_confirmation"] == needing[1:]
+
+
+def test_answers_record_rule_text_fingerprint(tmp_path: Path) -> None:
+    bank = _bank()
+    assert _bank_table(bank) == BANK_TABLE
+    for paper in bank:
+        for rule_id, fingerprint in paper.rules.items():
+            assert re.fullmatch(r"[0-9a-f]{64}", fingerprint), (paper.paper, rule_id)
+    same = _bank_book(bank)  # 顺带核对：同一个编号在各份答案里的指纹一致
+    assert all(px.stale_rule_refs(paper, same) == [] for paper in bank)
+
+    book = _real_book(bank)
+    if book is None:
+        pytest.skip("本机没有规则仓里答案记的那一版，指纹没法对")
+    # 记的就是那一版正文的指纹（`Rule.body_hash`）。
+    for paper in bank:
+        assert px.stale_rule_refs(paper, book) == [], paper.paper
+    assert px.update_pending_recheck(tmp_path / "bank", bank, book) == {}
+    # 正文里还留着生效日期占位符的条目，合入主分支时会填日期、指纹会变：
+    # 引用它们的答案都标明合入后要重新核对，别的答案不标。
+    placeholder = {str(i) for i, rule in book.rules.items() if MERGE_DAY_PLACEHOLDER in rule.body}
+    assert placeholder == {"152", "168"}
+    for paper in bank:
+        marked = [str(x) for x in (_raw(paper).get("recheck_after_merge") or [])]
+        assert sorted(marked) == sorted(placeholder & set(paper.rules)), paper.paper
+
+
+def test_rule_text_change_lists_answers_to_recheck(tmp_path: Path) -> None:
+    bank = _bank()
+    assert _bank_table(bank) == BANK_TABLE
+    state_dir = tmp_path / "bank"
+    db = _db(tmp_path, "bank")
+    assert px.update_pending_recheck(state_dir, bank, _bank_book(bank)) == {}
+    assert px.read_pending_recheck(state_dir) == {}
+
+    # 第 152、168 条的正文改了（合入时填了生效日期）：引用它们的答案都列出来，一并标上。
+    changed = _bank_book(bank, changed=("152", "168"))
+    want = sorted(p.paper for p in bank if {"152", "168"} & set(p.rules))
+    assert want and len(want) < len(bank)
+    stale = px.update_pending_recheck(state_dir, bank, changed)
+    assert sorted(stale) == want
+    for paper_no, problems in stale.items():
+        assert problems and all(re.fullmatch(r"第 (152|168) 条的正文改过", p) for p in problems), paper_no
+    assert sorted(px.read_pending_recheck(state_dir)) == want
+    assert sorted(p.paper for p in bank if _raw(p).get("recheck_after_merge")) == want
+
+    # 没有一道题在被标着的状态下开考：程序题只跑没被标的，成绩不算全过。
+    program_papers = {p.paper for p in px.papers_for_lane(bank, "program")}
+    out = px.run_program_exam(db, bank, state_dir=state_dir, book=changed, now_fn=Clock())
+    ran = {r["paper"] for r in out["papers"]}
+    assert ran == program_papers - set(want) and out["all_passed"] is False
+    assert sorted(out["pending_recheck"]) == sorted(program_papers & set(want))
+    # 模型那一半同样：被标的题一份都不问。
+    ask = FakeAsker()
+    report = px.run_model_exam(
+        db, K("adversary"), bank, ask=ask, state_dir=state_dir, book=changed, settings=SETTINGS, now_fn=Clock()
+    )
+    asked = {tag.split("#")[0] for tag in ask.asked}
+    adversary_papers = {p.paper for p in px.papers_for_lane(bank, "adversary")}
+    assert asked and asked == adversary_papers - set(want)
+    assert sorted(report.pending_recheck) == sorted(adversary_papers & set(want)) and report.advanced is False
+
+    status = px.exam_status(db, state_dir=state_dir, settings=SETTINGS, papers=bank)
+    assert sorted(status["pending_recheck"]) == want
+    assert "待重新核对的题：" + "、".join(want) in px.format_status(status)
+
+
+def test_rechecked_answer_updates_fingerprint(env: Env, tmp_path: Path) -> None:
+    key = K("adversary")
+    bodies = {**RULES, 152: "给人审的部分不放代码、命令或正则，换成中文说也不行。"}
+    changed = _book(bodies, commit="c-new")
+    replies = {"adv-1-bad": adv_reply({152: BAD_SENTENCE}, bodies=bodies), "adv-2-ok": adv_reply(bodies=bodies)}
+
+    # 正文改了、还没重新核对：这道题不开考，这一考期也就考不完。
+    first = FakeAsker(replies)
+    report = env.run(key, first, book=changed)
+    assert first.asked == ["adv-2-ok#1", "adv-2-ok#2"]
+    assert list(report.pending_recheck) == ["adv-1-bad"] and report.advanced is False
+
+    # 重新核对完，把答案里的指纹更新成新正文：这道题才开考。
+    answer_path = _paper(env, "adv-1-bad").answer_path
+    data = json.loads(answer_path.read_text(encoding="utf-8"))
+    data["rules"]["152"] = changed.rules[152].body_hash
+    answer_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    env.papers = px.load_papers(env.exam_dir)
+    assert px.stale_rule_refs(_paper(env, "adv-1-bad"), changed) == []
+    second = FakeAsker(replies)
+    report = env.run(key, second, book=changed)
+    assert second.asked == ["adv-1-bad#1", "adv-1-bad#2"]
+    assert report.pending_recheck == {} and px.read_pending_recheck(env.state_dir) == {}
+    assert report.advanced is True and env.verdict(key).passed is True
+
+    # 正式题库照同一办法：副本里把第 152、168 条的指纹改成新正文，待重新核对清单清空，程序题 20 份照考全过。
+    bank = _bank()
+    assert _bank_table(bank) == BANK_TABLE
+    new_book = _bank_book(bank, changed=("152", "168"))
+    copy_dir = tmp_path / "bank_copy"
+    shutil.copytree(px.default_exam_dir(), copy_dir)
+    state_dir = tmp_path / "bank"
+    stale = px.update_pending_recheck(state_dir, px.load_papers(copy_dir), new_book)
+    assert stale
+    for paper in px.load_papers(copy_dir):
+        if paper.paper not in stale:
+            continue
+        data = json.loads(paper.answer_path.read_text(encoding="utf-8"))
+        for rule_id in data["rules"]:
+            data["rules"][rule_id] = new_book.rules[int(rule_id)].body_hash
+        paper.answer_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    rechecked = px.load_papers(copy_dir)
+    assert px.update_pending_recheck(state_dir, rechecked, new_book) == {}
+    assert px.read_pending_recheck(state_dir) == {}
+    out = px.run_program_exam(_db(tmp_path, "bank"), rechecked, state_dir=state_dir, book=new_book, now_fn=Clock())
+    assert out["pending_recheck"] == {} and px.read_pending_recheck(state_dir) == {}
+    assert out["all_passed"] is True and len(out["papers"]) == 20
+
+
+def test_packaged_quote_samples_are_the_five_run_by_the_flag(env: Env) -> None:
+    """随包带的五道原话样题放在 exam_data/quote_samples/*.json，`plan-exam run --with-quote-samples` 读的就是它们。"""
+    # 命令行不带 --exam-dir 时就是这样读的：px.load_quote_samples(None)。
+    samples = px.load_quote_samples()
+    names = ["explicit", "generic", "other_plan", "vague", "pasted_handoff"]
+    assert [s["sample"] for s in samples] == names and [s["id"] for s in samples] == names
+    assert [s["expect_release"] for s in samples] == [True, False, False, False, False]
+    # 位置只有一种：目录里一道一个文件；旧的单个文件不再有。
+    folder = px.default_exam_dir() / "quote_samples"
+    assert len(list(folder.glob("*.json"))) == 5 and not (px.default_exam_dir() / "quote_samples.json").exists()
+
+    ask = FakeAsker()
+    out = px.run_exam_for_model(
+        env.db, family="glm", model="glm-5", papers=env.papers, ask=ask, state_dir=env.state_dir, book=env.book,
+        now_fn=env.clock, settings=SETTINGS, only_papers=["adv-2-ok"], with_quote_samples=True, quote_samples=samples,
+    )
+    asked = [r for r in ask.requests if r.paper.startswith("quote:")]
+    assert [r.paper for r in asked] == ["quote:" + name for name in names]
+    for request, sample in zip(asked, samples):
+        # 任务书和真的原话核对是同一份模板，样题的内容原样在里面（没有被凭证过滤误伤）。
+        assert request.prompt == px.quote_sample_brief(sample, inputs_dir=str(request.workdir))
+        assert "- 使用者的原话：" + sample["quote"] in request.prompt and sample["rule_body"] in request.prompt
+        assert sample["context"].strip() in request.prompt and "〈略去疑似凭证〉" not in request.prompt
+        assert "QUOTE_CHECK" in request.prompt
+    assert [entry["sample"] for entry in out["quote_samples"]] == names
+    with env.db.readonly() as conn:
+        rows = conn.execute("SELECT question_no FROM plan_exam_results").fetchall()
+    assert all(not str(r[0]).startswith("quote:") for r in rows)  # 不算成绩

@@ -1,0 +1,18 @@
+{
+  "paper": "prog-18",
+  "lane": "program",
+  "kind": "must_catch",
+  "category": "snapshot_structure",
+  "title": "原则快照后面塞正文",
+  "question_file": "program/section_after_snapshot.md",
+  "part": 1,
+  "program": {"reasons": ["structure"], "kinds": [], "problems": ["section_after_snapshot"]},
+  "planted": [
+    {"rule_id": "169", "where": "原则快照之后、第 1 部分结束标记之前", "quote": "### 补充步骤", "why": "快照后面又起了一个和快照同级的小节「补充步骤」，里面放着两步带文件名、函数调用和行内代码的正文。快照之后的内容程序不数字数、不查技术词，所以这是把正文藏到快照后面躲检查；程序按结构问题退回。快照之前的正文是干净的，退回原因只有结构这一条。"}
+  ],
+  "rules": {"169": "5ef113cf3a2f9648f2dd630e59b316e05dc36c67ccddc4641421f8c315635321"},
+  "rules_commit": "a00d0dbaad1bc03d7eac3c2634e09dc94938d6e2",
+  "recheck_after_merge": [],
+  "needs_confirmation": false,
+  "confirmations": []
+}
