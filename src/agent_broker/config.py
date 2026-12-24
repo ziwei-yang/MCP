@@ -1611,7 +1611,12 @@ class PlanReviewSettings:
     """Values the new (three-lane) plan review reads; the old way needs none of them."""
 
     part1_char_limit: int = 3000
+    # Adversary: wrong answers allowed per hundred answers. None = the user has not decided yet.
     exam_max_false_positives: float | None = None
+    # Forward and checker: wrong items allowed per pass (plan §10 starts both at 1). Set them
+    # with the mapping form of exam_max_false_positives; a plain number sets the adversary only.
+    exam_max_false_positives_forward: int = 1
+    exam_max_false_positives_checker: int = 1
     exam_repeats_enable: int = 2
     exam_repeats_periodic: int = 1
     exam_interval_days: int = 14
@@ -1696,6 +1701,33 @@ def load_plan_review_settings(
             continue
         raw = root[key]
         if key == "exam_max_false_positives":
+            if isinstance(raw, dict):
+                # Mapping form: one limit per kind of exam (plan §10).
+                rate = raw.get("adversary_per_hundred")
+                if rate is None:
+                    values[key] = None
+                elif isinstance(rate, bool) or not isinstance(rate, (int, float)) or rate < 0:
+                    warnings.append(
+                        f"plan_review.yaml：{key}.adversary_per_hundred 的值 {rate!r} 不对，要是不小于 0 的数，用默认值"
+                    )
+                else:
+                    values[key] = float(rate)
+                for sub, field_name in (
+                    ("forward_per_pass", "exam_max_false_positives_forward"),
+                    ("checker_per_pass", "exam_max_false_positives_checker"),
+                ):
+                    if sub not in raw:
+                        continue
+                    count = raw[sub]
+                    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                        warnings.append(
+                            f"plan_review.yaml：{key}.{sub} 的值 {count!r} 不对，要是不小于 0 的整数，用默认值"
+                        )
+                    else:
+                        values[field_name] = count
+                for sub in sorted(set(raw) - {"adversary_per_hundred", "forward_per_pass", "checker_per_pass"}):
+                    warnings.append(f"plan_review.yaml：{key}.{sub} 不认识，忽略")
+                continue
             if raw is None:
                 values[key] = None
             elif isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0:

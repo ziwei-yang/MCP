@@ -596,6 +596,170 @@ def _cmd_benchmark_run(ns: argparse.Namespace, svc: BrokerService) -> int:
     return 0
 
 
+def _add_plan_exam_parser(sub: Any) -> None:
+    """`plan-exam {program,run,status,import}`: the exam of the three-lane plan review (plan 4.11)."""
+    p_exam = sub.add_parser("plan-exam", help="Plan-review exam: program papers, model papers, status, import")
+    exam_sub = p_exam.add_subparsers(dest="exam_cmd", required=True)
+
+    def _common(p: Any, *, rules: bool) -> None:
+        p.add_argument("--state-dir", dest="state_dir", default=None, help="Broker state dir (isolated dir for an exam)")
+        p.add_argument("--exam-dir", dest="exam_dir", default=None, help="Exam data dir (default: packaged exam_data)")
+        if rules:
+            p.add_argument("--rules-ref", dest="rules_ref", required=True, help="Git ref of the rule repo to read")
+            p.add_argument("--rules-repo", dest="rules_repo", default=None, help="Rule repo path (default: from plan gate)")
+
+    _common(exam_sub.add_parser("program", help="Run the program papers (no model)"), rules=True)
+    p_run = exam_sub.add_parser("run", help="Run the model papers (starts real model tasks)")
+    _common(p_run, rules=True)
+    p_run.add_argument("--papers", default=None, help="Comma-separated paper numbers: only these, one pass")
+    p_run.add_argument("--with-quote-samples", dest="with_quote_samples", action="store_true", default=False)
+    p_run.add_argument("--worker", default=None, help="Examine only this worker (default: one process per model)")
+    p_run.add_argument("--lanes", default=None, help="Comma-separated: adversary,forward,checker (default: all)")
+    p_run.add_argument("--periodic", action="store_true", default=False, help="Periodic re-exam (one pass)")
+    p_status = exam_sub.add_parser("status", help="Show exam results and what is missing")
+    _common(p_status, rules=False)
+    p_import = exam_sub.add_parser("import", help="Import a result file of an isolated state dir")
+    p_import.add_argument("--from", dest="source", required=True, help="Isolated state dir or its result file")
+    p_import.add_argument("--state-dir", dest="state_dir", default=None, help="Target state dir (default: the live one)")
+
+
+def _plan_exam_rules_repo(ns: argparse.Namespace, sdir: Path) -> Path | None:
+    """The rule repo of an exam: --rules-repo, else the plan gate setting of this or the live state dir."""
+    from agent_broker.db import read_plan_gate_settings_readonly
+    from agent_broker.rule_book import rules_repo_from_dictionary_path
+
+    if getattr(ns, "rules_repo", None):
+        return Path(ns.rules_repo).expanduser()
+    for candidate in (sdir, default_state_dir()):
+        try:
+            _enabled, shared = read_plan_gate_settings_readonly(candidate / "state.db")
+        except Exception:
+            continue
+        if shared:
+            repo = rules_repo_from_dictionary_path(Path(shared))
+            if repo is not None:
+                return repo
+    return None
+
+
+def _cmd_plan_exam(ns: argparse.Namespace) -> int:
+    """plan-exam: line 1 is JSON, the following lines a short Chinese summary. Exit 0 ok, 1 not ok, 2 unusable."""
+    from agent_broker import plan_exam as px
+    from agent_broker.config import load_plan_review_settings, plan_review_settings_path
+    from agent_broker.db import BrokerDB
+
+    sdir = _state_dir_arg(ns)
+    settings, _warnings = load_plan_review_settings(plan_review_settings_path())
+    action = ns.exam_cmd
+
+    if action == "import":
+        sdir.mkdir(parents=True, exist_ok=True)
+        try:
+            out = px.import_results(BrokerDB(sdir / "state.db"), ns.source, settings=settings)
+        except px.ExamDataError as exc:
+            return _err(str(exc))
+        print(json.dumps(out, ensure_ascii=False))
+        print(f"导入完成：结果文件里 {out['results_in_file']} 行成绩，新增 {out['results_added']} 行。")
+        return 0
+
+    try:
+        papers = px.load_papers(getattr(ns, "exam_dir", None))
+    except px.ExamDataError as exc:
+        return _err(str(exc))
+
+    if action == "status":
+        if not (sdir / "state.db").is_file():
+            return _err(f"这个状态目录里没有库：{sdir}")
+        status = px.exam_status(BrokerDB(sdir / "state.db"), state_dir=sdir, settings=settings, papers=papers)
+        print(json.dumps(status, ensure_ascii=False))
+        print(px.format_status(status))
+        return 0
+
+    rules_repo = _plan_exam_rules_repo(ns, sdir)
+    if rules_repo is None:
+        return _err("规则仓位置定不出来：加 --rules-repo，或者先设好 plan-gate 的共享字典位置")
+    try:
+        book = px.load_exam_book(rules_repo, ns.rules_ref)
+    except (FileNotFoundError, RuntimeError, OSError) as exc:
+        return _err(f"规则仓读不出来：{exc}")
+    sdir.mkdir(parents=True, exist_ok=True)
+
+    if action == "program":
+        out = px.run_program_exam(BrokerDB(sdir / "state.db"), papers, state_dir=sdir, book=book, settings=settings)
+        out["rules_commit"] = book.commit
+        out["result_file"] = str(px.result_file_path(sdir))
+        print(json.dumps(out, ensure_ascii=False))
+        failed = [p["paper"] for p in out["papers"] if not p["passed"]]
+        words = "全过" if out["all_passed"] else ("没过：" + "、".join(failed) if failed else "没考全")
+        print(f"程序题 {len(out['papers'])} 份，{words}。")
+        if out["pending_recheck"]:
+            print("待重新核对的题：" + "、".join(sorted(out["pending_recheck"])))
+        return 0 if out["all_passed"] else 1
+
+    # run: starts real model tasks, so it needs the scheduler service of this state dir.
+    from agent_broker.runner import BrokerService
+
+    svc = BrokerService(state_dir=sdir)
+    config, _config_warnings = svc.load_config()
+    only_papers = [p.strip() for p in ns.papers.split(",") if p.strip()] if ns.papers else None
+    lanes = [s.strip() for s in ns.lanes.split(",") if s.strip()] if ns.lanes else list(px.MODEL_LANES)
+    candidates = px.exam_candidates(config)
+    if ns.worker:
+        candidates = [c for c in candidates if c[0] == ns.worker]
+        if not candidates:
+            return _err(f"审核池里没有这个 worker，或者它不参加考试：{ns.worker}")
+        worker_id, family, model = candidates[0]
+        out = px.run_exam_for_model(
+            svc.db,
+            family=family,
+            model=model,
+            papers=papers,
+            ask=px.BrokerAsker(svc, config, worker_id),
+            state_dir=sdir,
+            book=book,
+            settings=settings,
+            lanes=lanes,
+            trigger=px.TRIGGER_PERIODIC if ns.periodic else px.TRIGGER_ENABLE,
+            only_papers=only_papers,
+            with_quote_samples=bool(ns.with_quote_samples),
+            quote_samples=px.load_quote_samples(getattr(ns, "exam_dir", None)),
+            blackout_until=px.blackout_until_for(config, worker_id) if ns.periodic else None,
+        )
+        out["result_file"] = str(px.result_file_path(sdir))
+        print(json.dumps(out, ensure_ascii=False))
+        for lane_report in out["lanes"]:
+            verdict = lane_report.get("verdict") or {}
+            print(
+                f"{lane_report['key']}：写了 {len(lane_report['written'])} 份成绩，"
+                + ("考过" if verdict.get("passed") else "没考过")
+                + (f"；停在：{lane_report['stopped']}" if lane_report.get("stopped") else "")
+            )
+        return 0
+
+    # No worker named: one process per model, all at once. Each process writes its own results by key.
+    import subprocess
+
+    procs: list[tuple[str, Any]] = []
+    for worker_id, _family, _model in candidates:
+        cmd = [sys.executable, "-m", "agent_broker.cli", "plan-exam", "run", "--worker", worker_id,
+               "--rules-ref", ns.rules_ref, "--rules-repo", str(rules_repo), "--state-dir", str(sdir),
+               "--lanes", ",".join(lanes)]
+        if ns.exam_dir:
+            cmd += ["--exam-dir", str(ns.exam_dir)]
+        if only_papers:
+            cmd += ["--papers", ",".join(only_papers)]
+        if ns.with_quote_samples:
+            cmd.append("--with-quote-samples")
+        if ns.periodic:
+            cmd.append("--periodic")
+        procs.append((worker_id, subprocess.Popen(cmd, stdin=subprocess.DEVNULL)))
+    codes = {worker_id: proc.wait() for worker_id, proc in procs}
+    status = px.exam_status(svc.db, state_dir=sdir, settings=settings, papers=papers)
+    print(json.dumps({"workers": codes, "result_file": str(px.result_file_path(sdir))}, ensure_ascii=False))
+    print(px.format_status(status))
+    return 0 if all(code == 0 for code in codes.values()) else 1
+
+
 _PLAN_TEXT_CMDS = ("plan-count", "plan-check")
 
 
@@ -918,8 +1082,12 @@ def main(argv: list[str] | None = None) -> int:
     p_prv.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
 
     _add_plan_text_parsers(sub)  # listed in --help; dispatched before the worker guard above
+    _add_plan_exam_parser(sub)
 
     ns = parser.parse_args(args_list)
+
+    if ns.cmd == "plan-exam":
+        return _cmd_plan_exam(ns)
 
     # Read-only analytics: no BrokerService, no BrokerDB (no locks, no publish, no migration).
     if ns.cmd == "dashboard":

@@ -1056,6 +1056,39 @@ def test_q6_keeps_waste_structure_and_drops_api_roi(env: Env) -> None:
     assert metric(rep, 6, "failed_token_share")["value"] == pytest.approx(500_000 / 900_000)
 
 
+def _plain_tasks(env: Env) -> None:
+    env.simple("review", status="failed", error_code="timeout", out=500_000)
+    env.task("i1", "implement")
+    env.turn("i1", summary={"changed_files": []})
+    env.attempt("i1", out=200_000)
+    env.task("i2", "implement")
+    env.turn("i2", summary={"changed_files": ["a.py"]}, patch="sha")
+    env.attempt("i2", out=200_000)
+
+
+def test_exam_tasks_left_out_like_benchmark_tasks(env: Env, tmp_path: Path) -> None:
+    """考试任务（origin 是 plan_exam）和 benchmark 任务用同一个排除集合：Q2 到 Q7 的输出不因为它变。"""
+    _plain_tasks(env)
+    before = env.report(_subs())
+
+    other = Env(tmp_path / "with_exam")
+    try:
+        _plain_tasks(other)
+        other.simple("explore", out=1_000_000, origin="plan_exam")
+        other.simple("review", out=3_000_000, origin="plan_exam")
+        other.simple("review", status="failed", error_code="timeout", out=2_000_000, origin="plan_exam")
+        after = other.report(_subs())
+    finally:
+        other.conn.close()
+
+    assert metric(after, 6, "failed_token_share")["value"] == pytest.approx(500_000 / 900_000)
+    for q in (2, 3, 4, 5, 6, 7):
+        assert sec(after, q)["rows"] == sec(before, q)["rows"], q
+        assert [(m["key"], m["value"]) for m in sec(after, q)["metrics"]] == [
+            (m["key"], m["value"]) for m in sec(before, q)["metrics"]
+        ], q
+
+
 # ---------------------------------------------------------------------------
 # Q7
 # ---------------------------------------------------------------------------
