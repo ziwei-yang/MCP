@@ -3261,8 +3261,11 @@ class BrokerDB:
 
         Only a lanes_incomplete record of the same content, the same rules commit
         and the same taskbook version may be reused; a round that was judged
-        "not passed" is never reused.
+        "not passed" is never reused. A value that is missing, now or in the stored
+        record, cannot be compared, so nothing is reused then.
         """
+        if not content_sha256 or not rules_commit or not taskbook_version:
+            return []
         with self.readonly() as conn:
             # An incomplete round that was followed by a round judged with all
             # three lanes is over: resubmitting the same content after a "not
@@ -3278,27 +3281,21 @@ class BrokerDB:
             ).fetchall()
         for row in rows:
             record = dict(row)
-            if content_sha256:
-                stored = record.get("submitted_body_sha256")
-                if stored not in (None, content_sha256):
-                    continue
-            if rules_commit and record.get("rules_commit") not in (None, rules_commit):
+            if record.get("submitted_body_sha256") != content_sha256:
+                continue
+            if record.get("rules_commit") != rules_commit:
                 continue
             lanes = self.get_lane_rows(int(record["id"]))
             reusable: list[dict[str, Any]] = []
             for lane_row in lanes:
                 if str(lane_row.get("status") or "") != "valid":
                     continue
-                if taskbook_version:
-                    try:
-                        stored_result = json.loads(lane_row.get("result_json") or "{}")
-                    except (TypeError, ValueError):
-                        stored_result = {}
-                    if isinstance(stored_result, dict) and stored_result.get("taskbook_version") not in (
-                        None,
-                        taskbook_version,
-                    ):
-                        continue
+                try:
+                    stored_result = json.loads(lane_row.get("result_json") or "{}")
+                except (TypeError, ValueError):
+                    stored_result = {}
+                if not isinstance(stored_result, dict) or stored_result.get("taskbook_version") != taskbook_version:
+                    continue
                 reusable.append(lane_row)
             if reusable:
                 return reusable
@@ -3438,6 +3435,23 @@ class BrokerDB:
             (row["plan_repo_root"], row["plan_rel_path"], int(row["plan_part"]), int(row["id"])),
         ).fetchone()
         return int(found["id"]) if found is not None and found["id"] is not None else 0
+
+    def current_cycle_round(self, plan_repo_root: str, plan_rel_path: str, plan_part: int) -> int:
+        """The newest counted round of this plan part since it last passed; 0 before the first one ends.
+
+        Same counting as finalize_triple_round: three-lane rounds only, and a pass
+        starts the count again (plan 4.9).
+        """
+        plan = (str(plan_repo_root), str(plan_rel_path), int(plan_part))
+        with self.readonly() as conn:
+            row = conn.execute(
+                "SELECT MAX(round_no) AS n FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? "
+                "AND plan_part=? AND scheme='triple' AND id>COALESCE(("
+                "SELECT MAX(id) FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
+                "AND scheme='triple' AND status='converged'), 0)",
+                (*plan, *plan),
+            ).fetchone()
+        return int(row["n"] or 0)
 
     def finalize_triple_round(
         self,

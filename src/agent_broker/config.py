@@ -1599,7 +1599,6 @@ _PLAN_REVIEW_IMPL_KEYS = (
     "exam_max_failed_starts",
     "parent_gone_minutes",
     "max_reasks",
-    "max_lane_families",
     "adversary_batch_size",
     "min_quote_chars",
     "quote_lookback_days",
@@ -1628,8 +1627,6 @@ class PlanReviewSettings:
     exam_max_failed_starts: int = 3
     parent_gone_minutes: int = 10
     max_reasks: int = 2
-    # None means "no separate cap": every user-approved family gets one try (plan §10).
-    max_lane_families: int | None = None
     adversary_batch_size: int = 40
     min_quote_chars: int = 6
     quote_lookback_days: int = 30
@@ -1646,7 +1643,6 @@ class PlanReviewSettings:
             "exam_max_failed_starts": self.exam_max_failed_starts,
             "parent_gone_minutes": self.parent_gone_minutes,
             "max_reasks": self.max_reasks,
-            "max_lane_families": self.max_lane_families,
             "adversary_batch_size": self.adversary_batch_size,
             "min_quote_chars": self.min_quote_chars,
             "quote_lookback_days": self.quote_lookback_days,
@@ -1744,12 +1740,6 @@ def load_plan_review_settings(
                 warnings.append(f"plan_review.yaml：{key} 的值 {raw!r} 不对，要是 true 或 false，用默认值")
             else:
                 values[key] = raw
-            continue
-        if key == "max_lane_families":
-            if raw is None:
-                values[key] = None
-            else:
-                values[key] = _plan_review_int(raw, key, warnings, min_value=1)
             continue
         values[key] = _plan_review_int(raw, key, warnings, min_value=1)
 

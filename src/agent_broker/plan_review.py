@@ -32,7 +32,7 @@ from agent_broker.principles import (
     _resolve_common_git_dir,
     _resolve_git_main_checkout,
 )
-from agent_broker.rule_book import load_rule_book
+from agent_broker.rule_book import incomplete_reason, load_rule_book
 from agent_broker.rule_dict import classify_rel_path, load_dictionary_for_apply
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -2228,7 +2228,7 @@ def check_triple_enable_preconditions(
     settings: "PlanReviewSettings",
     state_dir: Path | str | None = None,
 ) -> TripleEnableCheck:
-    """启用新审核前要满足的条件：规则检查表定稿；程序题全过；能用名单除 Fable 外排得出三路。
+    """启用新审核前要满足的条件：规则库读得全、检查表定稿；程序题全过；能用名单除 Fable 外排得出三路。
 
     按 P27 口径，不再要求任何模型的题库成绩或误判限度。
     """
@@ -2241,6 +2241,9 @@ def check_triple_enable_preconditions(
         except (FileNotFoundError, RuntimeError, OSError) as exc:
             blockers.append(f"规则仓读不出来：{exc}")
         else:
+            # 只读到一部分也不许打开：打开以后每一轮都会因此停下，审不了。
+            if book.problems:
+                blockers.append(incomplete_reason(book))
             if not book.ready_for_triple:
                 blockers.append("规则仓的检查表还没定稿（第一行要是「状态：使用者已定」）")
     exam = exam_lane_status(conn, settings, state_dir=state_dir)

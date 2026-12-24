@@ -604,3 +604,23 @@ def test_has_unique_part1_end() -> None:
     assert not pt.has_unique_part1_end(head + snap + "```\n" + END + "\n```\n" + tail)
     # 没有快照标题是另一种结构问题，标记本身仍然唯一合法。
     assert pt.has_unique_part1_end(head + END + "\n" + tail)
+
+
+def test_decision_binding_holds_rejects_empty_hash_for_text_binding() -> None:
+    """绑规则正文的结论没记下指纹：没法确认正文改没改，不算数；认规则的意思的、没有规则编号的不看指纹。"""
+
+    def holds(**kw: object) -> bool:
+        args: dict = {
+            "binding": pt.BINDING_TEXT, "rule_id": 57, "bound_hash": "h", "needs_reconfirm": 0,
+            "rule_hashes": {"57": "h"}, **kw,
+        }
+        return pt.decision_binding_holds(**args)
+
+    assert holds() is True
+    for empty in (None, ""):
+        assert holds(bound_hash=empty) is False
+        assert holds(bound_hash=empty, binding=None) is False  # 没写绑定方式的按绑正文算
+        assert holds(bound_hash=empty, rule_hashes={}) is False
+        assert holds(bound_hash=empty, rule_id=None) is True
+        assert holds(bound_hash=empty, binding=pt.BINDING_MEANING) is True
+        assert holds(bound_hash=empty, binding=pt.BINDING_MEANING, rule_hashes={}) is False

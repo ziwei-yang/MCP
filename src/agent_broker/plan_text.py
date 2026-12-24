@@ -734,18 +734,23 @@ def decision_binding_holds(
     """一条已定或已放行的结论，照它绑的东西看还算不算数（4.10）。
 
     - 标了「要重新确认」的不算数。
-    - 绑规则正文的（默认）：规则正文的指纹和定的时候不一样，或者这一号规则没了，不算数。
+    - 绑规则正文的（默认）：规则正文的指纹和定的时候不一样，或者这一号规则没了，不算数；
+      定的时候没记下指纹的，看不出正文改没改，也不算数。
     - 认规则的意思的：正文改了照样算数；规则换号（这一号没了）就不算数。
-    读不到规则库（rule_hashes 是 None）、这条没有规则编号、定的时候没记指纹，都没法比，按算数处理。
+    这条没有规则编号，按算数处理；rule_hashes 是 None 表示调用方不比规则正文。读不到规则库时
+    调用方要传空表，那样绑了规则编号的一律不算数。
     """
     if int(needs_reconfirm or 0):
         return False
     rule = str(rule_id if rule_id is not None else "").strip()
-    if not rule or rule_hashes is None:
+    if not rule:
+        return True
+    by_meaning = str(binding or BINDING_TEXT) == BINDING_MEANING
+    if not by_meaning and not bound_hash:
+        return False
+    if rule_hashes is None:
         return True
     current = rule_hashes.get(rule)
-    if str(binding or BINDING_TEXT) == BINDING_MEANING:
+    if by_meaning:
         return current is not None
-    if not bound_hash:
-        return True
     return current is not None and str(current) == str(bound_hash)

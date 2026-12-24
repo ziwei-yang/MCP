@@ -36,6 +36,7 @@ from agent_broker.plan_review import (
     PART_STATE_NOT_REVIEWED,
     PLAN_REVIEW_ROLES,
     REVIEW_SCHEME_TRIPLE,
+    _PROMPT_REVIEW_DECL_USAGE,
     current_scheme,
     plan_gate_enabled,
     query_plan_part_state,
@@ -460,6 +461,21 @@ def _record_rejection(
 # ---------------------------------------------------------------------------
 
 
+def _not_pending_conclusion(status: str, reason: str, submitted_path: str) -> str:
+    """这一轮的审核记录不是「等着审」：退回说明写原来的原因和怎么改。"""
+    head = f"退回：{reason}。这一轮没有派任何模型，也不占轮次。"
+    if status == "invalid_declaration":
+        usage = "" if _PROMPT_REVIEW_DECL_USAGE in reason else _PROMPT_REVIEW_DECL_USAGE
+        fix = (
+            f"{usage}审第 1 部分写 `审核部分：1`，这两行里不要加括号注释。改好以后重新送审。"
+        )
+    elif status == "plan_file_missing":
+        fix = f"请确认计划文件存在、读得出来，再重新送审：{submitted_path}"
+    else:
+        fix = f"这一轮的审核记录已经是「{status}」，不能再审一遍；要再审请重新送审。"
+    return _reject_conclusion(head, (), fix)
+
+
 def _reject_conclusion(head: str, hits: tuple[ProgramHit, ...], ways_out: str) -> str:
     parts = [head]
     if hits:
@@ -498,7 +514,8 @@ def gate_submission(
     """送审入口检查：这一轮能不能收下。
 
     task/turn/pr 分别是任务行、轮次行和这一轮的 plan_reviews 行。
-    pr 是 None、状态不是 pending、角色不是送审角色、父任务有值，都不检查。
+    pr 是 None、角色不是送审角色、父任务有值，都不检查。审第 1 部分时状态不是 pending
+    （固定行写错、文件读不出来、已经有结果）的直接退回，库里保留原来的状态和原因。
     record=False 时只算不写（create_task 的回执用）。
     """
     ts = time.time() if now is None else now
@@ -507,8 +524,6 @@ def gate_submission(
         return _not_applied("不是送审任务，不检查")
     if not pr:
         return _not_applied("这一轮没有计划信息，不检查")
-    if str(pr.get("status") or "") != "pending":
-        return _not_applied(f"这一轮的审核记录状态是 {pr.get('status')}，不检查")
 
     repo_root = str(pr.get("plan_repo_root") or "")
     rel_path = str(pr.get("plan_rel_path") or "")
@@ -520,6 +535,24 @@ def gate_submission(
     if not switched_on:
         return _not_applied("新审核没打开，不检查")
 
+    pr_status = str(pr.get("status") or "")
+    if pr_status != "pending":
+        if part != 1:
+            return _not_applied(f"这一轮的审核记录状态是 {pr_status}，不检查")
+        if str(turn.get("status") or "queued") not in ("queued", "starting"):
+            # 已经跑完的一轮又被敲了一次：没有东西可退回，后面认领不到这一轮，照旧报错。
+            return _not_applied("这一轮已经跑过了，不检查")
+        # 不写库：原来的状态和原因都留着，也不占轮次。
+        pr_reason = str(pr.get("reason") or f"审核记录状态是 {pr_status}")
+        return SubmissionGateResult(
+            ok=False,
+            applied=True,
+            status=pr_status,
+            reason=pr_reason,
+            conclusion=_not_pending_conclusion(pr_status, pr_reason, str(submitted_path)),
+            detail={"part": part},
+        )
+
     book: rb.RuleBook | None = None
 
     def _load_book() -> rb.RuleBook | None:
@@ -530,6 +563,14 @@ def gate_submission(
             except (FileNotFoundError, RuntimeError, OSError):
                 book = None
         return book
+
+    def _book_doubt() -> str:
+        """规则库靠不住时，原来的放行为什么没法确认；读得全就是空串。"""
+        loaded = _load_book()
+        if loaded is None:
+            return "规则库读不到，原来的放行没法确认"
+        missing = rb.incomplete_reason(loaded)
+        return f"{missing}，原来的放行没法确认" if missing else ""
 
     # --- 送第 2 部分之前，先看第 1 部分现在的状态 ---
     if part == 2:
@@ -601,7 +642,20 @@ def gate_submission(
     try:
         hits = program_hits(submitted_path, limit=limit, book=None)
     except (OSError, UnicodeDecodeError) as exc:
-        return _not_applied(f"计划文件读不出来（{exc}），不检查")
+        why = "计划文件不是有效的 UTF-8 编码" if isinstance(exc, UnicodeDecodeError) else "计划文件读不出来"
+        reason = f"{why}，没法做程序检查（{exc}）"
+        if record:
+            _record_rejection(db, pr, status=GATE_STATUS_PRECHECK_REJECTED, reason=reason, hits=(), now=ts)
+        return SubmissionGateResult(
+            ok=False,
+            applied=True,
+            status=GATE_STATUS_PRECHECK_REJECTED,
+            reason=reason,
+            conclusion=_reject_conclusion(
+                f"退回：{reason}。这一轮没有派任何模型。", (), f"请把文件修好再重新送审：{submitted_path}"
+            ),
+            detail={"part": part, "count_limit": limit},
+        )
 
     if not hits:
         return SubmissionGateResult(
@@ -616,29 +670,38 @@ def gate_submission(
     # 同一处以前已经「已定」「已放行」，或者还有异议没定的，不再退回（4.9、4.10）。
     kept: list[ProgramHit] = []
     skipped: list[tuple[ProgramHit, str]] = []
+    doubt = ""  # 有放行过、定过的命中，只因为规则库靠不住才退回时，写进退回理由
 
-    def _rule_hashes() -> dict[str, str] | None:
-        # 只有碰到已定、已放行的同一处才去读规则库；读不到就不比。
+    def _rule_hashes() -> dict[str, str]:
+        # 只有碰到已定、已放行的同一处才去读规则库；读不到、只读到一部分都给空表：
+        # 绑了规则编号的一律没法确认，照最保守的算（和判定那边一致）。
         loaded = _load_book()
-        if loaded is None:
-            return None
+        if loaded is None or loaded.problems:
+            return {}
         return {str(rule_id): rule.body_hash for rule_id, rule in loaded.rules.items()}
 
     with db.readonly() as conn:
-        for hit in hits:
-            done, why = prior_spot_status(
+
+        def _prior(hit: ProgramHit, rule_hashes: Any) -> tuple[bool, str]:
+            return prior_spot_status(
                 conn,
                 repo_root,
                 rel_path,
                 hit.locator,
                 exclude_review_id=int(pr.get("id") or 0) or None,
-                rule_hashes=_rule_hashes,
+                rule_hashes=rule_hashes,
                 char_count=_hit_char_count(hit),
             )
+
+        for hit in hits:
+            done, why = _prior(hit, _rule_hashes)
             if done:
                 skipped.append((hit, why))
-            else:
-                kept.append(hit)
+                continue
+            kept.append(hit)
+            # 不比规则正文就算数、比了才不算：没有这个差别的，退回和规则库没关系。
+            if not doubt and _prior(hit, None)[0]:
+                doubt = _book_doubt()
 
     if not kept:
         return SubmissionGateResult(
@@ -652,8 +715,10 @@ def gate_submission(
 
     kept_with_rules = [_hit_with_rules(hit, _load_book(), 1) for hit in kept]
     reason = "第 1 部分程序检查没过：" + "；".join(h.detail for h in kept_with_rules)
+    if doubt:
+        reason += f"；{doubt}"
     conclusion = _reject_conclusion(
-        "退回：第 1 部分程序检查没过，这一轮没有派任何模型。",
+        "退回：第 1 部分程序检查没过，这一轮没有派任何模型。" + (f"{doubt}。" if doubt else ""),
         tuple(kept_with_rules),
         WAYS_OUT,
     )

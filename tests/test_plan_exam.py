@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import sys
 import time
 from typing import Any, Callable
@@ -86,6 +87,14 @@ def _book(bodies: dict[int, str] | None = None, commit: str = "c-main") -> rb.Ru
         rules={i: rb.Rule(id=i, file="01_plan.md", body=b, body_hash=_sha(b)) for i, b in bodies.items()},
         files={"rules/01_plan.md": "".join(f"- 第 {i} 条：{b}\n" for i, b in bodies.items())},
     )
+
+
+def _rules_files(bodies: dict[int, str] | None = None) -> dict[str, str]:
+    """临时规则仓的文件：规则正文加一张没有行的检查表（没有表算规则库不完整，不开考）。"""
+    import test_rule_book as trb
+
+    lines = "".join(f"- 第 {i} 条：{b}\n" for i, b in (bodies or RULES).items())
+    return {"rules/backbone.md": lines, "rules/rule_checks.md": trb.table_text([])}
 
 
 def _db(tmp_path: Path, name: str = "state") -> BrokerDB:
@@ -465,13 +474,10 @@ def test_forward_false_positive_counted_per_pass(env: Env) -> None:
 def test_exam_uses_rules_ref(tmp_path: Path) -> None:
     import test_rule_book as trb
 
-    def rule_md(bodies: dict[int, str]) -> str:
-        return "".join(f"- 第 {i} 条：{b}\n" for i, b in bodies.items())
-
-    repo = trb.make_repo(tmp_path, {"rules/backbone.md": rule_md(RULES)})
+    repo = trb.make_repo(tmp_path, _rules_files())
     feature = {**RULES, 152: "给人审的部分不放代码、命令、正则或文件名。"}
     trb.git(repo, "checkout", "-q", "-b", "feature")
-    trb.write_files(repo, {"rules/backbone.md": rule_md(feature)})
+    trb.write_files(repo, _rules_files(feature))
     trb.git(repo, "add", "-A")
     trb.git(repo, "commit", "-q", "-m", "feature")
 
@@ -1313,7 +1319,7 @@ def test_cli_program_status_import(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     monkeypatch.delenv("AGENT_BROKER_WORKER", raising=False)
     monkeypatch.setenv("AGENT_BROKER_PLAN_REVIEW", str(tmp_path / "plan_review.yaml"))
     (tmp_path / "plan_review.yaml").write_text("exam_max_false_positives: 0.5\n", encoding="utf-8")
-    repo = trb.make_repo(tmp_path, {"rules/backbone.md": "".join(f"- 第 {i} 条：{b}\n" for i, b in RULES.items())})
+    repo = trb.make_repo(tmp_path, _rules_files())
     exam_dir = _exam_dir(tmp_path, px.load_exam_book(repo, "main"))
     isolated, main = tmp_path / "isolated", tmp_path / "main"
 
@@ -2075,3 +2081,171 @@ def test_plan_exam_run_explicit_worker_allows_fable_but_default_excludes(
     capsys.readouterr()
     assert rc == 0 and len(seen) == 1
     assert seen[0]["family"] == "claude-fable" and seen[0]["model"] == "claude-fable-5-2"
+
+
+# ------------------------------------------------------------------ T30：规则库不完整、通知超长
+
+
+def test_enable_refused_when_rule_book_has_problems(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """考试、能用名单、表都合格，只有一个规则文件读不出来：启用检查照样拦下，写明是哪个文件。"""
+    import test_plan_scheme as tsc
+    import test_rule_book as trb
+
+    from agent_broker import plan_review as pr
+
+    state_dir, _db_, _yaml = tsc._gate_rig(tmp_path, monkeypatch, exam_passed=True)
+    repo = tmp_path / "rules_repo"
+    (repo / "rules" / "02_more.md").write_bytes(b"\xff\xfe\x00")
+    trb.git(repo, "add", "-A")
+    trb.git(repo, "commit", "-q", "-m", "bad")
+    with BrokerDB(state_dir / "state.db").readonly() as conn:
+        check = pr.check_triple_enable_preconditions(conn, rules_repo=repo, settings=PlanReviewSettings())
+    assert check.ok is False and len(check.blockers) == 1 and "02_more.md" in check.blockers[0]
+    rc, out, err = tsc._run_plan_gate("enable", state_dir=state_dir, scheme="triple")
+    assert rc != 0 and out == "" and "02_more.md" in err
+    assert not tsc._triple_is_on(tsc._gate_flags(state_dir))
+    # 文件修好就能打开。
+    (repo / "rules" / "02_more.md").write_text("- 第 2 条：修好以后的规则正文。\n", encoding="utf-8")
+    trb.git(repo, "add", "-A")
+    trb.git(repo, "commit", "-q", "-m", "fixed")
+    assert tsc._run_plan_gate("enable", state_dir=state_dir, scheme="triple")[0] == 0
+
+
+def test_plan_exam_refused_when_rule_book_has_problems(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """规则库只读到一部分：考试命令和整个读不到时一样报错，不开考、不写成绩。"""
+    from agent_broker import cli
+
+    import test_rule_book as trb
+
+    monkeypatch.delenv("AGENT_BROKER_WORKER", raising=False)
+    monkeypatch.setenv("AGENT_BROKER_PLAN_REVIEW", str(tmp_path / "plan_review.yaml"))
+    good = _rules_files()
+    repo = trb.make_repo(tmp_path, good)
+    exam_dir = _exam_dir(tmp_path, px.load_exam_book(repo, "main"))
+    (repo / "rules" / "02_more.md").write_bytes(b"\xff\xfe\x00")
+    trb.git(repo, "add", "-A")
+    trb.git(repo, "commit", "-q", "-m", "bad")
+    with pytest.raises(RuntimeError, match="02_more.md"):
+        px.load_exam_book(repo, "main")
+    state_dir = tmp_path / "exam_state"
+    for action in ("program", "run"):
+        rc = cli.main(["plan-exam", action, "--rules-ref", "main", "--rules-repo", str(repo),
+                       "--state-dir", str(state_dir), "--exam-dir", str(exam_dir)])
+        got = capsys.readouterr()
+        missing_rc = cli.main(["plan-exam", action, "--rules-ref", "no-such-ref", "--rules-repo", str(repo),
+                               "--state-dir", str(state_dir), "--exam-dir", str(exam_dir)])
+        capsys.readouterr()
+        assert rc == missing_rc == 2  # 和整个读不到同一个返回码
+        assert got.out == "" and "02_more.md" in got.err
+    assert not state_dir.exists()
+
+
+def _hook_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[BrokerDB, Any]:
+    """开着新审核的库，和「敲一次工具调用之后的 hook、取回贴出来的通知」。"""
+    from agent_broker import principle_hook as hook
+
+    monkeypatch.delenv("AGENT_BROKER_WORKER", raising=False)
+    db = _db(tmp_path)
+    db.set_plan_gate_settings(enabled=True, review_scheme="triple")
+    payload = json.dumps({"session_id": "s-1", "cwd": str(tmp_path), "tool_name": "Read"})
+
+    def call() -> str:
+        out = hook.handle_hook(
+            "claude-post-tool", payload, cache_dir=str(tmp_path / "cache"), state_dir=str(tmp_path / "state")
+        )
+        return json.loads(out)["hookSpecificOutput"]["additionalContext"] if "计划审核通知" in out else ""
+
+    return db, call
+
+
+def _delivered(db: BrokerDB) -> dict[int, bool]:
+    return {int(n["id"]): n["delivered_at"] is not None for n in db.list_plan_notices()}
+
+
+def test_hook_notices_over_char_cap_leave_remaining_undelivered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """先量放不放得下再标已转告：放不下的留到下一次贴，一条都不丢、不截。"""
+    from agent_broker import principle_hook as hook
+
+    db, call = _hook_rig(tmp_path, monkeypatch)
+    bodies = [f"第 {i} 件事：" + "字" * 1500 + f"结尾{i}" for i in range(1, 4)]
+    ids = [db.add_plan_notice("objection_ask", b) for b in bodies]
+    first = call()
+    assert len(first) <= hook._NOTICE_MAX_CHARS
+    assert bodies[0] in first and bodies[1] in first and "第 3 件事" not in first
+    assert _delivered(db) == {ids[0]: True, ids[1]: True, ids[2]: False}
+    second = call()
+    assert bodies[2] in second and "第 1 件事" not in second
+    assert all(_delivered(db).values())
+    assert call() == ""
+
+    # 正好放满也算放得下。
+    prefix = len(first) - len("\n".join(f"- {b}" for b in bodies[:2]))
+    exact = "满" * (hook._NOTICE_MAX_CHARS - prefix - 2)
+    db.add_plan_notice("objection_ask", exact)
+    text = call()
+    assert len(text) == hook._NOTICE_MAX_CHARS and text.endswith(exact)
+
+
+def test_hook_single_oversized_notice_truncated_with_full_text_pointer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_broker import principle_hook as hook
+
+    db, call = _hook_rig(tmp_path, monkeypatch)
+    body = "开头。" + "长" * 5000 + "结尾。"
+    big = db.add_plan_notice("objection_ask", body)
+    small = db.add_plan_notice("objection_ask", "后面那一条。")
+    text = call()
+    assert len(text) <= hook._NOTICE_MAX_CHARS
+    assert "开头。" in text and "结尾。" not in text and "后面那一条。" not in text
+    assert f"共 {len(body)} 字" in text
+    assert f"agent-broker plan-review notice --id {big}" in text
+    kept = text.count("长") + len("开头。")
+    assert f"略去 {len(body) - kept} 字" in text
+    assert _delivered(db) == {big: True, small: False}
+    assert "后面那一条。" in call()
+
+
+def test_cli_plan_review_notice_prints_full_body_readonly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    from agent_broker import cli
+
+    monkeypatch.delenv("AGENT_BROKER_WORKER", raising=False)
+    db = _db(tmp_path)
+    state_dir = tmp_path / "state"
+    body = "开头。\n" + "长" * 5000 + "\n结尾。"
+    nid = db.add_plan_notice("objection_ask", body)
+    before = db.list_plan_notices()
+
+    def run(*args: str) -> tuple[int, str, str]:
+        rc = cli.main(["plan-review", "notice", *args])
+        got = capsys.readouterr()
+        return rc, got.out, got.err
+
+    rc, out, _err = run("--id", str(nid), "--state-dir", str(state_dir))
+    assert rc == 0 and body in out
+    rc, out, _err = run("--id", str(nid), "--state-dir", str(state_dir), "--json")
+    data = json.loads(out)
+    assert rc == 0 and data["body"] == body and data["id"] == nid and data["kind"] == "objection_ask"
+    assert db.list_plan_notices() == before  # 只看不改：没标成已转告
+
+    rc, out, err = run("--id", "999", "--state-dir", str(state_dir))
+    assert rc == 2 and out == "" and "999" in err
+    rc, _out, err = run("--state-dir", str(state_dir))
+    assert rc == 2 and "--id" in err
+    # 没有库、旧库没有这张表：说清楚，不建库也不改库。
+    rc, _out, err = run("--id", "1", "--state-dir", str(tmp_path / "none"))
+    assert rc == 2 and "找不到库" in err and not (tmp_path / "none").exists()
+    old = tmp_path / "old"
+    old.mkdir()
+    with sqlite3.connect(old / "state.db") as conn:
+        conn.execute("CREATE TABLE t(x)")
+    rc, _out, err = run("--id", "1", "--state-dir", str(old))
+    assert rc == 2 and "没有通知" in err

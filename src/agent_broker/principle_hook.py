@@ -1204,8 +1204,23 @@ _NOTICE_MAX_ITEMS = 5
 _NOTICE_MAX_CHARS = 4000
 _NOTICE_DB_TIMEOUT_MS = 200
 _NOTICE_MIN_BUDGET_S = 1.0
+_NOTICE_HEAD = "【计划审核通知】下面的事请原样转告使用者：\n"
 _NOTICE_FLAG_ENABLED = "plan_gate.enabled"
 _NOTICE_FLAG_SCHEME = "plan_gate.review_scheme"
+
+
+def _cut_notice(notice_id: int, body: str) -> str:
+    """One notice that is too long on its own: its beginning, and the command that prints all of it."""
+    room = _NOTICE_MAX_CHARS - len(_NOTICE_HEAD) - len("- ")
+
+    def tail(cut: int) -> str:
+        return (
+            f"\n（本条共 {len(body)} 字，这里略去 {cut} 字，"
+            f"看全文用 agent-broker plan-review notice --id {int(notice_id)}）"
+        )
+
+    kept = room - len(tail(len(body)))
+    return body[:kept] + tail(len(body) - kept)
 
 
 def _take_plan_notices(state_dir: str | None, deadline: float) -> str | None:
@@ -1215,6 +1230,9 @@ def _take_plan_notices(state_dir: str | None, deadline: float) -> str | None:
     A notice is posted only by the process whose conditional update marked it, so two
     hooks running at once never post the same one twice. When the database is busy or
     the time budget is short this gives up; the notice stays for the next hook call.
+    A notice is marked only after it is known to fit; the ones that do not fit stay for
+    the next hook call. Only a notice too long to ever fit is cut, with a pointer to the
+    command that prints all of it.
     """
     if os.environ.get("AGENT_BROKER_WORKER") == "1":
         return None
@@ -1255,8 +1273,14 @@ def _take_plan_notices(state_dir: str | None, deadline: float) -> str | None:
         conn = sqlite3.connect(db_path, timeout=timeout_s)
         try:
             conn.execute(f"PRAGMA busy_timeout={_NOTICE_DB_TIMEOUT_MS};")
-            for notice_id, body in rows:
+            used = len(_NOTICE_HEAD)
+            for notice_id, raw in rows:
                 if deadline - time.monotonic() < _NOTICE_MIN_BUDGET_S / 2:
+                    break
+                body = str(raw)
+                size = len("- ") + len(body) + (1 if bodies else 0)
+                too_long = used + size > _NOTICE_MAX_CHARS
+                if too_long and bodies:
                     break
                 cur = conn.execute(
                     "UPDATE plan_notices SET delivered_at=? WHERE id=? AND delivered_at IS NULL",
@@ -1264,15 +1288,17 @@ def _take_plan_notices(state_dir: str | None, deadline: float) -> str | None:
                 )
                 conn.commit()
                 if cur.rowcount == 1:
-                    bodies.append(str(body))
+                    bodies.append(_cut_notice(int(notice_id), body) if too_long else body)
+                    used += size
+                    if too_long:
+                        break
         finally:
             conn.close()
     except Exception:
         return None
     if not bodies:
         return None
-    text = "【计划审核通知】下面的事请原样转告使用者：\n" + "\n".join(f"- {b}" for b in bodies)
-    return text[:_NOTICE_MAX_CHARS]
+    return _NOTICE_HEAD + "\n".join(f"- {b}" for b in bodies)
 
 
 def _notice_output(mode: str, text: str) -> str:

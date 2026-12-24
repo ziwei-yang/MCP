@@ -960,3 +960,105 @@ def test_program_findings_register_rule_ids_from_table(tmp_path: Path) -> None:
     findings2 = _findings(db, int(pr2["id"]))
     assert len(findings2) == 1
     assert findings2[0]["rule_id"] == 152
+
+
+# ---------------------------------------------------------------------------
+# 10. T30：文件读不出来、规则库读不到
+# ---------------------------------------------------------------------------
+
+
+def _assert_unreadable_rejected(svc: BrokerService, res: dict[str, Any], tid: str, prompts: list[str], why: str) -> None:
+    assert prompts == [], "读不出来的时候不该派任何模型"
+    row = svc.db.get_plan_review(tid, 1)
+    assert row is not None
+    assert (row["status"], row["converged"]) == ("precheck_rejected", 0)
+    assert why in str(row["reason"])
+    assert _findings(svc.db, int(row["id"])) == []
+    assert res["summary"]["plan_review"]["status"] == "precheck_rejected"
+    assert why in str(res["summary"]["plan_review_notice"])
+
+
+def test_non_utf8_part1_file_rejected_without_running_reviewers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """计划文件不是有效的 UTF-8：程序检查做不了，当场退回。"""
+    svc, repo, prompts, _spec = _setup_runner(tmp_path, monkeypatch)
+    _enable_new_review(svc.db)
+    plan = _write_plan(repo, _plan_text(front="这一段没有别的问题。\n"))
+    plan.write_bytes(plan.read_bytes().replace("别的".encode(), b"\xff\xfe"))
+    created = svc.create_task(
+        role="plan_review", prompt="审第 1 部分", workdir=str(repo), worker="codex_acc01",
+        plan_path=str(plan), plan_part=1,
+    )
+    assert created["plan_precheck"]["ok"] is False
+    res = svc.run_turn(created["task_id"], 1)
+    _assert_unreadable_rejected(svc, res, created["task_id"], prompts, "不是有效的 UTF-8")
+
+
+def test_unreadable_part1_file_rejected_without_running_reviewers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """建了任务以后计划文件读不出来：同样当场退回。"""
+    svc, repo, prompts, _spec = _setup_runner(tmp_path, monkeypatch)
+    _enable_new_review(svc.db)
+    plan = _write_plan(repo, _plan_text(front="这一段没有别的问题。\n"))
+    created = svc.create_task(
+        role="plan_review", prompt="审第 1 部分", workdir=str(repo), worker="codex_acc01",
+        plan_path=str(plan), plan_part=1,
+    )
+    assert created["plan_precheck"]["ok"] is True
+    plan.rename(plan.with_name("moved.md"))
+    res = svc.run_turn(created["task_id"], 1)
+    _assert_unreadable_rejected(svc, res, created["task_id"], prompts, "读不出来")
+
+
+def test_submission_gate_does_not_skip_hit_when_rule_book_unreadable(tmp_path: Path) -> None:
+    """放行过的命中绑着规则正文：规则库读不到或只读到一部分，没法确认还算不算数，照样退回并写明原因。"""
+    from agent_broker import plan_triple
+
+    db = BrokerDB(tmp_path / "state.db")
+    _enable_new_review(db)
+    repo = _init_git_repo(tmp_path / "repo")
+    rules_repo = _write_rules_repo(tmp_path)
+    plan = _write_plan(repo, _plan_text(front="这里提到了 plan.md 这个文件。\n\n"))
+    repo_root = str(repo.resolve())
+
+    def gate(rules: Path | None) -> ps.SubmissionGateResult:
+        pr = _insert_review(db, repo_root=repo_root, part=1, submitted_path=str(plan))
+        return ps.gate_submission(
+            db,
+            task={"task_id": pr["review_task_id"], "role": "plan_review", "parent_task_id": None},
+            turn={"turn_id": 1},
+            pr=pr,
+            settings=PlanReviewSettings(),
+            rules_repo=rules,
+        )
+
+    first = gate(rules_repo)
+    assert first.ok is False and "没法确认" not in first.reason
+    with db.readonly() as conn:
+        fid = int(conn.execute("SELECT MAX(id) FROM plan_findings").fetchone()[0])
+    body_hash = ps.rb.load_rule_book(rules_repo).rules[169].body_hash
+    plan_triple.mark_same_place(
+        db, fid, ps.FINDING_STATUS_WAIVED, binding=pt.BINDING_TEXT, rule_body_hash=body_hash
+    )
+    assert gate(rules_repo).ok is True  # 规则库读得到、正文没改：放行照样算数
+
+    unread = "规则库读不到，原来的放行没法确认"
+    for rules in (None, tmp_path / "no_such_repo"):
+        res = gate(rules)
+        assert res.ok is False and res.status == "precheck_rejected"
+        assert unread in res.reason and unread in res.conclusion
+
+    # 只读到一部分：写明是哪一处读不出来，不笼统说读不到。
+    (rules_repo / "rules" / "02_more.md").write_bytes(b"\xff\xfe\x00")
+    subprocess.run(["git", "add", "."], cwd=rules_repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "bad"], cwd=rules_repo, check=True)
+    res = gate(rules_repo)
+    assert res.ok is False
+    for text in (res.reason, res.conclusion):
+        assert "02_more.md" in text and "原来的放行没法确认" in text and "规则库读不到" not in text
+
+    # 没放行过的命中照常退回，不带这一句。
+    plan.write_text(_plan_text(front="这里提到了 other.md 这个文件。\n\n"), encoding="utf-8")
+    assert "没法确认" not in gate(None).reason

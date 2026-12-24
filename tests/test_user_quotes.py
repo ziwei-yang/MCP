@@ -1507,6 +1507,7 @@ def _flow_env(flow: Any, tmp_path: Path, checker: Any) -> uq.QuoteEnv:
         workers={"codex_acc01": checker_model},
         run_check=checker,
         rule_lookup=lambda rule_id: flow.book.rules.get(int(rule_id)),
+        rule_problem="",
     )
 
 
@@ -1765,3 +1766,195 @@ def test_waive_word_count_over_limit_records_decided_char_count(
     # 字数超过放行时的数：照样退回。
     flow.write(tps._plan_text(purpose=long_purpose + (filler,)))
     assert flow.submit()["status"] == "precheck_rejected"
+
+
+# ---------------------------------------------------------------------------
+# T30：规则没管到时「从哪一轮送审起管」怎么读、怎么查；规则库读不到时不登记
+# ---------------------------------------------------------------------------
+
+
+def _set_round(db: BrokerDB, review_id: int, round_no: int, status: str = "not_converged") -> None:
+    with db.immediate() as conn:
+        conn.execute("UPDATE plan_reviews SET round_no=?, status=? WHERE id=?", (round_no, status, review_id))
+
+
+def _gap_reply(**kw: Any) -> str:
+    data = {"own": "是", "side": "rule_gap", "rule_change": "新号", "this_time": "author", **kw}
+    return "DECIDE_CHECK " + json.dumps(data, ensure_ascii=False)
+
+
+def _gap_decide(sc: SimpleNamespace, reply: str) -> tuple[uq.QuoteOutcome, dict[str, Any], FakeChecker]:
+    """提一条待使用者定的异议，使用者答一句，核对模型照 reply 读；返回结果、异议那一行、核对模型。"""
+    obj = _pending_objection(sc)
+    answer = "规则没管到，照我说的办"
+    _say(sc, answer, ts=sc.t0 + 600)
+    checker = FakeChecker(reply)
+    out = uq.decide(sc.db, _env(sc, checker), finding_id=sc.finding_id, quote=answer)
+    return out, _rows(sc.db, "SELECT * FROM plan_objections WHERE id=?", (obj,))[0], checker
+
+
+def _assert_asked_again(sc: SimpleNamespace, out: uq.QuoteOutcome, row: dict[str, Any], *words: str) -> None:
+    """没收下：异议留在「待使用者定」，核对记没通过，并写一条询问说明为什么。"""
+    assert out.outcome == uq.OUTCOME_TO_USER and out.check_result == uq.CHECK_FAILED
+    assert row["status"] == pr.OBJECTION_STATUS_TO_USER and row["user_decision"] is None
+    notice = _rows(sc.db, "SELECT * FROM plan_notices WHERE id=?", (out.notice_id,))[0]
+    assert notice["kind"] == uq.NOTICE_KIND_DECIDE_ASK
+    for word in words:
+        assert word in notice["body"], notice["body"]
+
+
+def test_decide_rule_gap_omitted_effective_from_defaults_to_next_round(tmp_path: Path) -> None:
+    """使用者没说从哪一轮起管，或者只说下一轮：按下一轮算，直接收下，不再问一次。"""
+    cases = [
+        (2, {}, "第 3 轮送审"),
+        (2, {"effective_round": None, "effective_from": ""}, "第 3 轮送审"),
+        (2, {"effective_round": None, "effective_from": "下一輪"}, "第 3 轮送审"),
+        (2, {"effective_from": "从下轮送审起管"}, "第 3 轮送审"),
+        (0, {}, "下一轮送审"),
+    ]
+    for i, (current, kw, stored) in enumerate(cases):
+        sc = _scene(tmp_path / f"c{i}")
+        if current:
+            _set_round(sc.db, int(sc.review["id"]), current)
+        out, row, checker = _gap_decide(sc, _gap_reply(**kw))
+        assert out.outcome == uq.OUTCOME_DECIDED, (kw, out.reason)
+        assert row["status"] == pr.OBJECTION_STATUS_SETTLED and row["rule_effective_from"] == stored, kw
+        brief = checker.requests[0].brief
+        assert f"当前轮次：第 {current} 轮" in brief and '"effective_round"' in brief
+
+
+def test_decide_rule_gap_unreadable_effective_from_rejected_not_defaulted(tmp_path: Path) -> None:
+    """说了从哪一轮起管、但读不出是第几轮：不按下一轮收下，再问一次。"""
+    for i, kw in enumerate(
+        (
+            {"effective_round": 0, "effective_from": "等合适的那一轮"},
+            {"effective_round": None, "effective_from": "过一阵子再管"},
+            {"effective_round": "说不准", "effective_from": ""},
+            {"effective_from": "第 3 轮或者第 4 轮"},
+            {"effective_from": "下下轮"},
+        )
+    ):
+        sc = _scene(tmp_path / f"u{i}")
+        _set_round(sc.db, int(sc.review["id"]), 2)
+        out, row, _checker = _gap_decide(sc, _gap_reply(**kw))
+        _assert_asked_again(sc, out, row, "从哪一轮送审起管", "第 3 轮")
+
+
+def test_decide_rule_gap_rejects_current_or_earlier_round(tmp_path: Path) -> None:
+    for i, kw in enumerate(
+        (
+            {"effective_round": 2, "effective_from": "从这一轮起"},
+            {"effective_round": 1, "effective_from": "第 1 轮"},
+            {"effective_round": -1},
+            {"effective_round": "2"},
+            {"effective_from": "从第 2 轮送审起"},
+            {"effective_from": "当前轮"},
+        )
+    ):
+        sc = _scene(tmp_path / f"r{i}")
+        _set_round(sc.db, int(sc.review["id"]), 2)
+        out, row, _checker = _gap_decide(sc, _gap_reply(**kw))
+        _assert_asked_again(sc, out, row, "正在审的这一轮不重跑", "第 3 轮")
+
+
+def test_decide_rule_gap_accepts_future_round(tmp_path: Path) -> None:
+    for i, (kw, stored) in enumerate(
+        (
+            ({"effective_round": 3, "effective_from": "从第 3 轮送审起"}, "从第 3 轮送审起"),
+            ({"effective_round": 5}, "第 5 轮送审"),
+            ({"effective_from": "从第 4 轮送审起"}, "从第 4 轮送审起"),
+        )
+    ):
+        sc = _scene(tmp_path / f"f{i}")
+        _set_round(sc.db, int(sc.review["id"]), 2)
+        out, row, _checker = _gap_decide(sc, _gap_reply(**kw))
+        assert out.outcome == uq.OUTCOME_DECIDED, (kw, out.reason)
+        assert row["rule_effective_from"] == stored
+
+
+def test_decide_rule_gap_second_cycle_after_converged_resets_current_round(tmp_path: Path) -> None:
+    """通过过一次就清零：上一周期审到第 3 轮，这一周期刚审完第 1 轮，「从第 2 轮起管」要收下。"""
+    from agent_broker import plan_objection as po
+
+    for i, (n, ok) in enumerate(((2, True), (1, False))):
+        sc = _scene(tmp_path / f"y{i}")
+        root = str(sc.review["plan_repo_root"])
+        _set_round(sc.db, int(sc.review["id"]), 3, "converged")
+        assert po._current_round(sc.db, root, REL, 1) == 0
+        # 两路的记录（启用前的、点名单模型的）不算这一周期的轮次。
+        legacy = _insert_review(sc.db, root, created_at=sc.t0 + 10)
+        _set_round(sc.db, int(legacy["id"]), 9)
+        with sc.db.immediate() as conn:
+            conn.execute("UPDATE plan_reviews SET scheme='legacy' WHERE id=?", (int(legacy["id"]),))
+        second = _insert_review(sc.db, root, created_at=sc.t0 + 20)
+        _set_round(sc.db, int(second["id"]), 1)
+        assert po._current_round(sc.db, root, REL, 1) == 1
+        sc.finding_id = _insert_finding(sc.db, int(second["id"]), created_at=sc.t0 + 21)
+        out, row, checker = _gap_decide(sc, _gap_reply(effective_round=n, effective_from=f"第 {n} 轮"))
+        assert "当前轮次：第 1 轮" in checker.requests[0].brief
+        if ok:
+            assert out.outcome == uq.OUTCOME_DECIDED, out.reason
+        else:
+            _assert_asked_again(sc, out, row, "第 2 轮")
+
+
+def test_decide_rule_gap_traditional_chinese_and_chinese_numeral_rounds(tmp_path: Path) -> None:
+    """核对模型漏填数字时的兜底：繁体、中文数字都读得出，读出来照样和当前轮次比。"""
+    accepted = {"第3輪": "第3輪", "第三轮": "第三轮", "第十二輪起": "第十二輪起", "第二十轮": "第二十轮",
+                "下轮": "第 3 轮送审", "下輪": "第 3 轮送审"}
+    rejected = ("第2輪", "第二轮", "第二輪", "當前輪", "本輪", "这一轮", "這一輪", "這輪")
+    for i, text in enumerate((*accepted, *rejected)):
+        sc = _scene(tmp_path / f"t{i}")
+        _set_round(sc.db, int(sc.review["id"]), 2)
+        out, row, _checker = _gap_decide(sc, _gap_reply(effective_from=text))
+        if text in accepted:
+            assert out.outcome == uq.OUTCOME_DECIDED, (text, out.reason)
+            assert row["rule_effective_from"] == accepted[text]
+        else:
+            _assert_asked_again(sc, out, row, "正在审的这一轮不重跑")
+
+
+def test_waive_and_decide_refused_when_rule_book_unreadable_for_rule_finding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """规则库读不到：带规则编号的问题不放行、不登记，不派核对模型，库里一个字不写；没有编号的不受影响。"""
+    import test_plan_triple as tpt
+
+    sc = _scene(tmp_path / "a")
+    _pending_objection(sc)
+    _say(sc)
+    checker = FakeChecker()
+    before = _dump_db(sc.db)
+    env = _env(sc, checker, rule_lookup=None)
+    for out in (
+        uq.waive(sc.db, env, finding_id=sc.finding_id, quote=QUOTE),
+        uq.decide(sc.db, env, finding_id=sc.finding_id, quote=QUOTE),
+    ):
+        assert out.outcome == uq.OUTCOME_REFUSED and "规则库" in out.reason, out.reason
+    assert checker.requests == [] and _dump_db(sc.db) == before
+
+    # 没有规则编号的问题用不着规则正文指纹：照常放行。
+    sc2 = _scene(tmp_path / "b")
+    fid = _insert_finding(sc2.db, int(sc2.review["id"]), rule_id=None, locator="｜别的一处", created_at=sc2.t0)
+    _say(sc2)
+    assert uq.waive(sc2.db, _env(sc2, FakeChecker(), rule_lookup=None), finding_id=fid, quote=QUOTE).released is True
+
+    # 线上的接线把读不到的原因、读不出来的部分带进来；读得到、完整的不带。
+    def built(rules_repo: Path | None) -> uq.QuoteEnv:
+        return uq.build_env(sc.db, state_dir=tmp_path / "state", rules_repo=rules_repo)
+
+    monkeypatch.setattr("agent_broker.mainchat.collect_broker_session_ids", lambda *_a, **_kw: set())
+    rules_repo = tpt.make_rules_repo(tmp_path / "rules_repo")
+    good = built(rules_repo)
+    assert good.rule_problem == "" and good.rule_lookup is not None
+    assert built(None).rule_problem and built(tmp_path / "no_such_repo").rule_problem
+    tpt._commit_rules(rules_repo, {"rules/02_more.md": b"\xff\xfe\x00"})
+    bad = built(rules_repo)
+    assert "02_more.md" in bad.rule_problem
+    broken = _env(sc, checker, rule_problem=bad.rule_problem)
+    for out in (
+        uq.waive(sc.db, broken, finding_id=sc.finding_id, quote=QUOTE),
+        uq.decide(sc.db, broken, finding_id=sc.finding_id, quote=QUOTE),
+    ):
+        assert out.outcome == uq.OUTCOME_REFUSED and "02_more.md" in out.reason
+    assert checker.requests == [] and _dump_db(sc.db) == before

@@ -2810,7 +2810,7 @@ def test_s7_user_three_choices(world: World) -> None:
     assert row_g["user_decision"] == pl.USER_DECISION_RULE_GAP
     assert row_g["counted_side"] == pl.COUNTED_SIDE_REVIEWER
     assert row_g["rule_change"] == "保持原号改写法"
-    assert row_g["rule_effective_from"] == "下一轮送审"
+    assert row_g["rule_effective_from"] == "第 2 轮送审"  # 上一轮是第 1 轮，记成具体的轮次号
     assert w.finding(fg["id"])["status"] == ps.FINDING_STATUS_OPEN
     assert w.reload(rg)["status"] == "not_converged"
     assert pl.BLOCK_REASON_MUST_FIX in str(w.reload(rg)["reason"] or "")

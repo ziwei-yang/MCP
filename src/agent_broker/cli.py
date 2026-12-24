@@ -586,6 +586,8 @@ def _cmd_plan_review(ns: argparse.Namespace) -> int:
         # T13：提异议要写库、要派复核，走完整的服务。
         svc = BrokerService(state_dir=_state_dir_arg(ns)) if getattr(ns, "state_dir", None) else BrokerService()
         return _PLAN_REVIEW_WRITE_ACTIONS[action](ns, svc)
+    if action == "notice":
+        return _plan_review_notice(ns)
     if action != "status":
         # T14：waive / continue / decide 先在对话记录里核对使用者原话。
         return _cmd_plan_review_write(ns)
@@ -658,6 +660,38 @@ def _cmd_plan_review(ns: argparse.Namespace) -> int:
     _print_pending_objections(pending)
     if overview is not None and overview["lines"]:
         print("\n".join(overview["lines"]))
+    return 0
+
+
+def _plan_review_notice(ns: argparse.Namespace) -> int:
+    """`plan-review notice --id <通知 ID>`：看一条通知的全文。只读打开库，不改「转告过没有」。
+
+    hook 一次贴不下的单条通知会截断，并写明用这条命令看全文。
+    """
+    from agent_broker.analytics import SchemaInfo, open_ro
+
+    notice_id = getattr(ns, "notice_id", None)
+    if notice_id is None:
+        return _err("plan-review notice 要带 --id <通知 ID>")
+    db_path = _state_dir_arg(ns) / "state.db"
+    conn = open_ro(db_path)
+    if conn is None:
+        return _err(f"找不到库：{db_path}")
+    try:
+        row = None
+        if SchemaInfo(conn).has("plan_notices", "body"):
+            row = conn.execute(
+                "SELECT id, kind, body, created_at, delivered_at FROM plan_notices WHERE id=?", (int(notice_id),)
+            ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return _err(f"库里没有通知 #{int(notice_id)}")
+    if getattr(ns, "as_json", False):
+        print(json.dumps({"action": "notice", **dict(row)}, ensure_ascii=False, indent=2))
+    else:
+        print(f"通知 #{row['id']}（{row['kind']}，{'转告过' if row['delivered_at'] is not None else '还没转告'}）")
+        print(row["body"])
     return 0
 
 
@@ -1463,11 +1497,13 @@ def main(argv: list[str] | None = None) -> int:
         "plan-review",
         help=(
             "Three-lane plan review: status shows the state of each lane (read-only); "
+            "notice prints one notice in full (read-only); "
             "object, waive, continue and decide write the DB "
             "(object starts a re-check; waive and decide start a model check of the user's own words)"
         ),
     )
-    p_prv.add_argument("action", choices=("status", "object", "decide", "waive", "continue"))
+    p_prv.add_argument("action", choices=("status", "notice", "object", "decide", "waive", "continue"))
+    p_prv.add_argument("--id", dest="notice_id", type=int, default=None, help="Notice ID (notice)")
     p_prv.add_argument(
         "--plan", dest="plan", default=None, help="Plan path; without it, list the three-lane reviews still running"
     )

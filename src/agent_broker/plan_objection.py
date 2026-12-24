@@ -52,6 +52,9 @@ NOTICE_REPEAT = "objection_repeat"  # 驳回过的没排出复核，按同一处
 NOTICE_REUSED = "decision_reused"  # 有一条例外被沿用（和 T12 用同一个种类）
 NOTICE_SAME_PLACE_NEW = "same_place_counted_new"  # 换说法的新报没法确认是不是同一处，按新问题计入
 
+# 一条询问的正文最多多少字。hook 一次最多贴 4000 字，留出它的抬头和列表符；超过就拆成几条。
+ASK_MAX_CHARS = 3800
+
 OVER_LIMIT_PREFIX = "字数超限｜"
 _LOGIC_KINDS = (pl.KIND_P0, pl.KIND_P1)
 _PENDING = (pr.OBJECTION_STATUS_PENDING, pr.OBJECTION_STATUS_TO_USER)
@@ -298,6 +301,54 @@ def _rule_body(book: Any, finding: Mapping[str, Any]) -> str:
     if book is not None and rule_id is not None and int(rule_id) in book.rules:
         return str(book.rules[int(rule_id)].body)
     return str(finding.get("rule_quote") or "")
+
+
+def rule_book_refusal(problem: str) -> str:
+    """规则库靠不住时，带规则编号的问题为什么先不收（提异议、放行、登记决定共用这一句）。"""
+    return f"{problem}，没法核实规则正文、记下它的指纹，这一条先不收；修好规则库再来一次"
+
+
+def void_rule_note(book: Any, rule_id: Any) -> str:
+    """规则库读得全、只是没有这一号了：「第 N 条已作废」；别的情况是空串。"""
+    if book is None or book.problems or rule_id is None or int(rule_id) in book.rules:
+        return ""
+    return void_rule_words(rule_id)
+
+
+def void_rule_words(rule_id: Any) -> str:
+    return f"第 {int(rule_id)} 条已作废"
+
+
+def void_rule_receipt(note: str, *, author_side: bool, passed: bool) -> str:
+    """登记作废规则的回执里多写的话。定成不算违反、而本轮又没转成通过的，说清还要再送审一轮。"""
+    if author_side and not passed:
+        return f"{note}；本轮不会因此转成通过，请再送审一轮"
+    return note
+
+
+def note_void_rule_in(conn: Any, finding_id: int, note: str) -> None:
+    """在这条问题的记录里写明规则已作废（用现有的 detail_json，不加新列）。"""
+    row = conn.execute("SELECT detail_json FROM plan_findings WHERE id=?", (int(finding_id),)).fetchone()
+    if row is None:
+        return
+    detail = {**_detail(dict(row)), "void_rule": note}
+    conn.execute(
+        "UPDATE plan_findings SET detail_json=? WHERE id=?", (json.dumps(detail, ensure_ascii=False), int(finding_id))
+    )
+
+
+def _rule_book_check(service: Any) -> Callable[[Mapping[str, Any]], str]:
+    """返回一个检查：这条问题要用规则正文、而规则库靠不住时，给出不收的理由。规则库用到才读，只读一次。"""
+    problem: list[str] = []
+
+    def check(finding: Mapping[str, Any]) -> str:
+        if finding.get("rule_id") is None:
+            return ""
+        if not problem:
+            problem.append(ptr.rule_book_problem(service, ptr._load_rule_book(service)))
+        return rule_book_refusal(problem[0]) if problem[0] else ""
+
+    return check
 
 
 def original_statement(finding: Mapping[str, Any]) -> str:
@@ -696,6 +747,7 @@ def file_objections(
     ts = time.time() if now is None else now
     refused: list[dict[str, Any]] = []
     accepted: list[dict[str, Any]] = []
+    rule_book_check = _rule_book_check(service)
     seen: set[int] = set()
     for raw_id, reason in items:
         fid = int(raw_id)
@@ -707,8 +759,8 @@ def file_objections(
             refused.append({"finding_id": fid, "reason": "没有这条问题"})
             continue
         plain, full = _split_reason(reason)
-        why = _refusal(service, dispatch, finding, plain, author_family=author_family)
-        if why is not None:
+        why = rule_book_check(finding) or _refusal(service, dispatch, finding, plain, author_family=author_family)
+        if why:
             refused.append({"finding_id": fid, "reason": why})
             continue
         accepted.append(
@@ -765,11 +817,17 @@ def rerun_rechecks(
 ) -> dict[str, Any]:
     """把停在「待核对」的异议照同一条再派一次复核（主会话做；不另记一条异议）。"""
     batch: list[dict[str, Any]] = []
+    refused: list[dict[str, Any]] = []
+    rule_book_check = _rule_book_check(service)
     for row in pending_objections(service.db, plan_repo_root, plan_rel_path):
         if row["status"] != pr.OBJECTION_STATUS_PENDING:
             continue
         finding = _load_finding(service.db, int(row["finding_id"]))
         if finding is None:
+            continue
+        why = rule_book_check(finding)
+        if why:
+            refused.append({"finding_id": int(finding["id"]), "reason": why})
             continue
         batch.append(
             {
@@ -783,7 +841,7 @@ def rerun_rechecks(
     result = _run_rechecks(
         service, _Dispatch(service, rechecker, config), batch, author_family=author_family, now=now
     )
-    result["refused"] = []
+    result["refused"] = refused
     return result
 
 
@@ -894,16 +952,16 @@ def _run_rechecks(
         )
 
     notices: list[str] = []
-    # 三、同一次的几条合成一次询问。
-    for (root, rel), oids in _by_plan(entries, to_user).items():
-        body = _ask_text(db, rel, oids)
-        notice_id = db.add_plan_notice(NOTICE_ASK, body, now=ts)
-        with db.immediate() as conn:
-            for oid in oids:
-                conn.execute(
-                    "UPDATE plan_objections SET notice_id=?, asked_at=? WHERE id=?", (notice_id, ts, oid)
-                )
-        notices.append(body)
+    # 三、同一次的几条合成一次询问；一条通知放不下就拆成几条，asked_at 都一样，认得出是同一次。
+    for (_root, rel), oids in _by_plan(entries, to_user).items():
+        for batch_oids, body in _ask_batches(db, rel, oids, book=book):
+            notice_id = db.add_plan_notice(NOTICE_ASK, body, now=ts)
+            with db.immediate() as conn:
+                for oid in batch_oids:
+                    conn.execute(
+                        "UPDATE plan_objections SET notice_id=?, asked_at=? WHERE id=?", (notice_id, ts, oid)
+                    )
+            notices.append(body)
     out["notice"] = "\n\n".join(notices) if notices else None
     return out
 
@@ -960,26 +1018,62 @@ ASK_HEAD = (
 )
 
 
-def _ask_text(db: Any, rel: str, oids: Sequence[int], *, again: str = "") -> str:
-    """交使用者的询问：每条带问题 ID，作者和审核方各一句大白话，再带原判、作者理由、复核结论。"""
+def _ask_block(row: Mapping[str, Any], book: Any) -> str:
+    """询问里的一条：带问题 ID，作者和审核方各一句大白话，再带原判、作者理由、复核结论。"""
+    void = void_rule_note(book, row.get("rule_id"))
+    return "\n".join(
+        [
+            f"【问题 F{int(row['finding_id'])}】",
+            f"- 审核方：{reviewer_plain(row)}",
+            f"- 作者：{row.get('author_plain') or ''}",
+            f"- 原判：{original_statement(row)}",
+            f"- 作者的理由：{_one_line(row.get('author_reason'))}",
+            f"- 复核结论：{_verdict_words(row)}"
+            + ("；复核模型觉得这像是规则没管到或者没写清" if row.get("rule_gap_flag") else ""),
+            *([f"- 注意：{void}，上面引的是审核当时的规则正文。"] if void else []),
+        ]
+    )
+
+
+def _ask_text(db: Any, rel: str, oids: Sequence[int], *, again: str = "", book: Any = None) -> str:
+    """交使用者的询问，几条合成一份。"""
     rows = _objection_rows(db, oids)
-    lines = [f"{rel} 第 1 部分有 {len(rows)} 条异议要请使用者定。", ASK_HEAD]
-    if again:
-        lines.append(again)
-    for row in rows:
-        lines.extend(
-            [
-                "",
-                f"【问题 F{int(row['finding_id'])}】",
-                f"- 审核方：{reviewer_plain(row)}",
-                f"- 作者：{row.get('author_plain') or ''}",
-                f"- 原判：{original_statement(row)}",
-                f"- 作者的理由：{_one_line(row.get('author_reason'))}",
-                f"- 复核结论：{_verdict_words(row)}"
-                + ("；复核模型觉得这像是规则没管到或者没写清" if row.get("rule_gap_flag") else ""),
-            ]
+    head = f"{rel} 第 1 部分有 {len(rows)} 条异议要请使用者定。\n{ASK_HEAD}" + (f"\n{again}" if again else "")
+    return "\n\n".join([head, *(_ask_block(row, book) for row in rows)])
+
+
+def _ask_batches(db: Any, rel: str, oids: Sequence[int], *, book: Any = None) -> list[tuple[list[int], str]]:
+    """一次询问拆成几条通知：（这一条里的异议 ID, 正文）。放得下就只有一条，和 _ask_text 一样。
+
+    单独一条异议就超长的自成一条，由 hook 截断并指到看全文的命令。
+    """
+    whole = _ask_text(db, rel, oids, book=book)
+    rows = _objection_rows(db, oids)
+    if len(whole) <= ASK_MAX_CHARS or len(rows) < 2:
+        return [([int(oid) for oid in oids], whole)]
+
+    def head(index: int, total: int, size: int) -> str:
+        return (
+            f"{rel} 第 1 部分有 {len(rows)} 条异议要请使用者定，分成几条通知问，"
+            f"这是第 {index}/{total} 批，有 {size} 条。\n{ASK_HEAD}"
         )
-    return "\n".join(lines)
+
+    # 批数、第几批、每批几条都不会比总条数大，按总条数量抬头，拆完一定放得下。
+    room = ASK_MAX_CHARS - len(head(len(rows), len(rows), len(rows)))
+    batches: list[tuple[list[int], list[str]]] = []
+    used = 0
+    for row in rows:
+        block = "\n\n" + _ask_block(row, book)
+        if not batches or used + len(block) > room:
+            batches.append(([], []))
+            used = 0
+        batches[-1][0].append(int(row["objection_id"]))
+        batches[-1][1].append(block)
+        used += len(block)
+    return [
+        (ids, head(index, len(batches), len(ids)) + "".join(blocks))
+        for index, (ids, blocks) in enumerate(batches, 1)
+    ]
 
 
 # --------------------------------------------------------------------------
@@ -1091,26 +1185,37 @@ def read_user_decision(service: Any, request: DecisionRequest) -> DecisionReadin
 
 
 def _current_round(db: Any, root: str, rel: str, part: int) -> int:
-    with db.readonly() as conn:
-        row = conn.execute(
-            "SELECT MAX(round_no) FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=?",
-            (root, rel, int(part)),
-        ).fetchone()
-    return int(row[0] or 0) if row is not None else 0
+    """这一周期审到第几轮；收敛过一次就从头数（4.9）。怎么数只有 db.current_cycle_round 一处。"""
+    return int(db.current_cycle_round(root, rel, part))
+
+
+def next_round_words(current_round: int) -> str:
+    """「从下一轮送审起管」记成什么文字。"""
+    return f"第 {current_round + 1} 轮送审" if current_round > 0 else "下一轮送审"
 
 
 def mark_needs_reconfirm(
-    db: Any, rule_id: int, *, exclude_finding_id: int | None = None, exclude_notice_id: int | None = None
+    db: Any,
+    rule_id: int,
+    *,
+    exclude_finding_id: int | None = None,
+    exclude_notice_id: int | None = None,
+    exclude_ask: tuple[str, str, float] | None = None,
 ) -> int:
     """这一号规则的意思可能变了：以前认规则意思的已定、已放行，标成要重新确认。
 
-    同一次询问里一起定的那几条不标（它们就是这次定的）。返回标了几条。
+    同一次询问里一起定的那几条不标（它们就是这次定的）：通知是同一条的，或者
+    exclude_ask（计划所在的仓、计划路径、询问时刻）对得上的——一次询问拆成几条通知时，
+    各条的询问时刻一样；带上计划是免得别的计划碰巧同一时刻也被当成同一次。返回标了几条。
     """
+    ask_root, ask_rel, asked_at = exclude_ask or (None, None, None)
     with db.immediate() as conn:
         cur = conn.execute(
             "UPDATE plan_findings SET needs_reconfirm=1, updated_at=? WHERE rule_id=? AND binding=? "
             "AND status IN (?, ?) AND id<>? AND id NOT IN ("
-            "SELECT finding_id FROM plan_objections WHERE notice_id IS NOT NULL AND notice_id=?)",
+            "SELECT o.finding_id FROM plan_objections o JOIN plan_findings f ON f.id=o.finding_id "
+            "JOIN plan_reviews r ON r.id=f.review_id "
+            "WHERE o.notice_id=? OR (o.asked_at=? AND r.plan_repo_root=? AND r.plan_rel_path=?))",
             (
                 time.time(),
                 int(rule_id),
@@ -1119,6 +1224,9 @@ def mark_needs_reconfirm(
                 ps.FINDING_STATUS_WAIVED,
                 int(exclude_finding_id or 0),
                 exclude_notice_id,
+                asked_at,
+                ask_root,
+                ask_rel,
             ),
         )
         return int(cur.rowcount or 0)
@@ -1198,6 +1306,7 @@ def record_user_decision(
     quote_id: int | None = None,
     decision_quote: str | None = None,
     check_model: str | None = None,
+    rule_note: str = "",
     now: float | None = None,
     service: Any = None,
     settings: Any = None,
@@ -1207,7 +1316,8 @@ def record_user_decision(
 
     返回一并标成已定的问题 ID（审核一边时返回空列表）。
     取值只收 plan_lanes 的常量：user_decision 是 USER_DECISION_*；counted_side 只在
-    「规则没管到或没写清」时填 COUNTED_SIDE_*；binding 是 BINDING_*。
+    「规则没管到或没写清」时填 COUNTED_SIDE_*；binding 是 BINDING_*。rule_note 是这一号规则
+    已作废时要写进记录的那句话。
     """
     if user_decision not in USER_DECISIONS:
         raise ValueError(f"认不出的使用者决定：{user_decision}")
@@ -1221,13 +1331,18 @@ def record_user_decision(
     marked: list[int] = []
     finding_row: dict[str, Any] | None = None
     obj_notice_id: int | None = None
+    obj_asked_at: float | None = None
     with db.immediate() as conn:
         found = conn.execute(_FINDING_SQL + "WHERE f.id=?", (int(finding_id),)).fetchone()
         if found is not None:
             finding_row = dict(found)
-        obj_row = conn.execute("SELECT notice_id FROM plan_objections WHERE id=?", (int(objection_id),)).fetchone()
+        obj_row = conn.execute(
+            "SELECT notice_id, asked_at FROM plan_objections WHERE id=?", (int(objection_id),)
+        ).fetchone()
         if obj_row is not None and obj_row["notice_id"] is not None:
             obj_notice_id = int(obj_row["notice_id"])
+        if obj_row is not None and obj_row["asked_at"] is not None:
+            obj_asked_at = float(obj_row["asked_at"])
         where_sql = "WHERE id=? AND status=?" if require_to_user else "WHERE id=?"
         where_params: tuple[Any, ...] = (
             (int(objection_id), pr.OBJECTION_STATUS_TO_USER) if require_to_user else (int(objection_id),)
@@ -1262,6 +1377,8 @@ def record_user_decision(
                 "UPDATE plan_findings SET status=?, updated_at=? WHERE id=?",
                 (ps.FINDING_STATUS_OPEN, ts, int(finding_id)),
             )
+        if rule_note:
+            note_void_rule_in(conn, int(finding_id), rule_note)
         if quote_id is not None:
             conn.execute(
                 "UPDATE user_quotes SET check_model=?, check_result=?, binding=?, rule_body_hash=? WHERE id=?",
@@ -1280,6 +1397,11 @@ def record_user_decision(
             int(finding_row["rule_id"]),
             exclude_finding_id=int(finding_id),
             exclude_notice_id=obj_notice_id,
+            exclude_ask=(
+                (str(finding_row["plan_repo_root"]), str(finding_row["plan_rel_path"]), obj_asked_at)
+                if obj_asked_at is not None
+                else None
+            ),
         )
     return marked
 
@@ -1297,6 +1419,7 @@ def register_user_decision(
 
     命令里不写选哪一边：由原话核对（T14 的 `user_quotes.read_decision`）读出来。没核对上、
     读不出选哪边、没有原话的，这条留在「待使用者定」，什么也不写。三种决定定完后都调重算。
+    带规则编号的，规则库读不到或者只读到一部分时不收；规则库读得全、只是这一号作废了的照常登记。
     """
     db = service.db
     ts = time.time() if now is None else now
@@ -1315,6 +1438,12 @@ def register_user_decision(
         return _no(_PART2_REFUSED)
     if str(objection["status"]) != pr.OBJECTION_STATUS_TO_USER:
         return _no(f"这条异议现在是「{objection['status']}」，不在等使用者定")
+    book = ptr._load_rule_book(service)
+    if finding.get("rule_id") is not None:
+        problem = ptr.rule_book_problem(service, book)
+        if problem:
+            return _no(rule_book_refusal(problem))
+    void = void_rule_note(book, finding.get("rule_id"))
     oid = int(objection["id"])
     root, rel = str(finding["plan_repo_root"]), str(finding["plan_rel_path"])
     notice_id = objection.get("notice_id")
@@ -1374,7 +1503,7 @@ def register_user_decision(
         if problems:
             # 三件事读不全：留在「待使用者定」，再问一次。
             again = f"问题 F{int(finding_id)} 选的是「规则没管到或没写清」，还要请使用者说清：" + "；".join(problems) + "。"
-            body = _ask_text(db, rel, [oid], again=again)
+            body = _ask_text(db, rel, [oid], again=again, book=book)
             new_notice = db.add_plan_notice(NOTICE_ASK, body, now=ts)
             with db.immediate() as conn:
                 conn.execute(
@@ -1384,7 +1513,6 @@ def register_user_decision(
             return _no(again, asked_again=True, notice=body)
         rule_effective_from = raw_from or f"第 {effective_round} 轮送审"
 
-    book = ptr._load_rule_book(service)
     try:
         record_user_decision(
             db,
@@ -1400,6 +1528,7 @@ def register_user_decision(
             quote_id=reading.user_quote_id,
             decision_quote=words,
             check_model=reading.check_model,
+            rule_note=void,
             now=ts,
             service=service,
             require_to_user=True,
@@ -1408,6 +1537,7 @@ def register_user_decision(
         return _no(str(exc))
 
     rejudged = ptr.rejudge_latest_round(service, root, rel, part)
+    author_side = decision == pl.USER_DECISION_AUTHOR or counted_side == pl.COUNTED_SIDE_AUTHOR
     return {
         "decided": True,
         "finding_id": int(finding_id),
@@ -1417,7 +1547,9 @@ def register_user_decision(
         "binding": binding,
         "rule_effective_from": rule_effective_from,
         "rejudge": rejudged,
-        "reason": "",
+        "reason": (
+            void_rule_receipt(void, author_side=author_side, passed=bool(rejudged.get("passed"))) if void else ""
+        ),
     }
 
 

@@ -31,6 +31,7 @@ REQUIRED_COMMANDS = {
     ("plan-count",),
     ("plan-check",),
     ("plan-review", "status"),
+    ("plan-review", "notice"),
     ("plan-review", "object"),
     ("plan-review", "waive"),
     ("plan-review", "continue"),
@@ -46,6 +47,7 @@ REQUIRED_COMMANDS = {
 }
 REQUIRED_OPTIONS = {
     "--finding",
+    "--id",
     "--reason-file",
     "--rerun",
     "--author-family",

@@ -1142,6 +1142,7 @@ def test_read_decision_connects_t14_quote_check_to_t13_registration(
         workers={"codex_acc01": checker_model},
         run_check=checker,
         rule_lookup=lambda rule_id: env.book.rules.get(int(rule_id)),
+        rule_problem="",
     )
     monkeypatch.setattr(uq, "build_env", lambda *a, **kw: qenv)
 
@@ -1298,3 +1299,191 @@ def test_objection_refused_outside_triple_scheme(env: Env) -> None:
     assert out["filed"] == [] and env.objections(finding["id"]) == []
     out = env.file(999_999)
     assert out["filed"] == [] and "没有这条问题" in out["refused"][0]["reason"]
+
+
+# ---------------------------------------------------------------------------
+# T30：合并询问拆条；规则库读不到时不登记；规则已作废时照常登记
+# ---------------------------------------------------------------------------
+
+LONG_REASON = PLAIN + "\n" + "这里把为什么不同意写得很细。" * 110
+
+
+def _asks(env: Env) -> list[dict[str, Any]]:
+    return sorted(env.notices(po.NOTICE_ASK), key=lambda r: int(r["id"]))
+
+
+def test_merged_objection_ask_splits_into_multiple_notices_within_cap(env: Env) -> None:
+    """一次提的几条合起来超长：拆成几条通知，每条都贴得全，一条异议都不漏。"""
+    from agent_broker import principle_hook as hook
+
+    env.seed_all()
+    first = env.submit(adv={57: [S_BAD, S_OTHER, S_THIRD], 68: S_BAD}, f1={"findings": [_p1(S_THIRD)]})
+    ids = [int(f["id"]) for f in env.findings(first)]
+    assert len(ids) == 5
+    result = env.file(*ids, reason=LONG_REASON)
+    assert not result["refused"]
+    asks = _asks(env)
+    total = len(asks)
+    assert total > 1
+    seen: list[int] = []
+    for index, ask in enumerate(asks, 1):
+        body = str(ask["body"])
+        # 加上 hook 的抬头还放得下，一次贴得全。
+        assert len(body) <= po.ASK_MAX_CHARS and len(body) + 60 <= hook._NOTICE_MAX_CHARS
+        assert po.ASK_HEAD in body and f"第 {index}/{total} 批" in body
+        mine = [fid for fid in ids if f"【问题 F{fid}】" in body]
+        assert mine
+        seen += mine
+        for fid in mine:
+            row = env.obj(fid)
+            assert row["notice_id"] == ask["id"] and row["status"] == prv.OBJECTION_STATUS_TO_USER
+            assert body in result["notice"]
+    assert sorted(seen) == ids
+    assert len({env.obj(fid)["asked_at"] for fid in ids}) == 1
+
+
+def test_split_ask_same_asked_at_not_marked_needs_reconfirm(env: Env) -> None:
+    """同一次询问拆成几条以后，一起定的条目不会互相标成「要重新确认」；别的计划碰巧同一时刻的照标。"""
+    env.seed_all()
+    first = env.submit(adv={57: [S_BAD, S_OTHER, S_THIRD]})
+    ids = [int(f["id"]) for f in env.findings(first)]
+    env.file(*ids, reason=LONG_REASON)
+    a, b = ids[0], ids[-1]
+    assert env.obj(a)["notice_id"] != env.obj(b)["notice_id"]
+
+    # 另一份计划里也有一条认规则意思的已定，询问时刻碰巧一样。
+    other = env.put_review(part=1, scheme="triple", status="not_converged")
+    env.db.insert_plan_findings(int(other["id"]), "adversary", [{"kind": "violation", "rule_id": 57, "must_fix": True,
+                                                                 "locator": "x"}])
+    far = int(env.one(other)["id"])
+    env.object(far, status=prv.OBJECTION_STATUS_SETTLED, user_decision=pl.USER_DECISION_AUTHOR,
+               finding_status=ps.FINDING_STATUS_SETTLED)
+    with env.db.immediate() as conn:
+        conn.execute("UPDATE plan_reviews SET plan_rel_path='wip/other.md' WHERE id=?", (int(other["id"]),))
+        conn.execute("UPDATE plan_findings SET binding=? WHERE id=?", (pl.BINDING_MEANING, far))
+        conn.execute("UPDATE plan_objections SET asked_at=? WHERE finding_id=?", (env.obj(a)["asked_at"], far))
+
+    assert env.decide(a, pl.USER_DECISION_AUTHOR, binding=pl.BINDING_MEANING)["decided"] is True
+    out = env.decide(b, pl.USER_DECISION_RULE_GAP, counted_side=pl.COUNTED_SIDE_AUTHOR,
+                     rule_change=po.RULE_CHANGE_REWRITE)
+    assert out["decided"] is True, out["reason"]
+    assert int(env.finding(a)["needs_reconfirm"] or 0) == 0
+    assert int(env.finding(far)["needs_reconfirm"] or 0) == 1
+
+
+def test_violation_objection_and_register_decision_refused_when_rule_book_unreadable(env: Env) -> None:
+    """规则库读不到或只读到一部分：带规则编号的不提异议、不重派复核、不登记决定；没有编号的照常。"""
+    from dataclasses import replace
+
+    env.seed_all()
+    good = env.book
+    partial = replace(good, problems=("rules/02_more.md：读不出来",))
+    first = env.submit(adv={57: S_BAD}, f1={"findings": [_p1(S_THIRD)]})
+    numbered = int(env.one(first, kind="violation")["id"])
+    plain = int(env.one(first, kind="P1")["id"])
+    checker = FakeChecker()
+    for book, why in ((None, "规则库读不"), (partial, "02_more.md")):
+        env.book = book
+        got = env.file(numbered, checker=checker)
+        assert got["filed"] == [] and got["notice"] is None
+        assert [r["finding_id"] for r in got["refused"]] == [numbered] and why in got["refused"][0]["reason"]
+    assert checker.calls == 0 and env.objections(numbered) == []
+    assert env.finding(numbered)["status"] == ps.FINDING_STATUS_OPEN
+    env.book = None
+    assert [r["finding_id"] for r in env.file(plain, checker=checker)["filed"]] == [plain]
+    assert checker.calls == 1
+
+    # 停在「待核对」的：规则库读不到时不重派，修好了照常。
+    env.book = good
+    env.file(numbered, checker=FakeChecker(ok=False))
+    assert env.obj(numbered)["status"] == prv.OBJECTION_STATUS_PENDING
+    for book, why in ((None, "规则库读不"), (partial, "02_more.md")):
+        env.book = book
+        got = po.rerun_rechecks(env.svc, rechecker=checker)
+        assert [r["finding_id"] for r in got["refused"]] == [numbered] and why in got["refused"][0]["reason"]
+        assert env.obj(numbered)["status"] == prv.OBJECTION_STATUS_PENDING
+    assert checker.calls == 1
+    env.book = good
+    assert po.rerun_rechecks(env.svc, rechecker=checker)["refused"] == []
+    assert env.obj(numbered)["status"] == prv.OBJECTION_STATUS_TO_USER
+
+    # 登记决定：不派读回复的模型，什么也不写。
+    read: list[int] = []
+
+    def reader(service: Any, request: po.DecisionRequest) -> po.DecisionReading:
+        read.append(request.finding_id)
+        return _reader(pl.USER_DECISION_AUTHOR)(service, request)
+
+    for book, why in ((None, "规则库读不"), (partial, "02_more.md")):
+        env.book = book
+        out = po.register_user_decision(env.svc, numbered, quote=USER_WORDS, reader=reader)
+        assert out["decided"] is False and why in out["reason"]
+    assert read == [] and env.obj(numbered)["status"] == prv.OBJECTION_STATUS_TO_USER
+    env.book = good
+    assert po.register_user_decision(env.svc, numbered, quote=USER_WORDS, reader=reader)["decided"] is True
+
+
+def test_voided_rule_allows_decide_waive_and_rerun_without_blocking_next_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """规则库完整、只是这一号作废了：照常重派、登记、放行，写明已作废；下一轮不再被这一条挡住。"""
+    import test_user_quotes as tuq
+
+    from agent_broker import user_quotes as uq
+
+    void = "第 57 条已作废"
+    again = "本轮不会因此转成通过，请再送审一轮"
+
+    def scene(name: str) -> tuple[Env, dict[str, Any], int]:
+        (tmp_path / name).mkdir()
+        env = Env(tmp_path / name, monkeypatch)
+        env.seed_all()
+        first, finding = env.part1_violation()
+        return env, first, int(finding["id"])
+
+    def void_rule(env: Env) -> None:
+        env.book = _book({rid: body for rid, body in RULES.items() if rid != 57}, commit="c2")
+
+    def settled(env: Env, first: dict[str, Any], fid: int, words: str) -> None:
+        assert void in words and again in words, words
+        assert void in str(env.finding(fid)["detail_json"])
+        assert env.row(first)["status"] == "not_converged"  # 本轮照旧挡着
+        assert _passed(env.submit()), "下一轮还被作废的那一条挡着"
+
+    # 停在「待核对」→ 规则作废 → 重派复核（询问里写明）→ 登记「作者对」。
+    env, first, fid = scene("decide")
+    env.file(fid, checker=FakeChecker(ok=False))
+    void_rule(env)
+    got = po.rerun_rechecks(env.svc, rechecker=FakeChecker())
+    assert got["refused"] == [] and void in got["notice"]
+    out = env.decide(fid, pl.USER_DECISION_AUTHOR)
+    assert out["decided"] is True, out["reason"]
+    settled(env, first, fid, out["reason"])
+
+    # 命令行走的 user_quotes.decide：同样登记、同样写明。
+    env, first, fid = scene("cli_decide")
+    env.file(fid)
+    void_rule(env)
+    answer = "这一条我判作者对"
+    tuq._flow_say(tmp_path / "cli_decide", answer, ts=env.obj(fid)["asked_at"] + 10)
+    reply = 'DECIDE_CHECK {"own":"是","side":"author"}'
+    qenv = tuq._flow_env(env, tmp_path / "cli_decide", tuq.FakeChecker(reply))
+    done = uq.decide(env.db, qenv, finding_id=fid, quote=answer)
+    assert done.outcome == uq.OUTCOME_DECIDED, done.reason
+    settled(env, first, fid, done.reason)
+
+    # 使用者判「审核对」：写明已作废，不说「再送审一轮」就能过。
+    env, first, fid = scene("reviewer")
+    env.file(fid)
+    void_rule(env)
+    out = env.decide(fid, pl.USER_DECISION_REVIEWER)
+    assert out["decided"] is True and void in out["reason"] and again not in out["reason"]
+
+    # 原话放行。
+    env, first, fid = scene("waive")
+    void_rule(env)
+    tuq._flow_say(tmp_path / "waive", tuq.QUOTE)
+    qenv = tuq._flow_env(env, tmp_path / "waive", tuq.FakeChecker())
+    done = uq.waive(env.db, qenv, finding_id=fid, quote=tuq.QUOTE)
+    assert done.released is True, done.reason
+    settled(env, first, fid, done.reason)

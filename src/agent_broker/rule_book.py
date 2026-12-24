@@ -393,6 +393,13 @@ def load_rule_book(rules_repo: Path, ref: str | None = None) -> RuleBook:
     )
 
 
+def incomplete_reason(book: RuleBook) -> str:
+    """What could not be read when only part of the rule repo was; empty when the book is complete."""
+    if not book.problems:
+        return ""
+    return "规则库有读不出来的部分：" + "；".join(book.problems)
+
+
 def rules_repo_from_dictionary_path(dictionary_path: Path) -> Path | None:
     """Rule repo root, derived from the configured shared rule dictionary path.
 

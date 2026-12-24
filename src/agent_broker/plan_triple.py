@@ -19,7 +19,8 @@ Shape of one round (plan 4.7):
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1476,18 +1477,43 @@ def result_fields(db: Any, review: dict[str, Any], summary: dict[str, Any] | Non
     }
 
 
-def _load_rule_book(service: Any) -> rb.RuleBook | None:
-    """The rule book of the configured rule repo (only committed main-branch content)."""
+def _read_rule_book(service: Any) -> tuple[rb.RuleBook | None, str]:
+    """The rule book of the configured rule repo, or None and why it could not be read."""
     try:
         rules_repo = service.plan_rules_repo()
-    except Exception:
-        rules_repo = None
+    except Exception as exc:
+        return None, f"规则仓位置定不出来：{exc}"
     if rules_repo is None:
-        return None
+        return None, "规则仓位置定不出来（plan_gate.shared_rule_dictionary_path 没设，或者它指的地方不在 git 仓里）"
     try:
-        return rb.load_rule_book(rules_repo)
-    except (FileNotFoundError, RuntimeError, OSError):
-        return None
+        return rb.load_rule_book(rules_repo), ""
+    except (FileNotFoundError, RuntimeError, OSError) as exc:
+        return None, f"规则仓读不出来：{exc}"
+
+
+def _load_rule_book(service: Any) -> rb.RuleBook | None:
+    """The rule book of the configured rule repo (only committed main-branch content)."""
+    return _read_rule_book(service)[0]
+
+
+def rule_book_problem(service: Any, book: rb.RuleBook | None) -> str:
+    """Why this rule book cannot be relied on: not read at all, or read only in part. Empty when it is fine.
+
+    book is what _load_rule_book returned; the reason of a failed read is looked up here.
+    """
+    if book is not None:
+        return rb.incomplete_reason(book)
+    return "规则库读不出来：" + (_read_rule_book(service)[1] or "刚才没有读到")
+
+
+def _why_not_reviewable(service: Any, book: rb.RuleBook | None) -> str:
+    """Why this round must stop before any model runs; empty when the rules are all there."""
+    problem = rule_book_problem(service, book)
+    if problem or book is None:
+        return problem
+    if not rb.rules_for(book, 1, "adversary", scheme=pr.REVIEW_SCHEME_TRIPLE):
+        return "审第 1 部分时反方要查的规则一条都没有（看规则仓检查表的「第 1 部分」「审核查」两列）"
+    return ""
 
 
 def _diff_against_previous(service: Any, ctx: TripleContext, plan_copy: Path) -> str:
@@ -1582,7 +1608,8 @@ def run_triple_turn(
 
     task_id = str(task["task_id"])
     turn_id = int(turn["turn_id"])
-    claimed = service.db.claim_lane_review_turn(task_id, turn_id)
+    # 只有等着审的记录才开跑：写错固定行、文件读不出来、已经有结果的，入口就该退回，走到这里也不认领。
+    claimed = str(pr_row.get("status") or "") == "pending" and service.db.claim_lane_review_turn(task_id, turn_id)
     if not claimed:
         return {
             "task_id": task_id,
@@ -1593,8 +1620,18 @@ def run_triple_turn(
             "error_code": ErrorCode.PERMISSION_ERROR.value,
         }
 
-    ctx = build_context(service, task, turn, pr_row)
     book = _load_rule_book(service)
+    # 规则库读不出来、只读到一部分，或者反方没有规则可查：这一轮审不了，一个模型都不派。
+    stopped = _why_not_reviewable(service, book)
+    ctx = build_context(service, task, turn, pr_row)
+    if book is not None and not stopped:
+        ctx = replace(ctx, rules_commit=book.commit)
+        service.db.set_plan_review_inputs(
+            task_id,
+            turn_id,
+            rules_commit=book.commit,
+            table_sha256=hashlib.sha256(book.table_text.encode("utf-8")).hexdigest(),
+        )
     design_path = pl.locate_design_principles(ctx.plan_repo_root)
     plan_copy = freeze_plan_copy(ctx, book=book, design_principles_path=design_path)
     # 规模（4.9）：作者在自己写的任务说明里写了「计划规模：大规模」才按 6 轮算；
@@ -1621,7 +1658,7 @@ def run_triple_turn(
     )
     write_lane_context(ctx.state_dir, ctx.review_id, lane_context)
 
-    done = reusable_lanes(service, ctx)
+    done = {} if stopped else reusable_lanes(service, ctx)
     tried_families: dict[str, list[str]] = {}
     tried_workers: dict[str, list[str]] = {}
 
@@ -1633,7 +1670,7 @@ def run_triple_turn(
         passed = exam_passed_families(conn, settings=exam_settings)
 
     attempts: list[dict[str, Any]] = []
-    while True:
+    while not stopped:
         missing = [lane for lane in LANES if lane not in done]
         if not missing:
             break
@@ -1695,6 +1732,15 @@ def run_triple_turn(
             judgment = judge_review(service, ctx.review_id, **judge_args)
         opened = open_findings(service, ctx.review_id, judgment)
     settlement = settle_round(ctx, done, missing, tried=tried_families, judgment=judgment)
+    if stopped:
+        settlement = replace(
+            settlement,
+            reason=stopped,
+            notice=(
+                f"计划 {ctx.plan_rel_path} 第 {ctx.plan_part} 部分这一轮没有派任何模型：{stopped}。"
+                "这一轮不算通过，也不占轮次；修好以后重新送审。"
+            ),
+        )
 
     if settlement.status == "lanes_incomplete" and settlement.notice:
         service.db.add_plan_notice("lanes_incomplete", settlement.notice)

@@ -33,6 +33,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -472,7 +473,9 @@ class QuoteEnv:
     workers: Mapping[str, str] = field(default_factory=dict)  # worker 名 → 模型
     author_family: str | None = None
     run_check: Callable[[CheckRequest], CheckReply] | None = None
-    rule_lookup: Callable[[int], Any] | None = None  # 规则编号 → 带 body、body_hash 的规则
+    # 规则编号 → 带 body、body_hash 的规则；规则库读得全而查不到，就是这一号作废了。
+    rule_lookup: Callable[[int], Any] | None = None
+    rule_problem: str = ""  # 规则库读不到、只读到一部分时的原因；带规则编号的问题这时不放行、不登记
     # 重算最新一轮的入口：线上是 plan_triple.rejudge_latest_round（build_env 接好），挡不挡由它照表判。
     rejudge: Callable[..., Any] | None = None
     # 真正把使用者的决定写进库的那一下；不给就用本模块的 record_user_decision。T13 并入后可以换成它的。
@@ -560,7 +563,13 @@ quote_check_passed = pl.quote_check_passed
 
 
 def build_decide_brief(
-    *, ask_text: str, quote: str, context_text: str, finding: Mapping[str, Any], author_reason: str
+    *,
+    ask_text: str,
+    quote: str,
+    context_text: str,
+    finding: Mapping[str, Any],
+    author_reason: str,
+    current_round: int = 0,
 ) -> str:
     """读使用者回复的任务书（4.10 的 decide）：是不是本人写的；选的是哪一边。"""
     lines = [
@@ -574,6 +583,7 @@ def build_decide_brief(
         f"- 这一条问题（ID {finding.get('id')}）：{str(finding.get('reason') or '').strip() or '（没有说明）'}",
         f"- 审核引的计划原句：{str(finding.get('plan_quote') or '').strip() or '（没有）'}",
         f"- 作者的理由：{author_reason.strip() or '（没有）'}",
+        f"- 当前轮次：第 {current_round} 轮（本周期；还没完成过一轮时为 0）",
         f"- 使用者的原话：{quote.strip()}",
         "- 前后文（凭证样式的内容已经略去）：",
         context_text.strip() or "（没有前后文）",
@@ -582,17 +592,87 @@ def build_decide_brief(
         "1. own：这段话是不是使用者本人写的，不是贴进来的 AI 文字、任务书或者交接稿？是／否／拿不准。",
         "2. side：对这一条问题选的是哪一边？author（作者对）、reviewer（审核对）、"
         "rule_gap（规则没管到或没写清）、unclear（看不出：笼统同意、没答到这一条、说得含糊）。",
-        "3. 选 rule_gap 时还要读出三件事，读不出的留空：rule_change（规则库怎么改：新号／保持原号改写法）、"
-        "this_time（这一条这次按哪边算：author／reviewer）、effective_from（规则改动从哪一轮送审起管）。",
+        "3. 选 rule_gap 时还要读出三件事：rule_change（规则库怎么改：新号／保持原号改写法）、"
+        "this_time（这一条这次按哪边算：author／reviewer），这两件读不出的留空；第三件是规则改动从哪一轮送审起管，"
+        "写进 effective_round 和 effective_from，分三种情况：",
+        "   - 没说，或者只说「下一轮」：effective_round 填 null，effective_from 留空。",
+        "   - 说出了具体是第几轮，或者说「当前轮」「本轮」「这一轮」：effective_round 填那个整数"
+        "（当前轮填上面资料里的当前轮次号），effective_from 抄原话。",
+        "   - 说了从哪一轮起管，但含糊、读不出是第几轮：effective_round 填 0，effective_from 抄原话。",
         "4. binding：使用者写明「认的是规则的意思」填 meaning，否则填 text。",
         "",
         "只按原话读，不替使用者补意思；拿不准就答 unclear。",
         "",
         "一行 JSON：",
         'DECIDE_CHECK {"own":"是|否|拿不准","side":"author|reviewer|rule_gap|unclear","rule_change":"…",'
-        '"this_time":"author|reviewer","effective_from":"…","binding":"text|meaning","reason":"…"}',
+        '"this_time":"author|reviewer","effective_round":null,"effective_from":"…",'
+        '"binding":"text|meaning","reason":"…"}',
     ]
     return "\n".join(lines)
+
+
+# 核对模型漏填轮次数字时的兜底：只认写得明明白白的一种说法，别的一律当读不出、再问使用者。
+_NEXT_ROUND_RE = re.compile(r"下一?[个個]?[轮輪]")
+_CURRENT_ROUND_RE = re.compile(r"(?:当前|當前|本|[这這]一?)[轮輪]")
+_NUMBERED_ROUND_RE = re.compile(r"第([0-9]+|[一二两兩三四五六七八九十]+)[轮輪]")
+_VAGUE_ROUND_RE = re.compile(r"[不别別非]|下下|[以之][后後]|再[过過]")
+_CHINESE_DIGITS = {ch: n for n, chars in enumerate(("", "一", "二两兩", "三", "四", "五", "六", "七", "八", "九")) for ch in chars}
+
+
+def _round_number(text: str) -> int | None:
+    """「3」「三」「十二」「二十」这样的轮次号；写法不对返回 None。"""
+    if text.isdigit():
+        return int(text)
+    tens, ten, ones = text.rpartition("十")
+    if len(tens) > 1 or len(ones) > 1 or (not ten and not ones) or "十" in tens:
+        return None
+    if not ten:
+        return _CHINESE_DIGITS.get(ones)
+    return _CHINESE_DIGITS.get(tens, 1) * 10 + _CHINESE_DIGITS.get(ones, 0)
+
+
+def _round_words(text: str) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(text or "")))
+
+
+def parse_effective_round(text: str, current_round: int) -> int | None:
+    """从使用者的说法里认出是第几轮；简体、繁体、阿拉伯数字、中文数字都认。认不准返回 None。"""
+    words = _round_words(text)
+    if _VAGUE_ROUND_RE.search(words):
+        return None
+    found: set[int | None] = {_round_number(m) for m in _NUMBERED_ROUND_RE.findall(words)}
+    if _NEXT_ROUND_RE.search(words):
+        found.add(current_round + 1)
+    if _CURRENT_ROUND_RE.search(words):
+        found.add(current_round)
+    return found.pop() if len(found) == 1 else None
+
+
+def read_effective_round(parsed: Mapping[str, Any], current_round: int) -> tuple[int, str]:
+    """规则改动从哪一轮送审起管：（轮次号, 记进库的文字）。读不出是第几轮时轮次号是 0。
+
+    没说、或者只说下一轮的，按下一轮算。主要看核对模型填的 effective_round；它漏填而
+    effective_from 有字时，才由 parse_effective_round 兜底。
+    """
+    raw = parsed.get("effective_round")
+    text = str(parsed.get("effective_from") or "").strip()
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if re.fullmatch(r"-?[0-9]+", raw):
+            raw = int(raw)
+    if raw is None or raw == "":
+        number = (parse_effective_round(text, current_round) or 0) if text else current_round + 1
+    elif isinstance(raw, int) and not isinstance(raw, bool):
+        number = raw
+    else:
+        number = 0
+    only_next = not text or (
+        parse_effective_round(text, current_round) == current_round + 1
+        and not _NUMBERED_ROUND_RE.search(_round_words(text))
+    )
+    if number == current_round + 1 and only_next:
+        return number, po.next_round_words(current_round)
+    return number, text or f"第 {number} 轮送审"
 
 
 def _run_child_subprocess(service: Any, child_id: str, worker_id: str) -> None:
@@ -886,6 +966,7 @@ def record_user_decision(
     quote_id: int | None = None,
     decision_quote: str | None = None,
     check_model: str | None = None,
+    rule_note: str = "",
     now: float | None = None,
     settings: Any = None,
 ) -> list[int]:
@@ -904,6 +985,7 @@ def record_user_decision(
         quote_id=quote_id,
         decision_quote=decision_quote,
         check_model=check_model,
+        rule_note=rule_note,
         now=now,
         settings=settings,
     )
@@ -912,6 +994,19 @@ def record_user_decision(
 # ---------------------------------------------------------------------------
 # 三个命令
 # ---------------------------------------------------------------------------
+
+
+def _rule_book_refusal(env: QuoteEnv, finding: Mapping[str, Any]) -> str:
+    """带规则编号的问题要核实并记下规则正文的指纹：规则库靠不住时不收，给出理由；可以收就是空串。"""
+    if finding.get("rule_id") is None:
+        return ""
+    problem = env.rule_problem or ("" if env.rule_lookup is not None else "规则库读不到")
+    return po.rule_book_refusal(problem) if problem else ""
+
+
+def _rejudge_passed(rejudge: Mapping[str, Any] | None) -> bool:
+    result = (rejudge or {}).get("result")
+    return isinstance(result, Mapping) and bool(result.get("passed"))
 
 
 def _refused(action: str, reason: str, finding_id: int | None = None) -> QuoteOutcome:
@@ -990,6 +1085,9 @@ def waive(db: Any, env: QuoteEnv, *, finding_id: int, quote: str) -> QuoteOutcom
         return _refused(action, "这条已经放行过了", finding_id)
     if not str(env.author_family or "").strip():
         return _refused(action, "原话放行必须提供作者模型家族（--author-family），守住作者以外的一方核对", finding_id)
+    refusal = _rule_book_refusal(env, finding)
+    if refusal:
+        return _refused(action, refusal, finding_id)
     common = {"now": now, "root": root, "rel": rel, "part": part, "finding_id": int(finding_id), "quote": quote}
 
     # 第一关：程序查。
@@ -1018,6 +1116,7 @@ def waive(db: Any, env: QuoteEnv, *, finding_id: int, quote: str) -> QuoteOutcom
         return _to_user(db, action, "排不出核对模型（要在使用者定的能用名单里、不是作者那个家族、不是 Fable），不放行",
                         check_result=CHECK_PENDING, **common)
     rule = env.rule_lookup(int(finding["rule_id"])) if env.rule_lookup and finding.get("rule_id") is not None else None
+    void = po.void_rule_words(finding["rule_id"]) if finding.get("rule_id") is not None and rule is None else ""
     plan_text = _plan_text(review)
     spot = str(finding.get("plan_quote") or finding.get("missing_content") or finding.get("locator") or "").strip()
     sections = [s for s in pl.quote_sections(plan_text, str(finding.get("plan_quote") or "")) if s]
@@ -1060,6 +1159,8 @@ def waive(db: Any, env: QuoteEnv, *, finding_id: int, quote: str) -> QuoteOutcom
                 "UPDATE user_quotes SET check_model=?, check_result=?, binding=?, rule_body_hash=? WHERE id=?",
                 (checker[1], CHECK_PASSED, binding, rule_hash, quote_id),
             )
+            if void:
+                po.note_void_rule_in(conn, int(finding_id), void)
     if not claimed:
         _set_check(db, quote_id, model=checker[1], result=CHECK_OTHER_PLAN)
         return _to_user(db, action, "这条消息已经给别的计划放行用过了，一条消息只给一份计划用，不放行",
@@ -1068,9 +1169,12 @@ def waive(db: Any, env: QuoteEnv, *, finding_id: int, quote: str) -> QuoteOutcom
     po.record_decided_char_count(db, {**review, **finding}, settings=env.settings)
     rejudge = request_rejudge(db, env, root=root, rel=rel, part=part, trigger=PURPOSE_WAIVE,
                               finding_id=int(finding_id), now=now)
+    reason = "原话在对话记录里对得上，并且由作者以外的一方核对过说的就是这一条"
+    if void:
+        reason += "。" + po.void_rule_receipt(void, author_side=True, passed=_rejudge_passed(rejudge))
     return QuoteOutcome(
         action=action, outcome=OUTCOME_RELEASED, released=True,
-        reason="原话在对话记录里对得上，并且由作者以外的一方核对过说的就是这一条",
+        reason=reason,
         finding_id=int(finding_id), quote_id=quote_id, check_model=checker[1], check_result=CHECK_PASSED,
         marked_finding_ids=tuple(ids), rejudge=rejudge,
     )
@@ -1151,6 +1255,10 @@ def _verify_decide_quote(
             accepted=False, refused=True,
             reason="登记使用者决定必须提供作者模型家族（--author-family），守住作者以外的一方核对",
         )
+    refusal = _rule_book_refusal(env, finding)
+    if refusal:
+        return po.DecisionReading(accepted=False, refused=True, reason=refusal)
+    current_round = po._current_round(db, root, rel, part)
     with db.readonly() as conn:
         since = _since_ts(conn, root, rel, env.lookback_days, now)
         stored = _quote_row(conn, PURPOSE_DECIDE, finding_id, None, pending_only=True)
@@ -1189,7 +1297,8 @@ def _verify_decide_quote(
             check_result=CHECK_PENDING, reason=pending_msg,
         )
     brief = build_decide_brief(ask_text=ask_text, quote=quote_text, context_text=context_text,
-                               finding=finding, author_reason=str(objection.get("author_reason") or ""))
+                               finding=finding, author_reason=str(objection.get("author_reason") or ""),
+                               current_round=current_round)
     reply = _ask_checker(env, checker, kind=PURPOSE_DECIDE, brief=brief, finding_id=finding_id, review=review)
     if not reply.ran:
         return po.DecisionReading(
@@ -1200,15 +1309,19 @@ def _verify_decide_quote(
     side = str(parsed.get("side") or "").strip()
     this_time = str(parsed.get("this_time") or "").strip()
     rule_change = str(parsed.get("rule_change") or "").strip()
-    effective_from = str(parsed.get("effective_from") or "").strip()
+    effective_round, effective_from = read_effective_round(parsed, current_round)
     problem = ""
     if str(parsed.get("own") or "").strip() != "是":
         problem = "核对模型不能确认这段话是使用者本人写的"
     elif side not in (SIDE_AUTHOR, SIDE_REVIEWER, SIDE_RULE_GAP):
         problem = "从这句话里看不出对这一条选的是哪一边（笼统同意、没答到这一条或者说得含糊）"
-    elif side == SIDE_RULE_GAP and not (rule_change and effective_from and this_time in (SIDE_AUTHOR, SIDE_REVIEWER)):
-        problem = ("选的是「规则没管到或没写清」，但三件事没读全：规则库怎么改（新号／保持原号改写法）、"
-                   "这一条这次按哪边算、规则改动从哪一轮送审起管")
+    elif side == SIDE_RULE_GAP and not (rule_change and this_time in (SIDE_AUTHOR, SIDE_REVIEWER)):
+        problem = ("选的是「规则没管到或没写清」，但没读全：规则库怎么改（新号／保持原号改写法）、"
+                   "这一条这次按哪边算；规则改动从哪一轮送审起管可以不说，不说就从下一轮起")
+    elif side == SIDE_RULE_GAP and effective_round <= current_round:
+        said = f"说的是「{effective_from}」" if effective_round > 0 else "说了但读不出是第几轮"
+        problem = (f"规则改动从哪一轮送审起管，{said}；正在审的这一轮不重跑，规则改动只能从下一轮"
+                   f"（第 {current_round + 1} 轮或更晚）起管")
     if problem:
         _set_check(db, quote_id, model=checker[1], result=CHECK_FAILED)
         out = _to_user(db, PURPOSE_DECIDE, problem + "，这条留在「待使用者定」，请再答一次", kind=NOTICE_KIND_DECIDE_ASK,
@@ -1226,6 +1339,7 @@ def _verify_decide_quote(
         decision=decision,
         counted_side=_COUNTED_SIDE_OF[this_time] if gap else "",
         rule_change=rule_change if gap else "",
+        effective_round=effective_round if gap else None,
         rule_effective_from=effective_from if gap else "",
         binding=binding,
         quote=quote_text,
@@ -1347,6 +1461,7 @@ def decide(db: Any, env: QuoteEnv, *, finding_id: int, quote: str | None = None)
 
     gap = reading.decision == DECISION_RULE_GAP
     rule = env.rule_lookup(int(finding["rule_id"])) if env.rule_lookup and finding.get("rule_id") is not None else None
+    void = po.void_rule_words(finding["rule_id"]) if finding.get("rule_id") is not None and rule is None else ""
     record = env.record_decision or record_user_decision
     record_kwargs: dict[str, Any] = {
         "objection_id": int(objection["id"]),
@@ -1364,13 +1479,18 @@ def decide(db: Any, env: QuoteEnv, *, finding_id: int, quote: str | None = None)
     if record is record_user_decision:
         record_kwargs["decision_quote"] = reading.quote
         record_kwargs["settings"] = env.settings
+        record_kwargs["rule_note"] = void
     ids = record(db, **record_kwargs)
     # 三种决定（作者对、审核对、规则没管到或没写清）都调一次重算，让这一轮记录里的理由当场更新；
     # 挡不挡只由 T12 照表判。
     rejudge = request_rejudge(db, env, root=root, rel=rel, part=part, trigger=PURPOSE_DECIDE,
                               finding_id=int(finding_id), now=now)
+    reason = f"使用者定的是：{reading.decision}"
+    if void:
+        author_side = reading.decision == DECISION_AUTHOR or (gap and reading.counted_side == COUNTED_SIDE_AUTHOR)
+        reason += "。" + po.void_rule_receipt(void, author_side=author_side, passed=_rejudge_passed(rejudge))
     return QuoteOutcome(
-        action=action, outcome=OUTCOME_DECIDED, reason=f"使用者定的是：{reading.decision}", finding_id=int(finding_id),
+        action=action, outcome=OUTCOME_DECIDED, reason=reason, finding_id=int(finding_id),
         quote_id=reading.user_quote_id, check_model=reading.check_model, check_result=CHECK_PASSED, side=reading.side,
         marked_finding_ids=tuple(ids or ()), rejudge=rejudge,
     )
@@ -1588,17 +1708,19 @@ def build_env(
     from types import SimpleNamespace
 
     from agent_broker import mainchat
-    from agent_broker.rule_book import load_rule_book
+    from agent_broker.rule_book import incomplete_reason, load_rule_book
 
     workers: dict[str, str] = {}
     for worker_id, worker in (getattr(config, "workers", None) or {}).items():
         workers[str(worker_id)] = str(getattr(worker, "model", "") or "")
     book = None
+    rule_problem = "规则库读不到：规则仓位置定不出来（plan_gate.shared_rule_dictionary_path 没设，或者它指的地方不在 git 仓里）"
     if rules_repo is not None:
         try:
             book = load_rule_book(rules_repo)
-        except (FileNotFoundError, RuntimeError, OSError):
-            book = None
+            rule_problem = incomplete_reason(book)
+        except (FileNotFoundError, RuntimeError, OSError) as exc:
+            rule_problem = f"规则库读不到：{exc}"
 
     def _run(request: CheckRequest) -> CheckReply:
         if service_factory is None:
@@ -1629,6 +1751,7 @@ def build_env(
         author_family=author_family,
         run_check=_run,
         rule_lookup=(lambda rule_id: book.rules.get(int(rule_id))) if book is not None else None,
+        rule_problem=rule_problem,
         rejudge=_rejudge,
         settings=settings,
     )

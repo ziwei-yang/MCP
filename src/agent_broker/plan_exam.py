@@ -2026,8 +2026,14 @@ def _postpone_after_failures(
 
 
 def load_exam_book(rules_repo: Path | str, rules_ref: str | None) -> rb.RuleBook:
-    """考试读的规则文本：规则仓里 `--rules-ref` 指定的那一版。"""
-    return rb.load_rule_book(Path(rules_repo), rules_ref)
+    """考试读的规则文本：规则仓里 `--rules-ref` 指定的那一版。
+
+    只读到一部分（有文件读不出来、编号重复、表或者编号记录写坏）和整个读不到一样报错，不开考。
+    """
+    book = rb.load_rule_book(Path(rules_repo), rules_ref)
+    if book.problems:
+        raise RuntimeError(rb.incomplete_reason(book))
+    return book
 
 
 def run_exam_for_model(
@@ -2618,4 +2624,3 @@ def blackout_until_for(config: Any, worker_id: str) -> Callable[[ExamKey, float]
         return float(now) + 2 * 86400.0
 
     return _until
-

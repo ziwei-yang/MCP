@@ -1337,3 +1337,16 @@ def test_baseline_not_written_when_enable_refused(tmp_path: Path, monkeypatch: p
     rc, out, _err = _run_plan_gate("set-scheme", state_dir=state_dir, scheme="triple")
     assert rc == 0 and "part1_baseline" not in json.loads(out)
     assert _stored_part1(db, "t-old") is None
+
+
+def test_max_lane_families_removed_and_treated_as_unknown_key(tmp_path: Path) -> None:
+    """这个配置项从来没有起过作用，已经删掉；写了按不认识的键提醒一句，别的照读。"""
+    from agent_broker.config import PLAN_REVIEW_KEYS, PlanReviewSettings, load_plan_review_settings
+
+    assert "max_lane_families" not in PLAN_REVIEW_KEYS
+    assert "max_lane_families" not in PlanReviewSettings().to_dict()
+    assert not hasattr(PlanReviewSettings(), "max_lane_families")
+    path = _write_plan_review_yaml(tmp_path / "plan_review.yaml", "max_lane_families: 2\nmax_reasks: 3\n")
+    settings, warnings = load_plan_review_settings(path)
+    assert settings == PlanReviewSettings(max_reasks=3)
+    assert warnings == ["plan_review.yaml：max_lane_families 不认识，忽略"]

@@ -25,12 +25,18 @@ from agent_broker.proc import compute_cred_fingerprint
 from agent_broker.router import compute_subject_hash, make_quota_scope_id
 from agent_broker.runner import BrokerService
 
+# The one rule of the temporary rule repo (see make_rules_repo below).
+RULE_ID = 7
+RULE_BODY = "计划里的每一句话都要让外行看得懂不能夹带技术细节。"
+
 # The fake worker answers like the new taskbook asks: the snapshot item is
-# answered with a plan quote, and the result line is there (plan 4.8).
+# answered with a plan quote, the rule with a rule quote, and the result line
+# is there (plan 4.8).
 OK_REPLY = (
     "看起来没问题。\n"
     'RULE_ANSWER {"id":"P1","verdict":"守住",'
     '"plan_quotes":["表达 ｜ 口径 ｜ 第一项口径。 ｜ 冲突。"]}\n'
+    f'RULE_ANSWER {{"id":"{RULE_ID}","verdict":"守住","checked":["目的"],"rule_quote":"{RULE_BODY}"}}\n'
     "PLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用"
 )
 P1_REPLY = "有一处 P1。\nPLAN_REVIEW_RESULT P0=0 P1=1 P2=0 同类问题=有 根源消灭=有"
@@ -177,6 +183,42 @@ def _init_git_repo(repo: Path) -> None:
     subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
 
 
+def _rule_table(*, reviewer: str = "是") -> str:
+    return (
+        "状态：使用者已定\n\n"
+        "| 编号 | 方案 | 第 1 部分 | 第 2 部分 | 程序查 | 审核查 | 违反必须改 |\n"
+        "|---|---|---|---|---|---|---|\n"
+        f"| {RULE_ID} | 两者 | 是 | 否 | 否 | {reviewer} | 是 |\n"
+    )
+
+
+def _commit_rules(rules_repo: Path, files: dict[str, str | bytes], msg: str = "rules") -> str:
+    """Write files into the temporary rule repo, commit them on main, return the commit."""
+    for rel, content in files.items():
+        path = rules_repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+    subprocess.run(["git", "add", "-A"], cwd=rules_repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", msg], cwd=rules_repo, check=True)
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=rules_repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def make_rules_repo(root: Path) -> Path:
+    """A temporary rule repo: one rule the adversary checks in Part 1, and a final table."""
+    _init_git_repo(root)
+    _commit_rules(
+        root,
+        {
+            "rules/01_rules.md": f"- 第 {RULE_ID} 条：{RULE_BODY}\n",
+            "rules/rule_checks.md": _rule_table(),
+            "rules/rule_dictionary.md": "# 规则字典\n",
+        },
+    )
+    return root
+
+
 class _MockAdapter:
     """A driver that answers with a canned reply instead of calling a model."""
 
@@ -299,7 +341,12 @@ def _setup(
         svc.registry.register(_MockAdapter(driver_id, behavior))
 
     if triple:
-        svc.db.set_plan_gate_settings(enabled=True, review_scheme="triple")
+        rules_repo = make_rules_repo(tmp_path / "triple_rules_repo")
+        svc.db.set_plan_gate_settings(
+            enabled=True,
+            review_scheme="triple",
+            shared_rule_dictionary_path=str(rules_repo / "rules" / "rule_dictionary.md"),
+        )
         _insert_exam_results(svc, exam_lanes)
     return svc, repo, plan, {}
 
@@ -351,7 +398,7 @@ def _fake_child_runner(
     class _InProcessChild:
         def __init__(self, cmd: list[str], **kwargs: Any) -> None:
             self.pid = os.getpid()
-            child_tid = cmd[cmd.index("run") + 1]
+            child_tid, child_turn = cmd[cmd.index("run") + 1], int(cmd[cmd.index("run") + 2])
             wid = cmd[cmd.index("--worker") + 1]
             with svc.db.readonly() as conn:
                 row = conn.execute(
@@ -359,7 +406,7 @@ def _fake_child_runner(
                 ).fetchone()
             lane = str(row["review_lane"]) if row and row["review_lane"] else ""
             spawned.append((lane, wid))
-            svc.run_turn(child_tid, 1, worker=wid)
+            svc.run_turn(child_tid, child_turn, worker=wid)
 
         def poll(self) -> int:
             return 0
@@ -1018,3 +1065,300 @@ def test_gc_keeps_latest_and_last_complete_plan_copies(tmp_path: Path) -> None:
     # Another plan keeps its newest copy, the older one goes.
     assert other_new.is_dir()
     assert not other_old.exists()
+
+
+# ---------------------------------------------------------------- T30：规则库、指纹、非 pending 记录
+
+
+def _rig(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, behavior: dict[str, dict[str, Any]] | None = None
+) -> tuple[BrokerService, Path, Path, Path, list[tuple[str, str]]]:
+    """开着新审核、假模型都能跑通的一套；返回里第四项是临时规则仓。"""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    svc, repo, plan, _ = _setup(tmp_path, monkeypatch, behavior=dict(ALL_OK) if behavior is None else behavior)
+    spawned: list[tuple[str, str]] = []
+    _fake_child_runner(svc, monkeypatch, spawned)
+    return svc, repo, plan, tmp_path / "triple_rules_repo", spawned
+
+
+def _new_part1_task(svc: BrokerService, repo: Path) -> str:
+    """建一个新的送审任务；任务说明每次不同，免得被并进上一个任务当续审。"""
+    with svc.db.readonly() as conn:
+        count = int(conn.execute("SELECT COUNT(*) FROM plan_reviews").fetchone()[0])
+    task = svc.create_task(
+        role="plan_review", prompt=f"审第 1 部分，第 {count + 1} 次送审", workdir=str(repo),
+        plan_path="wip/plan.md", plan_part=1,
+    )
+    assert task["turn_id"] == 1, task
+    return str(task["task_id"])
+
+
+def _submit_part1(svc: BrokerService, repo: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    task = {"task_id": _new_part1_task(svc, repo)}
+    res = svc.run_turn(task["task_id"], 1)
+    row = svc.db.get_plan_review(task["task_id"], 1)
+    assert row is not None
+    return res, dict(row)
+
+
+def _part1_state(svc: BrokerService, repo: Path) -> Any:
+    from agent_broker.plan_review import query_plan_part_state
+
+    with svc.db.readonly() as conn:
+        return query_plan_part_state(conn, str(repo.resolve()), "wip/plan.md", 1)
+
+
+def _assert_stopped(
+    svc: BrokerService, res: dict[str, Any], row: dict[str, Any], spawned: list[tuple[str, str]], *whys: str
+) -> None:
+    """没派任何模型：停在 lanes_incomplete，不占轮次，原因写给使用者，并留一条通知。"""
+    assert spawned == [], spawned
+    assert (row["status"], row["converged"]) == ("lanes_incomplete", 0), row["reason"]
+    assert (row["counts_round"], row["round_no"]) == (0, None)
+    assert svc.db.get_lane_rows(int(row["id"])) == []
+    bodies = [n["body"] for n in svc.db.list_plan_notices() if n["kind"] == "lanes_incomplete"]
+    assert len(bodies) == 1
+    for why in whys:
+        assert why in str(row["user_notice"]), row["user_notice"]
+        assert why in bodies[0]
+        assert why in res["summary"]["plan_review"]["user_notice"]
+
+
+def test_missing_or_unreadable_rule_book_stops_without_running_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """规则库读不出来：一个模型都不派，也不盖住以前判出的结果。"""
+
+    def not_configured(svc: BrokerService, _rules: Path) -> None:
+        with svc.db.immediate() as conn:
+            conn.execute("DELETE FROM runtime_flags WHERE key='plan_gate.shared_rule_dictionary_path'")
+
+    def moved_away(_svc: BrokerService, rules: Path) -> None:
+        rules.rename(rules.with_name("moved_rules_repo"))
+
+    def no_main_branch(_svc: BrokerService, rules: Path) -> None:
+        subprocess.run(["git", "branch", "-m", "main", "other"], cwd=rules, check=True)
+
+    for name, breaks, why in (
+        ("unset", not_configured, "shared_rule_dictionary_path"),
+        ("moved", moved_away, "规则"),
+        ("no_main", no_main_branch, "规则仓读不出来"),
+    ):
+        svc, repo, _plan, rules, spawned = _rig(tmp_path / name, monkeypatch)
+        _res, first = _submit_part1(svc, repo)
+        assert first["status"] == "converged", first["reason"]
+        spawned.clear()
+        breaks(svc, rules)
+        res, row = _submit_part1(svc, repo)
+        _assert_stopped(svc, res, row, spawned, "规则库读不出来", why)
+        state = _part1_state(svc, repo)
+        assert state.passed and int(state.record["id"]) == int(first["id"])
+
+
+def test_partial_unreadable_rule_book_stops_without_running_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """规则库只读到一部分（文件读不出、编号重复、表写坏、编号记录坏了）：同样一个模型都不派。"""
+    for name, files, why in (
+        ("bad_file", {"rules/02_more.md": b"\xff\xfe\x00bad"}, "02_more.md"),
+        ("twice", {"rules/02_more.md": f"- 第 {RULE_ID} 条：同一个编号又写了一遍。\n"}, f"第 {RULE_ID} 条"),
+        ("table", {"rules/rule_checks.md": _rule_table(reviewer="也许")}, "审核查"),
+        ("registry", {"rules/rule_registry.json": "{"}, "rule_registry.json"),
+    ):
+        svc, repo, _plan, rules, spawned = _rig(tmp_path / name, monkeypatch)
+        _commit_rules(rules, files)
+        res, row = _submit_part1(svc, repo)
+        _assert_stopped(svc, res, row, spawned, "读不出来的部分", why)
+
+
+def test_empty_adversary_rule_list_stops_without_running_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """表里没有一条要反方在第 1 部分查的规则：反方等于没查，不派模型。"""
+    svc, repo, _plan, rules, spawned = _rig(tmp_path, monkeypatch)
+    _commit_rules(rules, {"rules/rule_checks.md": _rule_table(reviewer="否")})
+    res, row = _submit_part1(svc, repo)
+    _assert_stopped(svc, res, row, spawned, "反方要查的规则一条都没有")
+
+
+def test_triple_round_stores_rules_commit_and_table_sha256(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_broker import plan_review
+
+    svc, repo, _plan, rules, _spawned = _rig(tmp_path, monkeypatch)
+    commit = _commit_rules(rules, {"rules/02_more.md": "这个文件只有说明，没有编号的规则。\n"})
+    table_sha = hashlib.sha256(_rule_table().encode("utf-8")).hexdigest()
+    _res, row = _submit_part1(svc, repo)
+    assert (row["rules_commit"], row["table_sha256"]) == (commit, table_sha)
+
+    # 算计划指纹出错也不连带漏写这两栏。
+    def _boom(*_a: Any, **_kw: Any) -> Any:
+        raise OSError("算不出指纹")
+
+    monkeypatch.setattr(plan_review, "compute_plan_fingerprints", _boom)
+    _res, row = _submit_part1(svc, repo)
+    assert (row["rules_commit"], row["table_sha256"]) == (commit, table_sha)
+
+
+_ADVERSARY_DOWN = {
+    **ALL_OK,
+    **{
+        wid: {"ok": False, "summary": "超时了", "error_code": "timeout"}
+        for wid in ("minimax_acc01", "glm_acc01", "deepseek_acc01", "codex_acc01")
+    },
+}
+
+
+def _unfinished_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[BrokerService, Path, Path, list[tuple[str, str]], dict[str, Any]]:
+    """两路正向有效、反方全没跑成的一轮；之后反方恢复。"""
+    behavior = dict(_ADVERSARY_DOWN)
+    svc, repo, _plan, rules, spawned = _rig(tmp_path, monkeypatch, behavior)
+    _res, row = _submit_part1(svc, repo)
+    assert row["status"] == "lanes_incomplete", row["reason"]
+    assert {r["lane"] for r in svc.db.get_lane_rows(int(row["id"])) if r["status"] == "valid"} == {
+        "forward1", "forward2",
+    }
+    behavior.update(ALL_OK)
+    spawned.clear()
+    return svc, repo, rules, spawned, row
+
+
+def _reusable(svc: BrokerService, row: dict[str, Any], **over: Any) -> set[str]:
+    from agent_broker.plan_triple import TASKBOOK_VERSION
+
+    args = {
+        "content_sha256": row["submitted_body_sha256"],
+        "rules_commit": row["rules_commit"],
+        "taskbook_version": TASKBOOK_VERSION,
+        **over,
+    }
+    return {
+        str(r["lane"])
+        for r in svc.db.find_reusable_lanes(
+            plan_repo_root=row["plan_repo_root"], plan_rel_path=row["plan_rel_path"], plan_part=1, **args
+        )
+    }
+
+
+def test_resubmit_does_not_reuse_lanes_when_rules_commit_changed_or_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, repo, rules, spawned, _row = _unfinished_round(tmp_path / "changed", monkeypatch)
+    _commit_rules(rules, {"rules/01_rules.md": f"- 第 {RULE_ID} 条：{RULE_BODY}\n\n说明又加了一句。\n"})
+    _submit_part1(svc, repo)
+    assert sorted(lane for lane, _wid in spawned) == ["adversary", "forward1", "forward2"], spawned
+
+    svc, repo, rules, spawned, row = _unfinished_round(tmp_path / "missing", monkeypatch)
+    assert _reusable(svc, row) == {"forward1", "forward2"}
+    assert _reusable(svc, row, rules_commit=None) == set()
+    with svc.db.immediate() as conn:
+        conn.execute("UPDATE plan_reviews SET rules_commit=NULL WHERE id=?", (int(row["id"]),))
+    _submit_part1(svc, repo)
+    assert sorted(lane for lane, _wid in spawned) == ["adversary", "forward1", "forward2"], spawned
+
+
+def test_resubmit_does_not_reuse_lanes_when_content_sha_or_taskbook_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, repo, _rules, spawned, row = _unfinished_round(tmp_path, monkeypatch)
+    review_id = int(row["id"])
+    for over in ({"content_sha256": None}, {"content_sha256": "other"}, {"taskbook_version": None},
+                 {"taskbook_version": "other"}):
+        assert _reusable(svc, row, **over) == set(), over
+    with svc.db.immediate() as conn:
+        conn.execute("UPDATE plan_reviews SET submitted_body_sha256='' WHERE id=?", (review_id,))
+    assert _reusable(svc, row) == set()
+    with svc.db.immediate() as conn:
+        conn.execute(
+            "UPDATE plan_reviews SET submitted_body_sha256=? WHERE id=?", (row["submitted_body_sha256"], review_id)
+        )
+    assert _reusable(svc, row) == {"forward1", "forward2"}
+    # 旧路没记任务书版本：不沿用，三路重跑。
+    with svc.db.immediate() as conn:
+        for lane in conn.execute("SELECT id, result_json FROM plan_lanes WHERE review_id=?", (review_id,)).fetchall():
+            result = json.loads(lane["result_json"] or "{}")
+            result.pop("taskbook_version", None)
+            conn.execute("UPDATE plan_lanes SET result_json=? WHERE id=?", (json.dumps(result), int(lane["id"])))
+    _submit_part1(svc, repo)
+    assert sorted(lane for lane, _wid in spawned) == ["adversary", "forward1", "forward2"], spawned
+
+
+def _assert_entry_refused(
+    svc: BrokerService, res: dict[str, Any], tid: str, turn_id: int, status: str, reason: str
+) -> dict[str, Any]:
+    """入口退回：库里保留原状态、原原因，不占轮次；小结写原状态和原原因。"""
+    row = dict(svc.db.get_plan_review(tid, turn_id))
+    assert (row["status"], row["reason"]) == (status, reason)
+    assert not row["counts_round"] and row["round_no"] is None
+    assert res["status"] == "completed"
+    summary = res["summary"]["plan_review"]
+    assert (summary["status"], summary["converged"], summary["reason"]) == (status, False, reason)
+    assert res["summary"]["precheck"]["applied"] is True and "triple_review" not in res["summary"]
+    assert svc.db.get_task_and_turn(tid, turn_id)[1]["status"] == "completed"
+    return row
+
+
+def test_invalid_declaration_part1_rejected_without_running_triple(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_broker.plan_review import _PROMPT_REVIEW_DECL_USAGE
+
+    svc, repo, _plan, _rules, spawned = _rig(tmp_path, monkeypatch)
+    _res, first = _submit_part1(svc, repo)
+    tid = str(first["review_task_id"])
+    spawned.clear()
+    svc.reply_task(tid, expected_turn_id=1, prompt="请再审一轮。\n计划路径：wip/plan.md\n审核部分：第一部分（改过了）\n")
+    res = svc.run_turn(tid, 2)
+    assert spawned == [], spawned
+    stored = dict(svc.db.get_plan_review(tid, 2))
+    assert stored["status"] == "invalid_declaration" and stored["scheme"] == "triple"
+    _assert_entry_refused(svc, res, tid, 2, "invalid_declaration", str(stored["reason"]))
+    notice = str(res["summary"]["plan_review_notice"])
+    assert str(stored["reason"]) in notice and _PROMPT_REVIEW_DECL_USAGE in notice
+    assert "`审核部分：1`" in notice and "括号" in notice
+
+
+def test_plan_file_missing_part1_rejected_without_running_triple(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, repo, plan, _rules, spawned = _rig(tmp_path, monkeypatch)
+    _res, first = _submit_part1(svc, repo)
+    tid = str(first["review_task_id"])
+    spawned.clear()
+    svc.reply_task(tid, expected_turn_id=1, prompt="请继续复审")
+    plan.rename(plan.with_name("moved.md"))
+    res = svc.run_turn(tid, 2)
+    assert spawned == [], spawned
+    stored = dict(svc.db.get_plan_review(tid, 2))
+    assert stored["status"] == "plan_file_missing" and stored["scheme"] == "triple"
+    _assert_entry_refused(svc, res, tid, 2, "plan_file_missing", str(stored["reason"]))
+    notice = str(res["summary"]["plan_review_notice"])
+    assert str(stored["reason"]) in notice and str(stored["submitted_path"]) in notice and "存在" in notice
+
+
+def test_other_non_pending_part1_review_does_not_enter_triple(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """崩溃残留的别的状态（这一轮还排着队）：入口退回，不改库；直接调三路也被挡下。"""
+    from agent_broker import plan_triple
+
+    svc, repo, _plan, _rules, spawned = _rig(tmp_path, monkeypatch)
+    for status in (
+        "precheck_rejected", "needs_user", "lanes_incomplete", "converged", "not_converged", "failed",
+        "cancelled", "advisory", "part1_not_passed",
+    ):
+        tid = _new_part1_task(svc, repo)
+        with svc.db.immediate() as conn:
+            conn.execute(
+                "UPDATE plan_reviews SET status=?, reason='上次留下的原因' WHERE review_task_id=?", (status, tid)
+            )
+        task_row, turn = svc.db.get_task_and_turn(tid, 1)
+        direct = plan_triple.run_triple_turn(svc, task_row, turn, dict(svc.db.get_plan_review(tid, 1)))
+        assert direct["status"] == "failed" and direct["error_code"] == ErrorCode.PERMISSION_ERROR.value
+        assert svc.db.get_task_and_turn(tid, 1)[1]["status"] == "queued"
+        res = svc.run_turn(tid, 1)
+        assert spawned == [], (status, spawned)
+        _assert_entry_refused(svc, res, tid, 1, status, "上次留下的原因")
