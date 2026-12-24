@@ -845,17 +845,23 @@ def evaluate_reply(
 
     if parsed.result is not None:
         st.result = parsed.result
-    elif lane_name in ("forward1", "forward2"):
+        st.problems.pop("result_line", None)
+    elif lane_name in ("forward1", "forward2") and st.result is None:
         st.problems["result_line"] = "没有结果行，或者结果行格式不对"
 
     if lane_name in ("forward1", "forward2"):
-        for problem in _result_problems(st.result, st.findings):
-            st.problems["result_line"] = problem
+        res_problems = _result_problems(st.result, st.findings)
+        if res_problems:
+            st.problems["result_line"] = res_problems[-1]
+        elif st.result is not None:
+            st.problems.pop("result_line", None)
         answered_no = st.result is not None and (
             st.result.get("same_kind") == "没有" or st.result.get("root_eliminated") == "没有"
         )
         if answered_no and not st.answers:
             st.problems["mandatory"] = "必答项答「没有」，要用 RULE_ANSWER 指出违反了哪一号规则"
+        else:
+            st.problems.pop("mandatory", None)
 
     invalid: list[InvalidItem] = []
     for key, reason in st.problems.items():
@@ -1302,7 +1308,7 @@ QUOTE_CHECK_EXPECTED = (
 
 # 不算三路里的一路、任务书在派子任务时已经整份生成好的路：子任务的 prompt 就是完整任务书，
 # runner 原样发出去，不从冻结清单重新生成；它们不写 plan_lanes，不进三路的统计。
-PROMPT_CARRIED_LANES = ("quote_check",)
+PROMPT_CARRIED_LANES = ("quote_check", "recheck")
 
 
 def quote_check_passed(parsed: Mapping[str, Any] | None) -> tuple[bool, str]:
@@ -1597,10 +1603,10 @@ KIND_IMPL_CHECK = "impl_check"
 # 审第 2 部分时实现问题的核对结果记「没解决」（4.3）；别的状态用 FINDING_STATUS_*。
 FINDING_STATUS_UNSOLVED = "unsolved"
 
-# 使用者对异议的结论（4.10，三种）和「规则没管到」时这次按哪边算。
+# 使用者对异议的结论（4.3 / 4.10，三种）和「规则没管到或没写清」时这次按哪边算。
 USER_DECISION_REVIEWER = "审核对"
 USER_DECISION_AUTHOR = "作者对"
-USER_DECISION_RULE_GAP = "规则没管到"
+USER_DECISION_RULE_GAP = "规则没管到或没写清"
 COUNTED_SIDE_AUTHOR = "作者"
 COUNTED_SIDE_REVIEWER = "审核"
 
@@ -1673,8 +1679,8 @@ TABLE_ROWS_ZH = {
     ROW_OBJ_PENDING_USER: "必须改：有异议停在「待使用者定」",
     ROW_USER_REVIEWER: "必须改：使用者判「审核对」",
     ROW_USER_AUTHOR: "必须改：使用者判「作者对」",
-    ROW_GAP_AUTHOR: "必须改：使用者判「规则没管到」且这次算作者一边",
-    ROW_GAP_REVIEWER: "必须改：使用者判「规则没管到」且这次算审核一边",
+    ROW_GAP_AUTHOR: "必须改：使用者判「规则没管到或没写清」且这次算作者一边",
+    ROW_GAP_REVIEWER: "必须改：使用者判「规则没管到或没写清」且这次算审核一边",
     ROW_P2_DISAGREE: "必须改：审第 2 部分时核对明确说和原判相反",
     ROW_P2_AGREE: "必须改：审第 2 部分时核对和原判一样",
     ROW_P2_UNSURE: "必须改：审第 2 部分时核对答拿不准",

@@ -16,13 +16,17 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stdout
 from dataclasses import dataclass, field
+import io
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
+import textwrap
 from typing import Any, Callable
 
 import pytest
@@ -32,12 +36,16 @@ import test_plan_exam as _t16
 import test_plan_triple as _t10
 
 from agent_broker import cli
+from agent_broker import periodic_exam as pex
 from agent_broker import plan_exam as px
 from agent_broker import plan_lanes as pl
 from agent_broker import plan_review as prv
 from agent_broker import plan_submission as ps
 from agent_broker import plan_triple as ptr
+from agent_broker import principle_hook as ph
 from agent_broker import rule_book as rb
+from agent_broker import rule_dict as rdm
+from agent_broker import rules as rules_mod
 from agent_broker.router import canonical_model_family
 from agent_broker.runner import BrokerService
 
@@ -227,6 +235,7 @@ class World:
         batch_size: int = 2,
         review_workers: list[str] | None = None,
     ) -> None:
+        tmp_path.mkdir(parents=True, exist_ok=True)
         self.tmp = tmp_path
         self.monkeypatch = monkeypatch
         if review_workers is not None:
@@ -529,13 +538,16 @@ class World:
         tid, sha, _wt = _apply._create_completed_write_task(self.svc, self.code_repo, {"src/app.py": content})
         return tid, sha
 
-    def apply(self, tid: str, sha: str, rel: str = REL) -> str:
-        """合入。放行返回 "applied"，被拦返回原因代码。"""
+    def apply(self, tid: str, sha: str, rel: str | None = REL) -> str:
+        """合入。放行返回 "applied"，被拦返回原因代码。rel=None 表示不传 plan_paths。"""
+        kwargs: dict[str, Any] = {
+            "expected_patch_sha256": sha,
+            "require_review_match": False,
+        }
+        if rel is not None:
+            kwargs["plan_paths"] = [str(self.plan_repo / rel)]
         try:
-            res = self.svc.worktree_action(
-                tid, "apply", expected_patch_sha256=sha, require_review_match=False,
-                plan_paths=[str(self.plan_repo / rel)],
-            )
+            res = self.svc.worktree_action(tid, "apply", **kwargs)
         except _apply.BrokerDBError:
             return str(self.svc.db.list_plan_apply_rejections(tid)[-1]["reason_code"])
         return str(res["status"])
@@ -728,11 +740,6 @@ def test_s1_new_plan_from_first_submission_to_apply(world: World) -> None:
     assert recorded["part1_review_task_id"] == r1.task_id and recorded["review_task_id"] == r3.task_id
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="查出的问题 1：plan_triple.run_lanes 在第 1 轮回答没通过核对时直接把这一路记成作废，"
-    "不发补答（计划 4.8：缺的、错的要续同一个会话补答，每批最多 2 次）",
-)
 def test_reask_in_first_batch_keeps_the_lane(world: World) -> None:
     """4.8「补答」：第 1 批答漏了一条，也是续同一个会话补答，不是直接作废换模型。"""
     w = world
@@ -745,11 +752,6 @@ def test_reask_in_first_batch_keeps_the_lane(world: World) -> None:
     assert r.row["status"] == "converged", r.row["reason"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="查出的问题 1（同一处代码）：正向只有一批，第 1 轮回答没通过核对就直接作废，"
-    "所以正向永远得不到补答（计划 4.8：P0、P1 缺「怎么发生」就让它补）",
-)
 def test_forward_reask_keeps_the_lane(world: World) -> None:
     """4.8：正向的 P1 缺「怎么发生」就让它补，补上了这一路照样有效。"""
     w = world
@@ -1142,6 +1144,1045 @@ def test_s6_two_exam_processes_on_the_same_model(tmp_path: Path) -> None:
     assert (winner["passed"], winner["reason"]) == (loser["passed"], loser["reason"])
     assert winner["passed"] is True
     assert env.verdict(key).passed is True
+
+
+# ---------------------------------------------------------------------------
+# 场景 2：第六节并存表每一格（排除「规则库已编号、mcp 还是旧代码」那一行）
+# ---------------------------------------------------------------------------
+
+
+def _gate_status(w: World) -> dict[str, Any]:
+    """只读查 `plan-gate status` 的 JSON 输出。"""
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = cli._cmd_plan_gate(argparse.Namespace(action="status", state_dir=str(w.state_dir)))
+    assert rc == 0
+    return json.loads(buf.getvalue())
+
+
+def _review_status(w: World, plan: str | None = None) -> dict[str, Any]:
+    """只读查 `plan-review status` 的 JSON 输出。"""
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = cli._cmd_plan_review(
+            argparse.Namespace(action="status", plan=plan, as_json=True, state_dir=str(w.state_dir))
+        )
+    assert rc == 0
+    return json.loads(buf.getvalue())
+
+
+def _plan_scheme(w: World, rel: str = REL) -> str:
+    with w.db.readonly() as conn:
+        return str(prv.scheme_for_plan(conn, w.root, rel))
+
+
+def _record_periodic_spawns(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """把定期考试起进程的函数换成记录函数，绝不真起考试进程。"""
+    started: list[dict[str, Any]] = []
+
+    def _fake_spawn(cmd: list[str], *, env: dict[str, str], log_path: Path) -> None:
+        started.append({"cmd": list(cmd), "env": dict(env), "log_path": Path(log_path)})
+
+    monkeypatch.setattr(pex, "_spawn", _fake_spawn)
+    return started
+
+
+def _commit_code_repo(w: World, msg: str = "applied") -> None:
+    """合入后把临时代码仓提交干净，方便同一场景里继续建新的写任务。"""
+    _git(w.code_repo, "add", "-A")
+    _git(w.code_repo, "commit", "-q", "-m", msg)
+
+
+def _run_ordinary(w: World, role: str, prompt: str) -> dict[str, Any]:
+    """派一个普通任务（explore / implement / test）并跑完一轮。"""
+    created = w.svc.create_task(role=role, prompt=prompt, workdir=str(w.code_repo))
+    assert "plan_precheck" not in created
+    res = w.svc.run_turn(created["task_id"], 1)
+    assert res["status"] == "completed", res
+    return res
+
+
+def _run_code_review(w: World, source_tid: str) -> dict[str, Any]:
+    """给已完成写任务派代码评审，确认走两路而不是三路。"""
+    spawned_at = len(w.spawned)
+    created = w.svc.create_task(
+        role="code_review",
+        prompt="请做代码评审。",
+        workdir=str(w.code_repo),
+        source_task_id=source_tid,
+    )
+    res = w.svc.run_turn(created["task_id"], 1)
+    assert res["status"] == "completed", res
+    summary = res.get("summary") or {}
+    assert "dual_review" in summary and "triple_review" not in summary
+    kids = w.spawned[spawned_at:]
+    assert len(kids) == 2 and {lane for lane, _wid, _turn in kids} == {""}
+    return res
+
+
+def _assert_rule_numbering_and_pasting(
+    w: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tag: str
+) -> None:
+    """并存表「规则编号」和「规则库已编号、mcp 是新代码时，hook 提醒和任务开场贴什么」两格。"""
+    # 1. 规则编号已生效、不退：规则仓按编号读出 7 条规则，编号不因开关改变。
+    book = rb.load_rule_book(w.rules_repo)
+    assert sorted(book.rules) == sorted(RULES)
+
+    # 2. 造一个带编号规则和编号引用字典的临时仓，验 hook 提醒与任务开场贴正文。
+    repo = tmp_path / f"numbered_hook_{tag}"
+    rules_dir = repo / "rules"
+    rules_dir.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    (repo / "AGENTS.md").write_text(
+        '# Repo\n\n<!-- rule-dict:index:start src="rules/rule_dictionary.md" -->\n'
+        '<!-- rule-dict:index:end -->\n',
+        encoding="utf-8",
+    )
+    long_body = "这一条规则特别长用来测试超出上限时进合并行而后面短条目照贴。" * 14
+    (rules_dir / "01_rules.md").write_text(
+        f"- 第 57 条：{RULES[57]}\n"
+        f"- 第 60 条：{long_body}\n"
+        f"- 第 68 条：{RULES[68]}\n",
+        encoding="utf-8",
+    )
+    cfg = {
+        "version": 1,
+        "fresh_calls": 50,
+        "notes": {"block": "先核对再重试。", "stop": "交活自查。", "danger": "红线拒绝。"},
+        "edit_code": {
+            "code_exts": [".py"],
+            "code_names": ["Makefile"],
+            "config_exts": [".yaml"],
+            "draft_dirs": ["wip"],
+        },
+        "wrappers": {},
+        "command_triggers": [],
+        "deny": [],
+    }
+    (rules_dir / "rule_dictionary.md").write_text(
+        "# 规则字典\n\n"
+        "<!-- rule-dict:index:start -->\n- 改代码 `edit_code`：第 57、60、68 条\n<!-- rule-dict:index:end -->\n\n"
+        '<!-- rule-dict:entry id="edit_code" triggers="edit_code" roles="implement,test" block_first="true" attach_tldr="false" -->\n'
+        "### 改代码\n`rules/01_rules.md`：第 57、60、68 条\n"
+        "<!-- rule-dict:entry:end -->\n\n"
+        "<!-- rule-dict:config:start -->\n```json\n"
+        + json.dumps(cfg, ensure_ascii=False)
+        + "\n```\n<!-- rule-dict:config:end -->\n",
+        encoding="utf-8",
+    )
+
+    # hook 提醒：放得下时三条正文全贴，没有合并行。
+    cache_dir = tmp_path / f"hook_cache_{tag}"
+    cache_dir.mkdir()
+    monkeypatch.setenv("PRINCIPLE_REMINDER_MODE", "enforce")
+    payload = json.dumps(
+        {
+            "toolCall": {"id": "tc-1", "name": "edit_file", "args": {"Path": str(repo / "src/a.py")}},
+            "conversationId": f"conv-{tag}",
+            "cwd": str(repo),
+        }
+    )
+    out = json.loads(ph.handle_hook("agy-pre-tool", payload, cache_dir=str(cache_dir)))
+    assert out["decision"] == "deny"
+    reason = out["reason"]
+    for rid in (57, 60, 68):
+        assert f"- 第 {rid} 条：" in reason
+    assert rdm._MERGED_LINE_PREFIX not in reason
+
+    # 任务开场：三条正文全贴。
+    found = rules_mod.discover_repo_rules(repo, repo, role="implement")
+    preamble = rules_mod.build_rules_preamble(found, driver="claude")
+    for rid in (57, 60, 68):
+        assert f"- 第 {rid} 条：" in preamble
+    assert rdm._MERGED_LINE_PREFIX not in preamble
+
+    # 超出上限：第 60 条太大放不下进合并行，后面较短的第 68 条照贴，合并行写明文件名和第 60 条。
+    small = rdm.expand_rule_ids(
+        "`rules/01_rules.md`：第 57、60、68 条",
+        rules_dir,
+        budget=420,
+        exclude_files=("rule_dictionary.md",),
+    )
+    assert f"- 第 57 条：{RULES[57]}" in small
+    assert f"- 第 68 条：{RULES[68]}" in small
+    assert "- 第 60 条：" not in small
+    assert f"{rdm._MERGED_LINE_PREFIX}01_rules.md 第 60 条" in small
+    assert len(small.encode("utf-8")) <= 420
+
+
+def test_s2_col_master_gate_disabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """开关状态「总开关关」（即便 scheme 曾记成 triple）：送审两路、合入不拦、定期考试不跑、
+    状态查询显示关闭、旧 MCP 固定行照旧、规则编号与贴正文不受影响。"""
+    started = _record_periodic_spawns(monkeypatch)
+    w = World(tmp_path / "w", monkeypatch)
+    w.enable_triple()
+    assert w.gate("disable") == 0
+    # 启用前 seed_exams 留下的到期表行先清掉，验关掉总开关后不会再建行也不会起考试。
+    with w.db.immediate() as conn:
+        conn.execute("DELETE FROM plan_exam_due")
+
+    st = _gate_status(w)
+    assert st["enabled"] is False and st["scheme"] == "triple"
+    assert _plan_scheme(w) == "legacy"
+    assert _review_status(w, plan=str(w.plan))["reviews"] == []
+
+    # 送审第 1 部分（含文件名）：不做程序检查，走两路。
+    w.write_plan(plan_text(purpose=(S_FILENAME, S_THIRD)))
+    r1 = w.submit(1)
+    assert r1.row["scheme"] != "triple" and r1.row["status"] == "converged"
+    assert "dual_review" in r1.summary and "triple_review" not in r1.summary
+
+    # 送审第 2 部分（另起一份未审第 1 部分的计划）：不查第 1 部分，直接两路通过。
+    w.write_plan(plan_text(), rel="wip/p2_only.md")
+    r2 = w.submit(2, rel="wip/p2_only.md")
+    assert r2.row["status"] == "converged" and "dual_review" in r2.summary
+
+    # 旧 MCP 会话固定行：照旧两路，不做程序检查。
+    rf = w.submit(1, fixed_lines=True)
+    assert rf.row["status"] == "converged" and "dual_review" in rf.summary
+
+    # 合入代码：总开关关着，不传计划路径也放行。
+    tid, sha = w.write_task("print('disabled')\n")
+    assert w.apply(tid, sha, rel=None) == "applied"
+    _commit_code_repo(w)
+
+    # 派实现、测试任务：不拦；代码评审：两路。
+    _run_ordinary(w, "implement", "实现一个小改动")
+    _run_ordinary(w, "test", "补一个测试")
+    tid_cr, _ = w.write_task("print('cr')\n")
+    _run_code_review(w, tid_cr)
+
+    # 定期考试：总开关关着不跑，也不建到期表行。
+    assert started == []
+    with w.db.readonly() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM plan_exam_due").fetchone()[0] == 0
+
+    _assert_rule_numbering_and_pasting(w, tmp_path, monkeypatch, "disabled")
+
+
+def test_s2_col_flag_off_legacy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """并存表第 1 列「标记关着」（总开关开着、方案是 legacy）：逐格验证。"""
+    started = _record_periodic_spawns(monkeypatch)
+    w = World(tmp_path / "w", monkeypatch)
+
+    st = _gate_status(w)
+    assert st["enabled"] is True and st["scheme"] == "legacy"
+    assert _plan_scheme(w) == "legacy"
+    assert _review_status(w, plan=str(w.plan))["reviews"] == []
+
+    # 送审第 1 部分（含文件名）：两路，不做程序检查。
+    w.write_plan(plan_text(purpose=(S_FILENAME, S_THIRD)))
+    r1 = w.submit(1)
+    assert r1.row["scheme"] != "triple" and r1.row["status"] == "converged"
+    assert "dual_review" in r1.summary and "triple_review" not in r1.summary
+
+    # 送审第 2 部分（新文件，第 1 部分完全没审过）：不查第 1 部分，直接两路通过。
+    w.write_plan(plan_text(), rel="wip/p2_only.md")
+    r2 = w.submit(2, rel="wip/p2_only.md")
+    assert r2.row["status"] == "converged" and "dual_review" in r2.summary
+
+    # 合入代码：只查第 2 部分（只审过第 2 部分的放行，没审第 2 部分的拦下）。
+    tid_block, sha_block = w.write_task("print('block')\n")
+    assert w.apply(tid_block, sha_block, rel=REL) != "applied"
+    tid_ok, sha_ok = w.write_task("print('legacy_ok')\n")
+    assert w.apply(tid_ok, sha_ok, rel="wip/p2_only.md") == "applied"
+    _commit_code_repo(w)
+
+    # 旧 MCP 会话固定行：照旧两路，不做程序检查。
+    rf = w.submit(1, fixed_lines=True)
+    assert rf.row["status"] == "converged" and "dual_review" in rf.summary
+
+    # 派实现、测试任务：不拦；代码评审：两路。
+    _run_ordinary(w, "implement", "实现改动")
+    _run_ordinary(w, "test", "补测试")
+    tid_cr, _ = w.write_task("print('cr_legacy')\n")
+    _run_code_review(w, tid_cr)
+
+    # 定期考试：标记关着不跑。
+    assert started == []
+    with w.db.readonly() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM plan_exam_due").fetchone()[0] == 0
+
+    _assert_rule_numbering_and_pasting(w, tmp_path, monkeypatch, "legacy")
+
+
+def test_s2_col_flag_on_legacy_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """并存表第 2 列「标记开着，启用前已送审的计划」：逐格验证。"""
+    started = _record_periodic_spawns(monkeypatch)
+    w = World(tmp_path / "w", monkeypatch)
+
+    # 启用前先送审过一次第 1 部分，让这份计划定性为旧计划。
+    r0 = w.submit(1)
+    assert r0.row["status"] == "converged" and "dual_review" in r0.summary
+    assert started == []
+
+    w.enable_triple()
+    st = _gate_status(w)
+    assert st["enabled"] is True and st["scheme"] == "triple"
+    assert _plan_scheme(w, REL) == "legacy"
+    assert _review_status(w, plan=str(w.plan))["reviews"] == []
+
+    # 送审第 1 部分（改出文件名）：旧计划仍走两路，不做程序检查。
+    w.write_plan(plan_text(purpose=(S_FILENAME, S_THIRD)))
+    r1 = w.submit(1)
+    assert r1.row["scheme"] != "triple" and r1.row["status"] == "converged"
+    assert "dual_review" in r1.summary and "triple_review" not in r1.summary
+
+    # 送审第 2 部分（改了第 1 部分，未走新审核）：旧计划不查第 1 部分，直接两路通过。
+    w.write_plan(plan_text(purpose=(S_FILENAME, S_THIRD_CHANGED)))
+    r2 = w.submit(2)
+    assert r2.row["scheme"] != "triple" and r2.row["status"] == "converged"
+    assert "dual_review" in r2.summary
+
+    # 合入代码：只查第 2 部分（第 1 部分没过三路，但第 2 部分旧办法过了就放行）。
+    tid, sha = w.write_task("print('old_plan_ok')\n")
+    assert w.apply(tid, sha, rel=REL) == "applied"
+    _commit_code_repo(w)
+
+    # 旧 MCP 会话固定行：对旧计划照旧两路，不做程序检查。
+    rf = w.submit(1, fixed_lines=True)
+    assert rf.row["scheme"] != "triple" and rf.row["status"] == "converged"
+    assert "dual_review" in rf.summary
+
+    # 派实现、测试任务：不拦；代码评审：两路。
+    _run_ordinary(w, "implement", "实现旧计划改动")
+    _run_ordinary(w, "test", "补旧计划测试")
+    tid_cr, _ = w.write_task("print('cr_old_plan')\n")
+    _run_code_review(w, tid_cr)
+
+    # 定期考试：标记开着照常跑（已被记录函数截住，不真起进程）。
+    assert len(started) > 0
+    assert all("plan-exam" in s["cmd"] and "--periodic" in s["cmd"] for s in started)
+
+    _assert_rule_numbering_and_pasting(w, tmp_path, monkeypatch, "on_old_plan")
+
+
+def test_s2_col_flag_on_new_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """并存表第 3 列「标记开着，新计划」：逐格验证。"""
+    started = _record_periodic_spawns(monkeypatch)
+    w = World(tmp_path / "w", monkeypatch)
+    w.enable_triple()
+
+    st = _gate_status(w)
+    assert st["enabled"] is True and st["scheme"] == "triple"
+    assert _plan_scheme(w, REL) == "triple"
+
+    # 送审第 2 部分：第 1 部分没通过不收，不派模型。
+    rp2_early = w.submit(2)
+    assert rp2_early.row["status"] == "part1_not_passed" and rp2_early.spawned == []
+
+    # 送审第 1 部分（含文件名）：程序先查，退回，不派模型。
+    w.write_plan(plan_text(purpose=(S_FILENAME, S_THIRD)))
+    rp1_bad = w.submit(1)
+    assert rp1_bad.row["scheme"] == "triple" and rp1_bad.row["status"] == "precheck_rejected"
+    assert rp1_bad.spawned == []
+
+    # 合入代码：第 1 部分没通过就拦（part1_not_converged 或 part1_not_reviewed）。
+    tid, sha = w.write_task("print('new_plan')\n")
+    assert w.apply(tid, sha, rel=REL) in ("part1_not_reviewed", "part1_not_converged")
+
+    # 改好后送审第 1 部分：走三路并通过。
+    w.write_plan(plan_text())
+    rp1 = w.submit(1)
+    assert rp1.row["scheme"] == "triple" and rp1.row["status"] == "converged", rp1.row["reason"]
+    assert "triple_review" in rp1.summary and "dual_review" not in rp1.summary
+    assert {lane for lane, _wid, _turn in rp1.spawned} == set(prv.REVIEW_LANES)
+
+    # 状态查询：`plan-review status --plan` 查得到各部分最近一条三路记录（第 1 部分已过，第 2 部分曾被拒）。
+    rst = _review_status(w, plan=str(w.plan))
+    by_part = {int(r["plan_part"]): r for r in rst["reviews"]}
+    assert by_part[1]["review_id"] == rp1.review_id and by_part[1]["status"] == "converged"
+    assert by_part[2]["review_id"] == rp2_early.review_id and by_part[2]["status"] == "part1_not_passed"
+
+    # 合入代码：第 1 部分过了、第 2 部分之前只有被拒的 part1_not_passed 记录 → 拦在 review_not_converged。
+    assert w.apply(tid, sha, rel=REL) == "review_not_converged"
+
+    # 送审第 2 部分：第 1 部分已过，收并走三路通过；两部分都过后合入放行。
+    rp2 = w.submit(2)
+    assert rp2.row["scheme"] == "triple" and rp2.row["status"] == "converged", rp2.row["reason"]
+    assert "triple_review" in rp2.summary
+    assert w.apply(tid, sha, rel=REL) == "applied"
+    _commit_code_repo(w)
+
+    # 再验改过第 1 部分时合入拦在 part1_changed_after_review（两部分都查）。
+    w.write_plan(plan_text(purpose=(S_BAD, S_THIRD_CHANGED)))
+    tid2, sha2 = w.write_task("print('new_plan_2')\n")
+    assert w.apply(tid2, sha2, rel=REL) == "part1_changed_after_review"
+
+    # 旧 MCP 会话固定行：对新计划一样识别、一样程序检查、一样拦第 2 部分、一样走三路。
+    fixed_rel = "wip/old_mcp_new/plan.md"
+    w.write_plan(plan_text(purpose=(S_FILENAME, S_THIRD)), rel=fixed_rel)
+    rf_rej = w.submit(1, rel=fixed_rel, fixed_lines=True)
+    assert rf_rej.row["scheme"] == "triple" and rf_rej.row["status"] == "precheck_rejected"
+    assert rf_rej.spawned == []
+    rf_p2 = w.submit(2, rel=fixed_rel, fixed_lines=True)
+    assert rf_p2.row["status"] == "part1_not_passed" and rf_p2.spawned == []
+    w.write_plan(plan_text(), rel=fixed_rel)
+    rf_ok = w.submit(1, rel=fixed_rel, fixed_lines=True)
+    assert rf_ok.row["scheme"] == "triple" and rf_ok.row["status"] == "converged", rf_ok.row["reason"]
+    assert "triple_review" in rf_ok.summary
+
+    # 从未送过第 2 部分的新计划（第 1 部分已通过）：合入拦在 part2_not_reviewed。
+    p1_only_rel = "wip/p1_only/plan.md"
+    w.write_plan(plan_text(), rel=p1_only_rel)
+    assert w.submit(1, rel=p1_only_rel).row["status"] == "converged"
+    assert w.apply(tid2, sha2, rel=p1_only_rel) == "part2_not_reviewed"
+
+    # 派实现、测试任务：不拦；代码评审：两路。
+    _run_ordinary(w, "implement", "实现新计划改动")
+    _run_ordinary(w, "test", "补新计划测试")
+    tid_cr, _ = w.write_task("print('cr_new_plan')\n")
+    _run_code_review(w, tid_cr)
+
+    # 定期考试：照常跑（已被记录函数截住）。
+    assert len(started) > 0
+    assert all("plan-exam" in s["cmd"] and "--periodic" in s["cmd"] for s in started)
+
+    _assert_rule_numbering_and_pasting(w, tmp_path, monkeypatch, "on_new_plan")
+
+
+def test_s2_col_toggled_off_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """并存表第 4 列「开了又关」：逐格验证。"""
+    started = _record_periodic_spawns(monkeypatch)
+    w = World(tmp_path / "w", monkeypatch)
+    w.enable_triple()
+
+    # 先在开着期间用三路审完一份新计划的两部分。
+    rp1 = w.submit(1)
+    assert rp1.row["scheme"] == "triple" and rp1.row["status"] == "converged"
+    rp2 = w.submit(2)
+    assert rp2.row["scheme"] == "triple" and rp2.row["status"] == "converged"
+    assert len(started) > 0  # 开着期间定期考试触发过
+
+    # 关掉标记（回到 legacy）。
+    assert w.gate("set-scheme", scheme="legacy") == 0
+    st = _gate_status(w)
+    assert st["enabled"] is True and st["scheme"] == "legacy"
+    assert _plan_scheme(w, REL) == "legacy"
+    # 状态查询仍能只读看到之前三路审过的记录。
+    rst = _review_status(w, plan=str(w.plan))
+    assert len(rst["reviews"]) == 2
+
+    # 合入代码：三路审过的记录照样有效，直接放行。
+    tid_tri, sha_tri = w.write_task("print('triple_record_still_valid')\n")
+    assert w.apply(tid_tri, sha_tri, rel=REL) == "applied"
+    journal = w.db.get_latest_apply_journal_for_turn(tid_tri, 1, applied_only=True)
+    assert journal is not None
+    with w.db.readonly() as conn:
+        raw = conn.execute(
+            "SELECT plan_paths_json FROM apply_journals WHERE journal_id=?", (journal["journal_id"],)
+        ).fetchone()["plan_paths_json"]
+    assert json.loads(raw)[0]["scheme"] == "triple"
+    _commit_code_repo(w, "applied_triple")
+
+    # 合入代码：只查第 2 部分（另起一份只审第 2 部分的计划，第 1 部分没审过也能合入）。
+    w.write_plan(plan_text(), rel="wip/after_off.md")
+    r_p2 = w.submit(2, rel="wip/after_off.md")
+    assert r_p2.row["scheme"] != "triple" and r_p2.row["status"] == "converged"
+    assert "dual_review" in r_p2.summary
+    tid_p2, sha_p2 = w.write_task("print('part2_only_after_off')\n")
+    assert w.apply(tid_p2, sha_p2, rel="wip/after_off.md") == "applied"
+    _commit_code_repo(w, "applied_p2")
+
+    # 送审第 1 部分（含文件名）：两路，不做程序检查。
+    w.write_plan(plan_text(purpose=(S_FILENAME, S_THIRD)))
+    r_p1 = w.submit(1)
+    assert r_p1.row["scheme"] != "triple" and r_p1.row["status"] == "converged"
+    assert "dual_review" in r_p1.summary and "triple_review" not in r_p1.summary
+
+    # 旧 MCP 会话固定行：照旧两路，不做程序检查。
+    rf = w.submit(1, fixed_lines=True)
+    assert rf.row["scheme"] != "triple" and rf.row["status"] == "converged"
+    assert "dual_review" in rf.summary
+
+    # 派实现、测试任务：不拦；代码评审：两路。
+    _run_ordinary(w, "implement", "关掉后实现改动")
+    _run_ordinary(w, "test", "关掉后补测试")
+    tid_cr, _ = w.write_task("print('cr_after_off')\n")
+    _run_code_review(w, tid_cr)
+
+    # 定期考试：把到期表清回立即到期且没开考过，再跑普通任务 → 关掉后不跑。
+    started.clear()
+    with w.db.immediate() as conn:
+        conn.execute("UPDATE plan_exam_due SET next_due_at=0, last_started_at=NULL")
+    _run_ordinary(w, "explore", "关掉后跑普通任务检查定期考试")
+    assert started == []
+
+    _assert_rule_numbering_and_pasting(w, tmp_path, monkeypatch, "toggled_off")
+
+
+def test_s2_single_model_across_coexistence_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """并存表「只剩一个模型」一行覆盖全部四列和总开关关：旧办法降为一路能通过，
+    新计划停下告诉使用者（lanes_incomplete）、不算通过。"""
+    _record_periodic_spawns(monkeypatch)
+    w = World(tmp_path / "single", monkeypatch, review_workers=["opus_acc01"])
+
+    # 1. 标记关着（legacy）：降为一路，能通过。
+    r_off = w.submit(1)
+    assert r_off.row["status"] == "converged" and r_off.row["converged"] == 1
+    assert r_off.row["single_lane_reason"] == prv.SINGLE_LANE_POOL_DEGRADED
+
+    # 2. 总开关关：同样降为一路，能通过。
+    assert w.gate("disable") == 0
+    r_dis = w.submit(1)
+    assert r_dis.row["status"] == "converged" and r_dis.row["converged"] == 1
+    assert r_dis.row["single_lane_reason"] == prv.SINGLE_LANE_POOL_DEGRADED
+
+    # 3. 标记开着，启用前已送审的旧计划（REL 在第 1 步送审过）：降为一路，能通过。
+    w.enable_triple()
+    assert _plan_scheme(w, REL) == "legacy"
+    r_old = w.submit(1)
+    assert r_old.row["status"] == "converged" and r_old.row["converged"] == 1
+    assert r_old.row["single_lane_reason"] == prv.SINGLE_LANE_POOL_DEGRADED
+
+    # 4. 标记开着，新计划：停下告诉使用者，不算通过。
+    new_rel = "wip/single_new/plan.md"
+    w.write_plan(plan_text(), rel=new_rel)
+    assert _plan_scheme(w, new_rel) == "triple"
+    r_new = w.submit(1, rel=new_rel)
+    assert r_new.row["scheme"] == "triple"
+    assert r_new.row["status"] == "lanes_incomplete" and r_new.row["converged"] == 0
+    assert w.part_state(1, rel=new_rel) != prv.PART_STATE_PASSED
+    notices = w.db.list_plan_notices()
+    assert any(n["kind"] == "lanes_incomplete" for n in notices)
+
+    # 5. 开了又关：再送审降为一路，能通过。
+    assert w.gate("set-scheme", scheme="legacy") == 0
+    r_back = w.submit(1, rel=new_rel)
+    assert r_back.row["status"] == "converged" and r_back.row["converged"] == 1
+    assert r_back.row["single_lane_reason"] == prv.SINGLE_LANE_POOL_DEGRADED
+
+
+# ---------------------------------------------------------------------------
+# 场景 4：用 62f3bff 的旧代码打开升级过的库（能读、能审、能合入）
+# ---------------------------------------------------------------------------
+
+_OLD_62F3BFF_SCRIPT = textwrap.dedent(
+    """
+    import json
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    import agent_broker
+    from agent_broker.adapters.base import LaunchPlan, ParsedTurnResult
+    from agent_broker.db import BrokerDBError, query_latest_plan_review_for_plan
+    from agent_broker.git_ops import capture_immutable_artifact, create_worktree
+    from agent_broker.models import AttemptStatus, ErrorCode
+    from agent_broker.plan_review import is_plan_review_converged
+    from agent_broker.proc import compute_cred_fingerprint
+    from agent_broker.runner import BrokerService
+
+    args = json.loads(sys.argv[1])
+    expected_src = Path(args["expected_src"]).resolve()
+    loaded = Path(agent_broker.__file__).resolve()
+    assert loaded.is_relative_to(expected_src), f"loaded {loaded} not under {expected_src}"
+    assert not (expected_src / "agent_broker" / "plan_triple.py").exists()
+
+    svc = BrokerService(config_path=Path(args["cfg_path"]), state_dir=Path(args["state_dir"]))
+    cfg, warns = svc.load_config()
+    assert warns == [], warns
+
+    # 1. 能读：打开升级过的库，读任务列表、三路结果、开关和新状态行。
+    tasks = svc.db.list_tasks()
+    task_ids = {t["task_id"] for t in tasks}
+    assert args["triple_p1_tid"] in task_ids and args["triple_p2_tid"] in task_ids
+    triple_res = svc.get_result(args["triple_p2_tid"], 1)
+    assert triple_res["status"] == "completed"
+    enabled, shared_dict = svc.db.get_plan_gate_settings()
+    assert enabled is True and bool(shared_dict)
+
+    # 旧代码的 is_plan_review_converged 只认 converged，读到新状态一律当没通过。
+    rej_row = svc.db.get_plan_review(args["rejected_tid"], 1)
+    assert rej_row is not None and rej_row["status"] == "precheck_rejected"
+    assert is_plan_review_converged(dict(rej_row)) is False
+
+    # 2. 能审（旧办法两路）：注册假 adapter 并拦截子任务在同进程跑，不调真模型。
+    ok_reply = "旧代码两路审核通过。\\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用"
+
+    class _OldMockAdapter:
+        def __init__(self, driver_id):
+            self.driver_id = driver_id
+            self.declared_buckets = frozenset({"default", "gemini", "3p"})
+
+        def probe_quota(self, *a, **kw):
+            raise NotImplementedError
+
+        def prepare_pinned_execution(
+            self, driver, account, worker, role_mode, workdir, prompt, attempt_id, pin_dir, **kw
+        ):
+            payload = json.dumps({"reply": ok_reply, "session_id": f"old-{worker.worker_id}"}, ensure_ascii=False)
+            env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": os.environ.get("PYTHONPATH", "")}
+            return LaunchPlan(
+                cmd=[sys.executable, "-c", f"import sys; sys.stdout.write({payload!r})"],
+                cwd=str(workdir),
+                env=env,
+                cred_paths=[],
+                expected_cred_fingerprint=compute_cred_fingerprint([]),
+                pinned_dir=str(pin_dir),
+            )
+
+        def parse_turn_output(
+            self, stdout_text, stderr_text, exit_code, expected_model, extra_forbidden=(),
+            *, is_code_review=False, allow_fable=False,
+        ):
+            spec = json.loads(stdout_text)
+            reply = spec["reply"]
+            return ParsedTurnResult(
+                ok=True,
+                summary_text=reply[:4000],
+                session_id=spec.get("session_id"),
+                resolved_model=expected_model,
+                final_reply_text=reply,
+            )
+
+    for driver_id in args["drivers"]:
+        svc.registry.register(_OldMockAdapter(driver_id))
+
+    import agent_broker.runner as runner_mod
+    orig_popen = runner_mod.subprocess.Popen
+    spawned_children = []
+
+    class _InProcessChild:
+        def __init__(self, cmd):
+            self.pid = os.getpid()
+            at = cmd.index("run")
+            child_id = cmd[at + 1]
+            turn_no = int(cmd[at + 2])
+            worker_id = cmd[cmd.index("--worker") + 1]
+            spawned_children.append((child_id, worker_id))
+            svc.run_turn(child_id, turn_no, worker=worker_id)
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    def _dispatch(cmd, *a, **kw):
+        if isinstance(cmd, list) and "agent_broker.cli" in cmd and "run" in cmd:
+            return _InProcessChild(cmd)
+        return orig_popen(cmd, *a, **kw)
+
+    runner_mod.subprocess.Popen = _dispatch
+
+    created_rev = svc.create_task(
+        role="plan_review",
+        prompt="旧代码两路审第 2 部分。",
+        workdir=args["plan_repo"],
+        plan_path=args["old_review_rel"],
+        plan_part=2,
+    )
+    rev_tid = created_rev["task_id"]
+    rev_res = svc.run_turn(rev_tid, 1)
+    assert rev_res["status"] == "completed", rev_res
+    rev_summary = rev_res.get("summary") or {}
+    assert "dual_review" in rev_summary and len(spawned_children) == 2, (rev_summary, spawned_children)
+    rev_row = svc.db.get_plan_review(rev_tid, 1)
+    assert rev_row is not None and is_plan_review_converged(dict(rev_row)) is True
+
+    with svc.db.readonly() as conn:
+        latest = query_latest_plan_review_for_plan(conn, args["plan_root"], args["old_review_rel"], 2)
+    assert latest is not None and latest["review_task_id"] == rev_tid
+
+    # 3. 能合入：先验证新状态（precheck_rejected）的计划会被旧代码拦下，再验证两路审过的计划顺利合入。
+    wt_created = svc.create_task(role="implement", prompt="旧代码合入测试", workdir=args["code_repo"])
+    wtid = wt_created["task_id"]
+    task, _ = svc.db.get_task_and_turn(wtid)
+    wt_dir = Path(args["state_dir"]) / "worktrees" / wtid
+    create_worktree(Path(task["repo_root"]), task["base_oid"], wt_dir)
+    target = wt_dir / "src" / "app.py"
+    target.write_text("print('from_62f3bff')\\n", encoding="utf-8")
+    art = capture_immutable_artifact(wt_dir, task["base_oid"], Path(args["state_dir"]) / "artifacts" / f"{wtid}_t1")
+    claim = svc.db.claim_attempt(cfg, wtid, 1, os.getpid(), "old-runner")
+    assert claim.claimed and claim.attempt_id
+    svc.db.cas_start_running(claim.attempt_id, os.getpid(), "old-worker", 600)
+    svc.db.cas_complete_attempt(
+        claim.attempt_id,
+        status=AttemptStatus.COMPLETED,
+        summary={"text": "ok", "changed_files": art.changed_files, "diff_stat": art.diff_stat},
+        artifact_dir=str(art.artifact_dir),
+        patch_sha256=art.patch_sha256,
+        worktree_path=str(wt_dir),
+    )
+
+    rejected_blocked = False
+    try:
+        svc.worktree_action(
+            wtid,
+            "apply",
+            expected_patch_sha256=art.patch_sha256,
+            require_review_match=False,
+            plan_paths=[str(Path(args["plan_repo"]) / args["rejected_rel"])],
+        )
+    except BrokerDBError:
+        rejected_blocked = True
+    assert rejected_blocked is True
+
+    applied = svc.worktree_action(
+        wtid,
+        "apply",
+        expected_patch_sha256=art.patch_sha256,
+        require_review_match=False,
+        plan_paths=[str(Path(args["plan_repo"]) / args["old_review_rel"])],
+    )
+    assert applied["status"] == "applied", applied
+    assert (Path(args["code_repo"]) / "src" / "app.py").read_text(encoding="utf-8") == "print('from_62f3bff')\\n"
+
+    print(
+        json.dumps(
+            {
+                "loaded_file": str(loaded),
+                "rev_tid": rev_tid,
+                "wtid": wtid,
+                "dual_lanes": len(spawned_children),
+                "rejected_blocked": rejected_blocked,
+                "apply_status": applied["status"],
+            },
+            ensure_ascii=False,
+        )
+    )
+    """
+)
+
+
+def _archive_commit_src(commit: str, dest: Path) -> Path:
+    """用 `git archive <commit> src` 解到临时目录，不动工作区、不 checkout。"""
+    proc = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "archive", commit, "src"],
+        capture_output=True,
+        check=True,
+    )
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
+        tf.extractall(dest, filter="data")
+    src_dir = dest / "src"
+    assert (src_dir / "agent_broker" / "runner.py").is_file()
+    return src_dir
+
+
+def test_s4_old_62f3bff_code_opens_upgraded_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """用 62f3bff 的旧代码打开升级过的库：能读、能审（旧办法两路）、能合入；
+    切回新代码后也能正常读旧代码写入的记录。"""
+    if _git_text("cat-file", "-e", BASE_COMMIT + "^{commit}") is None:
+        pytest.skip(f"这里不是带 {BASE_COMMIT} 的 git 仓，无法提取旧代码 {BASE_COMMIT}")
+
+    _record_periodic_spawns(monkeypatch)
+    old_src = _archive_commit_src(BASE_COMMIT, tmp_path / "old_62f3bff")
+
+    # 父进程用当前新代码升级库，并写入新表、新列、三路通过记录和新状态记录。
+    w = World(tmp_path / "w", monkeypatch)
+    w.enable_triple()
+    rp1 = w.submit(1)
+    assert rp1.row["scheme"] == "triple" and rp1.row["status"] == "converged"
+    rp2 = w.submit(2)
+    assert rp2.row["scheme"] == "triple" and rp2.row["status"] == "converged"
+
+    rejected_rel = "wip/s4_rejected/plan.md"
+    w.write_plan(plan_text(purpose=(S_FILENAME, S_THIRD)), rel=rejected_rel)
+    r_rej = w.submit(1, rel=rejected_rel)
+    assert r_rej.row["status"] == "precheck_rejected"
+    w.db.add_plan_notice("info", "测试通知")
+
+    old_review_rel = "wip/s4_old_review/plan.md"
+    w.write_plan(plan_text(), rel=old_review_rel)
+
+    payload = {
+        "expected_src": str(old_src),
+        "cfg_path": str(w.svc.config_path),
+        "state_dir": str(w.state_dir),
+        "plan_repo": str(w.plan_repo),
+        "plan_root": w.root,
+        "code_repo": str(w.code_repo),
+        "drivers": list(_t10.DRIVERS),
+        "triple_p1_tid": rp1.task_id,
+        "triple_p2_tid": rp2.task_id,
+        "rejected_tid": r_rej.task_id,
+        "rejected_rel": rejected_rel,
+        "old_review_rel": old_review_rel,
+    }
+    child_env = dict(os.environ)
+    child_env["PYTHONPATH"] = str(old_src)
+    child_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", _OLD_62F3BFF_SCRIPT, json.dumps(payload, ensure_ascii=False)],
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, f"62f3bff 子进程失败:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+    out = json.loads(lines[-1])
+    assert out["dual_lanes"] == 2
+    assert out["rejected_blocked"] is True
+    assert out["apply_status"] == "applied"
+    assert (w.code_repo / "src" / "app.py").read_text(encoding="utf-8") == "print('from_62f3bff')\n"
+
+    # 切回新代码读同一个库：能读到旧代码刚写的审核行和合入日志，且新表记录完好。
+    old_rev_row = w.db.get_plan_review(out["rev_tid"], 1)
+    assert old_rev_row is not None and old_rev_row["status"] == "converged"
+    assert w.db.get_latest_apply_journal_for_turn(out["wtid"], 1, applied_only=True) is not None
+    assert len(w.db.get_lane_rows(rp2.review_id)) == 3
+
+
+# ---------------------------------------------------------------------------
+# 真实规则库只读量测（设置 AGENT_BROKER_REAL_RULES_REPO 才启用，不依赖本机路径常驻）
+# ---------------------------------------------------------------------------
+
+REAL_RULES_ENV = "AGENT_BROKER_REAL_RULES_REPO"
+_PASTED_RULE_RE = re.compile(r"(?m)^- 第 ([0-9]+) 条：")
+
+
+def _pasted_rule_ids(text: str) -> list[int]:
+    return [int(m.group(1)) for m in _PASTED_RULE_RE.finditer(text)]
+
+
+def _entry_ref_ids(entry: rdm.Entry) -> list[int]:
+    return list(rdm._extract_rule_ids_ordered(entry.body))
+
+
+def _assert_clean_expansion(text: str, label: str) -> None:
+    """确认没有降级合并行、作废/缺失/超时行。"""
+    for bad in (rdm._MERGED_LINE_PREFIX, "- 已作废：", "- 编号不存在：", "- 未找到：", "- 时间用完"):
+        assert bad not in text, f"{label} 出现了降级或缺失行：{bad}"
+
+
+def test_real_rule_library_pasting_measurement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """只读量测真实规则库的全部 hook 触发点（6 正常 + 4 被拒）和任务开场角色（7 个角色）。
+
+    核对每处贴出正文条数 == 引用编号数，且全部在 T5 的字节与字符上限内。
+    未设置环境变量 `AGENT_BROKER_REAL_RULES_REPO` 时跳过。
+    """
+    raw_repo = os.environ.get(REAL_RULES_ENV, "").strip()
+    if not raw_repo:
+        pytest.skip(f"未设置环境变量 {REAL_RULES_ENV}，跳过真实规则库只读量测")
+    real_repo = Path(raw_repo).expanduser().resolve()
+    assert real_repo.is_dir(), f"{REAL_RULES_ENV} 不是目录：{real_repo}"
+
+    rdict = rdm.load_dictionary_for(real_repo, real_repo)
+    assert rdict is not None and rdict.config is not None, f"加载真实规则字典失败：{real_repo}"
+
+    # 只读统计规则文件里的编号条数。
+    catalog = rdm._load_rule_catalog(rdict.path.parent, exclude_files=(rdict.path.name,))
+    assert catalog is not None and catalog.is_numbered
+    total_rules = len(catalog.bodies)
+
+    cache_dir = tmp_path / "real_hook_cache"
+    cache_dir.mkdir()
+    monkeypatch.setenv("PRINCIPLE_REMINDER_MODE", "enforce")
+    monkeypatch.delenv("RULE_DICT_DISABLED", raising=False)
+
+    def _agy_pre(tool: str, args: dict[str, Any], conv: str) -> str:
+        payload = json.dumps(
+            {
+                "toolCall": {"id": "tc-1", "name": tool, "args": args},
+                "conversationId": conv,
+                "cwd": str(real_repo),
+                "workspacePaths": [str(real_repo)],
+            },
+            ensure_ascii=False,
+        )
+        obj = json.loads(ph.handle_hook("agy-pre-tool", payload, cache_dir=str(cache_dir)))
+        assert obj["decision"] == "deny", obj
+        return str(obj["reason"])
+
+    def _cl_pre(tool: str, tool_input: dict[str, Any], sid: str) -> str:
+        payload = json.dumps(
+            {
+                "session_id": sid,
+                "tool_name": tool,
+                "tool_input": tool_input,
+                "hook_event_name": "PreToolUse",
+                "cwd": str(real_repo),
+            },
+            ensure_ascii=False,
+        )
+        obj = json.loads(ph.handle_hook("claude-pre-tool", payload, cache_dir=str(cache_dir)))
+        hso = obj["hookSpecificOutput"]
+        assert hso["permissionDecision"] == "deny", obj
+        return str(hso["permissionDecisionReason"])
+
+    rows: list[dict[str, Any]] = []
+
+    def _check_hook(
+        label: str,
+        text: str,
+        entries: list[rdm.Entry],
+        *,
+        expected_first_rule: int | None = None,
+    ) -> None:
+        ref_count = sum(len(_entry_ref_ids(e)) for e in entries)
+        pasted = _pasted_rule_ids(text)
+        nbytes = len(text.encode("utf-8"))
+        nchars = len(text)
+        in_cap = nbytes <= rdm.MAX_REMINDER_BYTES and nchars <= rdm.MAX_REMINDER_CHARS
+        rows.append(
+            {
+                "group": "hook",
+                "name": label,
+                "ref_count": ref_count,
+                "pasted_count": len(pasted),
+                "bytes": nbytes,
+                "chars": nchars,
+                "first_rule": pasted[0] if pasted else None,
+                "in_cap": in_cap,
+            }
+        )
+        _assert_clean_expansion(text, label)
+        assert len(pasted) == ref_count, (label, len(pasted), ref_count)
+        assert nbytes <= rdm.MAX_REMINDER_BYTES, (label, nbytes, rdm.MAX_REMINDER_BYTES)
+        assert nchars <= rdm.MAX_REMINDER_CHARS, (label, nchars, rdm.MAX_REMINDER_CHARS)
+        if expected_first_rule is not None:
+            assert pasted and pasted[0] == expected_first_rule, (label, pasted[:3], expected_first_rule)
+
+    # 1. 六个正常 hook 触发点
+    edit_args = {"Path": str(real_repo / "src/sample.py"), "CodeContent": "x = 1\n"}
+    edit_reason = _agy_pre("edit_file", edit_args, "m-edit")
+    _check_hook("hook:edit_code", edit_reason, rdict.entries_for_trigger("edit_code"))
+
+    disp_args = {
+        "ServerName": "agent-broker",
+        "ToolName": "create_task",
+        "Arguments": json.dumps({"role": "implement", "workdir": str(real_repo), "prompt": "x"}),
+    }
+    _check_hook(
+        "hook:dispatch",
+        _agy_pre("call_mcp_tool", disp_args, "m-dispatch"),
+        rdict.entries_for_trigger("dispatch_subagent"),
+    )
+
+    ask_args = {"questions": [{"question": "选哪一个？", "options": ["甲", "乙"]}]}
+    _check_hook(
+        "hook:ask_user",
+        _agy_pre("ask_question", ask_args, "m-ask"),
+        rdict.entries_for_trigger("ask_user"),
+    )
+
+    # 交活自查：先对同会话重试一次 edit_file 放行以标记 edited，再触发 agy-stop。
+    retry_payload = json.dumps(
+        {
+            "toolCall": {"id": "tc-2", "name": "edit_file", "args": edit_args},
+            "conversationId": "m-edit",
+            "cwd": str(real_repo),
+            "workspacePaths": [str(real_repo)],
+        },
+        ensure_ascii=False,
+    )
+    assert json.loads(ph.handle_hook("agy-pre-tool", retry_payload, cache_dir=str(cache_dir)))["decision"] == "allow"
+    stop_payload = json.dumps(
+        {
+            "conversationId": "m-edit",
+            "continuationActive": False,
+            "terminationReason": "NO_TOOL_CALL",
+            "executionNum": 1,
+            "cwd": str(real_repo),
+        },
+        ensure_ascii=False,
+    )
+    stop_obj = json.loads(ph.handle_hook("agy-stop", stop_payload, cache_dir=str(cache_dir)))
+    assert stop_obj["decision"] == "continue", stop_obj
+    _check_hook("hook:stop_after_edit(交活自查)", str(stop_obj["reason"]), rdict.entries_for_trigger("stop_after_edit"))
+
+    _check_hook(
+        "hook:git_commit",
+        _agy_pre("run_command", {"CommandLine": 'git commit -m "fix"', "Cwd": str(real_repo)}, "m-commit"),
+        rdict.entries_for_trigger("git_commit_push"),
+    )
+
+    compact_payload = json.dumps(
+        {"session_id": "m-compact", "source": "compact", "hook_event_name": "SessionStart", "cwd": str(real_repo)},
+        ensure_ascii=False,
+    )
+    comp_obj = json.loads(ph.handle_hook("claude-compact", compact_payload, cache_dir=str(cache_dir)))
+    comp_ctx = str(comp_obj["hookSpecificOutput"]["additionalContext"])
+    _check_hook("hook:compact_resume", comp_ctx, rdict.entries_for_trigger("compact_resume"))
+
+    # 2. 四种被拒命令（同时验第一条是被违反的那条）
+    deny_by_id = {rule.id: rule for rule in rdict.config.deny}
+    deny_cases = [
+        ("deny:git_stash", "git_stash", lambda: _agy_pre("run_command", {"CommandLine": "git stash"}, "m-stash")),
+        ("deny:pkill -f", "kill_by_cmdline", lambda: _cl_pre("Bash", {"command": "pkill -f mkt_archiverd"}, "m-pkill")),
+        ("deny:rm", "rm_literal_abs", lambda: _agy_pre("run_command", {"CommandLine": 'rm -rf "$DIR"/x'}, "m-rm")),
+        ("deny:署名行", "co_authored_by", lambda: _cl_pre("Bash", {"command": 'git commit -m "Co-Authored-By: X <x@y>"'}, "m-co")),
+    ]
+    for label, rule_id, trigger_fn in deny_cases:
+        drule = deny_by_id[rule_id]
+        entry = rdict.entry(drule.entry)
+        assert entry is not None, rule_id
+        _check_hook(label, trigger_fn(), [entry], expected_first_rule=drule.rule)
+
+    # 3. 七个任务开场角色
+    sec_header = "### Rule Dictionary Entries (role-specific)"
+    for role in ("planner", "implement", "test", "explore", "review", "code_review", "plan_review"):
+        role_entries = rdict.entries_for_role(role)
+        found = rules_mod.discover_repo_rules(real_repo, real_repo, role=role)
+        rd_entries = [r for r in found if r.kind == "rule_dict_entry"]
+        assert len(rd_entries) == len(role_entries), (role, len(rd_entries), len(role_entries))
+
+        per_entry_details: list[dict[str, Any]] = []
+        for entry_spec, discovered in zip(role_entries, rd_entries):
+            content = discovered.inline_content or ""
+            ref_n = len(_entry_ref_ids(entry_spec))
+            pasted_n = len(_pasted_rule_ids(content))
+            ebytes = len(content.encode("utf-8"))
+            echars = len(content)
+            _assert_clean_expansion(content, f"preamble:{role}:{entry_spec.id}")
+            assert pasted_n == ref_n, (role, entry_spec.id, pasted_n, ref_n)
+            assert ebytes <= rules_mod.ROLE_ENTRY_MAX_BYTES, (
+                role, entry_spec.id, ebytes, rules_mod.ROLE_ENTRY_MAX_BYTES
+            )
+            per_entry_details.append(
+                {
+                    "entry": entry_spec.id,
+                    "ref_count": ref_n,
+                    "pasted_count": pasted_n,
+                    "bytes": ebytes,
+                    "chars": echars,
+                    "in_cap": ebytes <= rules_mod.ROLE_ENTRY_MAX_BYTES,
+                }
+            )
+
+        pre = rules_mod.build_rules_preamble(found, driver="claude")
+        start = pre.index(sec_header)
+        end = pre.find("\n\n---\n\n", start)
+        sec = pre[start: end if end >= 0 else len(pre)]
+        body = sec[len(sec_header) + 2:]
+        total_ref = sum(d["ref_count"] for d in per_entry_details)
+        total_pasted = len(_pasted_rule_ids(body))
+        total_bytes = len(body.encode("utf-8"))
+        total_chars = len(body)
+        _assert_clean_expansion(body, f"preamble:{role}")
+        assert total_pasted == total_ref, (role, total_pasted, total_ref)
+        assert total_bytes <= rules_mod.ROLE_ENTRIES_TOTAL_MAX_BYTES, (
+            role, total_bytes, rules_mod.ROLE_ENTRIES_TOTAL_MAX_BYTES
+        )
+        rows.append(
+            {
+                "group": "preamble",
+                "name": f"preamble:{role}",
+                "ref_count": total_ref,
+                "pasted_count": total_pasted,
+                "bytes": total_bytes,
+                "chars": total_chars,
+                "entries": per_entry_details,
+                "in_cap": total_bytes <= rules_mod.ROLE_ENTRIES_TOTAL_MAX_BYTES
+                and all(d["in_cap"] for d in per_entry_details),
+            }
+        )
+
+    print(
+        "\nREAL_RULE_LIBRARY_MEASUREMENT="
+        + json.dumps({"repo": str(real_repo), "total_rules": total_rules, "rows": rows}, ensure_ascii=False)
+    )
 
 
 # ---------------------------------------------------------------------------

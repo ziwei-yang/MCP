@@ -718,5 +718,5 @@ def test_quote_check_brief_wording_and_pass_rule_agree() -> None:
         assert pl.quote_check_passed({k: v for k, v in good.items() if k != key})[0] is False
     assert pl.quote_check_passed({**good, "q1": "否"})[0] is False
     assert pl.quote_check_passed(None)[0] is False and pl.quote_check_passed({})[0] is False
-    # 原话核对不是三路里的一路：子任务的 prompt 就是完整任务书。
-    assert pl.PROMPT_CARRIED_LANES == ("quote_check",)
+    # 原话核对和异议复核都不是三路里的一路：子任务的 prompt 就是完整任务书。
+    assert pl.PROMPT_CARRIED_LANES == ("quote_check", "recheck")

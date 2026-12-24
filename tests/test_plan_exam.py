@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 import time
 from typing import Any, Callable
 
@@ -830,32 +831,66 @@ def test_enable_requires_three_families(env: Env) -> None:
 
 
 def test_enable_rejected_when_exam_period_incomplete(env: Env) -> None:
+    """没考完的模型自己不拦启用（第 1 部分 12 步的口径）：只列出来；排不出三路才拦。"""
     _seed_three(env)
     key = K("adversary")
     env.run(key, FakeAsker({"adv-2-ok": None}))  # 只考完一部分，其余没跑成
     check = env.enable()
-    assert check["ok"] is False
-    assert any(key.label() in b and "一个考期都没考完过" in b for b in check["blockers"])
+    assert check["ok"] is False and check["distinct"] is False  # 反方没有考完整个考期的家族，排不出三路
+    assert any("三个不同家族" in b for b in check["blockers"])
+    unused = {(v["lane"], v["model_family"]): v["reason"] for v in check["not_used"]}
+    assert "一个考期都没考完过" in unused[(key.lane, key.family)]  # 没考完的进了 not_used，写着原因
     with env.db.readonly() as conn:
         result = pr.check_triple_enable_preconditions(conn, rules_repo=None, settings=SETTINGS)
-    assert any("一个考期都没考完过" in b for b in result.blockers)
+    assert any("三个不同家族" in b for b in result.blockers)
 
-    # 其余题待重新核对时也一样：没考完就不能启用。
+    # 其余题待重新核对时也一样：没考完不拦启用，拦的还是排不出三路。
     other = Env(env.tmp_path, name="state2")
     _seed_three(other)
     changed = _book({**RULES, 152: "这一条的正文改过了。"}, commit="c-new")
     report = other.run(key, FakeAsker(), book=changed)
     assert "adv-1-bad" in report.pending_recheck and report.advanced is False
-    assert other.enable()["ok"] is False
+    check = other.enable()
+    assert check["ok"] is False and check["distinct"] is False
+    assert any("三个不同家族" in b for b in check["blockers"])
+    assert check["not_used"]
 
 
 def test_enable_rejected_when_false_positives_over_limit(env: Env) -> None:
+    """误判超限的模型不用（第 1 部分 12 步）：列出来；反方没有别的合格家族，排不出三路才拦。"""
     _seed_three(env)
     env.seed_done(K("adversary"), fps=2, answers=200)  # 每百条 1 条，限度 0.5
     check = env.enable()
-    assert check["ok"] is False
-    assert any("误判 2 条" in b and "允许的 1 条" in b for b in check["blockers"])
-    assert env.enable(PlanReviewSettings(exam_max_false_positives=1.0))["ok"] is True
+    assert check["ok"] is False and check["distinct"] is False
+    assert any("三个不同家族" in b for b in check["blockers"])
+    unused = {(v["lane"], v["model_family"]): v["reason"] for v in check["not_used"]}
+    assert "误判 2 条" in unused[("adversary", "glm")] and "允许的 1 条" in unused[("adversary", "glm")]
+    assert env.enable(PlanReviewSettings(exam_max_false_positives=1.0))["ok"] is True  # 限度放宽就合格
+
+
+def test_enable_ignores_failed_or_unfinished_models_when_three_can_arrange(env: Env) -> None:
+    """启用只看排不排得出三路：考砸的、没考完的、没考过的都不拦，只在结果里列出来（第 1 部分 12 步）。"""
+    env.seed_program()
+    env.seed_done(K("forward1", "claude-opus", "opus-5"))
+    env.seed_done(K("forward1", "gemini-neon", "neon-1"))
+    env.seed_done(K("adversary", "glm", "glm-5"))
+    crashed = K("adversary", "minimax", "mm-1")
+    env.seed_done(crashed, miss=True)  # 考砸的：考完了，但考完的那个考期有漏判
+    unfinished = K("adversary", "deepseek", "ds-1")
+    env.run(unfinished, FakeAsker({"adv-2-ok": None}))  # 只考完一部分，整个考期没考完
+    never = K("adversary", "codex", "cx-1")
+    px.ensure_due_row(env.db, never, now=env.clock())  # 补建了行但一道题都没考
+    check = env.enable()
+    assert check["ok"] is True and check["blockers"] == [] and check["distinct"] is True
+    unused = {(v["lane"], v["model_family"]): v["reason"] for v in check["not_used"]}
+    assert "没判出来" in unused[(crashed.lane, crashed.family)]
+    assert "一个考期都没考完过" in unused[(unfinished.lane, unfinished.family)]
+    assert (never.lane, never.family) in unused
+    assert all(v["reason"] for v in check["not_used"])  # 每个没用上的都写明为什么
+    with env.db.readonly() as conn:
+        result = pr.check_triple_enable_preconditions(conn, rules_repo=None, settings=SETTINGS)
+    assert result.exam["ok"] is True and result.exam["distinct"] is True
+    assert not any("考" in b for b in result.blockers)  # 挡启用的是规则仓，不是考试
 
 
 def test_enable_requires_three_fully_examined_families(env: Env) -> None:
@@ -1068,6 +1103,22 @@ def test_stale_answer_marked_pending_and_not_run(env: Env) -> None:
     assert px.read_pending_recheck(env.state_dir) == {}
 
 
+def test_lane_with_no_papers_postpones_period(env: Env) -> None:
+    """这一路一题都开不了（题库里没有这一路的题）：推后一个考期，不再空起进程（4.11）。"""
+    key = K("checker", "glm", "glm-5")
+    env.papers = [p for p in env.papers if p.lane != "checker"]
+    report = env.run(key, FakeAsker(), trigger=px.TRIGGER_PERIODIC)
+    assert report.asked == [] and report.postponed is True
+    assert report.stopped == "这一路没有一份题可考"
+    due = env.due(key)
+    assert due["next_due_at"] == env.clock() + INTERVAL  # 设为「现在 + 一个考期」
+    assert due["period_start"] == report.period_start  # 考期不变，旧成绩留着
+    assert due["failed_starts"] == 0 and due["failed_paper"] is None  # 不算没跑成
+    assert env.notices() == []
+    report = env.run(key, FakeAsker(), trigger=px.TRIGGER_PERIODIC)  # 推后之后还没到期
+    assert report.asked == [] and report.postponed is False and report.stopped == "还没到期"
+
+
 # ------------------------------------------------------------------ 导入
 
 
@@ -1215,6 +1266,23 @@ def test_broker_asker_runs_exam_task_with_mock_worker(tmp_path: Path, monkeypatc
     assert workdir.parent == Path(svc.state_dir) / "plan_inputs" and repo not in workdir.parents
     assert tasks[0]["worker_id"] == "glm_acc01"
     assert json.loads(row["actual"])["batches"][0]["batch_no"] == 1
+
+
+def test_broker_asker_subprocess_runs_with_b_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """起 Python 子进程统一带 -B：不写 .pyc，和定期考试是同一个写法。"""
+    calls: list[list[str]] = []
+
+    class FakeProc:
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    monkeypatch.setattr(px.subprocess, "Popen", lambda cmd, **kw: calls.append(list(cmd)) or FakeProc())
+    service = type("S", (), {"config_path": tmp_path / "config.yaml", "state_dir": tmp_path / "state"})()
+    asker = px.BrokerAsker(service, None, "glm_acc01")
+    asker._run_subprocess("task-x", 3, "glm_acc01")
+    assert calls == [
+        [sys.executable, "-B", "-m", "agent_broker.cli", "run", "task-x", "3", "--worker", "glm_acc01"]
+    ]
 
 
 # ------------------------------------------------------------------ 命令行和通知

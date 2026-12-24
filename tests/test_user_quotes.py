@@ -1303,14 +1303,14 @@ def test_cli_plan_review_waive_prints_result(tmp_path: Path, monkeypatch: pytest
     buf = io.StringIO()
     with redirect_stdout(buf):
         rc = cli_mod.main(["plan-review", "waive", "--finding", str(sc.finding_id), "--quote", QUOTE,
-                           "--state-dir", str(tmp_path), "--json"])
+                           "--author-family", "claude-opus", "--state-dir", str(tmp_path), "--json"])
     payload = json.loads(buf.getvalue())
     assert rc == 0 and payload["action"] == "waive" and payload["released"] is True
     # 没放行的返回码不是 0，主会话的脚本不会把它当成放行了。
     buf2 = io.StringIO()
     with redirect_stdout(buf2):
         rc2 = cli_mod.main(["plan-review", "waive", "--finding", str(sc.finding_id), "--quote", "使用者已同意",
-                            "--state-dir", str(tmp_path)])
+                            "--author-family", "claude-opus", "--state-dir", str(tmp_path)])
     assert rc2 == 1 and "没放行" in buf2.getvalue()
     # status 照旧能用，并且多出各部分的状态。
     buf3 = io.StringIO()
@@ -1481,9 +1481,16 @@ def test_decide_writes_what_t12_judgment_reads(
         assert flow.finding(finding["id"])["status"] == ps.FINDING_STATUS_SETTLED
         assert out.rejudge["result"]["rejudged"] is True and flow.row(first)["status"] == "converged"
     else:
-        # 审核一边：这条回到未处理，继续挡着；只有使用者判「审核对」才算驳回过。
-        assert flow.finding(finding["id"])["status"] == ps.FINDING_STATUS_OPEN and out.rejudge is None
+        # 审核一边（审核对／规则没管到或没写清且算审核一边）：这条回到未处理，照样调一次重算，
+        # 让这一轮记录里的理由当场更新（挡不挡只由 T12 照表判）；只有使用者判「审核对」才算驳回过。
+        assert flow.finding(finding["id"])["status"] == ps.FINDING_STATUS_OPEN
+        assert out.rejudge is not None and out.rejudge["called"] is True
+        assert out.rejudge["result"]["rejudged"] is True and out.rejudge["result"]["passed"] is False
         assert flow.row(first)["status"] == "not_converged"
+        expected_reason = (
+            pl.BLOCK_REASON_REJECTED if decision == pl.USER_DECISION_REVIEWER else pl.BLOCK_REASON_MUST_FIX
+        )
+        assert expected_reason in str(flow.row(first)["reason"])
         assert verdict.rejected is (decision == pl.USER_DECISION_REVIEWER)
 
 
@@ -1578,3 +1585,55 @@ def test_quote_check_child_gets_full_brief_and_is_not_a_lane(tmp_path: Path, mon
     # 没跑成就是没跑成：不放行由调用方处理。
     failed = uq.dispatch_check_child(svc, request, run_child=lambda service, child_id, worker_id: None)
     assert failed.ran is False
+
+
+def test_cli_waive_and_decide_require_author_family(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """waive 和 decide 必须给 --author-family，不给直接报错，守死作者以外的一方核对。"""
+    import io
+    from contextlib import redirect_stderr
+
+    from agent_broker import cli as cli_mod
+
+    sc = _scene(tmp_path)
+    _pending_objection(sc)
+    _say(sc, QUOTE, ts=sc.t0 + 600)
+    monkeypatch.delenv("AGENT_BROKER_WORKER", raising=False)
+    for argv in (
+        ["plan-review", "waive", "--finding", str(sc.finding_id), "--quote", QUOTE, "--state-dir", str(tmp_path)],
+        ["plan-review", "decide", "--finding", str(sc.finding_id), "--quote", QUOTE, "--state-dir", str(tmp_path)],
+    ):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = cli_mod.main(argv)
+        assert rc == 2 and "--author-family" in err.getvalue()
+    # Python 入口不给 author_family 也直接拒绝、不挑模型。
+    no_author = _env(sc, FakeChecker(), author_family=None)
+    assert uq.waive(sc.db, no_author, finding_id=sc.finding_id, quote=QUOTE).outcome == uq.OUTCOME_REFUSED
+    assert uq.decide(sc.db, no_author, finding_id=sc.finding_id, quote=QUOTE).outcome == uq.OUTCOME_REFUSED
+
+
+def test_waive_word_count_over_limit_records_decided_char_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """原话放行「字数超过一页」那一条时调 plan_objection.record_decided_char_count，超过放行时字数照样退回。"""
+    import test_plan_settle as tps
+
+    flow = tps.Flow(tmp_path, monkeypatch)
+    filler = "这是一句专门用来凑够字数的普通句子。"
+    long_purpose = tuple([tps.S_THIRD] + [filler] * 200)
+    flow.write(tps._plan_text(purpose=long_purpose))
+    first = flow.submit()
+    assert first["status"] == "precheck_rejected", first["reason"]
+    finding = flow.one(first, source="program")
+    assert finding["locator"].startswith("字数超限｜")
+    _flow_say(tmp_path, QUOTE)
+
+    out = uq.waive(flow.db, _flow_env(flow, tmp_path, FakeChecker()), finding_id=finding["id"], quote=QUOTE)
+    assert out.released is True
+    detail = json.loads(flow.finding(finding["id"])["detail_json"] or "{}")
+    assert int(detail.get("decided_char_count") or 0) > 3000
+    # 字数不超过放行时的数：继续有效，不再退回。
+    assert flow.submit()["status"] == "converged"
+    # 字数超过放行时的数：照样退回。
+    flow.write(tps._plan_text(purpose=long_purpose + (filler,)))
+    assert flow.submit()["status"] == "precheck_rejected"

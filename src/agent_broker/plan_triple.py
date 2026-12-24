@@ -545,12 +545,14 @@ def run_lanes(
         reply_text = None
         if status == AttemptStatus.COMPLETED.value:
             reply_text = _lane_reply_text(service, ctx.review_id, lane, child_id)
+        # 只有没跑成（进程失败、空回答）才直接作废；第 1 轮回答没通过核对时先进补答（4.8），
+        # 等补答用完或续批结束仍不通过才记作废。
         valid = status == AttemptStatus.COMPLETED.value and bool((reply_text or "").strip())
         reason = ""
         if not valid:
             reason = f"这一路没跑成（{error_code or status}）"
         check = None
-        if valid and lane_context is not None:
+        if valid and lane_context is not None and cancelled:
             check = lane_answer_check(service, ctx, lane, child_id, lane_context)
             if check is not None and not check.ok:
                 valid = False
@@ -568,29 +570,31 @@ def run_lanes(
             error_code=str(error_code) if error_code else None,
             reply_text=reply_text,
         )
-        service.db.update_lane_status(
-            ctx.review_id,
-            lane,
-            "valid" if valid else "failed",
-            result={
-                "taskbook_version": ctx.taskbook_version,
-                "child_task_id": child_id,
-                "worker_id": worker_id,
-                "model_family": family,
-                "model": worker.model,
-                "converged": False,
-                "reason": reason,
-                "reply_text": reply_text,
-                "answer_check": check.to_dict() if check is not None else None,
-            },
-        )
+        if not valid or lane_context is None or cancelled:
+            service.db.update_lane_status(
+                ctx.review_id,
+                lane,
+                "valid" if valid else "failed",
+                result={
+                    "taskbook_version": ctx.taskbook_version,
+                    "child_task_id": child_id,
+                    "worker_id": worker_id,
+                    "model_family": family,
+                    "model": worker.model,
+                    "converged": False,
+                    "reason": reason,
+                    "reply_text": reply_text,
+                    "answer_check": check.to_dict() if check is not None else None,
+                },
+            )
     if cancelled:
         for outcome in outcomes.values():
             if not outcome.valid:
                 outcome.reason = outcome.reason or "审核被取消"
         return outcomes
 
-    # 剩下的批次和补答（4.8）：同一个会话里分批答完，缺的就补答。
+    # 剩下的批次和补答（4.8）：第 1 轮跑成了（没崩、没空答）的每一路都进这里，
+    # 同一个会话里先补第 1 批缺的／错的，再跑后续批次，全部结束后做最终核对。
     if lane_context is not None:
         for lane, child_id, worker_id, _proc in children:
             outcome = outcomes.get(lane)
@@ -604,20 +608,22 @@ def run_lanes(
             if check is not None and not check.ok:
                 outcome.valid = False
                 outcome.reason = "这一路的回答没通过核对：" + "；".join(check.reasons_zh())
-                service.db.update_lane_status(
-                    ctx.review_id,
-                    lane,
-                    "failed",
-                    result={
-                        "taskbook_version": ctx.taskbook_version,
-                        "child_task_id": child_id,
-                        "worker_id": worker_id,
-                        "converged": False,
-                        "reason": outcome.reason,
-                        "reply_text": outcome.reply_text,
-                        "answer_check": check.to_dict(),
-                    },
-                )
+            service.db.update_lane_status(
+                ctx.review_id,
+                lane,
+                "valid" if outcome.valid else "failed",
+                result={
+                    "taskbook_version": ctx.taskbook_version,
+                    "child_task_id": child_id,
+                    "worker_id": worker_id,
+                    "model_family": outcome.model_family,
+                    "model": outcome.model,
+                    "converged": False,
+                    "reason": outcome.reason,
+                    "reply_text": outcome.reply_text,
+                    "answer_check": check.to_dict() if check is not None else None,
+                },
+            )
     return outcomes
 
 
@@ -691,7 +697,8 @@ def _drive_lane_turns(
 ) -> None:
     """Finish one lane: the remaining batches, then the re-asks of what is missing."""
     turn_no = 1
-    for _ in range(12):
+    max_steps = max(12, pl.batch_total(lane_context) * (int(lane_context.max_reasks) + 1) + 2)
+    for _ in range(max_steps):
         rows = [
             row
             for row in service.db.get_lane_turns(ctx.review_id, lane)
@@ -709,6 +716,9 @@ def _drive_lane_turns(
             return
         _run_child_turn(service, ctx, worker_id, child_id, int(next_turn))
         turn_no = int(next_turn)
+        res = service.get_result(child_id, turn_no)
+        if str(res.get("status") or "") != AttemptStatus.COMPLETED.value:
+            return
 
 
 def _lane_reply_text(service: Any, review_id: int, lane: str, child_id: str) -> str | None:

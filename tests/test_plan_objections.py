@@ -460,7 +460,8 @@ def test_rule_gap_records_rule_change_and_effective_round(env: Env) -> None:
     assert row["rule_change_text"] == "第 57 条写清楚：只管正文，不管标题。"
     assert row["counted_side"] == pl.COUNTED_SIDE_AUTHOR
     # 从下一轮送审起管，正在审的这一轮不重跑。
-    assert row["rule_effective_round"] == int(first["round_no"]) + 1
+    assert row["rule_effective_from"] == f"第 {int(first['round_no']) + 1} 轮送审"
+    assert "rule_effective_round" not in row
 
 
 # ---------------------------------------------------------------------------
@@ -966,13 +967,15 @@ def test_settled_finding_not_reopened_by_reworded_report(
         env.seed_all()
     checker = FakeChecker(same=po.SAME_PLACE_UNSURE, ok=mode != "not_run")
     _with_default_checker(env, monkeypatch, checker)
-    # 换个说法、引另一句再报：不是同一处才问复核；复核拿不准或排不出，沿用原决定、不计入。
+    # 换个说法、引另一句再报：不是同一处才问复核；排不出复核模型、复核没跑成、复核拿不准，
+    # 一律按新问题计入（挡），并写一条通知，不再沿用原决定。
     second = env.submit(f1={"findings": [_p1(S_OTHER, what="换了一个说法讲同一个问题")]})
-    assert _passed(second), second["reason"]
+    assert second["status"] == "not_converged" and pl.BLOCK_REASON_MUST_FIX in second["reason"]
     assert checker.calls == (0 if mode == "no_checker" else 1)
     newer = env.one(second, kind="P1")
-    assert newer["status"] == ps.FINDING_STATUS_SETTLED
-    notices = env.notices(po.NOTICE_REUSED)
+    assert newer["status"] == ps.FINDING_STATUS_OPEN
+    assert env.notices(po.NOTICE_REUSED) == []
+    notices = env.notices(po.NOTICE_SAME_PLACE_NEW)
     assert len(notices) == 1
     assert f"F{newer['id']}" in notices[0]["body"] and f"F{settled['id']}" in notices[0]["body"]
 
@@ -1036,7 +1039,8 @@ def test_meaning_binding_survives_text_change(env: Env) -> None:
     _first, finding = env.part1_violation()
     _settle_part1(env, finding["id"], binding=pl.BINDING_MEANING)
     assert env.finding(finding["id"])["binding"] == pl.BINDING_MEANING
-    assert env.obj(finding["id"])["binding"] == pl.BINDING_MEANING
+    assert env.obj(finding["id"])["decision_binding"] == pl.BINDING_MEANING
+    assert "binding" not in env.obj(finding["id"])
     _change_rule_57(env)
     # 认的是规则的意思：正文改清楚以后继续有效。
     second = env.submit(adv={57: S_BAD})
@@ -1177,9 +1181,37 @@ def test_cli_object_status_report(env: Env, tmp_path: Path, capsys: pytest.Captu
     ns = argparse.Namespace(action="report", plan=str(env.plan), as_json=False)
     assert cli._plan_review_report(ns, env.svc) == 0
     assert "0 条" in capsys.readouterr().out
-    ns = argparse.Namespace(action="decide", finding=str(finding["id"]), quote=USER_WORDS, as_json=False)
-    assert cli._plan_review_decide(ns, env.svc) == 1
+    ns = argparse.Namespace(
+        action="decide",
+        finding=[str(finding["id"])],
+        quote=USER_WORDS,
+        author_family="claude-opus",
+        state_dir=str(env.svc.state_dir),
+        as_json=False,
+    )
+    assert cli._cmd_plan_review_write(ns) == 1
     assert "不找使用者" in capsys.readouterr().out
+    assert not hasattr(cli, "_plan_review_decide")
+
+
+def test_new_database_has_unified_objection_columns(tmp_path: Path) -> None:
+    """新库建表：plan_objections 只有一套统一的列，没有重复含义的列。"""
+    db = BrokerDB(tmp_path / "fresh" / "state.db")
+    with db.readonly() as ro:
+        cols = {row["name"] for row in ro.execute("PRAGMA table_info(plan_objections)").fetchall()}
+    assert {
+        "status",
+        "review_verdict",
+        "user_decision",
+        "counted_side",
+        "rule_change",
+        "rule_effective_from",
+        "decision_binding",
+    } <= cols
+    assert {name for name, _type in PLAN_OBJECTION_T13_COLUMNS} <= cols
+    assert "rule_effective_round" not in cols
+    assert "binding" not in cols
+    assert "decision_side" not in cols
 
 
 def test_old_database_gets_objection_columns(tmp_path: Path) -> None:
@@ -1201,7 +1233,212 @@ def test_old_database_gets_objection_columns(tmp_path: Path) -> None:
         cols = {row["name"] for row in ro.execute("PRAGMA table_info(plan_objections)").fetchall()}
         row = ro.execute("SELECT * FROM plan_objections").fetchone()
     assert {name for name, _type in PLAN_OBJECTION_T13_COLUMNS} <= cols
+    assert "rule_effective_round" not in cols and "binding" not in cols
     assert row["author_reason"] == "旧的" and row["rule_gap_flag"] == 0 and row["plan_part"] is None
+
+
+def test_rule_gap_constant_matches_plan_4_3() -> None:
+    """计划 4.3 的取值是「规则没管到或没写清」，全仓常量一致。"""
+    from agent_broker import user_quotes as uq
+
+    assert pl.USER_DECISION_RULE_GAP == "规则没管到或没写清"
+    assert uq.DECISION_RULE_GAP == "规则没管到或没写清"
+    assert "规则没管到或没写清" in pl.TABLE_ROWS_ZH[pl.ROW_GAP_AUTHOR]
+    assert "规则没管到或没写清" in pl.TABLE_ROWS_ZH[pl.ROW_GAP_REVIEWER]
+
+
+def test_object_recheck_excludes_author_family_and_original_family(env: Env) -> None:
+    """object 的复核同时排除原判家族和作者家族；剩下没合格模型就按排不出复核模型算。"""
+    _first, finding = env.part1_violation()  # 原判家族是 gpt
+    env.seed_all()  # GPT, OPUS, NEON 都考过
+    checker = FakeChecker(pl.RECHECK_AGREE)
+    out = po.file_objections(
+        env.svc, [(finding["id"], REASON)], rechecker=checker, author_family="claude-opus"
+    )
+    assert out["refused"] == [] and checker.calls == 1
+    assert checker.requests[0].family == "gemini-neon"
+    # 另一处违反（原判仍是 gpt）：排除 gpt（原判）和 gemini-neon（作者）时，选到 claude-opus；三家都排除就排不出。
+    second_round = env.submit(adv={68: S_OTHER})
+    finding2 = env.one(second_round, kind="violation")
+    second_out = po.file_objections(
+        env.svc, [(finding2["id"], REASON)], rechecker=FakeChecker(), author_family="gemini-neon"
+    )
+    assert second_out["refused"] == []
+    assert env.obj(finding2["id"])["recheck_family"] == "claude-opus"
+    assert po.pick_recheck_model(env.svc, "violation", ["gpt", "claude-opus", "gemini-neon"]) is None
+
+
+def test_read_decision_connects_t14_quote_check_to_t13_registration(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """user_quotes.read_decision 接通 T13 的 DecisionRequest/DecisionReading 和唯一写库入口。"""
+    from dataclasses import replace
+    import test_user_quotes as tuq
+
+    from agent_broker import user_quotes as uq
+
+    first, finding = env.part1_violation()
+    env.seed_all()
+    env.file(finding["id"], checker=FakeChecker(pl.RECHECK_AGREE))
+    assert env.obj(finding["id"])["status"] == prv.OBJECTION_STATUS_TO_USER
+
+    answer = "这一条我判作者对，理由充分"
+    tuq._flow_say(tmp_path, answer, ts=env.obj(finding["id"])["asked_at"] + 10)
+    checker = tuq.FakeChecker('DECIDE_CHECK {"own":"是","side":"author","reason":"读出来的"}')
+    cfg, _ = env.svc.load_config()
+    checker_model = cfg.workers["codex_acc01"].model
+    tuq._pass_exam(env.db, checker_model, now=0.0)
+    qenv = replace(
+        uq.build_env(env.db, state_dir=Path(env.svc.state_dir), config=cfg, author_family="claude-opus"),
+        sources=uq.QuoteSources(claude_dir=tmp_path / "chats" / "claude", codex_dir=None),
+        workers={"codex_acc01": checker_model},
+        run_check=checker,
+        rule_lookup=lambda rule_id: env.book.rules.get(int(rule_id)),
+    )
+    monkeypatch.setattr(uq, "build_env", lambda *a, **kw: qenv)
+
+    out = po.register_user_decision(env.svc, finding["id"], quote=answer, author_family="claude-opus")
+    assert out["decided"] is True and out["decision"] == pl.USER_DECISION_AUTHOR
+    assert out["rejudge"]["rejudged"] is True and out["rejudge"]["passed"] is True
+    assert env.row(first)["status"] == "converged"
+    row = env.obj(finding["id"])
+    assert row["status"] == prv.OBJECTION_STATUS_SETTLED and row["decision_quote"] == answer
+
+
+def test_recheck_and_same_place_children_get_full_brief_and_are_not_lanes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """recheck 和 same_place 子任务拿到完整任务书、读回超长完整回答，不算三路里的一路、不进三路统计。"""
+    import test_plan_triple as tpt
+
+    from agent_broker import analytics
+    from agent_broker import user_quotes as uq
+
+    long_recheck_reply = (
+        "下面我把每条依据都核一遍。" * 400
+        + '\nRULE_ANSWER {"id":"F1","verdict":"不同意原判","rule_quote":"规则正文","reason":"不违反"}'
+    )
+    long_same_reply = (
+        "我把两处描述逐字对比了一遍。" * 400
+        + '\nRULE_ANSWER {"id":"F2","verdict":"是同一处","same_as":"F1","reason":"说的是一回事"}'
+    )
+    replies = iter([long_recheck_reply, long_same_reply])
+    svc, repo, _plan, _ = tpt._setup(
+        tmp_path,
+        monkeypatch,
+        behavior={"glm_acc01": {"ok": True, "reply": long_recheck_reply}},
+        exam_lanes={"forward1": ["claude-opus"], "forward2": ["gemini-neon"], "adversary": ["minimax"]},
+    )
+    tpt._fake_child_runner(svc, monkeypatch, [])
+    task = svc.create_task(
+        role="plan_review", prompt="审第 1 部分", workdir=str(repo), plan_path="wip/plan.md", plan_part=1
+    )
+    svc.run_turn(task["task_id"], 1)
+    review = dict(svc.db.get_plan_review(task["task_id"], 1))
+
+    def snapshot() -> dict[str, Any]:
+        with svc.db.readonly() as conn:
+            schema = analytics.SchemaInfo(conn)
+            return {
+                "review": dict(conn.execute("SELECT * FROM plan_reviews WHERE id=?", (review["id"],)).fetchone()),
+                "plan_lanes": [tuple(r) for r in conn.execute("SELECT * FROM plan_lanes ORDER BY id").fetchall()],
+                "lane_turns": [tuple(r) for r in conn.execute("SELECT * FROM plan_lane_turns ORDER BY id").fetchall()],
+                "rounds": json.dumps(
+                    analytics.extract_triple_rounds(conn, schema)[(task["task_id"], 1)], sort_keys=True
+                ),
+                "status": json.dumps(analytics.plan_lane_status(conn, schema, plan="wip/plan.md"), sort_keys=True),
+                "overview": json.dumps(uq.status_overview(conn, plan="wip/plan.md", now=0.0)["reviews"], sort_keys=True),
+            }
+
+    before = snapshot()
+    sent: dict[str, str] = {}
+    build = svc._build_full_prompt
+
+    def recording(t: dict[str, Any], turn: dict[str, Any], workdir: Path, driver_id: str) -> str:
+        sent[str(t["task_id"])] = build(t, turn, workdir, driver_id)
+        return sent[str(t["task_id"])]
+
+    monkeypatch.setattr(svc, "_build_full_prompt", recording)
+    cfg, _ = svc.load_config()
+    broker = po.BrokerRechecker(
+        svc, cfg, run_child=lambda cid, turn_id, wid: svc.run_turn(cid, turn_id, worker=wid)
+    )
+
+    # 1. 普通复核（recheck）
+    recheck_prompt = po.build_recheck_prompt(
+        [
+            {
+                "finding_id": 1,
+                "template": "violation",
+                "part": 1,
+                "rule_id": 57,
+                "rule_body": "规则正文",
+                "plan_sections": "计划相关段落内容",
+                "original": "原判违反第 57 条",
+                "author_reason": "作者理由",
+                "plan_repo_root": str(repo),
+            }
+        ]
+    )
+    got1 = broker(
+        po.RecheckRequest(
+            prompt=recheck_prompt,
+            template="violation",
+            family="glm",
+            model=cfg.workers["glm_acc01"].model,
+            worker_id="glm_acc01",
+            workdir=str(tmp_path / "recheck_w1"),
+            parent_task_id=task["task_id"],
+            title="异议复核：F1",
+        )
+    )
+    assert got1.ok is True and got1.text == next(replies) and got1.task_id
+    assert recheck_prompt in sent[got1.task_id] and "作者理由" in sent[got1.task_id]
+
+    # 2. 「是不是同一处」复核（同样走 recheck + add_check_child + full_reply_text）
+    # 在父任务处于 pending 时跑，验证依然不写 plan_lanes / plan_lane_turns。
+    with svc.db.immediate() as conn:
+        conn.execute("UPDATE plan_reviews SET status='pending' WHERE id=?", (review["id"],))
+    same_prompt = po.build_same_place_prompt(
+        [
+            {
+                "finding_id": 2,
+                "original": "P1：新说法",
+                "plan_sections": "计划相关段落内容",
+                "candidates": [{"finding_id": 1, "original": "P1：旧说法"}],
+            }
+        ]
+    )
+    got2 = broker(
+        po.RecheckRequest(
+            prompt=same_prompt,
+            template=po.TEMPLATE_SAME_PLACE,
+            family="glm",
+            model=cfg.workers["glm_acc01"].model,
+            worker_id="glm_acc01",
+            workdir=str(tmp_path / "recheck_w2"),
+            parent_task_id=task["task_id"],
+            title="异议复核：是不是同一处",
+        )
+    )
+    assert got2.ok is True and got2.text == long_recheck_reply and got2.task_id
+    assert same_prompt in sent[got2.task_id] and "P1：旧说法" in sent[got2.task_id]
+
+    with svc.db.readonly() as conn:
+        kids = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM tasks WHERE review_lane='recheck' ORDER BY created_at").fetchall()
+        ]
+        assert len(kids) == 2
+        for kid in kids:
+            assert kid["parent_task_id"] == task["task_id"]
+            assert kid["mode"] == "read_only" and kid["review_lane"] == "recheck"
+            assert "plan_review_lane" not in svc.get_result(kid["task_id"], 1)["summary"]
+        assert [tuple(r) for r in conn.execute("SELECT * FROM plan_lanes ORDER BY id").fetchall()] == before["plan_lanes"]
+        assert [tuple(r) for r in conn.execute("SELECT * FROM plan_lane_turns ORDER BY id").fetchall()] == before["lane_turns"]
+    with svc.db.immediate() as conn:
+        conn.execute("UPDATE plan_reviews SET status=? WHERE id=?", (before["review"]["status"], review["id"]))
+    assert snapshot() == before
 
 
 def test_objection_refused_outside_triple_scheme(env: Env) -> None:

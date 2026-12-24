@@ -39,6 +39,7 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from agent_broker import plan_exam
 from agent_broker import plan_lanes as pl
+from agent_broker import plan_objection as po
 from agent_broker import plan_review as pr
 from agent_broker import plan_text as pt
 from agent_broker import plan_triple
@@ -516,13 +517,17 @@ def pick_checker(
 ) -> tuple[str, str, str] | None:
     """挑一个核对模型：考过反方、不是作者那个家族、永远不是 Fable。排不出就返回 None。
 
+    没有给 author_family 时一律不挑，守死「核对的是作者以外的一方」。
     计划 4.10 规定原话核对（waive、decide）由「考过反方的模型」做，不要求考过核对题；
     核对题（plan_exam.checker_pool）是异议复核模型的资格，那是 T13 的事，这里不用它。
     「考过反方」按 T16 的口径、按型号算：这个型号在当前任务书版本下把一个考期考完并且合格。
     同一家族里没考过的新型号、旧版本任务书下的成绩都不算。
     """
+    author = str(author_family or "").strip()
+    if not author:
+        return None
     passed = set(plan_exam.passed_models_by_lane(conn, settings).get("adversary") or [])
-    authors = {str(author_family), canonical_model_family(str(author_family))} if author_family else set()
+    authors = {author, canonical_model_family(author)}
     for worker_id in sorted(workers):
         model = str(workers[worker_id] or "")
         family = canonical_model_family(model)
@@ -877,51 +882,34 @@ def record_user_decision(
     user_decision: str,
     counted_side: str | None = None,
     rule_change: str | None = None,
+    rule_change_text: str | None = None,
     rule_effective_from: str | None = None,
     binding: str = BINDING_TEXT,
     rule_body_hash: str | None = None,
     quote_id: int | None = None,
+    decision_quote: str | None = None,
     check_model: str | None = None,
     now: float | None = None,
+    settings: Any = None,
 ) -> list[int]:
-    """把使用者对一条异议的决定写进库（一个事务）。返回一并标成已定的问题 ID（审核一边时是空的）。
-
-    这是「登记使用者决定」的接口：decide 在对话记录里核对过原话、读出选哪一边以后调它；
-    T13 的异议复核并入后，登记决定由谁来做以它为准，可以经 QuoteEnv.record_decision 换掉。
-    取值只收 plan_lanes 的常量：user_decision 是 USER_DECISION_*；counted_side 只在「规则没管到」
-    时填 COUNTED_SIDE_*；binding 是 BINDING_*。
-    - 作者一边（作者对，或者规则没管到且这次算作者一边）：这条和同一处的行一并标「已定」，
-      挂着的待定异议收成已定（plan_triple.mark_same_place_in），绑定方式记在 plan_findings 上。
-    - 审核一边：这条回到「未处理」，异议「已定」。挡不挡、算不算驳回过由 T12 照表读这几列。
-    """
-    if user_decision not in (DECISION_REVIEWER, DECISION_AUTHOR, DECISION_RULE_GAP):
-        raise ValueError(f"认不出的使用者决定：{user_decision}")
-    if user_decision == DECISION_RULE_GAP and counted_side not in (COUNTED_SIDE_AUTHOR, COUNTED_SIDE_REVIEWER):
-        raise ValueError("规则没管到要写明这次按哪边算")
-    if binding not in (BINDING_TEXT, BINDING_MEANING):
-        raise ValueError(f"认不出的绑定方式：{binding}")
-    ts = time.time() if now is None else float(now)
-    gap = user_decision == DECISION_RULE_GAP
-    author_side = user_decision == DECISION_AUTHOR or (gap and counted_side == COUNTED_SIDE_AUTHOR)
-    marked: list[int] = []
-    with db.immediate() as conn:
-        if author_side:
-            marked = plan_triple.mark_same_place_in(
-                conn, int(finding_id), FINDING_STATUS_SETTLED, binding=binding, rule_body_hash=rule_body_hash, now=ts
-            )
-        else:
-            conn.execute("UPDATE plan_findings SET status=?, updated_at=? WHERE id=?",
-                         (FINDING_STATUS_OPEN, ts, int(finding_id)))
-        conn.execute(
-            "UPDATE plan_objections SET status=?, user_decision=?, counted_side=?, rule_change=?,"
-            " rule_effective_from=?, decision_binding=?, updated_at=? WHERE id=?",
-            (pr.OBJECTION_STATUS_SETTLED, user_decision, counted_side if gap else None,
-             rule_change if gap else None, rule_effective_from if gap else None, binding, ts, int(objection_id)),
-        )
-        if quote_id is not None:
-            conn.execute("UPDATE user_quotes SET check_model=?, check_result=?, binding=?, rule_body_hash=? WHERE id=?",
-                         (check_model, CHECK_PASSED, binding, rule_body_hash, int(quote_id)))
-    return marked
+    """把使用者对一条异议的决定写进库：统一走 plan_objection.record_user_decision，不另写一份。"""
+    return po.record_user_decision(
+        db,
+        objection_id=objection_id,
+        finding_id=finding_id,
+        user_decision=user_decision,
+        counted_side=counted_side,
+        rule_change=rule_change,
+        rule_change_text=rule_change_text,
+        rule_effective_from=rule_effective_from,
+        binding=binding,
+        rule_body_hash=rule_body_hash,
+        quote_id=quote_id,
+        decision_quote=decision_quote,
+        check_model=check_model,
+        now=now,
+        settings=settings,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1001,6 +989,8 @@ def waive(db: Any, env: QuoteEnv, *, finding_id: int, quote: str) -> QuoteOutcom
         checker = pick_checker(conn, env.workers, author_family=env.author_family, settings=env.settings)
     if str(finding.get("status") or "") == FINDING_STATUS_WAIVED:
         return _refused(action, "这条已经放行过了", finding_id)
+    if not str(env.author_family or "").strip():
+        return _refused(action, "原话放行必须提供作者模型家族（--author-family），守住作者以外的一方核对", finding_id)
     common = {"now": now, "root": root, "rel": rel, "part": part, "finding_id": int(finding_id), "quote": quote}
 
     # 第一关：程序查。
@@ -1075,6 +1065,8 @@ def waive(db: Any, env: QuoteEnv, *, finding_id: int, quote: str) -> QuoteOutcom
         _set_check(db, quote_id, model=checker[1], result=CHECK_OTHER_PLAN)
         return _to_user(db, action, "这条消息已经给别的计划放行用过了，一条消息只给一份计划用，不放行",
                         check_result=CHECK_OTHER_PLAN, **common)
+    # 放行「字数超过一页」那一条时记下当时的字数，以后超过这个数照样退回（T13 留的接口）。
+    po.record_decided_char_count(db, {**review, **finding}, settings=env.settings)
     rejudge = request_rejudge(db, env, root=root, rel=rel, part=part, trigger=PURPOSE_WAIVE,
                               finding_id=int(finding_id), now=now)
     return QuoteOutcome(
@@ -1114,64 +1106,96 @@ def continue_round(
                         quote_id=quote_id, check_result=CHECK_PROGRAM_ONLY)
 
 
-def decide(db: Any, env: QuoteEnv, *, finding_id: int, quote: str | None = None) -> QuoteOutcome:
-    """plan-review decide：使用者对待使用者定的异议表态。命令里不写选哪一边，由核对模型读出来。"""
-    action = PURPOSE_DECIDE
-    now = time.time() if env.now is None else float(env.now)
+def _decide_ask_info(
+    conn: sqlite3.Connection, finding_id: int, objection: Mapping[str, Any]
+) -> tuple[str, float]:
+    """找这条异议最近一次交使用者的询问原文和产生时间（兼容 T13 的 notice_id 和 T14 的 NOTICE_KIND_DECIDE_ASK）。"""
+    best_body = ""
+    best_at: float | None = None
+    notice_id = objection.get("notice_id")
+    if notice_id is not None:
+        row = conn.execute("SELECT body, created_at FROM plan_notices WHERE id=?", (int(notice_id),)).fetchone()
+        if row is not None:
+            best_body = str(row["body"] or "")
+            best_at = float(row["created_at"] or 0.0)
+    if best_at is None and objection.get("asked_at") is not None:
+        best_at = float(objection["asked_at"])
+    t14_ask = _latest_ask(conn, NOTICE_KIND_DECIDE_ASK, notice_tag_finding(finding_id))
+    if t14_ask is not None:
+        t14_at = float(t14_ask["created_at"] or 0.0)
+        if best_at is None or t14_at >= best_at:
+            best_body = str(t14_ask["body"] or "")
+            best_at = t14_at
+    if best_at is None:
+        best_at = float(objection.get("created_at") or 0.0)
+    return best_body, best_at
+
+
+def _verify_decide_quote(
+    db: Any,
+    env: QuoteEnv,
+    *,
+    finding: Mapping[str, Any],
+    review: Mapping[str, Any],
+    objection: Mapping[str, Any],
+    quote: str | None,
+    ask_text: str,
+    asked_at: float,
+    now: float,
+) -> po.DecisionReading:
+    """在对话记录里核对使用者原话，并由作者以外的一方读出选哪一边，返回 plan_objection.DecisionReading。"""
+    finding_id = int(finding["id"])
+    root, rel, part = str(review["plan_repo_root"]), str(review["plan_rel_path"]), int(review["plan_part"])
+    if not str(env.author_family or "").strip():
+        return po.DecisionReading(
+            accepted=False, refused=True,
+            reason="登记使用者决定必须提供作者模型家族（--author-family），守住作者以外的一方核对",
+        )
     with db.readonly() as conn:
-        loaded = _load_finding(conn, finding_id)
-        if loaded is None:
-            return _refused(action, "没有这条问题", finding_id)
-        finding, review = loaded
-        root, rel, part = str(review["plan_repo_root"]), str(review["plan_rel_path"]), int(review["plan_part"])
-        if not _is_triple(conn, root, rel):
-            return _refused(action, "这份计划不走新审核（开关关着，或者它是按旧办法审的），不适用", finding_id)
-        objection = conn.execute(
-            "SELECT * FROM plan_objections WHERE finding_id=? AND status=? ORDER BY id DESC LIMIT 1",
-            (int(finding_id), pr.OBJECTION_STATUS_TO_USER),
-        ).fetchone()
-        if objection is None:
-            return _refused(action, "这条问题没有待使用者定的异议", finding_id)
-        objection = dict(objection)
-        ask = _latest_ask(conn, NOTICE_KIND_DECIDE_ASK, notice_tag_finding(finding_id))
-        asked_at = float(ask["created_at"]) if ask else float(objection.get("created_at") or 0.0)
         since = _since_ts(conn, root, rel, env.lookback_days, now)
-        stored = _quote_row(conn, PURPOSE_DECIDE, int(finding_id), None, pending_only=True)
+        stored = _quote_row(conn, PURPOSE_DECIDE, finding_id, None, pending_only=True)
         if stored is not None and float(stored.get("quoted_at") or 0.0) <= asked_at:
             stored = None  # 存下的那句答的是更早的一次询问
         checker = pick_checker(conn, env.workers, author_family=env.author_family, settings=env.settings)
-    common = {"now": now, "root": root, "rel": rel, "part": part, "finding_id": int(finding_id)}
 
-    # 程序查两点：使用者亲手输入的；时间晚于这次询问的产生时间。
+    common = {"now": now, "root": root, "rel": rel, "part": part, "finding_id": finding_id}
     if quote is None:
         if stored is None:
-            return _refused(action, "没有存下的原话可读，请带 --quote 给出使用者的原话", finding_id)
+            return po.DecisionReading(
+                accepted=False, refused=True, reason="没有存下的原话可读，请带 --quote 给出使用者的原话"
+            )
         quote_text, context_text, quote_id = str(stored["quote"]), str(stored.get("context") or ""), int(stored["id"])
     else:
         matches = find_quote(quote, sources=env.sources, since_ts=since, excluded_sessions=env.excluded_sessions,
                              after_ts=asked_at)
         if not matches:
-            return _to_user(
-                db, action,
+            out = _to_user(
+                db, PURPOSE_DECIDE,
                 "这次询问发出之后，使用者亲手输入的消息里找不到这句话（询问之前说的、AI 转述的、贴进来的都不算），"
                 "这条留在「待使用者定」",
-                quote=quote, **common)
+                quote=quote, **common,
+            )
+            return po.DecisionReading(accepted=False, notice_id=out.notice_id, reason=out.reason)
         quote_text, context_text = clean_text(quote).strip(), matches[0].context
         quote_id = _save_quote(db, purpose=PURPOSE_DECIDE, review=review, root=root, rel=rel, part=part,
-                               finding_id=int(finding_id), quote=quote, match=matches[0], check_result=CHECK_PENDING,
+                               finding_id=finding_id, quote=quote, match=matches[0], check_result=CHECK_PENDING,
                                now=now)
 
     # 读回复的模型排不出来或者没跑成：原话已经存下，不重新问使用者。
-    saved = QuoteOutcome(action=action, outcome=OUTCOME_SAVED, finding_id=int(finding_id), quote_id=quote_id,
-                         check_result=CHECK_PENDING, reason="使用者已回答，等模型核对；有模型可用后不带 --quote 再跑一次")
+    pending_msg = "使用者已回答，等模型核对；有模型可用后不带 --quote 再跑一次"
     if checker is None:
-        return saved
-    brief = build_decide_brief(ask_text=str(ask["body"]) if ask else "", quote=quote_text, context_text=context_text,
+        return po.DecisionReading(
+            accepted=False, pending_check=True, quote=quote_text, user_quote_id=quote_id,
+            check_result=CHECK_PENDING, reason=pending_msg,
+        )
+    brief = build_decide_brief(ask_text=ask_text, quote=quote_text, context_text=context_text,
                                finding=finding, author_reason=str(objection.get("author_reason") or ""))
     reply = _ask_checker(env, checker, kind=PURPOSE_DECIDE, brief=brief, finding_id=finding_id, review=review)
     if not reply.ran:
-        saved.check_model = checker[1]
-        return saved
+        return po.DecisionReading(
+            accepted=False, pending_check=True, quote=quote_text, user_quote_id=quote_id,
+            check_model=checker[1], check_result=CHECK_PENDING, reason=pending_msg,
+        )
     parsed = parse_check_line(reply.text, "DECIDE_CHECK") or {}
     side = str(parsed.get("side") or "").strip()
     this_time = str(parsed.get("this_time") or "").strip()
@@ -1187,39 +1211,167 @@ def decide(db: Any, env: QuoteEnv, *, finding_id: int, quote: str | None = None)
                    "这一条这次按哪边算、规则改动从哪一轮送审起管")
     if problem:
         _set_check(db, quote_id, model=checker[1], result=CHECK_FAILED)
-        return _to_user(db, action, problem + "，这条留在「待使用者定」，请再答一次", kind=NOTICE_KIND_DECIDE_ASK,
-                        quote_id=quote_id, check_model=checker[1], check_result=CHECK_FAILED, **common)
+        out = _to_user(db, PURPOSE_DECIDE, problem + "，这条留在「待使用者定」，请再答一次", kind=NOTICE_KIND_DECIDE_ASK,
+                       quote_id=quote_id, check_model=checker[1], check_result=CHECK_FAILED, **common)
+        return po.DecisionReading(
+            accepted=False, quote=quote_text, user_quote_id=quote_id, check_model=checker[1],
+            check_result=CHECK_FAILED, notice_id=out.notice_id, reason=out.reason,
+        )
 
-    # 定下来。这一层只管「原话在对话记录里对得上、由作者以外的一方读出选哪边」；
-    # 真正写决定的那一下是 record_user_decision（或者 env.record_decision 换进来的那个）。
-    # 定为作者一边以后才调重算（T14）；审核一边的这条回到未处理，照 4.9 的表继续挡着。
     gap = side == SIDE_RULE_GAP
-    author_side = side == SIDE_AUTHOR or (gap and this_time == SIDE_AUTHOR)
     decision = {SIDE_AUTHOR: DECISION_AUTHOR, SIDE_REVIEWER: DECISION_REVIEWER, SIDE_RULE_GAP: DECISION_RULE_GAP}[side]
     binding = BINDING_MEANING if str(parsed.get("binding") or "").strip() == BINDING_MEANING else BINDING_TEXT
+    return po.DecisionReading(
+        accepted=True,
+        decision=decision,
+        counted_side=_COUNTED_SIDE_OF[this_time] if gap else "",
+        rule_change=rule_change if gap else "",
+        rule_effective_from=effective_from if gap else "",
+        binding=binding,
+        quote=quote_text,
+        user_quote_id=quote_id,
+        check_model=checker[1],
+        check_result=CHECK_PASSED,
+        side=side,
+    )
+
+
+def read_decision(
+    service: Any,
+    request: po.DecisionRequest,
+    *,
+    env: QuoteEnv | None = None,
+) -> po.DecisionReading:
+    """T14 接给 T13 的原话核对入口：查对话记录 + 作者以外的一方读出选哪边，返回 DecisionReading。"""
+    db = service.db if hasattr(service, "db") else service
+    if env is None:
+        config = None
+        settings = None
+        rules_repo = None
+        state_dir = Path(getattr(service, "state_dir", "."))
+        if hasattr(service, "load_config"):
+            try:
+                config, _w = service.load_config()
+            except Exception:
+                config = None
+        if hasattr(service, "plan_review_settings"):
+            try:
+                settings = service.plan_review_settings()
+            except Exception:
+                settings = None
+        if hasattr(service, "plan_rules_repo"):
+            try:
+                rules_repo = service.plan_rules_repo()
+            except Exception:
+                rules_repo = None
+        env = build_env(
+            db,
+            state_dir=state_dir,
+            config=config,
+            service_factory=(lambda: service) if hasattr(service, "get_result") else None,
+            author_family=request.author_family,
+            lookback_days=int(getattr(settings, "quote_lookback_days", 30) or 30),
+            rules_repo=rules_repo,
+            settings=settings,
+        )
+    now = time.time() if env.now is None else float(env.now)
+    with db.readonly() as conn:
+        loaded = _load_finding(conn, int(request.finding_id))
+        if loaded is None:
+            return po.DecisionReading(accepted=False, refused=True, reason="没有这条问题")
+        finding, review = loaded
+        root, rel = str(review["plan_repo_root"]), str(review["plan_rel_path"])
+        if not _is_triple(conn, root, rel):
+            return po.DecisionReading(
+                accepted=False, refused=True, reason="这份计划不走新审核（开关关着，或者它是按旧办法审的），不适用"
+            )
+        obj_row = conn.execute("SELECT * FROM plan_objections WHERE id=?", (int(request.objection_id),)).fetchone()
+        if obj_row is None:
+            return po.DecisionReading(accepted=False, refused=True, reason="这条问题没有待使用者定的异议")
+        objection = dict(obj_row)
+        default_ask, default_at = _decide_ask_info(conn, int(request.finding_id), objection)
+    ask_text = request.ask_text if request.ask_text else default_ask
+    asked_at = float(request.asked_at) if request.asked_at is not None else default_at
+    return _verify_decide_quote(
+        db, env, finding=finding, review=review, objection=objection,
+        quote=request.quote, ask_text=ask_text, asked_at=asked_at, now=now,
+    )
+
+
+def decide(db: Any, env: QuoteEnv, *, finding_id: int, quote: str | None = None) -> QuoteOutcome:
+    """plan-review decide：使用者对待使用者定的异议表态。命令里不写选哪一边，由核对模型读出来。
+
+    核对原话、读出选哪边走 _verify_decide_quote（返回 DecisionReading）；写决定、结算异议、标同一处
+    统一走 plan_objection.record_user_decision（或 env.record_decision）；三种决定定完后都调一次重算。
+    """
+    action = PURPOSE_DECIDE
+    now = time.time() if env.now is None else float(env.now)
+    with db.readonly() as conn:
+        loaded = _load_finding(conn, finding_id)
+        if loaded is None:
+            return _refused(action, "没有这条问题", finding_id)
+        finding, review = loaded
+        root, rel, part = str(review["plan_repo_root"]), str(review["plan_rel_path"]), int(review["plan_part"])
+        if not _is_triple(conn, root, rel):
+            return _refused(action, "这份计划不走新审核（开关关着，或者它是按旧办法审的），不适用", finding_id)
+        if part != 1:
+            return _refused(action, "审第 2 部分的异议不找使用者，由核对结论定", finding_id)
+        if not str(env.author_family or "").strip():
+            return _refused(action, "登记使用者决定必须提供作者模型家族（--author-family），守住作者以外的一方核对", finding_id)
+        objection = conn.execute(
+            "SELECT * FROM plan_objections WHERE finding_id=? AND status=? ORDER BY id DESC LIMIT 1",
+            (int(finding_id), pr.OBJECTION_STATUS_TO_USER),
+        ).fetchone()
+        if objection is None:
+            return _refused(action, "这条问题没有待使用者定的异议", finding_id)
+        objection = dict(objection)
+        ask_text, asked_at = _decide_ask_info(conn, int(finding_id), objection)
+
+    reading = _verify_decide_quote(
+        db, env, finding=finding, review=review, objection=objection,
+        quote=quote, ask_text=ask_text, asked_at=asked_at, now=now,
+    )
+    if reading.refused:
+        return _refused(action, reading.reason, finding_id)
+    if reading.pending_check:
+        return QuoteOutcome(
+            action=action, outcome=OUTCOME_SAVED, finding_id=int(finding_id), quote_id=reading.user_quote_id,
+            check_model=reading.check_model, check_result=CHECK_PENDING, reason=reading.reason,
+        )
+    if not reading.accepted:
+        return QuoteOutcome(
+            action=action, outcome=OUTCOME_TO_USER, reason=reading.reason, finding_id=int(finding_id),
+            quote_id=reading.user_quote_id, notice_id=reading.notice_id,
+            check_model=reading.check_model, check_result=reading.check_result,
+        )
+
+    gap = reading.decision == DECISION_RULE_GAP
     rule = env.rule_lookup(int(finding["rule_id"])) if env.rule_lookup and finding.get("rule_id") is not None else None
     record = env.record_decision or record_user_decision
-    ids = record(
-        db,
-        objection_id=int(objection["id"]),
-        finding_id=int(finding_id),
-        user_decision=decision,
-        counted_side=_COUNTED_SIDE_OF[this_time] if gap else None,
-        rule_change=rule_change if gap else None,
-        rule_effective_from=effective_from if gap else None,
-        binding=binding,
-        rule_body_hash=getattr(rule, "body_hash", None),
-        quote_id=quote_id,
-        check_model=checker[1],
-        now=now,
-    )
-    rejudge = None
-    if author_side:
-        rejudge = request_rejudge(db, env, root=root, rel=rel, part=part, trigger=PURPOSE_DECIDE,
-                                  finding_id=int(finding_id), now=now)
+    record_kwargs: dict[str, Any] = {
+        "objection_id": int(objection["id"]),
+        "finding_id": int(finding_id),
+        "user_decision": reading.decision,
+        "counted_side": reading.counted_side if gap else None,
+        "rule_change": reading.rule_change if gap else None,
+        "rule_effective_from": reading.rule_effective_from if gap else None,
+        "binding": reading.binding,
+        "rule_body_hash": getattr(rule, "body_hash", None),
+        "quote_id": reading.user_quote_id,
+        "check_model": reading.check_model,
+        "now": now,
+    }
+    if record is record_user_decision:
+        record_kwargs["decision_quote"] = reading.quote
+        record_kwargs["settings"] = env.settings
+    ids = record(db, **record_kwargs)
+    # 三种决定（作者对、审核对、规则没管到或没写清）都调一次重算，让这一轮记录里的理由当场更新；
+    # 挡不挡只由 T12 照表判。
+    rejudge = request_rejudge(db, env, root=root, rel=rel, part=part, trigger=PURPOSE_DECIDE,
+                              finding_id=int(finding_id), now=now)
     return QuoteOutcome(
-        action=action, outcome=OUTCOME_DECIDED, reason=f"使用者定的是：{decision}", finding_id=int(finding_id),
-        quote_id=quote_id, check_model=checker[1], check_result=CHECK_PASSED, side=side,
+        action=action, outcome=OUTCOME_DECIDED, reason=f"使用者定的是：{reading.decision}", finding_id=int(finding_id),
+        quote_id=reading.user_quote_id, check_model=reading.check_model, check_result=CHECK_PASSED, side=reading.side,
         marked_finding_ids=tuple(ids or ()), rejudge=rejudge,
     )
 
