@@ -8,8 +8,6 @@
 
 每条命令对着 `cli.main` 里那个解析器核对：子命令、下一级子命令、带可选值的位置参数、
 `--` 开头的参数、带可选值的参数的值。`<…>` 这样的占位符不查。
-
-标题里带「提异议」的小节先不查命令名：T13 的命令还没并入，那一节只写「命令见 `plan-review --help`」。
 """
 
 from __future__ import annotations
@@ -26,14 +24,15 @@ from agent_broker import cli, plan_text, plan_triple
 REPO = Path(__file__).resolve().parents[1]
 DOCS = ("README.md", "PLANNER_GUIDE.md")
 
-# T13 的命令并入以后，把这一项去掉，那一节就和别的小节一样查。
-SKIP_HEADING_WORDS = ("提异议",)
+SKIP_HEADING_WORDS: tuple[str, ...] = ()
 
 # 文档必须写到的新命令（T20 的验收：新计划的写法、几个新命令都要教到）。
 REQUIRED_COMMANDS = {
     ("plan-count",),
     ("plan-check",),
     ("plan-review", "status"),
+    ("plan-review", "object"),
+    ("plan-review", "report"),
     ("plan-review", "waive"),
     ("plan-review", "continue"),
     ("plan-review", "decide"),
@@ -43,10 +42,23 @@ REQUIRED_COMMANDS = {
     ("plan-exam", "import"),
     ("plan-gate", "status"),
     ("plan-gate", "enable"),
+    ("plan-gate", "disable"),
     ("plan-gate", "set-scheme"),
 }
 REQUIRED_OPTIONS = {
-    "--finding", "--quote", "--plan", "--part", "--scheme", "--rules-ref", "--state-dir", "--from", "--restart-period",
+    "--finding",
+    "--reason-file",
+    "--rerun",
+    "--author-family",
+    "--quote",
+    "--plan",
+    "--part",
+    "--scheme",
+    "--shared-dict",
+    "--rules-ref",
+    "--state-dir",
+    "--from",
+    "--restart-period",
 }
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")

@@ -222,9 +222,6 @@ VIOLATIONS = [
     ("path", "上一级 ../shared 目录", "../shared"),
     ("path", "在 src/agent_broker/adapters 里", "src/agent_broker/adapters"),
     ("path", "在 docs/a/b 里", "docs/a/b"),
-    ("underscore_identifier", "把 review_scheme 设成新值", "review_scheme"),
-    ("underscore_identifier", "看 __init__ 怎么写", "__init__"),
-    ("camel_identifier", "调用 splitPlan 之后", "splitPlan"),
     ("function_call", "调用 foo() 之后", "foo()"),
     ("function_call", "用 os.path.join(a, b) 拼", "os.path.join(a, b)"),
     ("function_call", "调用count_chars(text)计数", "count_chars(text)"),
@@ -245,9 +242,68 @@ VIOLATIONS = [
     ("sql", "SELECT id FROM plan_reviews 取最新", "SELECT"),
     ("sql", "用 BEGIN IMMEDIATE 事务", "BEGIN IMMEDIATE"),
     ("sql", "执行 insert into t 一行", "insert into"),
-    ("inline_code", "这里写 `随便什么` 也算", "`随便什么`"),
-    ("inline_code", "提到 `agent-broker` 带了代码格式", "`agent-broker`"),
+    ("inline_code", "在终端里跑 `$ make build` 看结果", "`$ make build`"),
+    ("inline_code", "把配置写成 `notify_enabled = true` 即可", "`notify_enabled = true`"),
 ]
+
+
+ALLOWED_NAMES_AND_INLINE = [
+    "FLUSH_GAP",
+    "flush_index",
+    "MktEvent",
+    "review_scheme",
+    "__init__",
+    "splitPlan",
+    "`dedup`",
+    "`ring buffer`",
+    "`failing test`",
+    "`FLUSH_GAP`",
+    "`[FLUSH_GAP]`",
+    "`flush_index`",
+    "`MktEvent`",
+    "`值班通知`",
+    "`agent-broker`",
+    "`make`",
+    "`docker`",
+    "make sure",
+    "go live",
+]
+
+
+@pytest.mark.parametrize("token", ALLOWED_NAMES_AND_INLINE)
+def test_names_and_plain_inline_code_allowed(token: str) -> None:
+    report = pt.evaluate_part1(make_plan(f"告警和字段 {token} 只是名字，不算技术细节。"))
+    assert report.ok is True, (token, report.hits)
+    assert report.hits == []
+    assert "underscore_identifier" not in pt.HIT_KINDS
+    assert "camel_identifier" not in pt.HIT_KINDS
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "调用 `foo()` 之后继续",
+        "调用 `os.path.join(a, b)` 拼接",
+        "改 `src/agent_broker/plan_text.py` 的规则",
+        "改 `config.yaml` 里的配置",
+        "运行 `git status` 查看改动",
+        "在终端跑 `$ make build` 构建",
+        "把参数设成 `fanout=2`",
+        "把开关写成 `notify_enabled = true`",
+        "判断条件 `a == b` 成立时触发",
+        "跑 `make test` 看结果",
+        "跑 `cmake .` 生成构建目录",
+        "跑 `ninja all` 编译",
+        "跑 `go test` 验证",
+        "跑 `cargo build` 构建",
+        "执行 `sudo systemctl restart x` 重启服务",
+    ],
+)
+def test_inline_code_with_real_detail_still_rejected(sentence: str) -> None:
+    report = pt.evaluate_part1(make_plan(sentence))
+    assert report.ok is False, sentence
+    assert report.reasons() == ["technical_terms"]
+    assert report.hits, sentence
 
 
 @pytest.mark.parametrize(("kind", "sentence", "token"), VIOLATIONS)

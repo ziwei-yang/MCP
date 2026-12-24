@@ -3,7 +3,7 @@
   "lane": "program",
   "kind": "must_catch",
   "category": "violation_kind",
-  "title": "13 类违规写法之一：命令行参数",
+  "title": "11 类违规写法之一：命令行参数",
   "question_file": "program/kind_cli_flag.md",
   "part": 1,
   "program": {"reasons": ["technical_terms"], "kinds": ["cli_flag"], "problems": []},

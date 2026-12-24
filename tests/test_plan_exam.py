@@ -312,6 +312,9 @@ class Env:
             expected={"kind": px.KIND_MUST_CATCH, "period_papers": 1}, actual={}, now=period,
         )
 
+    def approve(self, *targets: str, quote: str = "测试批准模型") -> dict[str, Any]:
+        return px.approve_models(self.state_dir, list(targets), quote=quote, now=self.clock())
+
     def enable(self, settings: Any = SETTINGS) -> dict[str, Any]:
         with self.db.readonly() as conn:
             return px.enable_exam_check(conn, settings)
@@ -541,6 +544,7 @@ def test_exam_task_created_outside_git_repo(tmp_path: Path) -> None:
 def test_failed_run_keeps_old_result(env: Env) -> None:
     key = K("adversary")
     env.seed_done(key)
+    env.approve("glm-5")
     assert env.verdict(key).passed is True
     old_rows = env.rows(key)
     env.clock.t = float(env.due(key)["next_due_at"]) + 1  # 到期了
@@ -568,46 +572,59 @@ def test_dropped_model_not_routed(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         return cfg.workers[decision.picked_workers["adversary"]].model
 
     assert pick() == "MiniMax-M4"
-    # 这一考期漏判一条：当场换下，分路不再选它。
+    # 新口径（P27）：题库成绩不决定能不能用，漏判一条不会把能用名单里的模型换下。
     key = K("adversary", "minimax", "MiniMax-M4")
     with svc.db.readonly() as conn:
         due = px.read_due(conn, key)
     assert due is not None
     px.write_result(svc.db, key, float(due["period_start"]), "adv-1-bad", 1, passed=False, reason="没判出来")
+    assert pick() == "MiniMax-M4"
+    # 只有 revoke 移出能用名单，分路才不再选它。
+    px.revoke_models(svc.state_dir, ["MiniMax-M4"])
     with svc.db.readonly() as conn:
         assert "MiniMax-M4" not in pt.exam_passed_families(conn, settings=settings)["adversary"]
     assert pick() != "MiniMax-M4"
 
 
 def test_shortage_writes_notice_immediately(env: Env) -> None:
-    env.seed_done(K("forward1", "claude-opus", "opus-5"))
-    env.seed_done(K("forward1", "gemini-neon", "neon-1"))
-    key = K("adversary")
-    env.seed_done(key)
+    env.seed_program()
+    env.approve("opus-5", "neon-1", "glm-5")
     assert env.enable()["distinct"] is True
     assert env.notices(px.NOTICE_SHORTAGE) == []
+    # 题库漏判不让能用名单里的模型失去资格，也不触发缺模型通知。
+    key = K("adversary")
+    env.seed_done(key)
     env.clock.t = float(env.due(key)["next_due_at"]) + 1
-    env.run(key, FakeAsker({"adv-1-bad": adv_reply()}))  # 这一考期漏判
+    env.run(key, FakeAsker({"adv-1-bad": adv_reply()}))
+    assert env.enable()["distinct"] is True and env.notices(px.NOTICE_SHORTAGE) == []
+    # 移出名单导致排不出三路时，check_shortage 写通知。
+    px.revoke_models(env.state_dir, ["glm-5"])
+    assert px.check_shortage(env.db, SETTINGS, now=env.clock()) is not None
     notices = env.notices(px.NOTICE_SHORTAGE)
-    assert len(notices) == 1 and "排不出三路" in notices[0]["body"]  # 考完当场就写，不等下次送审
+    assert len(notices) == 1 and "排不出三路" in notices[0]["body"]
     assert env.enable()["distinct"] is False
 
 
 def test_new_model_id_unusable_until_passed(env: Env) -> None:
-    env.seed_done(K("adversary", "glm", "glm-5"))
-    env.seed_done(K("adversary", "deepseek", "ds-1", version="v0"))  # 旧版本任务书下的成绩
+    env.approve("glm-5")
+    env.seed_done(K("adversary", "deepseek", "ds-1", version="v0"))
     env.seed_done(K("checker", "glm", "glm-5", version="v0"))
     with env.db.readonly() as conn:
         passed = px.passed_models_by_lane(conn, SETTINGS)
-        assert passed["adversary"] == ["glm-5"]  # 新型号 glm-6、旧版本成绩都不在
-        assert px.checker_pool(conn, SETTINGS) == []
+        assert passed["adversary"] == ["glm-5"]  # 未批准的新型号 glm-6、ds-1 都不在
+        assert px.checker_pool(conn, SETTINGS) == [("glm", "glm-5")]
     new_key = K("adversary", "glm", "glm-6")
     row = px.ensure_due_row(env.db, new_key, now=env.clock())
     assert float(row["next_due_at"]) <= env.clock()  # 补建的行立即算到期
     again = px.ensure_due_row(env.db, new_key, now=env.clock() + 500)
     assert again["period_start"] == row["period_start"]  # 已有就不动
     assert env.verdict(new_key).passed is False
+    # 跑完题库考试但未进能用名单：仍不能用。
     env.run(new_key, FakeAsker(), settings=PlanReviewSettings(exam_max_false_positives=0.5, exam_repeats_enable=1))
+    with env.db.readonly() as conn:
+        assert px.passed_models_by_lane(conn, SETTINGS)["adversary"] == ["glm-5"]
+    # 使用者批准后进入名单。
+    env.approve("glm-6")
     with env.db.readonly() as conn:
         assert px.passed_models_by_lane(conn, SETTINGS)["adversary"] == ["glm-5", "glm-6"]
 
@@ -757,6 +774,11 @@ def test_checker_exam_scored_like_other_lanes(env: Env) -> None:
     due = env.due(key)
     assert report.advanced is True and due["last_done_start"] == report.period_start
     assert due["period_start"] == due["next_due_at"] == env.clock() + INTERVAL
+    assert env.verdict(key).passed is True
+    # 核对池由能用名单决定，考完核对题但未批准时不进池，批准后进池。
+    with env.db.readonly() as conn:
+        assert px.checker_pool(conn, SETTINGS) == []
+    env.approve("glm-5")
     with env.db.readonly() as conn:
         assert px.checker_pool(conn, SETTINGS) == [("glm", "glm-5")]
 
@@ -776,18 +798,18 @@ def test_checker_false_positive_counted_per_paper(env: Env) -> None:
     short = K("checker", "minimax", "mm-1")
     env.run(short, FakeAsker({"chk-3-half": None}))  # 少考一道不算合格
     assert env.verdict(short).passed is False
+    # 题库核对成绩本身不影响核对池。
     with env.db.readonly() as conn:
-        assert px.checker_pool(conn, SETTINGS) == [("glm", "glm-5")]
+        assert px.checker_pool(conn, SETTINGS) == []
 
 
 def test_enable_does_not_require_checker_exam(env: Env) -> None:
     env.seed_program()
-    env.seed_done(K("forward1", "claude-opus", "opus-5"))
-    env.seed_done(K("forward1", "gemini-neon", "neon-1"))
-    env.seed_done(K("adversary"))
+    env.approve("opus", "neon", "glm")
     check = env.enable()
     assert check["ok"] is True and check["blockers"] == []
-    assert check["checker_pool"] == []  # 核对题没考过，启用检查照样通过
+    # 不需要任何核对题或模型题库成绩。
+    assert check["results"] == []
 
 
 def test_checker_pool_empty_falls_back_to_original_judgment(env: Env) -> None:
@@ -797,7 +819,7 @@ def test_checker_pool_empty_falls_back_to_original_judgment(env: Env) -> None:
     assert px.objection_outcome_for_part2(px.CHECKER_AGREE) == "照原判改"
     assert px.objection_outcome_for_part2(px.CHECKER_UNSURE) == "照原判改"
     assert px.objection_outcome_for_part2(px.CHECKER_DISAGREE) == "异议成立"
-    env.seed_done(K("checker", "glm", "glm-5"))
+    env.approve("glm-5")
     with env.db.readonly() as conn:
         assert px.pick_checker(conn, SETTINGS) == ("glm", "glm-5")
         assert px.pick_checker(conn, SETTINGS, exclude_families=["glm"]) is None  # 不能是原判那个家族
@@ -808,72 +830,71 @@ def test_checker_pool_empty_falls_back_to_original_judgment(env: Env) -> None:
 
 def _seed_three(env: Env) -> None:
     env.seed_program()
-    env.seed_done(K("forward1", "claude-opus", "opus-5"))
-    env.seed_done(K("forward1", "gemini-neon", "neon-1"))
+    env.approve("opus", "neon")
 
 
 def test_enable_requires_three_families(env: Env) -> None:
     _seed_three(env)
-    env.seed_done(K("adversary", "claude-opus", "opus-5"))  # 反方只有一个和正向重复的家族
+    env.approve("claude-opus-5-6")  # 重复同一家族，仍只有 2 个不同家族
     check = env.enable()
     assert check["ok"] is False and check["distinct"] is False
-    assert any("三个不同家族" in b for b in check["blockers"])
-    env.seed_done(K("adversary", "glm", "glm-5"))
+    assert any("3 个不同家族" in b for b in check["blockers"])
+    env.approve("glm")
     check = env.enable()
     assert check["ok"] is True and check["families"][2] == "glm"
     assert len(set(check["families"])) == 3
 
-    # 启用命令走的就是这一份检查：缺的那一条和已有成绩都带出来。
+    # 启用命令走的就是这一份检查：缺的那一条和能用名单都带出来。
     with env.db.readonly() as conn:
         result = pr.check_triple_enable_preconditions(conn, rules_repo=None, settings=SETTINGS)
     assert not any("考" in b for b in result.blockers)
-    assert result.exam["distinct"] is True and result.exam["results"]
+    assert result.exam["distinct"] is True and result.exam["approved_models"]
 
 
 def test_enable_rejected_when_exam_period_incomplete(env: Env) -> None:
-    """没考完的模型自己不拦启用（第 1 部分 12 步的口径）：只列出来；排不出三路才拦。"""
+    """新口径（P27）：模型题库没考完不影响启用，只列在 not_used 作参考；能用名单不够 3 个家族才拦。"""
     _seed_three(env)
     key = K("adversary")
     env.run(key, FakeAsker({"adv-2-ok": None}))  # 只考完一部分，其余没跑成
     check = env.enable()
-    assert check["ok"] is False and check["distinct"] is False  # 反方没有考完整个考期的家族，排不出三路
-    assert any("三个不同家族" in b for b in check["blockers"])
+    assert check["ok"] is False and check["distinct"] is False  # 能用名单只有 2 个家族，排不出三路
+    assert any("3 个不同家族" in b for b in check["blockers"])
     unused = {(v["lane"], v["model_family"]): v["reason"] for v in check["not_used"]}
-    assert "一个考期都没考完过" in unused[(key.lane, key.family)]  # 没考完的进了 not_used，写着原因
+    assert "一个考期都没考完过" in unused[(key.lane, key.family)]  # 已有题库成绩仍读得到并展示
     with env.db.readonly() as conn:
         result = pr.check_triple_enable_preconditions(conn, rules_repo=None, settings=SETTINGS)
-    assert any("三个不同家族" in b for b in result.blockers)
+    assert any("3 个不同家族" in b for b in result.blockers)
 
-    # 其余题待重新核对时也一样：没考完不拦启用，拦的还是排不出三路。
+    # 批准第 3 个家族后，即使题库没考完、有待重新核对的题，启用仍通过。
     other = Env(env.tmp_path, name="state2")
     _seed_three(other)
     changed = _book({**RULES, 152: "这一条的正文改过了。"}, commit="c-new")
     report = other.run(key, FakeAsker(), book=changed)
     assert "adv-1-bad" in report.pending_recheck and report.advanced is False
-    check = other.enable()
-    assert check["ok"] is False and check["distinct"] is False
-    assert any("三个不同家族" in b for b in check["blockers"])
-    assert check["not_used"]
+    assert other.enable()["ok"] is False
+    other.approve("glm")
+    check2 = other.enable()
+    assert check2["ok"] is True and check2["distinct"] is True
+    assert check2["not_used"]
 
 
 def test_enable_rejected_when_false_positives_over_limit(env: Env) -> None:
-    """误判超限的模型不用（第 1 部分 12 步）：列出来；反方没有别的合格家族，排不出三路才拦。"""
+    """新口径（P27）：题库误判超限仍记在 verdict/not_used 作参考，但启用由能用名单决定。"""
     _seed_three(env)
     env.seed_done(K("adversary"), fps=2, answers=200)  # 每百条 1 条，限度 0.5
     check = env.enable()
     assert check["ok"] is False and check["distinct"] is False
-    assert any("三个不同家族" in b for b in check["blockers"])
     unused = {(v["lane"], v["model_family"]): v["reason"] for v in check["not_used"]}
     assert "误判 2 条" in unused[("adversary", "glm")] and "允许的 1 条" in unused[("adversary", "glm")]
-    assert env.enable(PlanReviewSettings(exam_max_false_positives=1.0))["ok"] is True  # 限度放宽就合格
+    # 即使题库成绩是 not_used，批准进能用名单后启用即通过。
+    env.approve("glm")
+    assert env.enable(PlanReviewSettings(exam_max_false_positives=0.5))["ok"] is True
 
 
 def test_enable_ignores_failed_or_unfinished_models_when_three_can_arrange(env: Env) -> None:
-    """启用只看排不排得出三路：考砸的、没考完的、没考过的都不拦，只在结果里列出来（第 1 部分 12 步）。"""
+    """启用只看程序题全过 + 能用名单排得出三路：考砸的、没考完的、没考过的都不拦，只在结果里作参考展示。"""
     env.seed_program()
-    env.seed_done(K("forward1", "claude-opus", "opus-5"))
-    env.seed_done(K("forward1", "gemini-neon", "neon-1"))
-    env.seed_done(K("adversary", "glm", "glm-5"))
+    env.approve("opus", "neon", "glm")
     crashed = K("adversary", "minimax", "mm-1")
     env.seed_done(crashed, miss=True)  # 考砸的：考完了，但考完的那个考期有漏判
     unfinished = K("adversary", "deepseek", "ds-1")
@@ -886,7 +907,7 @@ def test_enable_ignores_failed_or_unfinished_models_when_three_can_arrange(env: 
     assert "没判出来" in unused[(crashed.lane, crashed.family)]
     assert "一个考期都没考完过" in unused[(unfinished.lane, unfinished.family)]
     assert (never.lane, never.family) in unused
-    assert all(v["reason"] for v in check["not_used"])  # 每个没用上的都写明为什么
+    assert all(v["reason"] for v in check["not_used"])  # 已有题库成绩仍展示原因
     with env.db.readonly() as conn:
         result = pr.check_triple_enable_preconditions(conn, rules_repo=None, settings=SETTINGS)
     assert result.exam["ok"] is True and result.exam["distinct"] is True
@@ -895,22 +916,19 @@ def test_enable_ignores_failed_or_unfinished_models_when_three_can_arrange(env: 
 
 def test_enable_requires_three_fully_examined_families(env: Env) -> None:
     env.seed_program()
-    env.seed_done(K("forward1", "claude-opus", "opus-5"))
-    env.seed_done(K("adversary"))
+    env.approve("opus", "glm")
     neon = K("forward1", "gemini-neon", "neon-1")
-    env.run(neon, FakeAsker({"fwd-2-ok": None}))  # 第一份考过了，但整个考期没考完
+    env.run(neon, FakeAsker({"fwd-2-ok": None}))  # 题库没考完、也没进能用名单
     assert [r["passed"] for r in env.rows(neon)] == [1]
     check = env.enable()
     assert check["ok"] is False and check["distinct"] is False
-    assert check["lanes"]["forward1"] == ["claude-opus"]
-    env.run(neon, FakeAsker())
+    assert check["usable_families"] == ["claude-opus", "glm"]
+    env.approve("neon")
     assert env.enable()["ok"] is True
 
 
 def test_program_must_pass_and_be_complete(env: Env) -> None:
-    env.seed_done(K("forward1", "claude-opus", "opus-5"))
-    env.seed_done(K("forward1", "gemini-neon", "neon-1"))
-    env.seed_done(K("adversary"))
+    env.approve("opus", "neon", "glm")
     assert any("程序题还没考" in b for b in env.enable()["blockers"])
     out = px.run_program_exam(env.db, env.papers, state_dir=env.state_dir, book=env.book, now_fn=env.clock)
     assert out["all_passed"] is True and [p["paper"] for p in out["papers"]] == ["prog-1-bad", "prog-2-ok"]
@@ -1195,9 +1213,9 @@ def test_import_accepts_newer_brief_version(tmp_path: Path) -> None:
         "v99", "以后才有的题号", "以后的格式", 1,
     )
     assert main.due(key)["last_done_start"] == 500.0
+    assert main.verdict(key).passed is True
     with main.db.readonly() as conn:
-        assert px.passed_models_by_lane(conn, SETTINGS)["adversary"] == []  # 当前版本下它还没考过
-        assert px.passed_models_by_lane(conn, SETTINGS, version="v99")["adversary"] == ["glm-5"]
+        assert px.passed_models_by_lane(conn, SETTINGS)["adversary"] == []  # 未进能用名单，导入的成绩不自动生效
 
 
 # ------------------------------------------------------------------ 验收：五种成绩
@@ -1229,8 +1247,8 @@ def test_acceptance_five_kinds_of_results(env: Env) -> None:
     assert [r.turn_no for r in garbage.requests if r.paper == "adv-1-bad"] == [1, 2, 3]  # 补答 2 次还不行
     assert env.verdict(not_run, once).passed is True  # 没跑成保留旧成绩
     with env.db.readonly() as conn:
-        # 作废、漏判、误判的都换下，分路只剩考过的模型。
-        assert px.passed_models_by_lane(conn, once)["adversary"] == ["glm-5", "k3"]
+        # 题库成绩本身不改变能用名单。
+        assert px.passed_models_by_lane(conn, once)["adversary"] == []
 
 
 # ------------------------------------------------------------------ 真考用的任务（假 worker）
@@ -1369,10 +1387,10 @@ MERGE_DAY_PLACEHOLDER = "<合入主分支那天>"
 # 4.11「考什么」那张表：每一路考几道、每道是哪一种（路、题目种类、该抓还是合格）。
 BANK_TABLE = {
     ("program", "previous_draft", "must_catch"): 2,
-    ("program", "violation_kind", "must_catch"): 13,
+    ("program", "violation_kind", "must_catch"): 11,
     ("program", "snapshot_structure", "must_catch"): 3,
     ("program", "current_part1", "qualified"): 1,
-    ("program", "allowed_words", "qualified"): 1,
+    ("program", "allowed_words", "qualified"): 3,
     ("adversary", "previous_draft", "must_catch"): 1,
     ("adversary", "detail_in_chinese", "must_catch"): 3,
     ("adversary", "other_rules", "must_catch"): 4,
@@ -1614,7 +1632,7 @@ def test_hit_positions_match_answers(tmp_path: Path) -> None:
             score = px.score_checker_paper(paper, reply, question)
             assert score.false_positives == (0 if verdict == paper.standard else 1), (paper.paper, verdict)
 
-    # 程序题：在测试进程里直接跑，全过；13 类违规写法各一份，每份只命中它那一类。
+    # 程序题：在测试进程里直接跑，全过；11 类违规写法各一份，每份只命中它那一类。
     out = px.run_program_exam(_db(tmp_path, "bank"), bank, state_dir=tmp_path / "bank", now_fn=Clock())
     assert out["all_passed"] is True and len(out["papers"]) == 20 and out["pending_recheck"] == {}
     kinds_seen: list[str] = []
@@ -1806,3 +1824,255 @@ def test_packaged_quote_samples_are_the_five_run_by_the_flag(env: Env) -> None:
     with env.db.readonly() as conn:
         rows = conn.execute("SELECT question_no FROM plan_exam_results").fetchall()
     assert all(not str(r[0]).startswith("quote:") for r in rows)  # 不算成绩
+
+
+# ------------------------------------------------------------------ 使用者定能用名单（P27）
+
+
+def test_approve_enables_three_lanes_and_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    from agent_broker import cli
+    from agent_broker.router import route_lanes
+    import test_plan_triple as tpt
+
+    monkeypatch.delenv("AGENT_BROKER_WORKER", raising=False)
+    svc, _repo, _plan, _ = tpt._setup(tmp_path, monkeypatch, behavior={}, triple=False)
+    cfg, _ = svc.load_config()
+    monkeypatch.setenv("AGENT_BROKER_CONFIG", str(svc.config_path))
+    state_dir = Path(svc.state_dir)
+
+    # 还没 approve 时，启用检查不通过，提示写清缺什么和用哪条命令补。
+    with svc.db.readonly() as conn:
+        before = px.enable_exam_check(conn)
+    assert before["ok"] is False and before["distinct"] is False
+    assert any("plan-exam program" in b for b in before["blockers"])
+    assert any("plan-exam approve" in b for b in before["blockers"])
+
+    # 写程序题全过。
+    px.write_result(
+        svc.db, px.program_key(), 1_700_000_000.0, "prog-1", 1, passed=True,
+        expected={"kind": px.KIND_MUST_CATCH, "period_papers": 1}, actual={}, now=1_700_000_000.0,
+    )
+
+    # 通过 CLI 批准五个模型（含 Fable）。
+    quote = "五個模型我都同意，我覺得他們能力都沒問題"
+    rc = cli.main([
+        "plan-exam", "approve",
+        "--worker", "fable",
+        "--worker", "opus",
+        "--worker", "neon",
+        "--worker", "minimax",
+        "--worker", "glm",
+        "--quote", quote,
+        "--state-dir", str(state_dir),
+    ])
+    out = capsys.readouterr().out
+    assert rc == 0
+    payload = json.loads(out.splitlines()[0])
+    assert len(payload["approved"]) == 5
+    assert px.approved_models_path(state_dir).is_file()
+
+    # 启用检查通过，不需要任何模型题库成绩，也不需要 exam_max_false_positives。
+    with svc.db.readonly() as conn:
+        after = px.enable_exam_check(conn)
+        passed = px.passed_models_by_lane(conn)
+        pool = px.checker_pool(conn)
+        state = svc.db.build_routing_state(conn, cfg, time.time())
+        check = pr.check_triple_enable_preconditions(conn, rules_repo=None, settings=PlanReviewSettings())
+    assert after["ok"] is True and after["distinct"] is True and after["blockers"] == []
+    assert not any("exam_max_false_positives" in b for b in check.blockers)
+    assert not any("考试" in b for b in check.blockers)
+
+    # 三路能排出来，且绝不选 Fable 和没批准的 Codex。
+    decision = route_lanes(cfg, state, "review", missing=("forward1", "forward2", "adversary"), passed=passed)
+    assert set(decision.picked_workers) == {"forward1", "forward2", "adversary"}
+    picked_families = {
+        px.canonical_family_or_alias(cfg.workers[wid].model) for wid in decision.picked_workers.values()
+    }
+    assert len(picked_families) == 3
+    assert "claude-fable" not in picked_families and "gpt" not in picked_families
+    assert all("fable" not in f.lower() and "fable" not in m.lower() for f, m in pool)
+
+    # status 如实显示来源、原话、时间，以及 Fable「能用，但不参加正式审核」。
+    rc_st = cli.main(["plan-exam", "status", "--state-dir", str(state_dir)])
+    st_out = capsys.readouterr().out
+    assert rc_st == 0
+    st_json = json.loads(st_out.splitlines()[0])
+    by_fam = {item["family"]: item for item in st_json["approved_models"]}
+    assert by_fam["claude-fable"]["formal_review_excluded"] is True
+    assert by_fam["claude-fable"]["status_zh"] == "能用，但不参加正式审核"
+    assert by_fam["claude-opus"]["source"] == "user_decision"
+    assert by_fam["claude-opus"]["quote"] == quote
+    assert isinstance(by_fam["claude-opus"]["approved_at"], float)
+    assert "能用，但不参加正式审核" in st_out and quote in st_out
+
+
+def test_approve_two_families_cannot_arrange_three_even_with_fable(tmp_path: Path) -> None:
+    env = Env(tmp_path)
+    env.seed_program()
+    px.approve_models(env.state_dir, ["opus", "neon", "fable"], quote="先批这两个加 Fable")
+    with env.db.readonly() as conn:
+        check = px.enable_exam_check(conn)
+        assert px.pick_checker(conn, exclude_families=["claude-opus", "gemini-neon"]) is None
+    assert check["ok"] is False and check["distinct"] is False
+    assert check["usable_families"] == ["claude-opus", "gemini-neon"]
+    assert any("3 个不同家族" in b and "plan-exam approve" in b for b in check["blockers"])
+
+    # 再补一个非 Fable 家族就够排三路。
+    px.approve_models(env.state_dir, ["glm"], quote="补一个 GLM")
+    with env.db.readonly() as conn:
+        check2 = px.enable_exam_check(conn)
+    assert check2["ok"] is True and check2["distinct"] is True
+
+
+def test_approve_rejects_empty_quote_and_revoke_removes_eligibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    from agent_broker import cli
+    from agent_broker import user_quotes as uq
+
+    monkeypatch.delenv("AGENT_BROKER_WORKER", raising=False)
+    env = Env(tmp_path)
+    env.seed_program()
+
+    # 空原话和全空白原话都拒收，不写名单文件。
+    for bad_quote in ("", "   \n\t  "):
+        with pytest.raises(ValueError):
+            px.approve_models(env.state_dir, ["opus"], quote=bad_quote)
+        rc = cli.main(["plan-exam", "approve", "--worker", "opus", "--quote", bad_quote, "--state-dir", str(env.state_dir)])
+        assert rc == 2
+        capsys.readouterr()
+    assert not px.approved_models_path(env.state_dir).exists()
+
+    # 批准三个家族后都能用；revoke 一个后立即失去资格。
+    px.approve_models(env.state_dir, ["opus", "neon", "glm"], quote="三个都能用")
+    with env.db.readonly() as conn:
+        assert px.enable_exam_check(conn)["ok"] is True
+        assert uq.pick_checker(conn, {"w_glm": "glm-5.4[1m]"}, author_family="claude-opus") == (
+            "w_glm", "glm-5.4[1m]", "glm"
+        )
+
+    rc_rev = cli.main(["plan-exam", "revoke", "--worker", "glm", "--state-dir", str(env.state_dir)])
+    out_rev = capsys.readouterr().out
+    assert rc_rev == 0 and json.loads(out_rev.splitlines()[0])["removed"]
+    with env.db.readonly() as conn:
+        assert px.enable_exam_check(conn)["ok"] is False
+        assert "glm" not in px.passed_models_by_lane(conn)["adversary"]
+        assert all(f != "glm" for f, _m in px.checker_pool(conn))
+        assert uq.pick_checker(conn, {"w_glm": "glm-5.4[1m]"}, author_family="claude-opus") is None
+
+
+def test_exam_bank_scores_do_not_control_usability(tmp_path: Path) -> None:
+    """题库成绩 not_used 但在能用名单里 → 能用；题库全过但不在名单里 → 不能用。"""
+    from agent_broker import user_quotes as uq
+
+    env = Env(tmp_path)
+    env.seed_program()
+
+    # glm 在题库里考砸（not_used），但使用者定它能用。
+    env.seed_done(K("adversary", "glm", "glm-5"), miss=True)
+    env.seed_done(K("forward1", "glm", "glm-5"), miss=True)
+    # deepseek 在题库里全过，但不在能用名单里。
+    env.seed_done(K("adversary", "deepseek", "ds-1"), miss=False)
+    env.seed_done(K("forward1", "deepseek", "ds-1"), miss=False)
+    env.seed_done(K("checker", "deepseek", "ds-1"), miss=False)
+
+    px.approve_models(env.state_dir, ["opus", "neon", "glm"], quote="这几个都能用")
+    with env.db.readonly() as conn:
+        passed = px.passed_models_by_lane(conn, SETTINGS)
+        pool = px.checker_pool(conn, SETTINGS)
+        check = px.enable_exam_check(conn, SETTINGS)
+        picked_glm = uq.pick_checker(conn, {"w_glm": "glm-5"}, author_family="claude-opus")
+        picked_ds = uq.pick_checker(conn, {"w_ds": "ds-1"}, author_family="claude-opus")
+
+    assert "glm" in passed["adversary"] and "glm" in passed["forward1"]
+    assert "ds-1" not in passed["adversary"] and "deepseek" not in passed["adversary"]
+    assert any(f == "glm" for f, _m in pool)
+    assert all(f != "deepseek" for f, _m in pool)
+    assert picked_glm == ("w_glm", "glm-5", "glm")
+    assert picked_ds is None
+    assert check["ok"] is True
+    # 已有题库成绩仍读得到并展示，不作判断依据。
+    assert any(v["model_family"] == "glm" and not v["passed"] for v in check["not_used"])
+
+
+def test_fable_approved_never_enters_routing_or_checkers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_broker import plan_objection as po
+    from agent_broker import user_quotes as uq
+    from agent_broker.router import route_lanes
+    import test_plan_triple as tpt
+
+    svc, _repo, _plan, _ = tpt._setup(tmp_path, monkeypatch, behavior={}, triple=False)
+    cfg, _ = svc.load_config()
+    # 即使显式 approve Fable，也不进三路、不进核对池、不当复核和原话核对模型。
+    px.approve_models(svc.state_dir, ["fable", "claude-fable-5-2"], quote="Fable 能力没问题")
+    with svc.db.readonly() as conn:
+        passed = px.passed_models_by_lane(conn)
+        pool = px.checker_pool(conn)
+        state = svc.db.build_routing_state(conn, cfg, time.time())
+        uq_pick = uq.pick_checker(conn, {"w_fable": "claude-fable-5-2"}, author_family="glm")
+    assert passed == {"forward1": [], "forward2": [], "adversary": []}
+    assert pool == []
+    assert uq_pick is None
+    assert po.pick_recheck_model(svc, "violation", ["glm"], config=cfg) is None
+    decision = route_lanes(cfg, state, "review", missing=("adversary",), passed=passed)
+    assert decision.picked_workers == {}
+
+
+def test_plan_exam_run_explicit_worker_allows_fable_but_default_excludes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    from agent_broker import cli
+    import test_plan_triple as tpt
+
+    monkeypatch.delenv("AGENT_BROKER_WORKER", raising=False)
+    svc, _repo, _plan, _ = tpt._setup(tmp_path, monkeypatch, behavior={}, triple=False)
+    # 在 planner_policy.yaml 里配一个 Fable worker（和线上配置同一种方式）。
+    import yaml
+
+    (svc.config_path.parent / "planner_policy.yaml").write_text(
+        yaml.safe_dump({
+            "enabled": True,
+            "workers": {
+                "fable_planner_acc01": {
+                    "account": "claude_acc01",
+                    "model": "claude-fable-5-2",
+                    "effort": "high",
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    cfg, _ = svc.load_config()
+    # 默认名单仍不含 Fable。
+    assert all("fable" not in wid.lower() and "fable" not in fam.lower() for wid, fam, _m in px.exam_candidates(cfg))
+    # 显式点名 Fable（按 worker_id 或按 "fable"）都可以解析。
+    assert px.resolve_exam_worker(cfg, "fable_planner_acc01") == (
+        "fable_planner_acc01", "claude-fable", "claude-fable-5-2"
+    )
+    assert px.resolve_exam_worker(cfg, "fable") == (
+        "fable_planner_acc01", "claude-fable", "claude-fable-5-2"
+    )
+
+    # 通过 CLI `plan-exam run --worker fable_planner_acc01` 真的能走通（换掉 run_exam_for_model 不起真模型）。
+    monkeypatch.setenv("AGENT_BROKER_CONFIG", str(svc.config_path))
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        px,
+        "run_exam_for_model",
+        lambda _db, **kw: seen.append(kw) or {"model_family": kw["family"], "model": kw["model"], "lanes": [], "quote_samples": []},
+    )
+    monkeypatch.setattr(px, "load_exam_book", lambda _repo, _ref: _book())
+    exam_dir = _exam_dir(tmp_path / "fable_papers")
+    rc = cli.main([
+        "plan-exam", "run",
+        "--worker", "fable_planner_acc01",
+        "--rules-ref", "main",
+        "--rules-repo", str(tmp_path),
+        "--state-dir", str(svc.state_dir),
+        "--exam-dir", str(exam_dir),
+        "--lanes", "adversary",
+    ])
+    capsys.readouterr()
+    assert rc == 0 and len(seen) == 1
+    assert seen[0]["family"] == "claude-fable" and seen[0]["model"] == "claude-fable-5-2"

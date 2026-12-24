@@ -25,7 +25,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from typing import Any
+from typing import Any, Mapping
 
 from agent_broker import plan_text
 from agent_broker import rule_book as rb
@@ -60,6 +60,9 @@ FINDING_KIND_VIOLATION = "violation"
 
 # 原话登记的用途（4.10）：continue 是「使用者说继续」。
 QUOTE_PURPOSE_CONTINUE = "continue"
+
+# 到轮次上限写进 plan_notices 的种类（和 user_quotes.continue_round 共用同一套口径）。
+NOTICE_KIND_ROUND_CAP = "plan_round_cap"
 
 # 两条出路：改掉这一处，或者请使用者给原话放行。
 WAYS_OUT = (
@@ -320,6 +323,65 @@ def prior_spot_status(
     return False, ""
 
 
+def notice_tag_plan(root: str, rel: str, part: int) -> str:
+    """写进 plan_notices 正文的计划与部分标签，continue 和送审入口检查都靠它认出同一份计划的询问。"""
+    return f"计划 {root}/{rel} 第 {int(part)} 部分｜"
+
+
+def latest_round_cap_notice(
+    conn: sqlite3.Connection,
+    plan_repo_root: str,
+    plan_rel_path: str,
+    plan_part: int,
+) -> dict[str, Any] | None:
+    """找这份计划这一部分最近一条到轮次上限的询问通知。"""
+    tag = notice_tag_plan(plan_repo_root, plan_rel_path, plan_part)
+    rows = conn.execute(
+        "SELECT * FROM plan_notices WHERE kind=? ORDER BY id DESC",
+        (NOTICE_KIND_ROUND_CAP,),
+    ).fetchall()
+    for row in rows:
+        if tag in str(row["body"] or ""):
+            return dict(row)
+    return None
+
+
+def round_cap_threshold(
+    conn: sqlite3.Connection,
+    plan_repo_root: str,
+    plan_rel_path: str,
+    plan_part: int,
+    *,
+    fallback_record: Mapping[str, Any] | None = None,
+) -> float:
+    """到轮次上限后判断使用者原话是否晚于本次询问的门槛时间（4.10）。
+
+    优先用这份计划这一部分最近一条 plan_round_cap 通知的产生时间；
+    只有在旧数据或单元测试没有写通知行时，才退回取到上限那一轮审核记录的时间
+    （优先取计入轮次的那一轮，不被退回的重复送审往后推）。
+    """
+    ask = latest_round_cap_notice(conn, plan_repo_root, plan_rel_path, plan_part)
+    if ask is not None and ask.get("created_at") is not None:
+        return float(ask["created_at"])
+    cap_row = conn.execute(
+        "SELECT completed_at, created_at FROM plan_reviews "
+        "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
+        "AND scheme=? AND status=? AND counts_round=1 ORDER BY id DESC LIMIT 1",
+        (plan_repo_root, plan_rel_path, int(plan_part), REVIEW_SCHEME_TRIPLE, GATE_STATUS_NEEDS_USER),
+    ).fetchone()
+    if cap_row is not None:
+        stamp = cap_row["completed_at"] if cap_row["completed_at"] is not None else cap_row["created_at"]
+        if stamp is not None:
+            return float(stamp)
+    if fallback_record is not None:
+        stamp = fallback_record.get("completed_at")
+        if stamp is None:
+            stamp = fallback_record.get("created_at")
+        if stamp is not None:
+            return float(stamp)
+    return 0.0
+
+
 def _continue_registered(
     conn: sqlite3.Connection,
     plan_repo_root: str,
@@ -474,9 +536,10 @@ def gate_submission(
         at_cap = state_row is not None and str(state_row.get("status") or "") == GATE_STATUS_NEEDS_USER
         continued = False
         if at_cap:
-            continued = _continue_registered(
-                conn, repo_root, rel_path, part, float(state_row.get("created_at") or 0.0)
+            threshold = round_cap_threshold(
+                conn, repo_root, rel_path, part, fallback_record=state_row
             )
+            continued = _continue_registered(conn, repo_root, rel_path, part, threshold)
     if at_cap and not continued:
         reason = f"轮次已到上限，要使用者说继续（第 {part} 部分）"
         conclusion = _reject_conclusion(

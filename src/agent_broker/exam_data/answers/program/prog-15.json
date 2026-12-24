@@ -3,12 +3,12 @@
   "lane": "program",
   "kind": "must_catch",
   "category": "violation_kind",
-  "title": "13 类违规写法之一：行内代码（反引号包起来的）",
+  "title": "11 类违规写法之一：行内代码（反引号里含技术细节）",
   "question_file": "program/kind_inline_code.md",
   "part": 1,
   "program": {"reasons": ["technical_terms"], "kinds": ["inline_code"], "problems": []},
   "planted": [
-    {"rule_id": "168", "where": "逻辑步骤第 2 步", "quote": "这段话发到 `值班通知` 这个群里", "token": "`值班通知`", "why": "原则快照之前出现了反引号包起来的行内代码；包的是中文也算。别处没有别的命中，字数没超，结构没问题。"}
+    {"rule_id": "168", "where": "逻辑步骤第 2 步", "quote": "核对完跑 `$ make notify` 把这段话发出去", "token": "`$ make notify`", "why": "原则快照之前出现了反引号包起来的命令行（`$ make notify`）；反引号里含真正技术细节仍然算违规。别处没有别的命中，字数没超，结构没问题。"}
   ],
   "rules": {"168": "ae9f4d9f9adfc2d277be6803f8dc3f4019294d144629b24e9a9796ee2813578b"},
   "rules_commit": "a00d0dbaad1bc03d7eac3c2634e09dc94938d6e2",

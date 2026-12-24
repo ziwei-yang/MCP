@@ -1,15 +1,13 @@
 {
   "paper": "prog-06",
   "lane": "program",
-  "kind": "must_catch",
-  "category": "violation_kind",
-  "title": "13 类违规写法之一：下划线标识符",
+  "kind": "qualified",
+  "category": "allowed_words",
+  "title": "裸名字不算技术细节：下划线标识符（合格）",
   "question_file": "program/kind_underscore_identifier.md",
   "part": 1,
-  "program": {"reasons": ["technical_terms"], "kinds": ["underscore_identifier"], "problems": []},
-  "planted": [
-    {"rule_id": "168", "where": "逻辑步骤第 2 步", "quote": "发不发由 notify_enabled 这一项说了算", "token": "notify_enabled", "why": "原则快照之前出现了下划线标识符。别处没有别的命中，字数没超，结构没问题。"}
-  ],
+  "program": {"reasons": [], "kinds": [], "problems": []},
+  "why_qualified": "原则快照之前只出现了一个带下划线的裸名字 notify_enabled（不带括号和参数、不是文件名或路径）。按新口径，名字本身不算技术细节，程序不该退回；字数没超，结构没问题。",
   "rules": {"168": "ae9f4d9f9adfc2d277be6803f8dc3f4019294d144629b24e9a9796ee2813578b"},
   "rules_commit": "a00d0dbaad1bc03d7eac3c2634e09dc94938d6e2",
   "recheck_after_merge": ["168"],

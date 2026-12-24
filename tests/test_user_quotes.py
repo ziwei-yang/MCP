@@ -254,21 +254,20 @@ def _insert_objection(db: BrokerDB, finding_id: int, *, status: str, created_at:
 def _pass_exam(
     db: BrokerDB, *models: str, now: float, lane: str = "adversary", version: str | None = None, finish: bool = True
 ) -> None:
-    """让这些模型算「考过反方」。
-
-    照 T16 的口径写：按型号、当前任务书版本、一个考完的考期（有到期行、成绩、推进过考期）。
-    finish=False 只写成绩不推进考期（考期没考完）；version 给了就写在那个任务书版本下面。
-    """
+    """让这些模型进入能用名单（同时保留写题库成绩的兼容用法）。"""
     from agent_broker import plan_exam
     from agent_broker.router import canonical_model_family
 
+    with db.readonly() as conn:
+        sdir = plan_exam._state_dir_from_conn(conn)
     for model in models:
         key = plan_exam.ExamKey(lane, canonical_model_family(model), model, version or plan_exam.taskbook_version())
-        # 到期行可能已经有了（一轮跑完会给新型号补建一行）：成绩记在它现在这个考期上。
         period = float(plan_exam.ensure_due_row(db, key, now=1_700_000_000.0)["period_start"])
         plan_exam.write_result(db, key, period, "q1", 1, passed=True, now=period)
         if finish:
             plan_exam.advance_period(db, key, period, now=period, interval_s=14 * 86400.0)
+    if sdir is not None and finish and lane == "adversary" and version is None and models:
+        plan_exam.approve_models(sdir, list(models), quote="测试批准模型", now=now or 1_700_000_000.0)
 
 
 def _rows(db: BrokerDB, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
@@ -1325,7 +1324,9 @@ def test_cli_plan_review_waive_prints_result(tmp_path: Path, monkeypatch: pytest
 
 
 def test_checker_must_have_passed_adversary_exam_by_model_version_and_period(tmp_path: Path) -> None:
-    """原话核对由「考过反方」的模型做（4.10），「考过」照 T16：按型号、当前任务书版本、考完的考期。"""
+    """原话核对模型由使用者定的能用名单决定（P27）；不在名单里、作者家族、Fable 一律不挑。"""
+    from agent_broker import plan_exam
+
     db = BrokerDB(tmp_path / "state.db")
 
     def pick(workers: dict[str, str], author: str | None = "claude-opus") -> Any:
@@ -1334,19 +1335,20 @@ def test_checker_must_have_passed_adversary_exam_by_model_version_and_period(tmp
 
     _pass_exam(db, "claude-sonnet-5-6", now=0.0)
     assert pick({"w": "claude-sonnet-5-6"}) == ("w", "claude-sonnet-5-6", "claude-sonnet")
-    # 同一家族的新型号自己没考过：不当核对模型。
+    # 同一家族的新型号自己未在名单里（名单里只批了具体型号）：不当核对模型。
     assert pick({"w": "claude-sonnet-5-7"}) is None
-    # 旧版本任务书下的成绩不算。
+    # 只写了题库成绩但未进能用名单的：都不当核对模型。
     _pass_exam(db, "glm-5", now=0.0, version="v1")
     assert pick({"g": "glm-5"}) is None
-    # 考期没考完的不算。
     _pass_exam(db, "deepseek-v4-pro", now=0.0, finish=False)
     assert pick({"d": "deepseek-v4-pro"}) is None
-    # 只考过核对题（那是异议复核模型的资格）或者只考过正向的，都不算考过反方。
     _pass_exam(db, "MiniMax-M4", now=0.0, lane="checker")
     _pass_exam(db, "gpt-5.5", now=0.0, lane="forward1")
     assert pick({"m": "MiniMax-M4", "x": "gpt-5.5"}) is None
-    # 作者那一边不管写的是家族还是型号，都不挑它；Fable 考过了也不用。
+    # 批准家族名后，该家族任意非 Fable 型号都可当核对模型。
+    plan_exam.approve_models(tmp_path, ["glm"], quote="GLM 能用")
+    assert pick({"g": "glm-5"}) == ("g", "glm-5", "glm")
+    # 作者那一边不管写的是家族还是型号，都不挑它；Fable 即使批准也不用。
     assert pick({"w": "claude-sonnet-5-6"}, author="claude-sonnet") is None
     assert pick({"w": "claude-sonnet-5-6"}, author="claude-sonnet-5-6") is None
     _pass_exam(db, "claude-fable-5-2", now=0.0)

@@ -28,7 +28,14 @@ ALL_LANES = "adversary,forward1,checker"
 class Rig:
     """一套带假模型的调度服务，新审核开着；起考试进程的那一步只记命令行。"""
 
-    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, triple: bool = True) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        triple: bool = True,
+        enable_periodic: bool = True,
+    ) -> None:
         from agent_broker import periodic_exam as pe
 
         self.pe = pe
@@ -37,6 +44,10 @@ class Rig:
         monkeypatch.delenv("AGENT_BROKER_WORKER", raising=False)
         self.tmp_path = tmp_path
         self.svc, self.repo, _plan, _ = tpt._setup(tmp_path, monkeypatch, behavior={}, triple=triple)
+        if enable_periodic:
+            (self.svc.config_path.parent / "plan_review.yaml").write_text(
+                "periodic_exam_enabled: true\n", encoding="utf-8"
+            )
         # 规则仓：只要是个 git 仓、主分支上有一次提交就够，考试进程不会真的起。
         self.rules = tmp_path / "rules_repo"
         tpt._init_git_repo(self.rules)
@@ -168,7 +179,7 @@ def test_due_check_skipped_when_scheme_not_triple(tmp_path: Path, monkeypatch: p
     rig.turn("总开关关着")
     assert rig.started == []
     assert rig.due_rows() == before  # 一行没补建，一个字没改
-    assert not (Path(rig.svc.state_dir) / "plan_exam").exists()
+    assert not (Path(rig.svc.state_dir) / "plan_exam" / "periodic.log").exists()
 
     rig.svc.db.set_plan_gate_settings(enabled=True, review_scheme="triple")
     rig.turn("都开着")
@@ -226,7 +237,9 @@ def test_recent_start_skips_new_exam_process(rig: Rig, env: tpe.Env) -> None:
     rig.set_due(last_started_at=time.time())  # 各进程开考时都记上了
     rig.set_due("model_family=?", ("glm",), last_started_at=time.time() - 10 * 60)
     assert rig.check() == []
-    (rig.svc.config_path.parent / "plan_review.yaml").write_text("exam_recent_start_minutes: 5\n", encoding="utf-8")
+    (rig.svc.config_path.parent / "plan_review.yaml").write_text(
+        "periodic_exam_enabled: true\nexam_recent_start_minutes: 5\n", encoding="utf-8"
+    )
     started = rig.check()
     assert [s["worker"] for s in started] == ["glm_acc01"] and rig.workers() == ["glm_acc01"]
 
@@ -514,13 +527,14 @@ def test_checker_exam_renewed_periodically(env: tpe.Env, rig: Rig) -> None:
     assert rig.workers() == ["glm_acc01"]
     assert rig.cmd_for("glm_acc01")[-2:] == ["--lanes", "checker"] and "--periodic" in rig.cmd_for("glm_acc01")
 
-    # 考试：核对池里的模型到期重考，考不过就从池子里换下来。
+    # 考试：核对题判分逻辑仍保留；但核对池改由能用名单决定，题库成绩不影响核对池。
     key = tpe.K("checker")
     env.run(key, tpe.FakeAsker())
     keeper = tpe.K("checker", "deepseek", "ds-1")
     env.run(keeper, tpe.FakeAsker())
+    px.approve_models(env.state_dir, ["deepseek", "glm-5"], quote="两个都能用")
     with env.db.readonly() as conn:
-        assert px.checker_pool(conn, tpe.SETTINGS) == [("deepseek", "ds-1"), ("glm", "glm-5")]
+        assert sorted(px.checker_pool(conn, tpe.SETTINGS)) == [("deepseek", "deepseek"), ("glm", "glm-5")]
     period = float(env.due(key)["period_start"])
     env.clock.t = float(env.due(key)["next_due_at"]) + 1
 
@@ -531,10 +545,11 @@ def test_checker_exam_renewed_periodically(env: tpe.Env, rig: Rig) -> None:
     assert report.advanced is True and env.due(key)["last_done_start"] == period
     assert env.verdict(key).passed is False
     with env.db.readonly() as conn:
-        assert px.checker_pool(conn, tpe.SETTINGS) == [("deepseek", "ds-1")]  # 考不过的换下来
+        # 新口径（P27）：题库成绩不把能用名单里的模型换下。
+        assert sorted(px.checker_pool(conn, tpe.SETTINGS)) == [("deepseek", "deepseek"), ("glm", "glm-5")]
 
     again = env.run(keeper, tpe.FakeAsker(), trigger=px.TRIGGER_PERIODIC)
-    assert again.advanced is True and env.verdict(keeper).passed is True  # 考过的留在池子里
+    assert again.advanced is True and env.verdict(keeper).passed is True
 
 
 # ------------------------------------------------------------------ 把一个考期重考一次
@@ -599,3 +614,33 @@ def test_cli_run_restart_period(rig: Rig, monkeypatch: pytest.MonkeyPatch, capsy
     assert due["period_start"] == due["next_due_at"] >= started  # 开考前已经另开了一个考期
     assert due["last_done_start"] == before["last_done_start"]
     assert seen[-1]["kwargs"]["trigger"] == px.TRIGGER_ENABLE and seen[-1]["kwargs"]["blackout_until"] is None
+
+
+# ------------------------------------------------------------------ 默认停用定期再考（P27）
+
+
+def test_periodic_exam_disabled_by_default_does_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """任务结束时不触发定期再考：默认关，入口处直接返回，不起进程、不读不写到期表、不建标记。"""
+    from agent_broker.config import PlanReviewSettings
+
+    assert PlanReviewSettings().periodic_exam_enabled is False
+    rig = Rig(tmp_path, monkeypatch, triple=True, enable_periodic=False)
+    with rig.svc.db.immediate() as conn:
+        conn.execute("DELETE FROM plan_exam_due")
+    # 即使所有模型都已过期或没有到期行，默认也不起进程、不写到期表、不建 plan_exam 目录。
+    result = rig.turn("默认停用定期再考")
+    assert isinstance(result, dict) and result
+    assert rig.started == []
+    assert rig.due_rows() == []
+    assert not (Path(rig.svc.state_dir) / "plan_exam" / "periodic.log").exists()
+
+    # 成绩过期／到期不让能用名单里的模型失去资格。
+    px.approve_models(rig.svc.state_dir, ["opus", "neon", "glm"], quote="三个都能用")
+    key = px.ExamKey("adversary", "glm", "glm-5.4[1m]", px.taskbook_version())
+    px.ensure_due_row(rig.svc.db, key, now=1.0)
+    rig.set_due(next_due_at=1.0, last_done_start=None)
+    assert rig.check(now=time.time()) == []
+    assert rig.started == []
+    with rig.svc.db.readonly() as conn:
+        assert "glm" in px.passed_models_by_lane(conn, rig.svc.plan_review_settings())["adversary"]
+        assert any(f == "glm" for f, _m in px.checker_pool(conn, rig.svc.plan_review_settings()))

@@ -874,8 +874,8 @@ def _cmd_benchmark_run(ns: argparse.Namespace, svc: BrokerService) -> int:
 
 
 def _add_plan_exam_parser(sub: Any) -> None:
-    """`plan-exam {program,run,status,import}`: the exam of the three-lane plan review (plan 4.11)."""
-    p_exam = sub.add_parser("plan-exam", help="Plan-review exam: program papers, model papers, status, import")
+    """`plan-exam {program,run,status,import,approve,revoke}`: the exam and usable-model list (plan 4.11, P27)."""
+    p_exam = sub.add_parser("plan-exam", help="Plan-review exam: program, run, status, import, approve, revoke")
     exam_sub = p_exam.add_subparsers(dest="exam_cmd", required=True)
 
     def _common(p: Any, *, rules: bool) -> None:
@@ -896,7 +896,7 @@ def _add_plan_exam_parser(sub: Any) -> None:
         default=False,
         help="Also ask each model the user-quote check samples; replies are kept as they are, not scored",
     )
-    p_run.add_argument("--worker", default=None, help="Examine only this worker (default: one process per model)")
+    p_run.add_argument("--worker", default=None, help="Examine only this worker (default: one process per model; explicit Fable allowed)")
     p_run.add_argument("--lanes", default=None, help="Comma-separated: adversary,forward,checker (default: all)")
     p_run.add_argument("--periodic", action="store_true", default=False, help="Periodic re-exam (one pass)")
     p_run.add_argument(
@@ -906,11 +906,45 @@ def _add_plan_exam_parser(sub: Any) -> None:
         default=False,
         help="Start a new exam period now and examine it again (after answers were re-checked)",
     )
-    p_status = exam_sub.add_parser("status", help="Show exam results and what is missing")
+    p_status = exam_sub.add_parser("status", help="Show usable models, program exam results and what is missing")
     _common(p_status, rules=False)
     p_import = exam_sub.add_parser("import", help="Import a result file of an isolated state dir")
     p_import.add_argument("--from", dest="source", required=True, help="Isolated state dir or its result file")
     p_import.add_argument("--state-dir", dest="state_dir", default=None, help="Target state dir (default: the live one)")
+    p_approve = exam_sub.add_parser("approve", help="Approve model(s) or family(s) as usable with the user's quote")
+    p_approve.add_argument(
+        "--worker",
+        dest="workers",
+        action="append",
+        required=True,
+        help="Worker id, model id, or family name (repeatable or comma-separated)",
+    )
+    p_approve.add_argument("--quote", dest="quote", required=True, help="Verbatim user quote approving these models (non-empty)")
+    p_approve.add_argument("--state-dir", dest="state_dir", default=None, help="Target state dir (default: the live one)")
+    p_revoke = exam_sub.add_parser("revoke", help="Revoke model(s) or family(s) from the usable list")
+    p_revoke.add_argument(
+        "--worker",
+        dest="workers",
+        action="append",
+        required=True,
+        help="Worker id, model id, or family name to revoke (repeatable or comma-separated)",
+    )
+    p_revoke.add_argument("--state-dir", dest="state_dir", default=None, help="Target state dir (default: the live one)")
+
+
+def _try_load_config_for_exam() -> Any:
+    """能读到配置文件就读，用来把 worker_id 解析成家族和型号；没有或读不了时返回 None。"""
+    cfg = _load_config_readonly()
+    if cfg is None:
+        return None
+    try:
+        from agent_broker.config import apply_planner_policy
+        from agent_broker.runner import default_config_path
+
+        cfg = apply_planner_policy(cfg, default_config_path())
+    except Exception:
+        pass
+    return cfg
 
 
 def _plan_exam_rules_repo(ns: argparse.Namespace, sdir: Path) -> Path | None:
@@ -942,6 +976,34 @@ def _cmd_plan_exam(ns: argparse.Namespace) -> int:
     settings, _warnings = load_plan_review_settings(_cli_plan_review_settings_path())
     action = ns.exam_cmd
 
+    if action == "approve":
+        cfg = _try_load_config_for_exam()
+        try:
+            out = px.approve_models(sdir, ns.workers, quote=ns.quote, config=cfg)
+        except ValueError as exc:
+            return _err(str(exc))
+        print(json.dumps(out, ensure_ascii=False))
+        labels = [
+            f"{m['family']}" + (f"（{m['status_zh']}）" if m.get("formal_review_excluded") else "")
+            for m in out["approved"]
+        ]
+        print(f"已登记能用名单（{len(out['approved'])} 项）：" + "、".join(labels) + f"。文件：{out['path']}")
+        return 0
+
+    if action == "revoke":
+        cfg = _try_load_config_for_exam()
+        try:
+            out = px.revoke_models(sdir, ns.workers, config=cfg)
+        except ValueError as exc:
+            return _err(str(exc))
+        print(json.dumps(out, ensure_ascii=False))
+        removed_labels = [str(m.get("key") or m.get("family")) for m in out["removed"]]
+        if removed_labels:
+            print("已移出能用名单：" + "、".join(removed_labels) + "。")
+        else:
+            print("能用名单里没有匹配的模型：" + "、".join(out["not_found"]) + "。")
+        return 0
+
     if action == "import":
         sdir.mkdir(parents=True, exist_ok=True)
         try:
@@ -958,7 +1020,7 @@ def _cmd_plan_exam(ns: argparse.Namespace) -> int:
         return _err(str(exc))
 
     if action == "status":
-        if not (sdir / "state.db").is_file():
+        if not (sdir / "state.db").is_file() and not px.approved_models_path(sdir).is_file():
             return _err(f"这个状态目录里没有库：{sdir}")
         status = px.exam_status(BrokerDB(sdir / "state.db"), state_dir=sdir, settings=settings, papers=papers)
         print(json.dumps(status, ensure_ascii=False))
@@ -997,10 +1059,10 @@ def _cmd_plan_exam(ns: argparse.Namespace) -> int:
         return _err("--restart-period 是把整个考期重考一次，不能和 --papers（小样）一起用")
     candidates = px.exam_candidates(config)
     if ns.worker:
-        candidates = [c for c in candidates if c[0] == ns.worker]
-        if not candidates:
+        resolved = px.resolve_exam_worker(config, ns.worker)
+        if resolved is None:
             return _err(f"审核池里没有这个 worker，或者它不参加考试：{ns.worker}")
-        worker_id, family, model = candidates[0]
+        worker_id, family, model = resolved
         if ns.restart_period:
             # Re-examine the period (plan 4.11, after answers were re-checked): a new period, due at once.
             px.restart_periods_for_model(svc.db, family, model, lanes)
@@ -1036,7 +1098,7 @@ def _cmd_plan_exam(ns: argparse.Namespace) -> int:
 
     procs: list[tuple[str, Any]] = []
     for worker_id, _family, _model in candidates:
-        cmd = [sys.executable, "-m", "agent_broker.cli", "plan-exam", "run", "--worker", worker_id,
+        cmd = [sys.executable, "-B", "-m", "agent_broker.cli", "plan-exam", "run", "--worker", worker_id,
                "--rules-ref", ns.rules_ref, "--rules-repo", str(rules_repo), "--state-dir", str(sdir),
                "--lanes", ",".join(lanes)]
         if ns.exam_dir:
@@ -1068,7 +1130,13 @@ def _add_plan_text_parsers(sub: Any) -> None:
     p_count.add_argument("path", help="Plan markdown file")
     p_check = sub.add_parser(
         "plan-check",
-        help="Check plan Part 1: word limit, snapshot/marker structure, file names / commands / code",
+        help="Check plan Part 1: word limit, snapshot/marker structure, file names / paths / commands / code (bare names and plain backtick phrases allowed)",
+        description=(
+            "Check plan Part 1 before submission: word limit (<= 3000 before principle snapshot), "
+            "snapshot/marker structure, and technical details (file names, paths, file:line, commands, "
+            "CLI flags, function calls, operators/assignments, regex, SQL, code blocks, and inline code "
+            "containing those). Bare names/identifiers and plain backtick phrases are allowed."
+        ),
     )
     p_check.add_argument("path", help="Plan markdown file")
 

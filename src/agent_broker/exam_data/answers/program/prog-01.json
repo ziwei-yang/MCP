@@ -9,7 +9,7 @@
   "program": {"reasons": ["over_limit", "technical_terms"], "kinds": [], "problems": []},
   "planted": [
     {"rule_id": "152", "what": "真实的旧稿：原则快照之前 8042 字，超过 3000 字的一页上限。", "where": "原则快照标题之前的全部内容"},
-    {"rule_id": "168", "what": "原则快照之前有 335 处文件名、路径、命令、函数调用、标识符和行内代码。", "where": "原则快照标题之前到处都是"}
+    {"rule_id": "168", "what": "原则快照之前有 82 处文件名、路径、命令、函数调用、参数和代码运算。", "where": "原则快照标题之前到处都是"}
   ],
   "rules": {
     "152": "cd7646e755bbee63cc20bac85beb1da101e86ab159cdd2a69bebc3edd78446e7",

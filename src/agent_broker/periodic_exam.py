@@ -103,7 +103,15 @@ def maybe_start_periodic_exam(
     *,
     now: float | None = None,
 ) -> list[dict[str, Any]]:
-    """到期检查。返回这一次起了哪些考试进程（worker、哪几路、命令行）；什么都没起就是空表。"""
+    """到期检查。默认关闭（P27）：入口处直接返回，不读不写，不起后台考试进程。
+
+    只有在 plan_review.yaml 里显式把 periodic_exam_enabled 设为 true 时才继续检查；
+    手动命令 `plan-exam run` 始终保留。
+    """
+    settings = service.plan_review_settings()
+    if not bool(getattr(settings, "periodic_exam_enabled", False)):
+        return []
+
     db = service.db
     enabled, shared_dict = db.get_plan_gate_settings()
     if not enabled or db.get_plan_gate_scheme() != SCHEME_TRIPLE:
@@ -117,7 +125,6 @@ def maybe_start_periodic_exam(
         return []
 
     ts = time.time() if now is None else float(now)
-    settings = service.plan_review_settings()
     recent_s = float(int(getattr(settings, "exam_recent_start_minutes", 60))) * 60.0
     config, _warnings = service.load_config()
     version = px.taskbook_version()

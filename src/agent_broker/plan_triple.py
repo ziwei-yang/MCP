@@ -1860,8 +1860,18 @@ def run_triple_turn(
     )
     summary_obj: dict[str, Any] = closed["summary"] if closed else {}
     if closed and closed["status"] == "needs_user":
-        # 到上限要问使用者继不继续：每次询问都写一条通知（4.10 的 continue 比的是它的产生时间）。
-        service.db.add_plan_notice("needs_user", str(summary_obj["plan_review"].get("user_notice") or ""))
+        # 到上限要问使用者继不继续：每次到上限写一条带计划和部分标签的 plan_round_cap 通知，
+        # 4.10 的 continue 和送审入口检查都以这条通知的产生时间为门槛。
+        from agent_broker import user_quotes as uq
+
+        uq.ask_user(
+            service.db,
+            uq.NOTICE_KIND_ROUND_CAP,
+            str(summary_obj["plan_review"].get("user_notice") or ""),
+            plan_repo_root=ctx.plan_repo_root,
+            plan_rel_path=ctx.plan_rel_path,
+            plan_part=ctx.plan_part,
+        )
     return {
         "task_id": task_id,
         "turn_id": turn_id,

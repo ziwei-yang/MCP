@@ -325,13 +325,18 @@ def _insert_exam_results(
     models: dict[str, set[str]] = {}
     for worker in cfg.workers.values():
         models.setdefault(canonical_model_family(worker.model), set()).add(worker.model)
+    approved_targets: list[str] = []
     for lane, families in lanes.items():
         for family in families:
             for model in sorted(models.get(family) or {f"{family}-model"}):
+                if model not in approved_targets:
+                    approved_targets.append(model)
                 key = plan_exam.ExamKey(lane, family, model, plan_exam.taskbook_version())
                 plan_exam.ensure_due_row(svc.db, key, now=period)
                 plan_exam.write_result(svc.db, key, period, "q1", 1, passed=True, now=period)
                 plan_exam.advance_period(svc.db, key, period, now=period, interval_s=14 * 86400.0)
+    if approved_targets:
+        plan_exam.approve_models(svc.state_dir, approved_targets, quote="测试批准模型", now=period)
 
 
 def _fake_child_runner(
@@ -460,8 +465,9 @@ def test_quota_error_tries_other_account_first(
     )
     svc.run_turn(task["task_id"], 1)
 
-    adversary_workers = [wid for lane, wid in spawned if lane == "adversary"]
-    assert adversary_workers == ["opus_acc01", "opus_acc02"], spawned
+    opus_lanes = [(lane, wid) for lane, wid in spawned if wid.startswith("opus_")]
+    assert [wid for _lane, wid in opus_lanes] == ["opus_acc01", "opus_acc02"], spawned
+    assert len({lane for lane, _wid in opus_lanes}) == 1, spawned
 
 
 def test_all_families_tried_stops_with_notice(
