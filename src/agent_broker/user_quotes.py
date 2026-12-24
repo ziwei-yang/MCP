@@ -48,6 +48,9 @@ from agent_broker.plan_submission import (
     FINDING_STATUS_SETTLED,
     FINDING_STATUS_TO_USER,
     FINDING_STATUS_WAIVED,
+    NOTICE_KIND_ROUND_CAP,
+    notice_tag_plan,
+    round_cap_threshold,
 )
 from agent_broker.router import canonical_model_family
 
@@ -93,8 +96,7 @@ SIDE_REVIEWER = "reviewer"
 SIDE_RULE_GAP = "rule_gap"
 _COUNTED_SIDE_OF = {SIDE_AUTHOR: COUNTED_SIDE_AUTHOR, SIDE_REVIEWER: COUNTED_SIDE_REVIEWER}
 
-# plan_notices.kind：到上限的询问、异议的询问、没成之后转交使用者的说明。
-NOTICE_KIND_ROUND_CAP = "plan_round_cap"
+# plan_notices.kind：到上限的询问（由 plan_submission 统一定义并在此转出）、异议的询问、没成之后转交使用者的说明。
 NOTICE_KIND_DECIDE_ASK = "plan_decide_ask"
 NOTICE_KIND_TO_USER = "plan_quote_to_user"
 
@@ -717,10 +719,6 @@ def notice_tag_finding(finding_id: int) -> str:
     return f"问题 #{int(finding_id)}｜"
 
 
-def notice_tag_plan(root: str, rel: str, part: int) -> str:
-    return f"计划 {root}/{rel} 第 {int(part)} 部分｜"
-
-
 def ask_user(
     db: Any,
     kind: str,
@@ -1090,8 +1088,7 @@ def continue_round(
         record = pr.query_plan_part_state(conn, root, rel, part).record
         if record is None or str(record.get("status") or "") != "needs_user":
             return _refused(action, "这一部分没有停在轮次上限上，不用登记")
-        ask = _latest_ask(conn, NOTICE_KIND_ROUND_CAP, notice_tag_plan(root, rel, part))
-        asked_at = float(ask["created_at"]) if ask else float(record.get("completed_at") or record.get("created_at") or 0.0)
+        asked_at = round_cap_threshold(conn, root, rel, part, fallback_record=record)
         since = _since_ts(conn, root, rel, env.lookback_days, now)
     matches = find_quote(quote, sources=env.sources, since_ts=since, excluded_sessions=env.excluded_sessions,
                          after_ts=asked_at)

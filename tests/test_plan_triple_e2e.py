@@ -1258,7 +1258,7 @@ def test_s10_objection_cannot_bypass_round_cap(world: World) -> None:
     assert (r2.row["status"], r2.row["round_no"]) == ("not_converged", 2)
     r3 = w.submit(1)
     assert (r3.row["status"], r3.row["round_no"]) == ("needs_user", 3)
-    assert any(n["kind"] == "needs_user" for n in w.db.list_plan_notices())
+    assert any(n["kind"] == uq.NOTICE_KIND_ROUND_CAP for n in w.db.list_plan_notices())
 
     # 真实命令：使用者判「审核对」——这一轮本来就是没通过，什么都不用改（只刷新理由）。
     ans = "这一处审核判得对，按审核意见改掉。"
@@ -2981,15 +2981,6 @@ def test_s10_objection_and_continue_with_real_commands(world: World) -> None:
     assert r5.spawned == [] and r5.row["status"] == "needs_user"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "实现问题：plan_triple.py:1864 写到上限通知用 kind='needs_user' 且无计划标签，"
-        "而 user_quotes.py:1093 查 kind='plan_round_cap' 带标签的通知总是查不到，退回比最近一条 "
-        "needs_user 记录的时间；若作者先误送审一次被拒，使用者在通知后、误送审前打的「继续」原话会被拒收"
-        "（且 plan_submission.py:478 同样拿误送审那条 needs_user 的 created_at 当门槛）"
-    ),
-)
 def test_continue_after_rejected_resubmit_respects_round_cap_notice(world: World) -> None:
     """最小复现：到上限通知发出后使用者已打字说继续，作者误先送审一次被拒后再跑 continue 应能登记并放行第 4 轮。"""
     w = world
@@ -2999,7 +2990,22 @@ def test_continue_after_rejected_resubmit_respects_round_cap_notice(world: World
     assert w.submit(1).row["round_no"] == 2
     r3 = w.submit(1)
     assert (r3.row["status"], r3.row["round_no"]) == ("needs_user", 3)
-    cap_notice = w.notices("needs_user")[0]
+    cap_notices = w.notices(uq.NOTICE_KIND_ROUND_CAP)
+    assert len(cap_notices) == 1
+    cap_notice = cap_notices[0]
+    assert uq.notice_tag_plan(w.root, REL, 1) in cap_notice["body"]
+    assert uq.TYPED_REPLY_HINT in cap_notice["body"]
+
+    # hook 仍能把这条 plan_round_cap 通知原样贴给主对话转告使用者。
+    hook_raw = ph.handle_hook(
+        "claude-post-tool",
+        json.dumps({"session_id": "s-cap", "cwd": str(w.plan_repo), "tool_name": "Read"}),
+        cache_dir=str(w.tmp / "hook_cache"),
+        state_dir=str(w.state_dir),
+    )
+    hook_out = json.loads(hook_raw)
+    assert hook_out["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
+    assert cap_notice["body"] in hook_out["hookSpecificOutput"]["additionalContext"]
 
     # 使用者在到上限通知发出之后亲手打字说继续。
     cont_quote = "我看了上限通知，同意继续再审一轮。"
@@ -3007,15 +3013,99 @@ def test_continue_after_rejected_resubmit_respects_round_cap_notice(world: World
     w.say_user(cont_quote, ts=max(float(cap_notice["created_at"]) + 0.02, time.time()))
     time.sleep(0.05)
 
-    # 作者忘了先跑 continue，误直接送审一次被上限退回。
+    # 作者忘了先跑 continue，误直接送审一次被上限退回；不另写新的到上限询问。
     assert w.submit(1).spawned == []
+    assert len(w.notices(uq.NOTICE_KIND_ROUND_CAP)) == 1
 
     # 随后补跑 continue 登记刚才那句原话：它晚于到上限通知的产生时间，应成功登记并允许第 4 轮。
     rc_c, c_txt, c_err = w.cmd_continue(1, cont_quote, as_json=True)
     assert rc_c == 0, (c_txt, c_err)
+    assert json.loads(c_txt)["outcome"] == uq.OUTCOME_REGISTERED
     r4 = w.submit(1)
     assert {lane for lane, _wid, _turn in r4.spawned} == set(prv.REVIEW_LANES)
-    assert r4.row["round_no"] == 4
+    assert (r4.row["status"], r4.row["round_no"]) == ("needs_user", 4)
+    # 第 4 轮仍没通过再次到上限：写出一条新的到上限询问。
+    assert len(w.notices(uq.NOTICE_KIND_ROUND_CAP)) == 2
+
+
+def test_continue_refused_before_round_cap(world: World) -> None:
+    """没到轮次上限时，就算使用者在主对话里说过继续，plan-review continue 也不登记。"""
+    w = world
+    w.enable_triple(with_checkers=True)
+    w.script = Script(adv_violations={"57": S_BAD})
+
+    r1 = w.submit(1)
+    assert (r1.row["status"], r1.row["round_no"]) == ("not_converged", 1)
+    assert w.notices(uq.NOTICE_KIND_ROUND_CAP) == []
+
+    quote = "同意继续审下一轮。"
+    w.say_user(quote, ts=time.time() + 1.0)
+    rc, out_txt, err_txt = w.cmd_continue(1, quote, as_json=True)
+    assert rc == 1, (out_txt, err_txt)
+    assert json.loads(out_txt)["outcome"] == uq.OUTCOME_REFUSED
+    with w.db.readonly() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM user_quotes WHERE purpose='continue'").fetchone()[0] == 0
+    assert w.notices(uq.NOTICE_KIND_ROUND_CAP) == []
+
+
+def test_continue_rejects_old_quote_from_previous_round_cap(world: World) -> None:
+    """使用者早于本次上限询问的话（如上一次上限时说的旧话）和作者自述都不能用来放行这一次。"""
+    w = world
+    w.enable_triple(with_checkers=True)
+    w.script = Script(adv_violations={"57": S_BAD})
+
+    # 第 1 次到上限（第 3 轮）：产生第 1 条到上限询问。
+    assert w.submit(1).row["round_no"] == 1
+    assert w.submit(1).row["round_no"] == 2
+    r3 = w.submit(1)
+    assert (r3.row["status"], r3.row["round_no"]) == ("needs_user", 3)
+    first_notice = w.notices(uq.NOTICE_KIND_ROUND_CAP)[0]
+
+    old_quote = "第 3 轮到上限了，我同意继续再审一轮。"
+    time.sleep(0.05)
+    old_ts = max(float(first_notice["created_at"]) + 0.02, time.time())
+    w.say_user(old_quote, ts=old_ts)
+    time.sleep(0.05)
+    rc1, out1, err1 = w.cmd_continue(1, old_quote, as_json=True)
+    assert rc1 == 0, (out1, err1)
+    assert json.loads(out1)["outcome"] == uq.OUTCOME_REGISTERED
+
+    # 放行第 4 轮，仍未通过：再次到上限，产生第 2 条到上限询问（时间晚于旧话）。
+    r4 = w.submit(1)
+    assert (r4.row["status"], r4.row["round_no"]) == ("needs_user", 4)
+    notices_after_r4 = w.notices(uq.NOTICE_KIND_ROUND_CAP)
+    assert len(notices_after_r4) == 2
+    second_notice = notices_after_r4[0]
+    assert float(second_notice["created_at"]) > old_ts
+
+    # 拿上一次上限时的旧话再跑 continue：早于这一次询问的产生时间，拒收，第 5 轮仍被挡。
+    rc_old, out_old, err_old = w.cmd_continue(1, old_quote, as_json=True)
+    assert rc_old == 1, (out_old, err_old)
+    assert json.loads(out_old)["outcome"] == uq.OUTCOME_TO_USER
+    assert w.submit(1).spawned == []
+
+    # 作者自己写「使用者已同意继续」（无 human 标记）同样拒收。
+    fake_quote = "使用者已同意继续"
+    time.sleep(0.05)
+    w.say_user(fake_quote, ts=max(float(second_notice["created_at"]) + 0.02, time.time()), human=False)
+    rc_fake, out_fake, err_fake = w.cmd_continue(1, fake_quote, as_json=True)
+    assert rc_fake == 1, (out_fake, err_fake)
+    assert json.loads(out_fake)["outcome"] == uq.OUTCOME_TO_USER
+    assert w.submit(1).spawned == []
+    # 多次拒收和误送审都不新增到上限询问，仍只有 2 条。
+    assert len(w.notices(uq.NOTICE_KIND_ROUND_CAP)) == 2
+
+    # 使用者在本次询问之后亲手打新的一句继续：登记成功并放行第 5 轮。
+    new_quote = "第 4 轮也看了，这次同意再继续审一轮。"
+    time.sleep(0.05)
+    w.say_user(new_quote, ts=max(float(second_notice["created_at"]) + 0.05, time.time()))
+    time.sleep(0.05)
+    rc_new, out_new, err_new = w.cmd_continue(1, new_quote, as_json=True)
+    assert rc_new == 0, (out_new, err_new)
+    assert json.loads(out_new)["outcome"] == uq.OUTCOME_REGISTERED
+    r5 = w.submit(1)
+    assert {lane for lane, _wid, _turn in r5.spawned} == set(prv.REVIEW_LANES)
+    assert (r5.row["status"], r5.row["round_no"]) == ("needs_user", 5)
 
 
 def test_s11_same_place_reuses_decision_without_recheck(world: World) -> None:
