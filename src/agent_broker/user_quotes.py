@@ -517,13 +517,9 @@ class QuoteOutcome:
 def pick_checker(
     conn: sqlite3.Connection, workers: Mapping[str, str], *, author_family: str | None, settings: Any = None
 ) -> tuple[str, str, str] | None:
-    """挑一个核对模型：考过反方、不是作者那个家族、永远不是 Fable。排不出就返回 None。
+    """挑一个核对模型：在使用者定的能用名单里、不是作者那个家族、永远不是 Fable。排不出就返回 None。
 
     没有给 author_family 时一律不挑，守死「核对的是作者以外的一方」。
-    计划 4.10 规定原话核对（waive、decide）由「考过反方的模型」做，不要求考过核对题；
-    核对题（plan_exam.checker_pool）是异议复核模型的资格，那是 T13 的事，这里不用它。
-    「考过反方」按 T16 的口径、按型号算：这个型号在当前任务书版本下把一个考期考完并且合格。
-    同一家族里没考过的新型号、旧版本任务书下的成绩都不算。
     """
     author = str(author_family or "").strip()
     if not author:
@@ -533,7 +529,7 @@ def pick_checker(
     for worker_id in sorted(workers):
         model = str(workers[worker_id] or "")
         family = canonical_model_family(model)
-        if model not in passed or "fable" in model.lower() or "fable" in family.lower():
+        if (model not in passed and family not in passed) or "fable" in model.lower() or "fable" in family.lower():
             continue
         if family in authors or model in authors:
             continue

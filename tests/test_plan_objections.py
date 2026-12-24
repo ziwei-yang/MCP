@@ -112,13 +112,15 @@ class Env(base.Flow):
     """Flow 加上异议用的动作。"""
 
     def seed(self, model: tuple[str, str], *lanes: str) -> None:
-        """让一款模型在这几路考过（直接写一个考完的考期）。"""
+        """让一款模型进入能用名单（同时保留写题库成绩行的兼容；不含 checker 路时只写题库成绩，不进名单）。"""
         period = 1_700_000_000.0
         for lane in lanes:
             key = px.ExamKey(lane, model[0], model[1], px.taskbook_version())
             px.ensure_due_row(self.db, key, now=period)
             px.write_result(self.db, key, period, "q1", 1, passed=True, now=period)
             px.advance_period(self.db, key, period, now=period, interval_s=14 * 86400.0)
+        if "checker" in lanes:
+            px.approve_models(self.svc.state_dir, [model[1]], quote="测试批准复核模型", now=period)
 
     def seed_all(self) -> None:
         for model in (GPT, OPUS, NEON):
@@ -202,7 +204,8 @@ def test_checker_family_differs_from_original(env: Env) -> None:
 
 def test_rule_type_uses_adversary_pool(env: Env) -> None:
     _first, finding = env.part1_violation()
-    env.seed(NEON, "forward1", "checker")  # 只考过正向和核对题：不能核违反类
+    # 新口径（P27）：复核模型由能用名单决定（不看题库成绩）；未批准的模型不进复核池。
+    env.seed(NEON, "forward1")  # 只写了题库成绩、未进能用名单
     env.seed(OPUS, "adversary", "checker")
     checker = FakeChecker()
     env.file(finding["id"], checker=checker)
@@ -216,7 +219,7 @@ def test_logic_type_uses_forward_pool_with_repo_access(env: Env) -> None:
     env.pass_part1()
     first = env.submit(2, f1={"findings": [_p1(S2_BAD)]})
     finding = env.one(first, kind="P1")
-    env.seed(GPT, "adversary", "checker")  # 只考过反方和核对题：不能核逻辑类
+    env.seed(GPT, "adversary")  # 只写了题库成绩、未进能用名单
     env.seed(NEON, "forward1", "checker")
     checker = FakeChecker()
     env.file(finding["id"], checker=checker)
@@ -1135,7 +1138,7 @@ def test_impl_question_dispute_goes_to_user_and_author_side_drops_it(env: Env) -
 
 def test_impl_question_objection_template(env: Env) -> None:
     review, check = _unsolved_impl(env)
-    env.seed(GPT, "adversary", "checker")  # 只考过反方：不能核实现问题这一类
+    env.seed(GPT, "adversary")  # 只写了题库成绩、未进能用名单
     env.seed(NEON, "forward1", "checker")
     checker = FakeChecker(pl.RECHECK_AGREE)
     env.file(check["id"], checker=checker)

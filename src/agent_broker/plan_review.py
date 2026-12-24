@@ -2208,16 +2208,19 @@ def query_plan_part_state(
     return PlanPartState(PART_STATE_NOT_PASSED, record, "没通过")
 
 
-def exam_lane_status(conn: sqlite3.Connection, settings: "PlanReviewSettings | None" = None) -> dict[str, Any]:
-    """The exam verdict of plan 4.11: program papers, passed families, what is still missing.
+def exam_lane_status(
+    conn: sqlite3.Connection,
+    settings: "PlanReviewSettings | None" = None,
+    *,
+    state_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """启用前的考试与能用名单检查（P27、第 1 部分 12 步）。
 
-    A family counts only when its model finished a whole exam period with nothing
-    missed and the false positives within the limit; it is not "the first passed
-    family of each lane".
+    只看两条：程序题全过；使用者定的能用名单里除 Fable 外排得出三个不同家族。
     """
     from agent_broker import plan_exam
 
-    return plan_exam.enable_exam_check(conn, settings)
+    return plan_exam.enable_exam_check(conn, settings, state_dir=state_dir)
 
 
 @dataclass(frozen=True)
@@ -2234,19 +2237,13 @@ def check_triple_enable_preconditions(
     *,
     rules_repo: Path | None,
     settings: "PlanReviewSettings",
+    state_dir: Path | str | None = None,
 ) -> TripleEnableCheck:
-    """Everything that has to be in place before the new review may be switched on.
+    """启用新审核前要满足的条件：规则检查表定稿；程序题全过；能用名单除 Fable 外排得出三路。
 
-    The table has to be final (its first line is exactly the approved status), the
-    user has to have set the false-positive limit, and the exam has to pass the
-    verdict of plan 4.11: every program paper passed, and the models that finished a
-    whole exam period with nothing missed and the false positives within the limit
-    can fill three different families (two forward, one adversary). The checker
-    exam is not a condition. Every missing item is listed.
+    按 P27 口径，不再要求任何模型的题库成绩或误判限度。
     """
     blockers: list[str] = []
-    if settings.exam_max_false_positives is None:
-        blockers.append("误判限度 exam_max_false_positives 还没定")
     if rules_repo is None:
         blockers.append("规则仓位置定不出来（plan_gate.shared_rule_dictionary_path 没设）")
     else:
@@ -2257,6 +2254,6 @@ def check_triple_enable_preconditions(
         else:
             if not book.ready_for_triple:
                 blockers.append("规则仓的检查表还没定稿（第一行要是「状态：使用者已定」）")
-    exam = exam_lane_status(conn, settings)
+    exam = exam_lane_status(conn, settings, state_dir=state_dir)
     blockers.extend("考试：" + str(item) for item in exam["blockers"])
     return TripleEnableCheck(ok=not blockers, blockers=tuple(blockers), exam=exam)

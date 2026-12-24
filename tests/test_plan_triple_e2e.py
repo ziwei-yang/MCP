@@ -348,21 +348,30 @@ class World:
         _t10._insert_exam_results(self.svc, EXAM_LANES)
 
     def seed_checkers(self, *families: str) -> None:
-        """让指定家族通过核对题考试；不传则让三路里的 6 个家族全部通过核对题。"""
+        """把指定家族记进能用名单（同时保留写核对题库行的兼容）；不传则批准 EXAM_LANES 里的全部家族。"""
         want = set(families) if families else {f for fams in EXAM_LANES.values() for f in fams}
         cfg, _ = self.svc.load_config()
         period = 1_700_000_000.0
         seen: set[tuple[str, str]] = set()
+        models_to_approve: list[str] = []
         for worker in cfg.workers.values():
             fam = canonical_model_family(worker.model)
             if fam not in want or (fam, worker.model) in seen:
                 continue
             seen.add((fam, worker.model))
+            models_to_approve.append(worker.model)
             key = px.ExamKey(px.LANE_CHECKER, fam, worker.model, px.taskbook_version())
-            # 到期行可能已被定期考试建好：把成绩记在它当前的考期上，再推进考期。
             due_period = float(px.ensure_due_row(self.db, key, now=period)["period_start"])
             px.write_result(self.db, key, due_period, "chk-1", 1, passed=True, now=due_period)
             px.advance_period(self.db, key, due_period, now=due_period, interval_s=14 * 86400.0)
+        if models_to_approve:
+            px.approve_models(self.state_dir, models_to_approve, quote="测试批准复核模型", now=period)
+
+    def clear_approved(self) -> None:
+        """清空能用名单（测排不出复核模型时的兜底路径）。"""
+        path = px.approved_models_path(self.state_dir)
+        if path.is_file():
+            path.unlink()
 
     def enable_triple(self, *, with_checkers: bool = False) -> None:
         """上线第 U5 步：考过了才开得了。"""
@@ -1297,16 +1306,18 @@ def test_s10_objection_cannot_bypass_round_cap(world: World) -> None:
 
 def test_s12_enable_passes_with_empty_checker_pool(world: World) -> None:
     w = world
-    # 还没考过：开不了，标记不动。
+    # 还没跑程序题、也没登记能用名单：开不了，标记不动。
     assert w.gate("enable", scheme="triple") != 0
     assert w.gate("set-scheme", scheme="triple") != 0
     assert w.scheme() == "legacy"
 
     w.seed_exams()
     settings = w.svc.plan_review_settings()
+    # 新口径（P27）：核对池直接认能用名单（不含 Fable），不再要求单独考核对题。
     with w.db.readonly() as conn:
-        assert px.checker_pool(conn, settings) == []  # 核对题谁都没考
-        assert px.pick_checker(conn, settings) is None
+        pool = px.checker_pool(conn, settings)
+        assert pool and all("fable" not in f.lower() for f, _m in pool)
+        assert px.pick_checker(conn, settings) is not None
     assert w.gate("enable", scheme="triple") == 0
     assert w.scheme() == "triple"
 
@@ -1803,9 +1814,8 @@ def test_s2_col_flag_on_legacy_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     tid_cr, _ = w.write_task("print('cr_old_plan')\n")
     _run_code_review(w, tid_cr)
 
-    # 定期考试：标记开着照常跑（已被记录函数截住，不真起进程）。
-    assert len(started) > 0
-    assert all("plan-exam" in s["cmd"] and "--periodic" in s["cmd"] for s in started)
+    # 定期考试：新口径（P27）默认关闭，不再在任务结束时起后台考试进程。
+    assert started == []
 
     _assert_rule_numbering_and_pasting(w, tmp_path, monkeypatch, "on_old_plan")
 
@@ -1887,9 +1897,8 @@ def test_s2_col_flag_on_new_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     tid_cr, _ = w.write_task("print('cr_new_plan')\n")
     _run_code_review(w, tid_cr)
 
-    # 定期考试：照常跑（已被记录函数截住）。
-    assert len(started) > 0
-    assert all("plan-exam" in s["cmd"] and "--periodic" in s["cmd"] for s in started)
+    # 定期考试：新口径（P27）默认关闭，不再在任务结束时起后台考试进程。
+    assert started == []
 
     _assert_rule_numbering_and_pasting(w, tmp_path, monkeypatch, "on_new_plan")
 
@@ -1905,7 +1914,7 @@ def test_s2_col_toggled_off_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert rp1.row["scheme"] == "triple" and rp1.row["status"] == "converged"
     rp2 = w.submit(2)
     assert rp2.row["scheme"] == "triple" and rp2.row["status"] == "converged"
-    assert len(started) > 0  # 开着期间定期考试触发过
+    assert started == []  # 新口径（P27）：定期考试默认关闭，开着期间也不自动触发
 
     # 关掉标记（回到 legacy）。
     assert w.gate("set-scheme", scheme="legacy") == 0
@@ -2638,15 +2647,13 @@ def test_s7_part1_objection_always_goes_to_user(world: World) -> None:
     with w.db.readonly() as conn:
         assert conn.execute("SELECT COUNT(*) FROM plan_reviews WHERE plan_part=1").fetchone()[0] == 1
 
-    # 同一轮还有别的没提异议的问题，作者照改、照常送审；同时清空核对池测「排不出复核模型」也交使用者。
-    with w.db.immediate() as conn:
-        conn.execute("DELETE FROM plan_exam_results WHERE lane=?", (px.LANE_CHECKER,))
-        conn.execute("DELETE FROM plan_exam_due WHERE lane=?", (px.LANE_CHECKER,))
+    # 同一轮还有别的没提异议的问题，作者照改、照常送审；之后清空能用名单测「排不出复核模型」也交使用者。
     w.write_plan(plan_text(purpose=(S_BAD, S_THIRD_CHANGED)))
     w.script = Script(findings={"forward2": [p1_finding(S_THIRD_CHANGED)]})
     r2 = w.submit(1)
     assert (r2.row["status"], r2.row["round_no"]) == ("not_converged", 2)
     assert w.reload(r1)["round_no"] == 1
+    w.clear_approved()
     f_no_checker = w.one(r2, kind="P1")
     rc, out_txt, err_txt = w.cmd_object(f_no_checker["id"])
     assert rc == 0, (out_txt, err_txt)
@@ -2803,10 +2810,8 @@ def test_s8_part2_objection_decided_by_recheck(world: World) -> None:
     assert w.latest_objection(f_upheld["id"])["status"] == prv.OBJECTION_STATUS_SETTLED
     assert w.finding(f_upheld["id"])["status"] == ps.FINDING_STATUS_SETTLED
 
-    # 4. 排不出复核模型 → 照原判改，回到未处理，但不算驳回过，以后核对池有了模型可以再提。
-    with w.db.immediate() as conn:
-        conn.execute("DELETE FROM plan_exam_results WHERE lane=?", (px.LANE_CHECKER,))
-        conn.execute("DELETE FROM plan_exam_due WHERE lane=?", (px.LANE_CHECKER,))
+    # 4. 排不出复核模型 → 照原判改，回到未处理，但不算驳回过，以后能用名单补齐可以再提。
+    w.clear_approved()
     assert w.cmd_object(f_no_chk["id"])[0] == 0
     obj_nc = w.latest_objection(f_no_chk["id"])
     assert obj_nc["status"] == prv.OBJECTION_STATUS_SETTLED
@@ -3201,11 +3206,10 @@ def test_s11_other_place_numbered_counts_as_new_unnumbered_asks_recheck(world: W
     assert len(w.recheck_calls) == rechecks_before
 
     # 排不出复核模型时，有编号的别处违反照样直接计入、不问复核。
-    with w.db.immediate() as conn:
-        conn.execute("DELETE FROM plan_exam_results WHERE lane=?", (px.LANE_CHECKER,))
-        conn.execute("DELETE FROM plan_exam_due WHERE lane=?", (px.LANE_CHECKER,))
-    w.script = Script(adv_violations={"57": S_THIRD})
-    rn3 = w.submit(1, rel=rel_num)
+    with w.monkeypatch.context() as mp:
+        mp.setattr(po, "pick_recheck_model", lambda *_a, **_kw: None)
+        w.script = Script(adv_violations={"57": S_THIRD})
+        rn3 = w.submit(1, rel=rel_num)
     assert rn3.row["status"] == "not_converged" and pl.BLOCK_REASON_MUST_FIX in rn3.row["reason"]
     assert len(w.recheck_calls) == rechecks_before
 
@@ -3260,12 +3264,11 @@ def test_s11_other_place_numbered_counts_as_new_unnumbered_asks_recheck(world: W
     assert len(w.notices(po.NOTICE_SAME_PLACE_NEW)) == new_n_before + 2
 
     # (e) 排不出复核模型 → 按新问题计入（挡）并写 same_place_counted_new 通知。
-    with w.db.immediate() as conn:
-        conn.execute("DELETE FROM plan_exam_results WHERE lane=?", (px.LANE_CHECKER,))
-        conn.execute("DELETE FROM plan_exam_due WHERE lane=?", (px.LANE_CHECKER,))
     rc_before = len(w.recheck_calls)
-    w.script = Script(findings={"forward1": [p1_finding(S_THIRD)]})
-    re_ = w.submit(1, rel=rel_p1, prompt=large)
+    with w.monkeypatch.context() as mp:
+        mp.setattr(po, "pick_recheck_model", lambda *_a, **_kw: None)
+        w.script = Script(findings={"forward1": [p1_finding(S_THIRD)]})
+        re_ = w.submit(1, rel=rel_p1, prompt=large)
     assert len(w.recheck_calls) == rc_before
     assert re_.row["status"] == "not_converged" and pl.BLOCK_REASON_MUST_FIX in re_.row["reason"]
     assert w.one(re_, kind="P1")["status"] == ps.FINDING_STATUS_OPEN
@@ -3273,7 +3276,7 @@ def test_s11_other_place_numbered_counts_as_new_unnumbered_asks_recheck(world: W
 
 
 def test_s12_only_models_that_passed_checker_exam_recheck(world: World) -> None:
-    """没考过核对题的模型不当复核模型；复核模型不能和原判是同一个家族，也不能和作者同家族或选 Fable。"""
+    """新口径（P27）：只有能用名单里的模型能当复核模型；复核模型不能和原判同家族，也不能和作者同家族或选 Fable。"""
     w = world
     w.enable_triple(with_checkers=False)
     w.script = Script(adv_violations={"57": S_BAD})
@@ -3282,20 +3285,16 @@ def test_s12_only_models_that_passed_checker_exam_recheck(world: World) -> None:
     orig_fam = po.original_family(w.db, f57)
     assert orig_fam in {"minimax", "glm", "gpt"}
 
-    # 1. 没人考过核对题（只有反方/正向考过）：排不出复核模型。
+    # 1. 清空能用名单（即使库里有题库成绩）：排不出复核模型。
+    w.clear_approved()
     assert po.pick_recheck_model(w.svc, "violation", [orig_fam, DEFAULT_AUTHOR_FAMILY]) is None
 
-    # 2. 只让原判同一个家族考过核对题，再加 Fable 考过核对题：都排不出复核模型。
+    # 2. 只批准原判同一个家族，再加批准 Fable：都排不出复核模型。
     w.seed_checkers(orig_fam)
-    period = 1_700_000_000.0
-    for lane in (px.LANE_ADVERSARY, px.LANE_CHECKER):
-        fkey = px.ExamKey(lane, "claude-fable", "claude-fable-5-2", px.taskbook_version())
-        px.ensure_due_row(w.db, fkey, now=period)
-        px.write_result(w.db, fkey, period, "q1", 1, passed=True, now=period)
-        px.advance_period(w.db, fkey, period, now=period, interval_s=14 * 86400.0)
+    px.approve_models(w.state_dir, ["fable", "claude-fable-5-2"], quote="批准 Fable 但不参加正式审核")
     assert po.pick_recheck_model(w.svc, "violation", [orig_fam, DEFAULT_AUTHOR_FAMILY]) is None
 
-    # 3. 让另一个反方家族考过核对题：这次挑到它，且家族既不是原判也不是作者、不是 Fable。
+    # 3. 再批准另一个非原判、非作者、非 Fable 家族：这次挑到它。
     other_adv = next(f for f in ("minimax", "glm", "gpt") if f != orig_fam)
     w.seed_checkers(other_adv)
     w.script = Script(recheck_verdict=pl.RECHECK_AGREE)
@@ -3308,21 +3307,24 @@ def test_s12_only_models_that_passed_checker_exam_recheck(world: World) -> None:
 
 
 def test_s12_empty_checker_pool_objections(world: World) -> None:
-    """核对池空着时：审第 2 部分的异议都照原判改（不算驳回过，以后可以再提）；
+    """核对池空着时（排不出复核模型）：审第 2 部分的异议都照原判改（不算驳回过，以后可以再提）；
     审第 1 部分的异议照样交使用者；作者只把理由换个说法重提，仍按「内容没改」处理。"""
     w = world
     w.enable_triple(with_checkers=False)
 
-    # 1. 审第 1 部分：核对池空着照样交使用者。
+    # 1. 审第 1 部分：排不出复核模型时照样交使用者。
     w.script = Script(adv_violations={"57": S_BAD})
     r1 = w.submit(1)
     f1 = w.one(r1, rule_id=57)
+    w.clear_approved()
     assert w.cmd_object(f1["id"])[0] == 0
     obj1 = w.latest_objection(f1["id"])
     assert obj1["status"] == prv.OBJECTION_STATUS_TO_USER
     assert obj1["recheck_state"] == po.RECHECK_STATE_NO_CHECKER
     assert w.recheck_calls == []
 
+    # 恢复能用名单，让原话核对和后续三路正常跑。
+    w.seed_checkers()
     # 使用者判「审核对」后，作者只把理由换个说法重提，仍按「内容没改」拒绝。
     ans_rev = "第 57 条判审核对，老实改。"
     w.say_user(ans_rev, ts=float(obj1["asked_at"]) + 10.0)
@@ -3336,10 +3338,11 @@ def test_s12_empty_checker_pool_objections(world: World) -> None:
     w.script = Script()
     assert w.submit(1).row["status"] == "converged"
 
-    # 2. 审第 2 部分：核对池空着照原判改，不算驳回过；核对池补齐后可以再提。
+    # 2. 审第 2 部分：排不出复核模型时照原判改，不算驳回过；名单补齐后可以再提。
     w.script = Script(adv_violations={"57": S2_BAD})
     r2 = w.submit(2)
     f2 = w.one(r2, rule_id=57)
+    w.clear_approved()
     assert w.cmd_object(f2["id"])[0] == 0
     obj2 = w.latest_objection(f2["id"])
     assert obj2["status"] == prv.OBJECTION_STATUS_SETTLED
@@ -3467,7 +3470,8 @@ def test_s15_enable_passes_with_failed_or_unfinished_model_and_lists_not_used(wo
         m = cfg.workers[wid].model
         return canonical_model_family(m), m
 
-    # 合格的三个不同家族：正向 claude-opus + gemini-neon，反方 glm。
+    # 能用名单批准三个不同家族：claude-opus、gemini-neon、glm。
+    px.approve_models(w.state_dir, ["opus", "neon", "glm"], quote="这三个家族都能用", now=period)
     for lane, wid in (("forward1", "opus_acc01"), ("forward1", "neo_acc01"), ("adversary", "glm_acc01")):
         fam, model = _model_of(wid)
         key = px.ExamKey(lane, fam, model, px.taskbook_version())
