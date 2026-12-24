@@ -171,10 +171,11 @@ class TripleSettlement:
 
 
 def exam_passed_families(conn: Any, settings: Any = None) -> dict[str, list[str]]:
-    """The models that passed the exam for each lane (plan 4.11).
+    """The usable models of each lane: the list the user approved, without Fable (P27).
 
-    The lists hold model ids, not families: a new model id of a passed family has
-    to pass the exam itself before it may enter a lane.
+    The name is historical: exam results are not looked at. An entry is a model id
+    or a whole family. When only a model id was approved, a new model id of the same
+    family has to be approved itself before it may enter a lane.
     """
     from agent_broker import plan_exam
 

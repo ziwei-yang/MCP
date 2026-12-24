@@ -276,8 +276,8 @@ def test_adversary_prefers_minimax_glm_deepseek_codex(tmp_path: Path) -> None:
     assert _families(cfg, decision4.picked_workers) == {"adversary": "gpt"}
 
 
-def test_only_exam_passed_models(tmp_path: Path) -> None:
-    """Only the models that passed the exam for that lane may enter (plan 4.7)."""
+def test_only_models_listed_for_the_lane(tmp_path: Path) -> None:
+    """Only the models listed as usable for that lane may enter (plan 4.7, P27)."""
     svc, cfg, state = _service_and_state(tmp_path)
     decision = route_lanes(
         cfg,
@@ -288,7 +288,7 @@ def test_only_exam_passed_models(tmp_path: Path) -> None:
     )
     assert _families(cfg, decision.picked_workers) == {"adversary": "deepseek"}
 
-    # A lane without an exam-passed model has nobody to run it.
+    # A lane without a usable model has nobody to run it.
     empty = route_lanes(cfg, state, "review", missing=("adversary",), passed={"adversary": []})
     assert empty.picked_workers == {}
     assert empty.reason

@@ -16,7 +16,8 @@
   要不要调重算先问 plan_triple.rejudge_ready。
 - 「同一处」只有 plan_text.same_place 一套；一并标同一处的行用 plan_triple.mark_same_place_in。
 - 结论还算不算数（规则正文改没改）只有 plan_text.decision_binding_holds 一套，读 plan_findings 上的绑定。
-- 核对模型「考过反方」按 T16 的口径：按型号、当前任务书版本、考完的考期（plan_exam.passed_models_by_lane）。
+- 核对模型从使用者定的能用名单里挑（plan_exam.passed_models_by_lane 读的就是这份名单），不看题库成绩和考期；
+  不挑作者那个家族，也永远不挑 Fable。
 - 使用者决定、按哪边算、绑定方式的取值都用 plan_lanes 的常量。
 
 新审核的开关关着的时候，这三个命令都不适用，库里一个字不写。
@@ -475,7 +476,7 @@ class QuoteEnv:
     rejudge: Callable[..., Any] | None = None
     # 真正把使用者的决定写进库的那一下；不给就用本模块的 record_user_decision。T13 并入后可以换成它的。
     record_decision: Callable[..., Any] | None = None
-    # plan_review.yaml 的设置：算「考过反方」时的误判限度从这里读。
+    # plan_review.yaml 的设置：挑核对模型时原样传给 plan_exam；能用名单不看它，里面的误判限度不影响挑谁。
     settings: Any = None
     now: float | None = None
 

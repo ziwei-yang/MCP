@@ -1627,7 +1627,7 @@ class PlanReviewSettings:
     exam_max_failed_starts: int = 3
     parent_gone_minutes: int = 10
     max_reasks: int = 2
-    # None means "no separate cap": every exam-passed family gets one try (plan §10).
+    # None means "no separate cap": every user-approved family gets one try (plan §10).
     max_lane_families: int | None = None
     adversary_batch_size: int = 40
     min_quote_chars: int = 6

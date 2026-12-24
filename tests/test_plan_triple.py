@@ -307,10 +307,10 @@ def _insert_exam_results(
     svc: BrokerService,
     exam_lanes: dict[str, list[str]] | None = None,
 ) -> None:
-    """The exam passed for the model families of each lane (plan 4.11).
+    """Approve every configured model of the listed families as usable (P27).
 
-    Passing means a finished exam period under the current taskbook version, per
-    model id: every model of the family in the config gets one.
+    A finished exam period per lane and model id is written as well. Those results
+    are for display only; the approved list decides who may enter a lane.
     """
     from agent_broker import plan_exam
     from agent_broker.router import canonical_model_family

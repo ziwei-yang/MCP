@@ -3,12 +3,17 @@
 这个模块只管考试，不碰正式审核的通过判定（4.9 那张表）：考试判分是拿标准答案
 对回答。任务书、分批、补答、回答核对都用 `plan_lanes` 里正式审核用的那一套。
 
-几条口径（都照 4.11）：
+模型能不能用由使用者定的名单决定（`plan-exam approve` 登记，见下面「使用者定的能用名单」那一节），
+不由题库成绩决定：漏判、误判超过限度、没考完、到期都不会让模型失去资格，题库成绩只作参考展示。
+默认也不再定期自动考（`periodic_exam_enabled` 默认关）；要再考由使用者手动跑 `plan-exam run`。
+程序题照旧要全过才能启用。
+
+题库成绩怎么记、怎么算（4.11）：
 
 - 成绩一份题一行，键是「哪一路 + 模型家族和型号 + 任务书版本 + 考期 + 题号 + 第几遍」，
   同一个键只认第一次写入。`passed` 这一栏记的是「这份题里该判出来的都判出来了」；
-  误判另记在 `actual` 里，按考期合计后再和限度比。
-- 合格与否只读库里已写入的成绩，不用进程自己手里的结果。
+  误判另记在 `actual` 里，按考期合计后再和限度比，比出来的结论只作参考。
+- 参考结论只读库里已写入的成绩，不用进程自己手里的结果。
 - 没有锁。两个进程碰巧同时考同一个模型，靠唯一键和条件更新保证结果一样。
 - 正向只考一次，成绩记在 `forward1` 这一路上，`forward1`、`forward2` 两路都认。
 """
@@ -64,7 +69,7 @@ CHECKER_DISAGREE = "不同意原判"
 CHECKER_UNSURE = "拿不准"
 CHECKER_VERDICTS = (CHECKER_AGREE, CHECKER_DISAGREE, CHECKER_UNSURE)
 
-# 核对这一路有自己的遍数：启用前 1 遍、定期 1 遍（4.11）。
+# 核对这一路有自己的遍数：启用前考和带 `--periodic` 考都是 1 遍（4.11）。
 CHECKER_REPEATS = 1
 
 NOTICE_SHORTAGE = "exam_shortage"
@@ -492,7 +497,7 @@ def objection_outcome_for_part2(checker_verdict: str | None) -> str:
 
 @dataclass(frozen=True)
 class FalsePositiveLimits:
-    """使用者定的误判限度（第十节 `exam_max_false_positives`）。"""
+    """题库成绩的误判限度（第十节 `exam_max_false_positives`）。只用来算参考结论，不决定模型能不能用。"""
 
     adversary_per_hundred: float | None = None  # 反方：每百条回答最多错几条
     forward_per_pass: int = 1  # 正向：一遍合格题合计最多几条
@@ -826,7 +831,7 @@ def summarize_period(
 
 @dataclass(frozen=True)
 class Verdict:
-    """一个模型在某一路算不算考过，以及为什么。"""
+    """一个模型在某一路的题库成绩结论和原因。只作参考展示，不决定模型能不能用。"""
 
     key: ExamKey
     passed: bool
@@ -848,7 +853,10 @@ class Verdict:
 
 
 def model_verdict(conn: Any, key: ExamKey, limits: FalsePositiveLimits) -> Verdict:
-    """合格与否（4.11）：这一考期已有漏判或误判超限，当场没考过；否则看考完的那个考期。"""
+    """题库成绩的参考结论（4.11）：这一考期已有漏判或误判超限，`passed` 就是 False；否则看考完的那个考期。
+
+    只在 `plan-exam status` 和考试输出里展示；能不能用看使用者定的能用名单，不看这里。
+    """
     due = read_due(conn, key)
     if due is None:
         return Verdict(key, False, "没考过")
@@ -1763,7 +1771,7 @@ def run_paper(
     check = pl.replay_lane(context, lane, rows)
     count = int(answer_count) if answer_count is not None else len(context.required_ids)
     if check is None or not check.ok:
-        # 补答用完还是不合格：这一路作废，记成没通过，分路时会换别的模型。
+        # 补答用完，回答还是没通过核对：这一路作废，成绩记成没通过（只作参考，不影响分路用谁）。
         reasons = "；".join(check.reasons_zh()) if check is not None else "没有回答"
         score = PaperScore(
             paper=paper.paper,
@@ -1823,7 +1831,7 @@ def interval_seconds(settings: Any = None) -> float:
 
 
 def repeats_for(lane: str, settings: Any = None, *, trigger: str = TRIGGER_ENABLE) -> int:
-    """每道题考几遍：核对这一路 1 遍；另外三路启用前 2 遍、定期 1 遍。"""
+    """每道题考几遍：核对这一路 1 遍；其余各路默认启用前考 2 遍、带 `--periodic` 考 1 遍。"""
     if lane == LANE_CHECKER:
         return CHECKER_REPEATS
     if trigger == TRIGGER_PERIODIC:

@@ -1335,7 +1335,8 @@ def route_lanes(
     combination of eligible workers with distinct model families is enumerated and
     the best one wins. The lanes must end up with three different model families,
     a family that is already busy on another lane is never used, Fable is never
-    used, and only models that passed the exam for that lane may enter.
+    used, and only models listed for that lane in ``passed`` (the user-approved
+    list, by model id or family) may enter.
     """
     lanes = [lane for lane in missing if lane]
     if not lanes:

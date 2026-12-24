@@ -97,7 +97,7 @@ RULE_TABLE = (
 
 LEGACY_OK = "看起来没问题。\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用"
 
-# 考过的模型家族：正向三家（多一家备着换），反方三家；核对题谁都没考（核对池空着）。
+# 记进能用名单的模型家族：正向三家（多一家备着换），反方三家；核对题谁都没考（不影响核对池）。
 EXAM_LANES = {
     "forward1": ["claude-opus", "gemini-neon", "deepseek"],
     "forward2": ["claude-opus", "gemini-neon", "deepseek"],
@@ -342,7 +342,7 @@ class World:
         return str(self.db.get_plan_gate_scheme())
 
     def seed_exams(self) -> None:
-        """写一份考过的成绩：程序题全过，三路各有考过的家族；核对题谁都没考。"""
+        """让启用条件齐全：程序题全过，EXAM_LANES 里的家族进能用名单（顺带写题库成绩）；核对题谁都没考。"""
         period = 1_700_000_000.0
         px.write_result(self.db, px.program_key(), period, "q1", 1, passed=True, now=period)
         _t10._insert_exam_results(self.svc, EXAM_LANES)
@@ -374,7 +374,7 @@ class World:
             path.unlink()
 
     def enable_triple(self, *, with_checkers: bool = False) -> None:
-        """上线第 U5 步：考过了才开得了。"""
+        """上线第 U5 步：程序题全过、能用名单排得出三路才开得了。"""
         self.seed_exams()
         if with_checkers:
             self.seed_checkers()
@@ -1300,11 +1300,11 @@ def test_s10_objection_cannot_bypass_round_cap(world: World) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 场景 12：核对池空着时启用照样通过（不用 T13 命令的部分）
+# 场景 12：谁都没考核对题时启用照样通过（不用 T13 命令的部分）
 # ---------------------------------------------------------------------------
 
 
-def test_s12_enable_passes_with_empty_checker_pool(world: World) -> None:
+def test_s12_enable_passes_without_checker_exam(world: World) -> None:
     w = world
     # 还没跑程序题、也没登记能用名单：开不了，标记不动。
     assert w.gate("enable", scheme="triple") != 0
@@ -3275,7 +3275,7 @@ def test_s11_other_place_numbered_counts_as_new_unnumbered_asks_recheck(world: W
     assert len(w.notices(po.NOTICE_SAME_PLACE_NEW)) == new_n_before + 3
 
 
-def test_s12_only_models_that_passed_checker_exam_recheck(world: World) -> None:
+def test_s12_only_approved_models_recheck(world: World) -> None:
     """新口径（P27）：只有能用名单里的模型能当复核模型；复核模型不能和原判同家族，也不能和作者同家族或选 Fable。"""
     w = world
     w.enable_triple(with_checkers=False)
@@ -3454,13 +3454,13 @@ def test_s14_two_lanes_same_finding_author_win_closes_pending_recheck_objection(
 
 
 # ---------------------------------------------------------------------------
-# 场景 15：有模型没考过或没考完，但还排得出三个不同家族时启用照样通过，输出列出 not_used
+# 场景 15：有模型题库漏判或没考完，能用名单排得出三个不同家族时启用照样通过，输出列出 not_used
 # ---------------------------------------------------------------------------
 
 
 def test_s15_enable_passes_with_failed_or_unfinished_model_and_lists_not_used(world: World) -> None:
-    """考过的模型里有一个考砸、一个没考完，另外还排得出三个不同家族时，启用照样通过，
-    状态输出里看得到没用上的那两个（not_used），正式送审也只排合格的三路。"""
+    """能用名单以外有一个模型题库漏判、一个没考完，名单本身排得出三个不同家族：启用照样通过，
+    状态输出里看得到那两个的题库成绩（not_used，仅供参考），正式送审只排能用名单里的三个家族。"""
     w = world
     cfg, _ = w.svc.load_config()
     period = 1_700_000_000.0
@@ -3479,20 +3479,20 @@ def test_s15_enable_passes_with_failed_or_unfinished_model_and_lists_not_used(wo
         px.write_result(w.db, key, period, "q1", 1, passed=True, now=period)
         px.advance_period(w.db, key, period, now=period, interval_s=14 * 86400.0)
 
-    # 没考过（考砸）：minimax 反方考完考期但漏判。
+    # 题库漏判：minimax 反方考完考期但漏判，也没进能用名单。
     mm_fam, mm_model = _model_of("minimax_acc01")
     mm_key = px.ExamKey(px.LANE_ADVERSARY, mm_fam, mm_model, px.taskbook_version())
     px.ensure_due_row(w.db, mm_key, now=period)
     px.write_result(w.db, mm_key, period, "q1", 1, passed=False, now=period)
     px.advance_period(w.db, mm_key, period, now=period, interval_s=14 * 86400.0)
 
-    # 没考完：deepseek 反方只写了一道成绩，考期没推进。
+    # 没考完：deepseek 反方只写了一道成绩，考期没推进，也没进能用名单。
     ds_fam, ds_model = _model_of("deepseek_acc01")
     ds_key = px.ExamKey(px.LANE_ADVERSARY, ds_fam, ds_model, px.taskbook_version())
     px.ensure_due_row(w.db, ds_key, now=period)
     px.write_result(w.db, ds_key, period, "q1", 1, passed=True, now=period)
 
-    # plan-exam status 的 JSON 输出里能排出三路，且 not_used 列出考砸和没考完的两个模型。
+    # plan-exam status 的 JSON 输出里能排出三路，且 not_used 列出漏判和没考完的两个模型。
     rc_st, st_out, st_err = w.run_cli("plan-exam", "status", "--state-dir", str(w.state_dir))
     assert rc_st == 0, (st_out, st_err)
     status_json = json.loads(st_out.splitlines()[0])
@@ -3506,7 +3506,7 @@ def test_s15_enable_passes_with_failed_or_unfinished_model_and_lists_not_used(wo
     assert w.gate("enable", scheme="triple") == 0
     assert w.scheme() == "triple"
 
-    # 正式送审照常三路通过，且绝不用没考过/没考完的那两个家族。
+    # 正式送审照常三路通过，且绝不用能用名单以外的那两个家族。
     r = w.submit(1)
     assert r.row["status"] == "converged", r.row["reason"]
     used_families = {row["model_family"] for row in w.db.get_lane_rows(r.review_id) if row["status"] == "valid"}

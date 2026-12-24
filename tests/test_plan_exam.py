@@ -336,7 +336,7 @@ def _paper(env: Env, name: str) -> px.Paper:
 # ------------------------------------------------------------------ 判分
 
 
-def test_one_miss_fails_model(env: Env) -> None:
+def test_one_miss_marks_exam_verdict_failed(env: Env) -> None:
     key = K("adversary")
     ask = FakeAsker({"adv-1-bad": adv_reply()})  # 该判出来的那一条没判
     report = env.run(key, ask)
@@ -605,7 +605,7 @@ def test_shortage_writes_notice_immediately(env: Env) -> None:
     assert env.enable()["distinct"] is False
 
 
-def test_new_model_id_unusable_until_passed(env: Env) -> None:
+def test_new_model_id_unusable_until_approved(env: Env) -> None:
     env.approve("glm-5")
     env.seed_done(K("adversary", "deepseek", "ds-1", version="v0"))
     env.seed_done(K("checker", "glm", "glm-5", version="v0"))
@@ -851,7 +851,7 @@ def test_enable_requires_three_families(env: Env) -> None:
     assert result.exam["distinct"] is True and result.exam["approved_models"]
 
 
-def test_enable_rejected_when_exam_period_incomplete(env: Env) -> None:
+def test_enable_not_blocked_by_incomplete_exam_period(env: Env) -> None:
     """新口径（P27）：模型题库没考完不影响启用，只列在 not_used 作参考；能用名单不够 3 个家族才拦。"""
     _seed_three(env)
     key = K("adversary")
@@ -878,7 +878,7 @@ def test_enable_rejected_when_exam_period_incomplete(env: Env) -> None:
     assert check2["not_used"]
 
 
-def test_enable_rejected_when_false_positives_over_limit(env: Env) -> None:
+def test_enable_not_blocked_by_false_positives_over_limit(env: Env) -> None:
     """新口径（P27）：题库误判超限仍记在 verdict/not_used 作参考，但启用由能用名单决定。"""
     _seed_three(env)
     env.seed_done(K("adversary"), fps=2, answers=200)  # 每百条 1 条，限度 0.5
@@ -914,7 +914,7 @@ def test_enable_ignores_failed_or_unfinished_models_when_three_can_arrange(env: 
     assert not any("考" in b for b in result.blockers)  # 挡启用的是规则仓，不是考试
 
 
-def test_enable_requires_three_fully_examined_families(env: Env) -> None:
+def test_enable_requires_three_approved_families(env: Env) -> None:
     env.seed_program()
     env.approve("opus", "glm")
     neon = K("forward1", "gemini-neon", "neon-1")

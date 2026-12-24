@@ -202,7 +202,7 @@ def test_checker_family_differs_from_original(env: Env) -> None:
     assert again["filed"] == [] and "同一处" in again["refused"][0]["reason"] and checker.calls == 1
 
 
-def test_rule_type_uses_adversary_pool(env: Env) -> None:
+def test_rule_type_recheck_uses_approved_model(env: Env) -> None:
     _first, finding = env.part1_violation()
     # 新口径（P27）：复核模型由能用名单决定（不看题库成绩）；未批准的模型不进复核池。
     env.seed(NEON, "forward1")  # 只写了题库成绩、未进能用名单
@@ -215,7 +215,7 @@ def test_rule_type_uses_adversary_pool(env: Env) -> None:
     assert request.workdir != str(env.repo)
 
 
-def test_logic_type_uses_forward_pool_with_repo_access(env: Env) -> None:
+def test_logic_type_recheck_uses_approved_model_with_repo_access(env: Env) -> None:
     env.pass_part1()
     first = env.submit(2, f1={"findings": [_p1(S2_BAD)]})
     finding = env.one(first, kind="P1")
@@ -230,9 +230,9 @@ def test_logic_type_uses_forward_pool_with_repo_access(env: Env) -> None:
     assert "只读工作目录" in request.prompt
 
 
-def test_checker_pool_requires_checker_exam_passed(env: Env) -> None:
+def test_checker_pool_requires_approved_model(env: Env) -> None:
     _first, finding = env.part1_violation()
-    env.seed(OPUS, "adversary")  # 没考过核对题
+    env.seed(OPUS, "adversary")  # 只写了题库成绩、未进能用名单
     checker = FakeChecker(pl.RECHECK_DISAGREE)
     env.file(finding["id"], checker=checker)
     assert checker.calls == 0
@@ -242,7 +242,7 @@ def test_checker_pool_requires_checker_exam_passed(env: Env) -> None:
     assert row["recheck_state"] == po.RECHECK_STATE_NO_CHECKER and not row["review_verdict"]
 
 
-def test_checker_pool_requires_checker_exam_passed_part2(env: Env) -> None:
+def test_checker_pool_requires_approved_model_part2(env: Env) -> None:
     first, finding = env.part2_violation()
     env.seed(OPUS, "adversary")
     checker = FakeChecker(pl.RECHECK_DISAGREE)
@@ -1251,9 +1251,9 @@ def test_rule_gap_constant_matches_plan_4_3() -> None:
 
 
 def test_object_recheck_excludes_author_family_and_original_family(env: Env) -> None:
-    """object 的复核同时排除原判家族和作者家族；剩下没合格模型就按排不出复核模型算。"""
+    """object 的复核同时排除原判家族和作者家族；剩下没有能用的模型就按排不出复核模型算。"""
     _first, finding = env.part1_violation()  # 原判家族是 gpt
-    env.seed_all()  # GPT, OPUS, NEON 都考过
+    env.seed_all()  # GPT, OPUS, NEON 都在能用名单里
     checker = FakeChecker(pl.RECHECK_AGREE)
     out = po.file_objections(
         env.svc, [(finding["id"], REASON)], rechecker=checker, author_family="claude-opus"

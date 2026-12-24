@@ -508,7 +508,7 @@ def test_checker_is_not_author_nor_fable(tmp_path: Path) -> None:
     out = uq.waive(sc2.db, env2, finding_id=sc2.finding_id, quote=QUOTE)
     assert out.released is False and checker2.requests == []
     assert _finding_status(sc2.db, sc2.finding_id) == ps.FINDING_STATUS_OPEN
-    # 没考过反方的模型也不当核对模型。
+    # 不在能用名单里的模型也不当核对模型。
     with sc2.db.readonly() as conn:
         assert uq.pick_checker(conn, {"w_haiku": "claude-haiku-5-5"}, author_family=None) is None
 
@@ -1319,11 +1319,11 @@ def test_cli_plan_review_waive_prints_result(tmp_path: Path, monkeypatch: pytest
 
 
 # ---------------------------------------------------------------------------
-# 和 T12、T16 接上：按型号的考试口径、真的定位串、真的判定和重算、核对子任务
+# 和 T12、T16 接上：使用者定的能用名单、真的定位串、真的判定和重算、核对子任务
 # ---------------------------------------------------------------------------
 
 
-def test_checker_must_have_passed_adversary_exam_by_model_version_and_period(tmp_path: Path) -> None:
+def test_quote_checker_must_be_in_approved_list(tmp_path: Path) -> None:
     """原话核对模型由使用者定的能用名单决定（P27）；不在名单里、作者家族、Fable 一律不挑。"""
     from agent_broker import plan_exam
 
