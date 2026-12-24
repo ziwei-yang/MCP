@@ -3,7 +3,7 @@
   "lane": "program",
   "kind": "must_catch",
   "category": "violation_kind",
-  "title": "13 类违规写法之一：路径",
+  "title": "11 类违规写法之一：路径",
   "question_file": "program/kind_path.md",
   "part": 1,
   "program": {"reasons": ["technical_terms"], "kinds": ["path"], "problems": []},

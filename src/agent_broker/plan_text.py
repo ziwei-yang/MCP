@@ -301,8 +301,6 @@ KIND_LABELS_ZH: dict[str, str] = {
     "function_call": "函数调用",
     "regex": "正则",
     "code_operator": "代码运算",
-    "underscore_identifier": "下划线标识符",
-    "camel_identifier": "驼峰标识符",
     "inline_code": "行内代码",
 }
 HIT_KINDS: tuple[str, ...] = tuple(KIND_LABELS_ZH)
@@ -316,13 +314,6 @@ _EXT = (
 _FILENAME_EXCEPTIONS = frozenset(
     w.lower() for w in ("Node.js", "Vue.js", "Next.js", "Nuxt.js", "React.js", "Three.js", "D3.js", "Express.js")
 )
-_CAMEL_EXCEPTIONS = frozenset(
-    (
-        "macOS", "iOS", "iPadOS", "watchOS", "tvOS", "visionOS", "iPhone", "iPad", "iPod", "iMac",
-        "iCloud", "iTunes", "eBay", "eSIM", "mRNA", "pH", "kWh", "mAh", "dB", "kW", "mW", "mV", "mA",
-        "kHz", "mHz", "kB", "kV", "kA", "kN", "kPa", "mL", "dBm",
-    )
-)
 _PROGRAMS = (
     "git|python|python3|pip|pip3|uv|uvx|pytest|npm|npx|pnpm|yarn|node|deno|bun|cargo|rustc|gcc|clang|"
     "docker|kubectl|helm|ssh|scp|rsync|curl|wget|ls|grep|rg|sed|awk|rm|cp|mv|mkdir|rmdir|chmod|"
@@ -331,8 +322,9 @@ _PROGRAMS = (
 )
 
 _A = re.ASCII
-# Ordered: earlier rules win when spans overlap on the same line.
-_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+# 按顺序匹配：同一行里区间重叠时，排前面的规则生效。
+# 单独出现的名字（下划线、驼峰等）不再算技术细节；反引号里只有命中下面这些真正的技术细节才算。
+_CONTENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "file_line",
         re.compile(
@@ -414,21 +406,50 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             _A,
         ),
     ),
-    ("underscore_identifier", re.compile(r"(?<![A-Za-z0-9_])[A-Za-z0-9]*_[A-Za-z0-9_]*(?![A-Za-z0-9_])", _A)),
-    ("camel_identifier", re.compile(r"(?<![A-Za-z0-9_])[a-z][a-z0-9]*[A-Z][A-Za-z0-9]*(?![A-Za-z0-9_])", _A)),
+)
+_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    *_CONTENT_RULES,
     ("inline_code", re.compile(r"(`+)[^`\n]+?\1")),
 )
+# 反引号里带空格的赋值（例如 `x = 1`），外面不按这条判，避免误伤普通正文。
+_INLINE_ASSIGN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])[A-Za-z_][A-Za-z0-9_.]*\s*=\s*[A-Za-z0-9_\"'\[{]",
+    _A,
+)
+# 只在反引号里按命令判的构建／运行类程序名（裸文字里的 make、go 是普通英文词，不放进 _PROGRAMS）。
+_INLINE_EXTRA_PROGRAMS = "make|cmake|ninja|go"
+_INLINE_COMMAND_RE = re.compile(
+    rf"(?<![A-Za-z0-9_./-])(?:{_INLINE_EXTRA_PROGRAMS})[ \t]+[A-Za-z\-./~$<\"'][^\s，。；、）)`]*",
+    _A,
+)
+
+
+def _unwrap_inline_code(token: str) -> str:
+    n = 0
+    while n < len(token) and token[n] == "`":
+        n += 1
+    if not n or len(token) <= 2 * n:
+        return ""
+    return token[n:-n].strip()
+
+
+def _inline_code_has_detail(inner: str) -> bool:
+    """反引号里的内容本身命中上面任一类技术细节（或赋值、反引号内构建/运行命令）时才算。"""
+    if not inner:
+        return False
+    if _INLINE_ASSIGN_RE.search(inner) or _INLINE_COMMAND_RE.search(inner):
+        return True
+    for kind, pattern in _CONTENT_RULES:
+        for m in pattern.finditer(inner):
+            tok = m.group(0).strip()
+            if tok and _accept(kind, tok, inner):
+                return True
+    return False
 
 
 def _accept(kind: str, token: str, line: str) -> bool:
     if kind == "filename":
         return token.lower() not in _FILENAME_EXCEPTIONS
-    if kind == "underscore_identifier":
-        if not re.search(r"[A-Za-z]", token):
-            return False
-        return not re.fullmatch(r"_[A-Za-z]+_", token)  # markdown _italic_
-    if kind == "camel_identifier":
-        return token not in _CAMEL_EXCEPTIONS
     if kind == "function_call":
         inner = token[token.index("(") + 1 : -1]
         if inner in ("s", "es"):  # English plural like bug(s)
@@ -436,6 +457,8 @@ def _accept(kind: str, token: str, line: str) -> bool:
         return not any(_is_han(ord(c)) for c in inner)
     if kind == "code_operator" and token == "||":
         return not _TABLE_ROW_RE.match(line)
+    if kind == "inline_code":
+        return _inline_code_has_detail(_unwrap_inline_code(token))
     return True
 
 

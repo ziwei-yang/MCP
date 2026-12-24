@@ -1068,7 +1068,13 @@ def _add_plan_text_parsers(sub: Any) -> None:
     p_count.add_argument("path", help="Plan markdown file")
     p_check = sub.add_parser(
         "plan-check",
-        help="Check plan Part 1: word limit, snapshot/marker structure, file names / commands / code",
+        help="Check plan Part 1: word limit, snapshot/marker structure, file names / paths / commands / code (bare names and plain backtick phrases allowed)",
+        description=(
+            "Check plan Part 1 before submission: word limit (<= 3000 before principle snapshot), "
+            "snapshot/marker structure, and technical details (file names, paths, file:line, commands, "
+            "CLI flags, function calls, operators/assignments, regex, SQL, code blocks, and inline code "
+            "containing those). Bare names/identifiers and plain backtick phrases are allowed."
+        ),
     )
     p_check.add_argument("path", help="Plan markdown file")
 
