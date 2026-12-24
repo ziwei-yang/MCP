@@ -17,6 +17,7 @@ import sys
 import time
 from typing import Any, Sequence
 
+from agent_broker import plan_lanes
 from agent_broker import plan_submission
 from agent_broker.adapters import AdapterRegistry, build_default_registry
 from agent_broker.adapters.anthropic_compat import LOCAL_WINDOW_ONLY_SOURCE
@@ -1217,6 +1218,59 @@ class BrokerService:
         parent_task, _ = self.db.get_task_and_turn(parent_task_id)
         return self.db.get_plan_review(parent_task_id, int(parent_task["latest_turn_id"]))
 
+    def _lane_context_for_task(self, task: dict[str, Any]) -> "plan_lanes.ReviewContext | None":
+        """The context of the lane this child belongs to (from the frozen manifest)."""
+        lane = str(task.get("review_lane") or "").strip()
+        parent_id = task.get("parent_task_id")
+        if not lane or not parent_id:
+            return None
+        try:
+            pr_row = self._get_parent_current_plan_review(str(parent_id))
+        except Exception:
+            return None
+        if not pr_row:
+            return None
+        manifest_path = (
+            Path(self.state_dir) / "plan_inputs" / str(int(pr_row.get("id") or 0)) / "manifest.json"
+        )
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        raw = manifest.get("lane_context")
+        if not isinstance(raw, dict):
+            return None
+        try:
+            return plan_lanes.ReviewContext.from_dict(raw)
+        except Exception:
+            return None
+
+    def _lane_turn_plan(self, task: dict[str, Any], turn: dict[str, Any]) -> dict[str, Any] | None:
+        """What this lane turn sends: the full taskbook, the next batch or a re-ask."""
+        context = self._lane_context_for_task(task)
+        if context is None:
+            return None
+        lane = str(task.get("review_lane") or "").strip()
+        parent_id = task.get("parent_task_id")
+        try:
+            pr_row = self._get_parent_current_plan_review(str(parent_id))
+            review_id = int(pr_row.get("id") or 0)
+        except Exception:
+            return None
+        turn_no = int(turn.get("turn_id") or 1)
+        rows = [
+            row
+            for row in self.db.get_lane_turns(review_id, lane)
+            if str(row.get("task_id") or "") == str(task.get("task_id") or "")
+            and int(row.get("turn_id") or 0) < turn_no
+        ]
+        try:
+            return plan_lanes.lane_turn_prompt(
+                context, lane, turn_no=turn_no, prior_turns=rows
+            )
+        except Exception:
+            return None
+
     def _store_lane_reply(
         self,
         task: dict[str, Any],
@@ -1237,6 +1291,9 @@ class BrokerService:
         parent_pr = self._get_parent_current_plan_review(str(parent_tid))
         if parent_pr is None:
             return
+        plan = self._lane_turn_plan(task, turn)
+        batch_no = int(plan.get("batch_no") or 1) if plan else 1
+        is_reask = 1 if (plan and int(plan.get("is_reask") or 0)) else 0
         try:
             self.db.save_lane_turn(
                 review_id=int(parent_pr["id"]),
@@ -1244,6 +1301,8 @@ class BrokerService:
                 turn_id=int(turn["turn_id"]),
                 lane=lane,
                 reply_text=reply_text,
+                batch_no=batch_no,
+                is_reask=is_reask,
             )
         except Exception:
             pass
@@ -1426,9 +1485,12 @@ class BrokerService:
                 f"(continue this session via `reply_task` if only targeted fixes remain) OR `new_reviewer` "
                 f"(open a fresh `review` task if structural changes occurred, multiple rounds dragged on, or a fresh pair of eyes is warranted), with a one-sentence reason."
             )
-            plan_section = self._build_plan_review_section(task, turn)
-            if plan_section:
-                parts.append(plan_section)
+            if not str(task.get("review_lane") or "").strip():
+                # A lane child gets its own taskbook (plan 4.8); the old section
+                # would mix two taskbooks into one prompt.
+                plan_section = self._build_plan_review_section(task, turn)
+                if plan_section:
+                    parts.append(plan_section)
         elif task["role"] in ("implement", "test"):
             cur_turn = int(turn.get("turn_id", 1))
             prior_ctx_note = ""
@@ -1516,7 +1578,13 @@ class BrokerService:
                 "- Include your complete deliverable (or refusal list) in your final response, and clearly list any draft files written inside the worktree."
             )
 
-        parts.append(f"### Task Brief\n{turn['prompt']}")
+        lane_plan = self._lane_turn_plan(task, turn)
+        if lane_plan is not None:
+            # A lane child gets its taskbook from plan_lanes (plan 4.8):
+            # the first turn gets the full taskbook, the next turns only the increment.
+            parts.append(str(lane_plan.get("prompt") or ""))
+        else:
+            parts.append(f"### Task Brief\n{turn['prompt']}")
         return "\n\n---\n\n".join(parts)
 
     def run_turn(

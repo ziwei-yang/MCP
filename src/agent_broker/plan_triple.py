@@ -29,16 +29,20 @@ import sys
 import time
 from typing import Any
 
+from agent_broker import plan_lanes as pl
 from agent_broker import plan_review as pr
+from agent_broker import plan_text
+from agent_broker import rule_book as rb
 from agent_broker.models import AttemptStatus, BrokerConfig, ErrorCode
 from agent_broker.router import canonical_model_family, route_lanes
 
 # The three lanes of the new review (plan 4.7).
 LANES: tuple[str, ...] = pr.REVIEW_LANES
 
-# Version of the generated taskbooks. T11 writes the real taskbooks; the version
-# is what decides whether a lane of an unfinished round may be reused.
-TASKBOOK_VERSION = "v1"
+# Version of the generated taskbooks. It decides whether a lane of an unfinished
+# round may be reused: v2 is the real taskbook of T11 (the temporary prompt of
+# T10 was v1), so lanes answered with the temporary prompt are not reused.
+TASKBOOK_VERSION = "v2"
 
 # Errors that mean "this account cannot work right now": try another account of
 # the same family first (plan 4.7).
@@ -150,11 +154,19 @@ def plan_inputs_dir(state_dir: Path | str) -> Path:
     return Path(state_dir) / "plan_inputs"
 
 
-def freeze_plan_copy(ctx: TripleContext) -> Path:
+def freeze_plan_copy(
+    ctx: TripleContext,
+    *,
+    book: rb.RuleBook | None = None,
+    design_principles_path: Path | str | None = None,
+) -> Path:
     """Copy the plan file into the frozen input directory and write its manifest.
 
     The author may edit the original file while the review runs; the reviewers
     read the copy, so what they read does not change under them.
+
+    The frozen directory holds the plan copy, the rule copies, the list of rule
+    numbers and the reference copy of the design principles (plan 4.7).
     """
     target_dir = ctx.inputs_dir
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -163,6 +175,30 @@ def freeze_plan_copy(ctx: TripleContext) -> Path:
         shutil.copyfile(ctx.submitted_path, copy_path)
     except OSError:
         copy_path = ctx.submitted_path
+
+    rules_dir = target_dir / "rules"
+    rule_ids_file = target_dir / "rule_ids.txt"
+    if book is not None:
+        rb.export_copy(book, rules_dir)
+        ids = [
+            (str(rule.id), rule.file)
+            for rule in rb.rules_for(
+                book, ctx.plan_part, "adversary", scheme=pr.REVIEW_SCHEME_TRIPLE
+            )
+        ]
+        rule_ids_file.write_text(
+            "".join(f"{rule_id}\t{file_name}\n" for rule_id, file_name in ids), encoding="utf-8"
+        )
+
+    design_copy = target_dir / "05_design_principles.md"
+    design_ok = False
+    if design_principles_path is not None:
+        try:
+            shutil.copyfile(Path(design_principles_path), design_copy)
+            design_ok = True
+        except OSError:
+            design_ok = False
+
     manifest = {
         "review_id": ctx.review_id,
         "plan_repo_root": ctx.plan_repo_root,
@@ -172,11 +208,87 @@ def freeze_plan_copy(ctx: TripleContext) -> Path:
         "complete": False,
         "taskbook_version": ctx.taskbook_version,
         "plan_copy": str(copy_path),
+        "rules_dir": str(rules_dir),
+        "rule_ids_file": str(rule_ids_file) if rule_ids_file.is_file() else "",
+        "design_principles_copy": str(design_copy) if design_ok else "",
     }
     (target_dir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     return copy_path
+
+
+def build_lane_context(
+    ctx: TripleContext,
+    *,
+    book: rb.RuleBook | None,
+    plan_text_content: str,
+    design_principles_text: str = "",
+    author_note: str = "",
+    diff_text: str = "",
+    batch_size: int = pl.DEFAULT_BATCH_SIZE,
+    max_reasks: int = pl.DEFAULT_MAX_REASKS,
+    lane: str = "adversary",
+) -> pl.ReviewContext:
+    """The context one lane needs: what to read, what to answer, what the program knows."""
+    inputs = ctx.inputs_dir
+    parts = plan_text.split_plan(plan_text_content)
+    if ctx.plan_part == 1:
+        body = parts.front + parts.snapshot
+    else:
+        body = parts.front + parts.snapshot + parts.part2
+
+    rule_ids: list[tuple[str, str]] = []
+    rule_bodies: dict[str, str] = {}
+    program_checks: dict[str, str] = {}
+    if book is not None:
+        for rule in rb.rules_for(book, ctx.plan_part, "adversary", scheme=pr.REVIEW_SCHEME_TRIPLE):
+            rule_ids.append((str(rule.id), rule.file))
+            rule_bodies[str(rule.id)] = rule.body
+            program_checks[str(rule.id)] = rb.table_row_for(book, rule.id).program_check
+
+    facts = pl.program_facts(plan_text_content, plan_path=str(ctx.submitted_path))
+    design_copy = inputs / "05_design_principles.md"
+    return pl.ReviewContext(
+        lane=lane,
+        part=ctx.plan_part,
+        plan_repo_root=ctx.plan_repo_root,
+        plan_copy=str(inputs / "plan.md"),
+        inputs_dir=str(inputs),
+        rules_dir=str(inputs / "rules"),
+        design_principles_path=str(design_copy) if design_copy.is_file() else "",
+        plan_text=body,
+        plan_title=pl.first_heading(plan_text_content),
+        rule_ids=tuple(rule_ids),
+        rule_bodies=rule_bodies,
+        program_checks=program_checks,
+        snapshot_items=pl.snapshot_items(plan_text_content),
+        facts=facts,
+        section_titles=pl.section_titles(plan_text_content),
+        design_titles=pl.section_titles(design_principles_text),
+        author_note=author_note,
+        diff_text=diff_text,
+        required_ids=tuple(
+            [rule_id for rule_id, _ in rule_ids]
+            + [item_id for item_id, _ in pl.snapshot_items(plan_text_content)]
+        ),
+        batch_size=batch_size,
+        max_reasks=max_reasks,
+    )
+
+
+def write_lane_context(state_dir: Path | str, review_id: int, context: pl.ReviewContext) -> None:
+    """Put the lane context into the manifest, so the runner can build the taskbook."""
+    manifest_path = plan_inputs_dir(state_dir) / str(review_id) / "manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    manifest["lane_context"] = context.to_dict()
+    try:
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def mark_plan_copy_complete(state_dir: Path | str, review_id: int) -> None:
@@ -266,8 +378,22 @@ def reusable_lanes(service: Any, ctx: TripleContext) -> dict[str, LaneOutcome]:
     return done
 
 
-def build_lane_prompt(ctx: TripleContext, lane: str, plan_copy: Path) -> str:
-    """The prompt of one lane (plan 4.8; T11 writes the full taskbooks)."""
+def build_lane_prompt(
+    ctx: TripleContext,
+    lane: str,
+    plan_copy: Path,
+    *,
+    lane_context: pl.ReviewContext | None = None,
+) -> str:
+    """The prompt of one lane (plan 4.8).
+
+    With a lane context the real taskbook is used; without one (only in tests)
+    the temporary prompt of T10 is used.
+    """
+    if lane_context is not None:
+        return pl.build_brief(
+            lane_context, lane, batch_no=1, batch_total=pl.batch_total(lane_context)
+        )
     label = LANE_LABELS.get(lane, lane)
     return (
         f"你是计划审核的{label}（{lane}）。\n"
@@ -292,6 +418,7 @@ def run_lanes(
     config: BrokerConfig,
     picks: dict[str, str],
     plan_copy: Path,
+    lane_context: pl.ReviewContext | None = None,
 ) -> dict[str, LaneOutcome]:
     """Start one child per lane and wait for all of them (single polling loop).
 
@@ -302,7 +429,7 @@ def run_lanes(
     for lane, worker_id in picks.items():
         worker = config.workers[worker_id]
         account = config.accounts[worker.account]
-        prompt = build_lane_prompt(ctx, lane, plan_copy)
+        prompt = build_lane_prompt(ctx, lane, plan_copy, lane_context=lane_context)
         child_id = service.db.add_lane_child(
             ctx.task_id,
             ctx.turn_id,
@@ -388,6 +515,12 @@ def run_lanes(
         reason = ""
         if not valid:
             reason = f"这一路没跑成（{error_code or status}）"
+        check = None
+        if valid and lane_context is not None:
+            check = lane_answer_check(service, ctx, lane, child_id, lane_context)
+            if check is not None and not check.ok:
+                valid = False
+                reason = "这一路的回答没通过核对：" + "；".join(check.reasons_zh())
         outcomes[lane] = LaneOutcome(
             lane=lane,
             worker_id=worker_id,
@@ -414,13 +547,134 @@ def run_lanes(
                 "converged": False,
                 "reason": reason,
                 "reply_text": reply_text,
+                "answer_check": check.to_dict() if check is not None else None,
             },
         )
     if cancelled:
         for outcome in outcomes.values():
             if not outcome.valid:
                 outcome.reason = outcome.reason or "审核被取消"
+        return outcomes
+
+    # 剩下的批次和补答（4.8）：同一个会话里分批答完，缺的就补答。
+    if lane_context is not None:
+        for lane, child_id, worker_id, _proc in children:
+            outcome = outcomes.get(lane)
+            if outcome is None or not outcome.valid:
+                continue
+            _drive_lane_turns(service, ctx, config, lane, worker_id, child_id, lane_context)
+            check = lane_answer_check(service, ctx, lane, child_id, lane_context)
+            reply_text = _lane_reply_text(service, ctx.review_id, lane, child_id)
+            if reply_text:
+                outcome.reply_text = reply_text
+            if check is not None and not check.ok:
+                outcome.valid = False
+                outcome.reason = "这一路的回答没通过核对：" + "；".join(check.reasons_zh())
+                service.db.update_lane_status(
+                    ctx.review_id,
+                    lane,
+                    "failed",
+                    result={
+                        "taskbook_version": ctx.taskbook_version,
+                        "child_task_id": child_id,
+                        "worker_id": worker_id,
+                        "converged": False,
+                        "reason": outcome.reason,
+                        "reply_text": outcome.reply_text,
+                        "answer_check": check.to_dict(),
+                    },
+                )
     return outcomes
+
+
+def lane_answer_check(
+    service: Any,
+    ctx: TripleContext,
+    lane: str,
+    child_id: str,
+    lane_context: pl.ReviewContext,
+) -> pl.LaneCheck | None:
+    """The check of one lane's answers: which ones are good, which ones must be asked again."""
+    rows = [
+        row
+        for row in service.db.get_lane_turns(ctx.review_id, lane)
+        if str(row.get("task_id") or "") == str(child_id)
+    ]
+    if not rows:
+        return None
+    return pl.replay_lane(lane_context, lane, rows)
+
+
+def _run_child_turn(
+    service: Any,
+    ctx: TripleContext,
+    worker_id: str,
+    child_id: str,
+    turn_no: int,
+) -> None:
+    """Run one more turn of a lane child (the next batch or a re-ask)."""
+    cmd = [
+        sys.executable,
+        "-m",
+        "agent_broker.cli",
+        "run",
+        child_id,
+        str(turn_no),
+        "--worker",
+        worker_id,
+    ]
+    env = dict(os.environ)
+    env["AGENT_BROKER_CONFIG"] = str(service.config_path)
+    env["AGENT_BROKER_STATE_DIR"] = str(service.state_dir)
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=None,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        proc.wait(timeout=3600)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pgid, signal.SIGKILL)
+        except (OSError, AttributeError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
+def _drive_lane_turns(
+    service: Any,
+    ctx: TripleContext,
+    config: BrokerConfig,
+    lane: str,
+    worker_id: str,
+    child_id: str,
+    lane_context: pl.ReviewContext,
+) -> None:
+    """Finish one lane: the remaining batches, then the re-asks of what is missing."""
+    turn_no = 1
+    for _ in range(12):
+        rows = [
+            row
+            for row in service.db.get_lane_turns(ctx.review_id, lane)
+            if str(row.get("task_id") or "") == str(child_id)
+        ]
+        plan = pl.lane_turn_prompt(
+            lane_context, lane, turn_no=turn_no + 1, prior_turns=rows
+        )
+        kind = str(plan.get("kind") or "")
+        if kind in ("done", "give_up", "none") or not plan.get("prompt"):
+            return
+        try:
+            next_turn = service.db.reply_task(child_id, turn_no, str(plan["prompt"]))
+        except Exception:
+            return
+        _run_child_turn(service, ctx, worker_id, child_id, int(next_turn))
+        turn_no = int(next_turn)
 
 
 def _lane_reply_text(service: Any, review_id: int, lane: str, child_id: str) -> str | None:
@@ -441,6 +695,7 @@ def settle_round(
     missing: list[str],
     *,
     tried: dict[str, list[str]],
+    validity: dict[str, tuple[bool, str]] | None = None,
 ) -> TripleSettlement:
     """Judge the round: missing lane -> lanes_incomplete, otherwise the lanes decide.
 
@@ -470,6 +725,14 @@ def settle_round(
     blocking: list[str] = []
     for lane in LANES:
         outcome = done[lane]
+        if validity is not None and lane in validity:
+            ok, why = validity[lane]
+            if not ok:
+                blocking.append(f"{lane}：{why or '这一路的回答没通过核对'}")
+                continue
+        if not outcome.valid:
+            blocking.append(f"{lane}：{outcome.reason or '这一路没跑成'}")
+            continue
         parsed = pr.parse_plan_review_result_line(outcome.reply_text)
         if not parsed.valid:
             blocking.append(f"{lane}：{parsed.reason or '回答没法核对'}")
@@ -488,6 +751,91 @@ def settle_round(
         converged=True,
         reason="三路都跑完，都没有必须改的问题",
         lanes=lanes,
+    )
+
+
+def _load_rule_book(service: Any) -> rb.RuleBook | None:
+    """The rule book of the configured rule repo (only committed main-branch content)."""
+    try:
+        rules_repo = service.plan_rules_repo()
+    except Exception:
+        rules_repo = None
+    if rules_repo is None:
+        return None
+    try:
+        return rb.load_rule_book(rules_repo)
+    except (FileNotFoundError, RuntimeError, OSError):
+        return None
+
+
+def _diff_against_previous(service: Any, ctx: TripleContext, plan_copy: Path) -> str:
+    """The line-by-line difference with the last version that finished all three lanes."""
+    try:
+        rows = service.db.list_plan_reviews_for_plan(
+            ctx.plan_repo_root, ctx.plan_rel_path, ctx.plan_part
+        )
+    except Exception:
+        return ""
+    base = pl.select_diff_base(
+        [
+            {
+                "id": row.get("id"),
+                "status": row.get("status"),
+                "content_sha256": row.get("submitted_body_sha256"),
+            }
+            for row in rows
+        ],
+        ctx.content_sha256,
+    )
+    if base is None:
+        return ""
+    base_copy = plan_inputs_dir(ctx.state_dir) / str(base.get("id")) / "plan.md"
+    try:
+        base_text = base_copy.read_text(encoding="utf-8")
+        current_text = Path(plan_copy).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return pl.build_diff(base_text, current_text)
+
+
+def _build_round_lane_context(
+    service: Any,
+    ctx: TripleContext,
+    book: rb.RuleBook | None,
+    plan_copy: Path,
+    turn: dict[str, Any],
+) -> pl.ReviewContext:
+    """The context of this round: what the reviewers read, what they answer, what we know."""
+    try:
+        plan_text_content = Path(plan_copy).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        plan_text_content = ""
+    design_text = ""
+    design_path = ctx.inputs_dir / "05_design_principles.md"
+    try:
+        design_text = design_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        design_text = ""
+    settings = None
+    try:
+        settings = service.plan_review_settings()
+    except Exception:
+        settings = None
+    batch_size = int(getattr(settings, "adversary_batch_size", pl.DEFAULT_BATCH_SIZE))
+    max_reasks = int(getattr(settings, "max_reasks", pl.DEFAULT_MAX_REASKS))
+    min_quote_chars = int(getattr(settings, "min_quote_chars", pl.MIN_QUOTE_CHARS))
+    context = build_lane_context(
+        ctx,
+        book=book,
+        plan_text_content=plan_text_content,
+        design_principles_text=design_text,
+        author_note=str(turn.get("prompt") or ""),
+        diff_text=_diff_against_previous(service, ctx, plan_copy),
+        batch_size=batch_size,
+        max_reasks=max_reasks,
+    )
+    return pl.ReviewContext.from_dict(
+        {**context.to_dict(), "min_quote_chars": min_quote_chars}
     )
 
 
@@ -520,7 +868,9 @@ def run_triple_turn(
         }
 
     ctx = build_context(service, task, turn, pr_row)
-    plan_copy = freeze_plan_copy(ctx)
+    book = _load_rule_book(service)
+    design_path = pl.locate_design_principles(ctx.plan_repo_root)
+    plan_copy = freeze_plan_copy(ctx, book=book, design_principles_path=design_path)
     try:
         prints = pr.compute_plan_fingerprints(ctx.submitted_path)
         service.db.set_plan_review_inputs(
@@ -532,6 +882,11 @@ def run_triple_turn(
         )
     except (OSError, UnicodeDecodeError, ValueError):
         pass
+
+    lane_context = _build_round_lane_context(
+        service, ctx, book, plan_copy, turn
+    )
+    write_lane_context(ctx.state_dir, ctx.review_id, lane_context)
 
     done = reusable_lanes(service, ctx)
     tried_families: dict[str, list[str]] = {}
@@ -560,7 +915,7 @@ def run_triple_turn(
         picks = decision.picked_workers
         if not picks:
             break
-        outcomes = run_lanes(service, ctx, config, picks, plan_copy)
+        outcomes = run_lanes(service, ctx, config, picks, plan_copy, lane_context=lane_context)
         for lane in missing:
             outcome = outcomes.get(lane)
             if outcome is None:

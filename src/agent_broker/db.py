@@ -3018,6 +3018,25 @@ class BrokerDB:
             )
             return cur.rowcount
 
+    def list_plan_reviews_for_plan(
+        self,
+        plan_repo_root: str,
+        plan_rel_path: str,
+        plan_part: int,
+    ) -> list[dict[str, Any]]:
+        """The review records of one plan part, newest first.
+
+        Used to pick the base of the "difference since the last version" (plan 4.8).
+        """
+        with self.readonly() as conn:
+            rows = conn.execute(
+                "SELECT id, status, scheme, submitted_body_sha256, body_norm_sha256, "
+                "created_at, completed_at FROM plan_reviews "
+                "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? ORDER BY id DESC",
+                (str(plan_repo_root), str(plan_rel_path), int(plan_part)),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def find_reusable_lanes(
         self,
         *,

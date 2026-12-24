@@ -24,7 +24,14 @@ from agent_broker.proc import compute_cred_fingerprint
 from agent_broker.router import compute_subject_hash, make_quota_scope_id
 from agent_broker.runner import BrokerService
 
-OK_REPLY = "看起来没问题。\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用"
+# The fake worker answers like the new taskbook asks: the snapshot item is
+# answered with a plan quote, and the result line is there (plan 4.8).
+OK_REPLY = (
+    "看起来没问题。\n"
+    'RULE_ANSWER {"id":"P1","verdict":"守住",'
+    '"plan_quotes":["表达 ｜ 口径 ｜ 第一项口径。 ｜ 冲突。"]}\n'
+    "PLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用"
+)
 P1_REPLY = "有一处 P1。\nPLAN_REVIEW_RESULT P0=0 P1=1 P2=0 同类问题=有 根源消灭=有"
 
 PLAN_TEXT = (
