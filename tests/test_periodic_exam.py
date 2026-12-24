@@ -191,28 +191,39 @@ def test_exam_turn_end_does_not_check_due(rig: Rig) -> None:
     assert rig.workers() == rig.candidates()  # 对照：换成普通任务就起
 
 
-def test_recent_start_skips_new_exam_process(rig: Rig) -> None:
+def test_recent_start_skips_new_exam_process(rig: Rig, env: tpe.Env) -> None:
     now = time.time()
     rig.set_due("model_family=?", ("glm",), last_started_at=now - 10 * 60)  # 10 分钟前开考过一份题
     rig.turn()
     others = [w for w in rig.candidates() if w != "glm_acc01"]
     assert rig.workers() == others
 
-    # 刚起过的，下一轮收尾不再起（到期检查自己也把开考时间记上了）。
+    # 起出来的考试进程开考时自己把时间记上（plan_exam.mark_started，这里直接写库当它记过了）；
+    # 到期检查只读这个时间：时限内上一轮起过的都不再起。
+    rig.set_due(last_started_at=time.time() - 10 * 60)
     rig.turn("紧接着的下一轮")
     assert rig.workers() == others
 
-    # 两个进程同时走到这一步：只有先改到的那个起进程。
-    lanes = list(px.MODEL_LANES)
+    # 两个进程碰巧同时到期：各自都起一个考试进程（4.11 第九节 17 条：多花一点额度，成绩不受影响）。
+    rig.started.clear()
     rig.set_due("model_family=?", ("glm",), last_started_at=now - 2 * HOUR)
-    version = px.taskbook_version()
-    args = (rig.svc.db, "glm", "glm-5.4[1m]", version, lanes)
-    assert rig.pe.claim_recent_start(*args, now=now, recent_s=HOUR) is True
-    assert rig.pe.claim_recent_start(*args, now=now + 1, recent_s=HOUR) is False
-    assert rig.pe.claim_recent_start(*args, now=now + HOUR + 1, recent_s=HOUR) is True
+    first = rig.check(now=now)
+    second = rig.check(now=now)
+    assert [s["worker"] for s in first] == ["glm_acc01"]
+    assert [s["worker"] for s in second] == ["glm_acc01"]
+
+    # 起出来的两个进程考同一个模型：成绩不重复（同一个键只认第一次写入），合格与否相同。
+    report_a, report_b, _ask_a, _ask_b = tpe._two_processes(env)
+    key = tpe.K("adversary")
+    rows = env.rows(key)
+    assert len({(r["period_start"], r["question_no"], r["repeat_no"]) for r in rows}) == len(rows)
+    assert report_a.verdict is not None and report_b.verdict is not None
+    assert report_b.verdict.passed == report_a.verdict.passed is True
+    assert report_b.verdict.reason == report_a.verdict.reason
 
     # 「多近算刚开考过」读配置 exam_recent_start_minutes。
     rig.started.clear()
+    rig.set_due(last_started_at=time.time())  # 各进程开考时都记上了
     rig.set_due("model_family=?", ("glm",), last_started_at=time.time() - 10 * 60)
     assert rig.check() == []
     (rig.svc.config_path.parent / "plan_review.yaml").write_text("exam_recent_start_minutes: 5\n", encoding="utf-8")
@@ -297,8 +308,10 @@ def test_due_check_in_blackout_only_defers(rig: Rig) -> None:
         assert now + 50 * 60 < row["next_due_at"] < now + 62 * 60  # 触发时间改到窗口结束
         assert row["period_start"] == periods[(row["lane"], "glm")]  # 考期不变
         assert row["last_started_at"] is None and row["failed_starts"] == 0
+    # 起出来的考试进程开考时自己记时间（这里直接写库当它记过了）；记上后不再到期重起。
+    rig.set_due("model_family IN (?, ?)", ("glm", "deepseek"), last_started_at=time.time())
     rig.turn("还在窗口里")
-    assert rig.workers() == ["deepseek_acc01"]  # 已经推迟过，不再到期
+    assert rig.workers() == ["deepseek_acc01"]  # 已经推迟过、最近开考过，不再起
 
 
 def test_due_check_error_never_breaks_turn(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -307,6 +320,14 @@ def test_due_check_error_never_breaks_turn(rig: Rig, monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(rig.pe, "_spawn", boom)
     assert rig.turn()  # 起进程出错，这一轮照常返回
+    # 进程没起成，不留下任何「开考过」的痕迹：不占住 60 分钟的时限。
+    assert rig.started == []
+    assert all(r["last_started_at"] is None for r in rig.due_rows())
+
+    monkeypatch.setattr(rig.pe, "_spawn", rig._record)
+    rig.turn("下一轮再试")
+    assert rig.workers() == rig.candidates()  # 起不成的下一轮照常再起
+
     monkeypatch.setattr(rig.pe, "maybe_start_periodic_exam", boom)
     assert rig.turn("到期检查整个出错")
 
