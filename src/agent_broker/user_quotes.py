@@ -8,7 +8,16 @@
 两条底线：
 1. 作者自己写一句「使用者已同意」不算原话。只收记录上有肯定标记、证明是使用者亲手输入的消息；
    没有标记、标记认不出、来源不在表里的一律不收。核对拿不准、没跑成、对不上，都不放行。
-2. 凭证样式的内容不进库、不进任务书、不进通知：存原话和取前后文之前先过 clean_text。
+2. 凭证样式的内容不进库、不进任务书、不进通知：存原话和取前后文之前先过 clean_text
+   （就是 plan_lanes.redact_credentials，全仓只有那一处管凭证样式）。
+
+和别的步骤怎么接（这里不另写一套口径）：
+- 挡不挡通过只由 T12 照 4.9 的表判（plan_triple.judge_review / rejudge_latest_round）。这里只写状态，
+  要不要调重算先问 plan_triple.rejudge_ready。
+- 「同一处」只有 plan_text.same_place 一套；一并标同一处的行用 plan_triple.mark_same_place_in。
+- 结论还算不算数（规则正文改没改）只有 plan_text.decision_binding_holds 一套，读 plan_findings 上的绑定。
+- 核对模型「考过反方」按 T16 的口径：按型号、当前任务书版本、考完的考期（plan_exam.passed_models_by_lane）。
+- 使用者决定、按哪边算、绑定方式的取值都用 plan_lanes 的常量。
 
 新审核的开关关着的时候，这三个命令都不适用，库里一个字不写。
 这里不加锁：写库只用 db.immediate() 的事务，「一条消息只给一份计划」靠 quote_plan_links 的唯一键。
@@ -28,8 +37,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
+from agent_broker import plan_exam
 from agent_broker import plan_lanes as pl
 from agent_broker import plan_review as pr
+from agent_broker import plan_text as pt
+from agent_broker import plan_triple
 from agent_broker.plan_submission import (
     FINDING_STATUS_OPEN,
     FINDING_STATUS_SETTLED,
@@ -48,8 +60,9 @@ PURPOSE_CONTINUE = "continue"
 PURPOSE_DECIDE = "decide"
 
 # 绑定方式（4.10）：默认绑规则正文指纹；使用者写明「认的是规则的意思」的记 meaning。
-BINDING_TEXT = "text"
-BINDING_MEANING = "meaning"
+# 取值和 plan_findings.binding 是同一套常量。
+BINDING_TEXT = pl.BINDING_TEXT
+BINDING_MEANING = pl.BINDING_MEANING
 
 # user_quotes.check_result 的取值。
 CHECK_PENDING = "待核对"
@@ -66,14 +79,18 @@ OUTCOME_SAVED = "saved_pending_check"  # decide：使用者已回答，等模型
 OUTCOME_TO_USER = "to_user"  # 没成，转交使用者当面确认
 OUTCOME_REFUSED = "refused"  # 这条命令在这里不适用
 
-# 使用者决定的三种取值（4.10）。
-DECISION_REVIEWER = "审核对"
-DECISION_AUTHOR = "作者对"
-DECISION_RULE_GAP = "规则没管到或没写清"
+# 使用者决定的三种取值（4.10），和「规则没管到」时这次按哪边算：库里存的就是 T12 判定读的那一套常量。
+DECISION_REVIEWER = pl.USER_DECISION_REVIEWER
+DECISION_AUTHOR = pl.USER_DECISION_AUTHOR
+DECISION_RULE_GAP = pl.USER_DECISION_RULE_GAP
+COUNTED_SIDE_AUTHOR = pl.COUNTED_SIDE_AUTHOR
+COUNTED_SIDE_REVIEWER = pl.COUNTED_SIDE_REVIEWER
 
+# 核对模型回答里用的字眼（DECIDE_CHECK 的 side / this_time），不进库。
 SIDE_AUTHOR = "author"
 SIDE_REVIEWER = "reviewer"
 SIDE_RULE_GAP = "rule_gap"
+_COUNTED_SIDE_OF = {SIDE_AUTHOR: COUNTED_SIDE_AUTHOR, SIDE_REVIEWER: COUNTED_SIDE_REVIEWER}
 
 # plan_notices.kind：到上限的询问、异议的询问、没成之后转交使用者的说明。
 NOTICE_KIND_ROUND_CAP = "plan_round_cap"
@@ -114,30 +131,17 @@ _WRAPPER_OPEN_RES = tuple(
     re.compile(r"<%s\b[^>]*>.*\Z" % re.escape(tag), re.DOTALL | re.IGNORECASE) for tag in _WRAPPER_TAGS
 )
 
-# plan_lanes.redact_credentials 之外再补的几种样式：带下划线或连字符的 token、bearer 后面任何长串、私钥块。
-_EXTRA_CRED_PATTERNS = (
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL),
-    re.compile(r"(?i)\bbearer\s+\S{10,}"),
-    re.compile(r"(?i)\bauthorization\s*[:=]\s*(?!〈)\S{6,}"),
-    re.compile(r"\b(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|github_pat|glpat|xox[baprs]|AKIA|AIza)[-_]?[A-Za-z0-9\-_]{12,}"),
-    re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),
-    re.compile(
-        r"(?<![A-Za-z0-9_\-])(?=[A-Za-z0-9_\-]*\d)(?=[A-Za-z0-9_\-]*[A-Za-z])[A-Za-z0-9_\-]{24,}(?![A-Za-z0-9_\-])"
-    ),
-)
-
 _CONTEXT_EACH_SIDE = 3  # 前后各 3 条消息（4.10）
 _CONTEXT_CHARS = 600  # 前后文每条最多留这么多字
-_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$")
 _RUNNING_TURN_STATUSES = ("running", "starting", "cancelling")
 
 
 def clean_text(text: str) -> str:
-    """滤掉凭证样式的内容（4.10）。存库、进任务书、进通知之前都先过这一道。"""
-    out = pl.redact_credentials(str(text or ""))
-    for pattern in _EXTRA_CRED_PATTERNS:
-        out = pattern.sub(pl.REDACTED, out)
-    return out
+    """滤掉凭证样式的内容（4.10）。存库、进任务书、进通知之前都先过这一道。
+
+    样式只在 plan_lanes.redact_credentials 一处管，这里不另加。
+    """
+    return pl.redact_credentials(str(text or ""))
 
 
 def strip_wrapped(text: str) -> str:
@@ -464,7 +468,12 @@ class QuoteEnv:
     author_family: str | None = None
     run_check: Callable[[CheckRequest], CheckReply] | None = None
     rule_lookup: Callable[[int], Any] | None = None  # 规则编号 → 带 body、body_hash 的规则
-    rejudge: Callable[..., Any] | None = None  # 重算最新一轮的入口（T12）
+    # 重算最新一轮的入口：线上是 plan_triple.rejudge_latest_round（build_env 接好），挡不挡由它照表判。
+    rejudge: Callable[..., Any] | None = None
+    # 真正把使用者的决定写进库的那一下；不给就用本模块的 record_user_decision。T13 并入后可以换成它的。
+    record_decision: Callable[..., Any] | None = None
+    # plan_review.yaml 的设置：算「考过反方」时的误判限度从这里读。
+    settings: Any = None
     now: float | None = None
 
 
@@ -503,19 +512,25 @@ class QuoteOutcome:
 
 
 def pick_checker(
-    conn: sqlite3.Connection, workers: Mapping[str, str], *, author_family: str | None
+    conn: sqlite3.Connection, workers: Mapping[str, str], *, author_family: str | None, settings: Any = None
 ) -> tuple[str, str, str] | None:
-    """挑一个核对模型：考过反方、不是作者那个家族、永远不是 Fable。排不出就返回 None。"""
-    passed = pr.exam_lane_status(conn).get("lanes", {}).get("adversary") or []
-    for family in passed:
-        family = str(family)
-        if "fable" in family.lower() or (author_family and family == author_family):
+    """挑一个核对模型：考过反方、不是作者那个家族、永远不是 Fable。排不出就返回 None。
+
+    计划 4.10 规定原话核对（waive、decide）由「考过反方的模型」做，不要求考过核对题；
+    核对题（plan_exam.checker_pool）是异议复核模型的资格，那是 T13 的事，这里不用它。
+    「考过反方」按 T16 的口径、按型号算：这个型号在当前任务书版本下把一个考期考完并且合格。
+    同一家族里没考过的新型号、旧版本任务书下的成绩都不算。
+    """
+    passed = set(plan_exam.passed_models_by_lane(conn, settings).get("adversary") or [])
+    authors = {str(author_family), canonical_model_family(str(author_family))} if author_family else set()
+    for worker_id in sorted(workers):
+        model = str(workers[worker_id] or "")
+        family = canonical_model_family(model)
+        if model not in passed or "fable" in model.lower() or "fable" in family.lower():
             continue
-        for worker_id in sorted(workers):
-            model = str(workers[worker_id] or "")
-            if "fable" in model.lower() or canonical_model_family(model) != family:
-                continue
-            return worker_id, model, family
+        if family in authors or model in authors:
+            continue
+        return worker_id, model, family
     return None
 
 
@@ -535,17 +550,8 @@ def parse_check_line(text: str, prefix: str) -> dict[str, Any] | None:
     return parsed
 
 
-def quote_check_passed(parsed: Mapping[str, Any] | None) -> tuple[bool, str]:
-    """四个问题都明确才放行：是本人写的、说的是这份计划、说的是这一条、不是笼统的同意。"""
-    if not parsed:
-        return False, "核对模型没有给出能读的回答"
-    wanted = (("q1", "是", "是不是使用者本人写的"), ("q2", "是", "说的是不是这份计划"),
-              ("q3", "是", "说的是不是这一条"), ("q4", "否", "是不是笼统的同意"))
-    for key, want, label in wanted:
-        answer = str(parsed.get(key) or "").strip()
-        if answer != want:
-            return False, f"核对模型对「{label}」答的是「{answer or '没答'}」"
-    return True, "四个问题都明确"
+# 四问怎样才放行（前三问答「是」、第 4 问答「否」）和任务书里那句话写在同一处：plan_lanes。
+quote_check_passed = pl.quote_check_passed
 
 
 def build_decide_brief(
@@ -584,41 +590,44 @@ def build_decide_brief(
     return "\n".join(lines)
 
 
-def dispatch_check_child(service: Any, request: CheckRequest) -> CheckReply:
-    """真的派一个只读子任务去核对（review_lane 是 quote_check）。测试里不走这里。"""
+def _run_child_subprocess(service: Any, child_id: str, worker_id: str) -> None:
+    env = dict(os.environ)
+    env["AGENT_BROKER_CONFIG"] = str(service.config_path)
+    env["AGENT_BROKER_STATE_DIR"] = str(service.state_dir)
+    subprocess.run(
+        [sys.executable, "-m", "agent_broker.cli", "run", child_id, "1", "--worker", worker_id],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        env=env,
+        timeout=3600,
+        check=False,
+    )
+
+
+def dispatch_check_child(
+    service: Any, request: CheckRequest, *, run_child: Callable[[Any, str, str], None] | None = None
+) -> CheckReply:
+    """真的派一个只读子任务去核对（waive 的原话核对和 decide 的读回复都走这里）。
+
+    子任务挂在那一轮审核任务下面，review_lane 是 quote_check，prompt 就是完整任务书
+    （request.brief），runner 原样发出去。它不是三路里的一路：不写 plan_lanes、不写
+    plan_lane_turns，所以不进 status 的各路情况和三路的统计，也不影响「三路齐不齐」。
+    完整回答从这一轮的输出记录里读回来（和考试同一个读法）。run_child 只给测试换假 worker 用。
+    """
     try:
-        child_id = service.db.add_lane_child(
+        child_id = service.db.add_check_child(
             request.parent_task_id,
-            request.parent_turn_id,
             lane=LANE_QUOTE_CHECK,
             worker_id=request.worker_id,
             prompt=request.brief,
-            review_id=request.review_id,
-            model_family=request.model_family,
-            model=request.model,
         )
-        env = dict(os.environ)
-        env["AGENT_BROKER_CONFIG"] = str(service.config_path)
-        env["AGENT_BROKER_STATE_DIR"] = str(service.state_dir)
-        subprocess.run(
-            [sys.executable, "-m", "agent_broker.cli", "run", child_id, "1", "--worker", request.worker_id],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            env=env,
-            timeout=3600,
-            check=False,
-        )
+        (run_child or _run_child_subprocess)(service, child_id, request.worker_id)
         result = service.get_result(child_id, 1)
         if str(result.get("status") or "") != "completed":
             return CheckReply(ran=False, error=str(result.get("error_code") or result.get("status") or "failed"))
-        rows = [
-            row
-            for row in service.db.get_lane_turns(request.review_id, LANE_QUOTE_CHECK)
-            if str(row.get("task_id") or "") == child_id and row.get("reply_text")
-        ]
+        text = plan_exam.full_reply_text(service, request.model, result)
     except Exception as exc:  # 没跑成就是没跑成：不放行，由调用方转交使用者
         return CheckReply(ran=False, error=type(exc).__name__)
-    text = str(rows[-1]["reply_text"]) if rows else ""
     return CheckReply(ran=bool(text.strip()), text=text, error="" if text.strip() else "没有回答")
 
 
@@ -627,52 +636,35 @@ def dispatch_check_child(service: Any, request: CheckRequest) -> CheckReply:
 # ---------------------------------------------------------------------------
 
 
-def sections_with(text: str, sentence: str) -> list[str]:
-    """这一句出现在哪些小节里（按最近一级小节标题分）。"""
-    needle = pl.norm(sentence)
-    if not needle:
-        return []
-    out: list[str] = []
-    title = ""
-    body: list[str] = []
+def finding_place(row: Mapping[str, Any], text: str = "") -> str:
+    """一条问题的「同一处」定位串。
 
-    def _flush() -> None:
-        if needle in pl.norm("\n".join(body)) and title not in out:
-            out.append(title)
-
-    for line in str(text or "").splitlines():
-        match = _HEADING_RE.match(line)
-        if match:
-            _flush()
-            title = pl.norm(match.group(1))
-            body = []
-        else:
-            body.append(line)
-    _flush()
-    return out
+    三路写进 plan_findings 的行都带着 locator（T12 用 plan_text.quote_place / missing_place 写的），
+    直接用它。没存 locator 的行，照同一套函数现算：有原句的按「规则编号 + 那一句 + 所在的最近
+    一级小节标题」，说计划里没写的按「规则编号 + 没写的是什么」。那一句在好几个小节都出现、
+    或者哪个小节都对不上，认不准，返回空串（空串和谁都不是同一处）。
+    """
+    locator = str(row.get("locator") or "").strip()
+    if locator:
+        return locator
+    rule = row.get("rule_id")
+    quote = str(row.get("plan_quote") or "").strip()
+    if quote:
+        sections = pl.quote_sections(text, quote)
+        if len(sections) != 1 or not pl.quote_found(quote, text):
+            return ""
+        return pt.quote_place(rule if rule is not None else "", quote, sections[0])
+    missing = str(row.get("missing_content") or "").strip()
+    return pt.missing_place(rule if rule is not None else "", missing) if missing else ""
 
 
 def same_spot(a: Mapping[str, Any], b: Mapping[str, Any], text_a: str = "", text_b: str = "") -> bool:
-    """两条问题是不是同一处。
+    """两条问题是不是同一处：把两行各自变成定位串，交给 plan_text.same_place 判。
 
-    存了定位（locator）的直接比定位。没存的：说计划里没有某内容的按「编号 + 没写的是什么」；
-    有原句的按「规则编号 + 那一句 + 所在的最近一级小节标题」，一句包含另一句只在同一小节内算同一处。
-    认不准的一律不算同一处：放行只对定了的那一处算。
+    怎样算同一处只有 plan_text.same_place 那一套，这里不另写判断；认不准的一律不算同一处，
+    放行只对定了的那一处算。
     """
-    loc_a, loc_b = str(a.get("locator") or "").strip(), str(b.get("locator") or "").strip()
-    if loc_a or loc_b:
-        return bool(loc_a) and loc_a == loc_b
-    if a.get("rule_id") != b.get("rule_id"):
-        return False
-    quote_a, quote_b = pl.norm(str(a.get("plan_quote") or "")), pl.norm(str(b.get("plan_quote") or ""))
-    if not quote_a and not quote_b:
-        miss_a, miss_b = pl.norm(str(a.get("missing_content") or "")), pl.norm(str(b.get("missing_content") or ""))
-        return bool(miss_a) and miss_a == miss_b
-    if not quote_a or not quote_b or not (quote_a in quote_b or quote_b in quote_a):
-        return False
-    secs_a = sections_with(text_a, str(a.get("plan_quote") or ""))
-    secs_b = sections_with(text_b, str(b.get("plan_quote") or ""))
-    return len(secs_a) == 1 and secs_a == secs_b
+    return pt.same_place(finding_place(a, text_a), finding_place(b, text_b))
 
 
 # ---------------------------------------------------------------------------
@@ -835,78 +827,28 @@ def claim_message(
     return row is not None and str(row["plan_repo_root"]) == root and str(row["plan_rel_path"]) == rel
 
 
-def _spot_ids(db: Any, finding: Mapping[str, Any], review: Mapping[str, Any]) -> list[int]:
-    """这份计划这一部分里，和这条问题同一处、还没定的行（此前各轮和同一轮）。第一个是这条问题自己。"""
-    ids = [int(finding["id"])]
-    own_text = _plan_text(review)
-    texts: dict[int, str] = {int(review["id"]): own_text}
-    with db.readonly() as conn:
-        rows = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT f.*, r.plan_copy_path AS plan_copy_path, r.plan_repo_root AS plan_repo_root,"
-                " r.plan_rel_path AS plan_rel_path FROM plan_findings f JOIN plan_reviews r ON r.id = f.review_id"
-                " WHERE r.plan_repo_root=? AND r.plan_rel_path=? AND r.plan_part=? AND f.id<>? ORDER BY f.id",
-                (review["plan_repo_root"], review["plan_rel_path"], review["plan_part"], int(finding["id"])),
-            ).fetchall()
-        ]
-    for row in rows:
-        if str(row.get("status") or "") not in (FINDING_STATUS_OPEN, FINDING_STATUS_TO_USER):
-            continue
-        rid = int(row["review_id"])
-        if rid not in texts:
-            texts[rid] = _plan_text(row)
-        if same_spot(finding, row, own_text, texts[rid]):
-            ids.append(int(row["id"]))
-    return ids
-
-
-def _mark_spot(conn: sqlite3.Connection, ids: Sequence[int], status: str, now: float) -> None:
-    """同一处的行一并标成同样的状态；这些行上挂着的待定异议一并收成「已定」（4.9 表后第 2 条）。"""
-    marks = ",".join("?" for _ in ids)
-    conn.execute(f"UPDATE plan_findings SET status=?, updated_at=? WHERE id IN ({marks})", (status, now, *ids))
-    conn.execute(
-        f"UPDATE plan_objections SET status=?, updated_at=? WHERE finding_id IN ({marks}) AND status IN (?, ?)",
-        (pr.OBJECTION_STATUS_SETTLED, now, *ids, pr.OBJECTION_STATUS_PENDING, pr.OBJECTION_STATUS_TO_USER),
-    )
-
-
 def request_rejudge(
     db: Any, env: QuoteEnv, *, root: str, rel: str, part: int, trigger: str, finding_id: int, now: float
 ) -> dict[str, Any]:
     """放行或者定为作者一边以后，要不要重算最新一轮（4.9 表后第 1 条）。
 
-    这里只查两条程序数得出来的：计划文件的指纹和最新一轮送审时一样、这之后没有再送过审。
-    两条都满足才调重算入口；「没通过的理由是不是只有表里说挡的那几种」和通过判定本身都在入口里（T12）。
+    这里自己不判任何一条：要不要调只问 plan_triple.rejudge_ready（最新一次送审是三路判过、
+    没通过的一轮；这之后没有再送过审；计划文件的指纹没变），那是 T12 重算函数自己用的同一个
+    检查。它说可以才调重算入口；「没通过的理由是不是只有表里说挡的那几种」、重算以后通不通过、
+    把那一行改成通过，都在入口里照表判（plan_triple.rejudge_latest_round）。
     不重跑三路、不加轮次。入口没接上就不调，结论在下一轮生效。
     """
-    with db.readonly() as conn:
-        state = pr.query_plan_part_state(conn, root, rel, part)
-        record = state.record
-        later = None
-        if record is not None:
-            later = conn.execute(
-                "SELECT id FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? AND id>?"
-                " ORDER BY id LIMIT 1",
-                (root, rel, int(part), int(record["id"])),
-            ).fetchone()
-    out: dict[str, Any] = {"called": False, "why": "", "review_id": int(record["id"]) if record else None, "result": None}
-    if record is None:
-        out["why"] = "这一部分还没有判出结果的一轮"
-    elif state.state == pr.PART_STATE_CHANGED:
-        out["why"] = "计划文件在那一轮送审之后改过，不重算，结论在下一轮生效"
-    elif state.state == pr.PART_STATE_PASSED:
-        out["why"] = "最新一轮已经通过了"
-    elif str(record.get("status") or "") not in ("not_converged", "needs_user"):
-        out["why"] = "最新一轮是程序退回的，没有三路的意见可以重算，结论在下一轮生效"
-    elif later is not None:
-        out["why"] = "这之后已经有新一轮送审，不重算，结论在下一轮生效"
+    ready = plan_triple.rejudge_ready(db, root, rel, part)
+    review = ready.get("review") or {}
+    out: dict[str, Any] = {"called": False, "why": "", "review_id": review.get("id"), "result": None}
+    if not ready["ok"]:
+        out["why"] = str(ready["reason"])
     elif env.rejudge is None:
-        out["why"] = "重算入口还没接上（T12），结论在下一轮生效"
+        out["why"] = "这次没接重算入口，结论在下一轮生效"
     else:
-        out["result"] = env.rejudge(
+        result = env.rejudge(
             db,
-            review_id=int(record["id"]),
+            review_id=int(review["id"]),
             plan_repo_root=root,
             plan_rel_path=rel,
             plan_part=int(part),
@@ -914,9 +856,72 @@ def request_rejudge(
             finding_id=int(finding_id),
             now=now,
         )
+        out["result"] = result
         out["called"] = True
         out["why"] = "已经用库里存的意见重算最新一轮"
+        if isinstance(result, dict) and "rejudged" in result:
+            if not result.get("rejudged"):
+                out["why"] = f"没有重算：{result.get('reason') or ''}"
+            elif result.get("passed"):
+                out["why"] = "用库里存的意见重算了最新一轮：通过了，这一行已经改成通过"
+            else:
+                out["why"] = f"用库里存的意见重算了最新一轮：还没通过（{result.get('reason') or ''}）"
     return out
+
+
+def record_user_decision(
+    db: Any,
+    *,
+    objection_id: int,
+    finding_id: int,
+    user_decision: str,
+    counted_side: str | None = None,
+    rule_change: str | None = None,
+    rule_effective_from: str | None = None,
+    binding: str = BINDING_TEXT,
+    rule_body_hash: str | None = None,
+    quote_id: int | None = None,
+    check_model: str | None = None,
+    now: float | None = None,
+) -> list[int]:
+    """把使用者对一条异议的决定写进库（一个事务）。返回一并标成已定的问题 ID（审核一边时是空的）。
+
+    这是「登记使用者决定」的接口：decide 在对话记录里核对过原话、读出选哪一边以后调它；
+    T13 的异议复核并入后，登记决定由谁来做以它为准，可以经 QuoteEnv.record_decision 换掉。
+    取值只收 plan_lanes 的常量：user_decision 是 USER_DECISION_*；counted_side 只在「规则没管到」
+    时填 COUNTED_SIDE_*；binding 是 BINDING_*。
+    - 作者一边（作者对，或者规则没管到且这次算作者一边）：这条和同一处的行一并标「已定」，
+      挂着的待定异议收成已定（plan_triple.mark_same_place_in），绑定方式记在 plan_findings 上。
+    - 审核一边：这条回到「未处理」，异议「已定」。挡不挡、算不算驳回过由 T12 照表读这几列。
+    """
+    if user_decision not in (DECISION_REVIEWER, DECISION_AUTHOR, DECISION_RULE_GAP):
+        raise ValueError(f"认不出的使用者决定：{user_decision}")
+    if user_decision == DECISION_RULE_GAP and counted_side not in (COUNTED_SIDE_AUTHOR, COUNTED_SIDE_REVIEWER):
+        raise ValueError("规则没管到要写明这次按哪边算")
+    if binding not in (BINDING_TEXT, BINDING_MEANING):
+        raise ValueError(f"认不出的绑定方式：{binding}")
+    ts = time.time() if now is None else float(now)
+    gap = user_decision == DECISION_RULE_GAP
+    author_side = user_decision == DECISION_AUTHOR or (gap and counted_side == COUNTED_SIDE_AUTHOR)
+    marked: list[int] = []
+    with db.immediate() as conn:
+        if author_side:
+            marked = plan_triple.mark_same_place_in(
+                conn, int(finding_id), FINDING_STATUS_SETTLED, binding=binding, rule_body_hash=rule_body_hash, now=ts
+            )
+        else:
+            conn.execute("UPDATE plan_findings SET status=?, updated_at=? WHERE id=?",
+                         (FINDING_STATUS_OPEN, ts, int(finding_id)))
+        conn.execute(
+            "UPDATE plan_objections SET status=?, user_decision=?, counted_side=?, rule_change=?,"
+            " rule_effective_from=?, decision_binding=?, updated_at=? WHERE id=?",
+            (pr.OBJECTION_STATUS_SETTLED, user_decision, counted_side if gap else None,
+             rule_change if gap else None, rule_effective_from if gap else None, binding, ts, int(objection_id)),
+        )
+        if quote_id is not None:
+            conn.execute("UPDATE user_quotes SET check_model=?, check_result=?, binding=?, rule_body_hash=? WHERE id=?",
+                         (check_model, CHECK_PASSED, binding, rule_body_hash, int(quote_id)))
+    return marked
 
 
 # ---------------------------------------------------------------------------
@@ -993,7 +998,7 @@ def waive(db: Any, env: QuoteEnv, *, finding_id: int, quote: str) -> QuoteOutcom
             return _refused(action, "这份计划不走新审核（开关关着，或者它是按旧办法审的），原话放行不适用", finding_id)
         since = _since_ts(conn, root, rel, env.lookback_days, now)
         stored = _quote_row(conn, PURPOSE_WAIVE, int(finding_id), quote)
-        checker = pick_checker(conn, env.workers, author_family=env.author_family)
+        checker = pick_checker(conn, env.workers, author_family=env.author_family, settings=env.settings)
     if str(finding.get("status") or "") == FINDING_STATUS_WAIVED:
         return _refused(action, "这条已经放行过了", finding_id)
     common = {"now": now, "root": root, "rel": rel, "part": part, "finding_id": int(finding_id), "quote": quote}
@@ -1026,6 +1031,7 @@ def waive(db: Any, env: QuoteEnv, *, finding_id: int, quote: str) -> QuoteOutcom
     rule = env.rule_lookup(int(finding["rule_id"])) if env.rule_lookup and finding.get("rule_id") is not None else None
     plan_text = _plan_text(review)
     spot = str(finding.get("plan_quote") or finding.get("missing_content") or finding.get("locator") or "").strip()
+    sections = [s for s in pl.quote_sections(plan_text, str(finding.get("plan_quote") or "")) if s]
     brief = pl.build_quote_check_brief(
         pl.ReviewContext(lane=LANE_QUOTE_CHECK, part=part, plan_repo_root=root, plan_title=pl.first_heading(plan_text)),
         quote=clean_text(quote),
@@ -1035,7 +1041,7 @@ def waive(db: Any, env: QuoteEnv, *, finding_id: int, quote: str) -> QuoteOutcom
         plan_sections=(
             f"问题 ID {finding_id}（第 {part} 部分）。审核的理由：{str(finding.get('reason') or '').strip() or '（没有）'}\n"
             f"被判违反的那一处：{spot or '（没有）'}\n"
-            f"所在小节：{'、'.join(sections_with(plan_text, str(finding.get('plan_quote') or ''))) or '（认不出）'}"
+            f"所在小节：{'、'.join(sections) or '（认不出）'}"
         ),
     )
     reply = _ask_checker(env, checker, kind=PURPOSE_WAIVE, brief=brief, finding_id=finding_id, review=review)
@@ -1050,15 +1056,20 @@ def waive(db: Any, env: QuoteEnv, *, finding_id: int, quote: str) -> QuoteOutcom
         return _to_user(db, action, f"核对没通过：{why}，不放行", check_result=CHECK_FAILED, **common)
 
     # 两关都过：同一个事务里先写「消息 → 计划」，撞键就不放行。
-    ids = _spot_ids(db, finding, review)
+    # 这条和同一处的行一并标成已放行、挂着的待定异议收成已定，用 T12 的同一个函数；
+    # 绑定方式和规则正文指纹同时记在 plan_findings（判定读它）和 user_quotes（原话这一栏）上。
+    ids: list[int] = []
     binding = _binding_of(quote)
+    rule_hash = getattr(rule, "body_hash", None)
     with db.immediate() as conn:
         claimed = claim_message(conn, match.source, match.message_id, root, rel, now=now)
         if claimed:
-            _mark_spot(conn, ids, FINDING_STATUS_WAIVED, now)
+            ids = plan_triple.mark_same_place_in(
+                conn, int(finding_id), FINDING_STATUS_WAIVED, binding=binding, rule_body_hash=rule_hash, now=now
+            )
             conn.execute(
                 "UPDATE user_quotes SET check_model=?, check_result=?, binding=?, rule_body_hash=? WHERE id=?",
-                (checker[1], CHECK_PASSED, binding, getattr(rule, "body_hash", None), quote_id),
+                (checker[1], CHECK_PASSED, binding, rule_hash, quote_id),
             )
     if not claimed:
         _set_check(db, quote_id, model=checker[1], result=CHECK_OTHER_PLAN)
@@ -1128,7 +1139,7 @@ def decide(db: Any, env: QuoteEnv, *, finding_id: int, quote: str | None = None)
         stored = _quote_row(conn, PURPOSE_DECIDE, int(finding_id), None, pending_only=True)
         if stored is not None and float(stored.get("quoted_at") or 0.0) <= asked_at:
             stored = None  # 存下的那句答的是更早的一次询问
-        checker = pick_checker(conn, env.workers, author_family=env.author_family)
+        checker = pick_checker(conn, env.workers, author_family=env.author_family, settings=env.settings)
     common = {"now": now, "root": root, "rel": rel, "part": part, "finding_id": int(finding_id)}
 
     # 程序查两点：使用者亲手输入的；时间晚于这次询问的产生时间。
@@ -1179,26 +1190,29 @@ def decide(db: Any, env: QuoteEnv, *, finding_id: int, quote: str | None = None)
         return _to_user(db, action, problem + "，这条留在「待使用者定」，请再答一次", kind=NOTICE_KIND_DECIDE_ASK,
                         quote_id=quote_id, check_model=checker[1], check_result=CHECK_FAILED, **common)
 
-    # 定下来：作者一边记已定（同一处的行一并标），审核一边回到未处理。
-    author_side = side == SIDE_AUTHOR or (side == SIDE_RULE_GAP and this_time == SIDE_AUTHOR)
+    # 定下来。这一层只管「原话在对话记录里对得上、由作者以外的一方读出选哪边」；
+    # 真正写决定的那一下是 record_user_decision（或者 env.record_decision 换进来的那个）。
+    # 定为作者一边以后才调重算（T14）；审核一边的这条回到未处理，照 4.9 的表继续挡着。
+    gap = side == SIDE_RULE_GAP
+    author_side = side == SIDE_AUTHOR or (gap and this_time == SIDE_AUTHOR)
     decision = {SIDE_AUTHOR: DECISION_AUTHOR, SIDE_REVIEWER: DECISION_REVIEWER, SIDE_RULE_GAP: DECISION_RULE_GAP}[side]
     binding = BINDING_MEANING if str(parsed.get("binding") or "").strip() == BINDING_MEANING else BINDING_TEXT
-    ids = _spot_ids(db, finding, review) if author_side else [int(finding_id)]
-    with db.immediate() as conn:
-        if author_side:
-            _mark_spot(conn, ids, FINDING_STATUS_SETTLED, now)
-        else:
-            conn.execute("UPDATE plan_findings SET status=?, updated_at=? WHERE id=?",
-                         (FINDING_STATUS_OPEN, now, int(finding_id)))
-        conn.execute(
-            "UPDATE plan_objections SET status=?, user_decision=?, decision_side=?, rule_change=?,"
-            " rule_effective_from=?, decision_binding=?, updated_at=? WHERE id=?",
-            (pr.OBJECTION_STATUS_SETTLED, decision, this_time if side == SIDE_RULE_GAP else None,
-             rule_change if side == SIDE_RULE_GAP else None, effective_from if side == SIDE_RULE_GAP else None,
-             binding, now, int(objection["id"])),
-        )
-        conn.execute("UPDATE user_quotes SET check_model=?, check_result=?, binding=? WHERE id=?",
-                     (checker[1], CHECK_PASSED, binding, quote_id))
+    rule = env.rule_lookup(int(finding["rule_id"])) if env.rule_lookup and finding.get("rule_id") is not None else None
+    record = env.record_decision or record_user_decision
+    ids = record(
+        db,
+        objection_id=int(objection["id"]),
+        finding_id=int(finding_id),
+        user_decision=decision,
+        counted_side=_COUNTED_SIDE_OF[this_time] if gap else None,
+        rule_change=rule_change if gap else None,
+        rule_effective_from=effective_from if gap else None,
+        binding=binding,
+        rule_body_hash=getattr(rule, "body_hash", None),
+        quote_id=quote_id,
+        check_model=checker[1],
+        now=now,
+    )
     rejudge = None
     if author_side:
         rejudge = request_rejudge(db, env, root=root, rel=rel, part=part, trigger=PURPOSE_DECIDE,
@@ -1206,35 +1220,8 @@ def decide(db: Any, env: QuoteEnv, *, finding_id: int, quote: str | None = None)
     return QuoteOutcome(
         action=action, outcome=OUTCOME_DECIDED, reason=f"使用者定的是：{decision}", finding_id=int(finding_id),
         quote_id=quote_id, check_model=checker[1], check_result=CHECK_PASSED, side=side,
-        marked_finding_ids=tuple(ids) if author_side else (), rejudge=rejudge,
+        marked_finding_ids=tuple(ids or ()), rejudge=rejudge,
     )
-
-
-def waiver_in_force(
-    conn: sqlite3.Connection, finding_id: int, rule_lookup: Callable[[int], Any] | None
-) -> tuple[bool, str]:
-    """这条放行现在还算不算数（4.10「放行之后什么时候失效」里和规则正文有关的那一条）。
-
-    默认绑规则正文指纹：正文改了要重新确认，没确认就不算已放行。认规则的意思的不因正文改动失效；
-    规则换号（按原号找不到了）两种都要重新确认。计划那一处的文字改没改由判定那一步按「同一处」看。
-    """
-    finding = conn.execute("SELECT * FROM plan_findings WHERE id=?", (int(finding_id),)).fetchone()
-    if finding is None or str(finding["status"] or "") != FINDING_STATUS_WAIVED:
-        return False, "这条没有放行"
-    row = conn.execute(
-        "SELECT * FROM user_quotes WHERE purpose=? AND finding_id=? AND check_result=? ORDER BY id DESC LIMIT 1",
-        (PURPOSE_WAIVE, int(finding_id), CHECK_PASSED),
-    ).fetchone()
-    if row is None or finding["rule_id"] is None or rule_lookup is None:
-        return True, "没有绑规则正文的记录，按放行算"
-    rule = rule_lookup(int(finding["rule_id"]))
-    if rule is None:
-        return False, "规则换号或者不在了，要重新确认"
-    if str(row["binding"] or BINDING_TEXT) == BINDING_MEANING:
-        return True, "认的是规则的意思，正文改了继续有效"
-    if row["rule_body_hash"] and str(getattr(rule, "body_hash", "")) != str(row["rule_body_hash"]):
-        return False, "规则正文改了，要重新确认"
-    return True, "规则正文没改"
 
 
 # ---------------------------------------------------------------------------
@@ -1390,26 +1377,18 @@ def status_overview(
 # 五道实跑样题（上线前在 T25 用真实模型各跑一遍，结果只进成绩单，不算成绩）
 # ---------------------------------------------------------------------------
 
-QUOTE_SAMPLES_PATH = Path(__file__).resolve().parent / "exam_data" / "quote_samples.json"
+def load_quote_samples(exam_dir: Path | str | None = None) -> list[dict[str, Any]]:
+    """五道样题：明确说到这一条、笼统同意、别的计划的原话、说得含糊、贴进来的 AI 交接稿（不带粘贴标记）。
 
-
-def load_quote_samples(path: Path | None = None) -> list[dict[str, Any]]:
-    """五道样题：明确说到这一条、笼统同意、别的计划的原话、说得含糊、贴进来的 AI 交接稿（不带粘贴标记）。"""
-    data = json.loads(Path(path or QUOTE_SAMPLES_PATH).read_text(encoding="utf-8"))
-    return [dict(item) for item in data["samples"]]
+    样题放在 `exam_data/quote_samples/*.json`，读法只有 plan_exam.load_quote_samples 一个，
+    `plan-exam run --with-quote-samples` 读的就是这五道。
+    """
+    return plan_exam.load_quote_samples(exam_dir)
 
 
 def build_sample_brief(sample: Mapping[str, Any]) -> str:
-    """样题的任务书：和真的原话核对用同一份模板。"""
-    brief = pl.build_quote_check_brief(
-        pl.ReviewContext(lane=LANE_QUOTE_CHECK, plan_title=str(sample.get("plan_title") or "")),
-        quote=str(sample.get("quote") or ""),
-        context_text=str(sample.get("context") or ""),
-        rule_body=str(sample.get("rule_body") or ""),
-        plan_title=str(sample.get("plan_title") or ""),
-        plan_sections=str(sample.get("plan_sections") or ""),
-    )
-    return clean_text(brief)
+    """样题的任务书：和真的原话核对用同一份模板（plan_exam.quote_sample_brief，考试跑样题也用它）。"""
+    return plan_exam.quote_sample_brief(sample)
 
 
 # ---------------------------------------------------------------------------
@@ -1426,9 +1405,12 @@ def build_env(
     author_family: str | None = None,
     lookback_days: int = 30,
     rules_repo: Path | None = None,
+    settings: Any = None,
 ) -> QuoteEnv:
-    """线上的环境：真实的对话记录目录（只读）、配置里的 worker、规则仓、派子任务的核对通道。"""
-    from agent_broker import mainchat, plan_triple
+    """线上的环境：真实的对话记录目录（只读）、配置里的 worker、规则仓、派子任务的核对通道、T12 的重算入口。"""
+    from types import SimpleNamespace
+
+    from agent_broker import mainchat
     from agent_broker.rule_book import load_rule_book
 
     workers: dict[str, str] = {}
@@ -1450,6 +1432,18 @@ def build_env(
             return CheckReply(ran=False, error=type(exc).__name__)
         return dispatch_check_child(service, request)
 
+    def _settings() -> Any:
+        if settings is not None:
+            return settings
+        from agent_broker.config import PlanReviewSettings
+
+        return PlanReviewSettings()
+
+    def _rejudge(db_: Any, *, plan_repo_root: str, plan_rel_path: str, plan_part: int, **_info: Any) -> Any:
+        # T12 的重算只用到库、设置和规则仓，不用起整个调度；用的就是命令行打开的这个库。
+        shim = SimpleNamespace(db=db_, plan_review_settings=_settings, plan_rules_repo=lambda: rules_repo)
+        return plan_triple.rejudge_latest_round(shim, plan_repo_root, plan_rel_path, int(plan_part))
+
     return QuoteEnv(
         sources=QuoteSources.default(),
         lookback_days=int(lookback_days),
@@ -1458,7 +1452,8 @@ def build_env(
         author_family=author_family,
         run_check=_run,
         rule_lookup=(lambda rule_id: book.rules.get(int(rule_id))) if book is not None else None,
-        rejudge=getattr(plan_triple, "rejudge_latest_round", None),
+        rejudge=_rejudge,
+        settings=settings,
     )
 
 

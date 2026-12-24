@@ -637,6 +637,7 @@ def _cmd_plan_review_write(ns: argparse.Namespace) -> int:
         author_family=getattr(ns, "author_family", None),
         lookback_days=settings.quote_lookback_days,
         rules_repo=rules_repo_from_dictionary_path(Path(shared_dict)) if shared_dict else None,
+        settings=settings,
     )
     if action == "waive":
         out = uq.waive(db, env, finding_id=int(finding), quote=str(quote))

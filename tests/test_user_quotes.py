@@ -1,7 +1,8 @@
 """T14：使用者原话放行（plan-review waive / continue / decide / status）。
 
 每个用例都用临时目录里造的对话记录、库和计划文件，不碰线上的库、配置和真实的对话记录。
-核对模型不真的调：一律用假的 worker（FakeChecker）。重算最新一轮用假的重算函数。
+核对模型不真的调：一律用假的 worker（FakeChecker）。前面的用例重算最新一轮用假的重算函数；
+文件末尾「和 T12、T16 接上」那一组用真的判定、真的重算（plan_triple）和按型号的考试口径（plan_exam）。
 
 最要紧的两条：
 (a) 作者自己写一句「使用者已同意」不能放行：原话要在对话记录里逐字对得上，
@@ -28,6 +29,8 @@ import agent_broker.cli as cli_mod
 from agent_broker import plan_lanes as pl
 from agent_broker import plan_review as pr
 from agent_broker import plan_submission as ps
+from agent_broker import plan_text as pt
+from agent_broker import plan_triple as ptr
 from agent_broker import user_quotes as uq
 from agent_broker.db import (
     BrokerDB,
@@ -196,8 +199,8 @@ def _insert_review(
         conn.execute(
             "INSERT INTO plan_reviews(review_task_id, review_turn_id, plan_repo_root, plan_rel_path, plan_part,"
             " submitted_path, submitted_body_sha256, submitted_has_marker, scheme, status, converged, reason,"
-            " part1_sha256, body_norm_sha256, created_at, completed_at)"
-            " VALUES (?, 1, ?, ?, ?, ?, 'deadbeef', 1, 'triple', ?, 0, ?, ?, ?, ?, ?)",
+            " part1_sha256, body_norm_sha256, created_at, completed_at, counts_round)"
+            " VALUES (?, 1, ?, ?, ?, ?, 'deadbeef', 1, 'triple', ?, 0, ?, ?, ?, ?, ?, ?)",
             (
                 tid,
                 repo_root,
@@ -210,6 +213,8 @@ def _insert_review(
                 body_norm_sha256,
                 created_at,
                 None if status == "pending" else created_at + 1,
+                # 三路判过、没通过的一轮照 T12 的结算记 counts_round=1（到上限的那一轮也是）。
+                1 if status in ("not_converged", "needs_user") else 0,
             ),
         )
         row = conn.execute("SELECT * FROM plan_reviews WHERE review_task_id=?", (tid,)).fetchone()
@@ -246,17 +251,24 @@ def _insert_objection(db: BrokerDB, finding_id: int, *, status: str, created_at:
     return int(cur.lastrowid)
 
 
-def _pass_exam(db: BrokerDB, *models: str, now: float) -> None:
-    """让这些模型算「考过反方」。"""
+def _pass_exam(
+    db: BrokerDB, *models: str, now: float, lane: str = "adversary", version: str | None = None, finish: bool = True
+) -> None:
+    """让这些模型算「考过反方」。
+
+    照 T16 的口径写：按型号、当前任务书版本、一个考完的考期（有到期行、成绩、推进过考期）。
+    finish=False 只写成绩不推进考期（考期没考完）；version 给了就写在那个任务书版本下面。
+    """
+    from agent_broker import plan_exam
     from agent_broker.router import canonical_model_family
 
-    with db.immediate() as conn:
-        for model in models:
-            conn.execute(
-                "INSERT INTO plan_exam_results(lane, model_family, model, taskbook_version, period_start,"
-                " question_no, repeat_no, passed, created_at) VALUES ('adversary', ?, ?, 'v2', 1.0, 'q1', 1, 1, ?)",
-                (canonical_model_family(model), model, now),
-            )
+    for model in models:
+        key = plan_exam.ExamKey(lane, canonical_model_family(model), model, version or plan_exam.taskbook_version())
+        # 到期行可能已经有了（一轮跑完会给新型号补建一行）：成绩记在它现在这个考期上。
+        period = float(plan_exam.ensure_due_row(db, key, now=1_700_000_000.0)["period_start"])
+        plan_exam.write_result(db, key, period, "q1", 1, passed=True, now=period)
+        if finish:
+            plan_exam.advance_period(db, key, period, now=period, interval_s=14 * 86400.0)
 
 
 def _rows(db: BrokerDB, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
@@ -293,7 +305,7 @@ class FakeChecker:
 
 
 class FakeRejudge:
-    """假的重算函数（T12 并入以后换成真的）。"""
+    """假的重算函数：只记下有没有被调、带了什么。真的 T12 重算入口由文件末尾那几个用例跑。"""
 
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
@@ -895,7 +907,10 @@ def test_decide_rule_gap_stores_three_things(tmp_path: Path) -> None:
         assert out.outcome == uq.OUTCOME_DECIDED
         row = _rows(sc.db, "SELECT * FROM plan_objections WHERE id=?", (obj,))[0]
         assert row["user_decision"] == uq.DECISION_RULE_GAP and row["status"] == pr.OBJECTION_STATUS_SETTLED
-        assert (row["decision_side"], row["rule_change"], row["rule_effective_from"]) == (this_time, "保持原号改写法", "下一轮送审")
+        # 「这次按哪边算」只有 counted_side 一列，存的是 T12 判定读的那套常量。
+        counted = {"author": pl.COUNTED_SIDE_AUTHOR, "reviewer": pl.COUNTED_SIDE_REVIEWER}[this_time]
+        assert (row["counted_side"], row["rule_change"], row["rule_effective_from"]) == (counted, "保持原号改写法", "下一轮送审")
+        assert "decision_side" not in row
         assert row["decision_binding"] == uq.BINDING_MEANING
         assert _finding_status(sc.db, sc.finding_id) == finding_status
     # 三件事读不全：留在「待使用者定」，再问一次。
@@ -1075,11 +1090,26 @@ def test_waive_does_not_rejudge_after_later_round_or_file_change(tmp_path: Path)
     rejudge3 = FakeRejudge()
     uq.waive(sc3.db, _env(sc3, FakeChecker(), rejudge=rejudge3), finding_id=sc3.finding_id, quote=QUOTE)
     assert rejudge3.calls == []
-    # 重算入口还没接上（T12 没并入）：放行照样写好，回报里说清没重算。
+    # 这次没接重算入口：放行照样写好，回报里说清没重算。
     sc4 = _scene(tmp_path / "nohook")
     _say(sc4)
     out4 = uq.waive(sc4.db, _env(sc4, FakeChecker(), rejudge=None), finding_id=sc4.finding_id, quote=QUOTE)
     assert out4.released is True and out4.rejudge["called"] is False
+
+
+def _waiver_bound(db: BrokerDB, finding_id: int) -> tuple[str, str]:
+    row = _rows(db, "SELECT status, binding, rule_body_hash FROM plan_findings WHERE id=?", (finding_id,))[0]
+    assert row["status"] == ps.FINDING_STATUS_WAIVED
+    return str(row["binding"]), str(row["rule_body_hash"] or "")
+
+
+def _waiver_holds(db: BrokerDB, finding_id: int, rule_hashes: dict[str, str]) -> bool:
+    """这条放行现在还算不算数：只有 plan_text.decision_binding_holds 一套判断（T12 判定用的就是它）。"""
+    row = _rows(db, "SELECT * FROM plan_findings WHERE id=?", (finding_id,))[0]
+    return pt.decision_binding_holds(
+        binding=row["binding"], rule_id=row["rule_id"], bound_hash=row["rule_body_hash"],
+        needs_reconfirm=row["needs_reconfirm"], rule_hashes=rule_hashes,
+    )
 
 
 def test_waiver_binding_recorded_and_voided_by_rule_text_change(tmp_path: Path) -> None:
@@ -1088,20 +1118,22 @@ def test_waiver_binding_recorded_and_voided_by_rule_text_change(tmp_path: Path) 
     uq.waive(sc.db, _env(sc, FakeChecker()), finding_id=sc.finding_id, quote=QUOTE)
     row = _rows(sc.db, "SELECT * FROM user_quotes")[0]
     assert row["binding"] == uq.BINDING_TEXT and row["rule_body_hash"] == "hash-v1"
-    same = lambda rid: SimpleNamespace(id=rid, body="…", body_hash="hash-v1")  # noqa: E731
-    changed = lambda rid: SimpleNamespace(id=rid, body="…", body_hash="hash-v2")  # noqa: E731
-    with sc.db.readonly() as conn:
-        assert uq.waiver_in_force(conn, sc.finding_id, same)[0] is True
-        # 规则正文改了：默认要重新确认，这条放行不再算数。
-        assert uq.waiver_in_force(conn, sc.finding_id, changed)[0] is False
+    # 判定（T12）读的是 plan_findings 上的绑定：放行时一并记下，取值和 user_quotes 同一套常量。
+    assert _waiver_bound(sc.db, sc.finding_id) == (pl.BINDING_TEXT, "hash-v1")
+    assert _waiver_holds(sc.db, sc.finding_id, {"68": "hash-v1"}) is True
+    # 规则正文改了：默认要重新确认，这条放行不再算数。
+    assert _waiver_holds(sc.db, sc.finding_id, {"68": "hash-v2"}) is False
+    # 规则换号（按原号找不到了）：也要重新确认。
+    assert _waiver_holds(sc.db, sc.finding_id, {}) is False
     # 使用者写明「认的是规则的意思」：正文改清楚之后继续有效。
     sc2 = _scene(tmp_path / "meaning")
     said = QUOTE + "，我认的是规则的意思"
     _say(sc2, said)
     uq.waive(sc2.db, _env(sc2, FakeChecker()), finding_id=sc2.finding_id, quote=said)
     assert _rows(sc2.db, "SELECT binding FROM user_quotes")[0]["binding"] == uq.BINDING_MEANING
-    with sc2.db.readonly() as conn:
-        assert uq.waiver_in_force(conn, sc2.finding_id, changed)[0] is True
+    assert _waiver_bound(sc2.db, sc2.finding_id)[0] == pl.BINDING_MEANING
+    assert _waiver_holds(sc2.db, sc2.finding_id, {"68": "hash-v2"}) is True
+    assert _waiver_holds(sc2.db, sc2.finding_id, {}) is False
 
 
 # ---------------------------------------------------------------------------
@@ -1285,3 +1317,264 @@ def test_cli_plan_review_waive_prints_result(tmp_path: Path, monkeypatch: pytest
     with redirect_stdout(buf3):
         assert cli_mod.main(["plan-review", "status", "--plan", str(sc.plan), "--state-dir", str(tmp_path)]) == 0
     assert "第 1 部分" in buf3.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# 和 T12、T16 接上：按型号的考试口径、真的定位串、真的判定和重算、核对子任务
+# ---------------------------------------------------------------------------
+
+
+def test_checker_must_have_passed_adversary_exam_by_model_version_and_period(tmp_path: Path) -> None:
+    """原话核对由「考过反方」的模型做（4.10），「考过」照 T16：按型号、当前任务书版本、考完的考期。"""
+    db = BrokerDB(tmp_path / "state.db")
+
+    def pick(workers: dict[str, str], author: str | None = "claude-opus") -> Any:
+        with db.readonly() as conn:
+            return uq.pick_checker(conn, workers, author_family=author)
+
+    _pass_exam(db, "claude-sonnet-5-6", now=0.0)
+    assert pick({"w": "claude-sonnet-5-6"}) == ("w", "claude-sonnet-5-6", "claude-sonnet")
+    # 同一家族的新型号自己没考过：不当核对模型。
+    assert pick({"w": "claude-sonnet-5-7"}) is None
+    # 旧版本任务书下的成绩不算。
+    _pass_exam(db, "glm-5", now=0.0, version="v1")
+    assert pick({"g": "glm-5"}) is None
+    # 考期没考完的不算。
+    _pass_exam(db, "deepseek-v4-pro", now=0.0, finish=False)
+    assert pick({"d": "deepseek-v4-pro"}) is None
+    # 只考过核对题（那是异议复核模型的资格）或者只考过正向的，都不算考过反方。
+    _pass_exam(db, "MiniMax-M4", now=0.0, lane="checker")
+    _pass_exam(db, "gpt-5.5", now=0.0, lane="forward1")
+    assert pick({"m": "MiniMax-M4", "x": "gpt-5.5"}) is None
+    # 作者那一边不管写的是家族还是型号，都不挑它；Fable 考过了也不用。
+    assert pick({"w": "claude-sonnet-5-6"}, author="claude-sonnet") is None
+    assert pick({"w": "claude-sonnet-5-6"}, author="claude-sonnet-5-6") is None
+    _pass_exam(db, "claude-fable-5-2", now=0.0)
+    assert pick({"f": "claude-fable-5-2"}, author=None) is None
+
+
+def test_same_spot_uses_the_locator_written_by_the_round(tmp_path: Path) -> None:
+    """三路写进库的定位串（plan_text.quote_place）就是同一处的标识：T14 这边直接用它，不另算一套。"""
+    text = "## 甲\n\n这一步直接覆盖旧文件，不留备份。\n\n## 乙\n\n这一步直接覆盖旧文件，不留备份。\n"
+    whole = "这一步直接覆盖旧文件，不留备份。"
+    stored = {"rule_id": 68, "plan_quote": whole, "locator": pt.quote_place(68, whole, "甲")}
+    assert uq.finding_place(stored, text) == stored["locator"]
+    # 这一轮引半句、下一轮引整句：同一小节里算同一处；同一句在另一个小节是另一处。
+    assert uq.same_spot(stored, {"rule_id": 68, "locator": pt.quote_place(68, "这一步直接覆盖旧文件", "甲")}) is True
+    assert uq.same_spot(stored, {"rule_id": 68, "locator": pt.quote_place(68, whole, "乙")}) is False
+    # 没存定位、那一句又在两个小节都出现：认不准，不算同一处。
+    assert uq.finding_place({"rule_id": 68, "plan_quote": whole, "locator": None}, text) == ""
+    assert uq.same_spot(stored, {"rule_id": 68, "plan_quote": whole, "locator": None}, text, text) is False
+
+
+def _flow_env(flow: Any, tmp_path: Path, checker: Any) -> uq.QuoteEnv:
+    """线上的接线（build_env：重算入口接的是真的 plan_triple.rejudge_latest_round），只把对话记录目录和核对换掉。"""
+    cfg, _ = flow.svc.load_config()
+    env = uq.build_env(flow.db, state_dir=Path(flow.svc.state_dir), config=cfg, author_family="claude-opus")
+    checker_model = cfg.workers["codex_acc01"].model
+    _pass_exam(flow.db, checker_model, now=0.0)
+    return replace(
+        env,
+        sources=uq.QuoteSources(claude_dir=tmp_path / "chats" / "claude", codex_dir=None),
+        workers={"codex_acc01": checker_model},
+        run_check=checker,
+        rule_lookup=lambda rule_id: flow.book.rules.get(int(rule_id)),
+    )
+
+
+def _flow_say(tmp_path: Path, text: str, *, ts: float | None = None) -> None:
+    _write_jsonl(tmp_path / "chats" / "claude" / "p" / f"m{next(_SEQ)}.jsonl", [_human(text, ts=ts or time.time())])
+
+
+def test_waive_rejudges_latest_round_with_real_t12_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """放行以后调的是 T12 的重算：用库里存的意见重算最新一轮，通过了就把那一行改成通过；挡不挡只由它照表判。"""
+    import test_plan_settle as tps
+
+    flow = tps.Flow(tmp_path, monkeypatch)
+    first = flow.submit(adv={57: tps.S_BAD})
+    assert first["status"] == "not_converged"
+    finding = flow.one(first, kind="violation")
+    assert pt.parse_place(finding["locator"]) is not None  # 三路写的就是 T12 的定位串
+    _flow_say(tmp_path, QUOTE)
+
+    # 核对没通过：不放行、不重算；T12 判定走「原话放行，核对没通过」那一行，照原来的状态继续挡。
+    missed = uq.waive(flow.db, _flow_env(flow, tmp_path, FakeChecker("拿不准")), finding_id=finding["id"], quote=QUOTE)
+    assert missed.released is False and missed.rejudge is None
+    verdict = flow.verdict(first, finding["id"])
+    assert verdict.row == pl.ROW_WAIVE_NOT_CONFIRMED and verdict.blocks is True
+    assert flow.row(first)["status"] == "not_converged"
+
+    flow.ran = []
+    out = uq.waive(flow.db, _flow_env(flow, tmp_path, FakeChecker()), finding_id=finding["id"], quote=QUOTE)
+    assert out.released is True and out.marked_finding_ids == (finding["id"],)
+    assert out.rejudge["called"] is True and out.rejudge["review_id"] == first["id"]
+    assert out.rejudge["result"]["rejudged"] is True and out.rejudge["result"]["passed"] is True
+    row = flow.row(first)
+    assert row["status"] == "converged" and int(row["converged"]) == 1
+    # 不重跑三路、不加轮次、不多出审核记录。
+    assert flow.ran == [] and row["round_no"] == 1
+    assert len(_rows(flow.db, "SELECT id FROM plan_reviews")) == 1
+    assert flow.verdict(first, finding["id"]).row == pl.ROW_WAIVED
+    stored = flow.finding(finding["id"])
+    assert stored["status"] == ps.FINDING_STATUS_WAIVED and stored["binding"] == pl.BINDING_TEXT
+    assert stored["rule_body_hash"] == flow.book.rules[57].body_hash
+
+
+def test_waive_marks_same_place_rows_of_real_rounds_and_other_blockers_stay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同一处的行（上一轮重报的同一句）一并标成已放行；别处的问题照旧挡着，重算以后这一轮还是没通过。"""
+    import test_plan_settle as tps
+
+    flow = tps.Flow(tmp_path, monkeypatch)
+    first = flow.submit(adv={57: tps.S_BAD})
+    second = flow.submit(adv={57: tps.S_BAD}, f1={"findings": [tps._p1(tps.S_THIRD)]})
+    early = flow.one(first, kind="violation")
+    late = flow.one(second, kind="violation")
+    other = flow.one(second, kind="P1")
+    assert pt.same_place(early["locator"], late["locator"]) and not pt.same_place(late["locator"], other["locator"])
+    _flow_say(tmp_path, QUOTE)
+    out = uq.waive(flow.db, _flow_env(flow, tmp_path, FakeChecker()), finding_id=late["id"], quote=QUOTE)
+    assert out.released is True and set(out.marked_finding_ids) == {early["id"], late["id"]}
+    assert flow.finding(early["id"])["status"] == ps.FINDING_STATUS_WAIVED
+    assert flow.finding(other["id"])["status"] == ps.FINDING_STATUS_OPEN
+    # 重算了，但那条 P1 还挡着：这一行不改成通过，理由照表写。
+    assert out.rejudge["called"] is True and out.rejudge["result"]["rejudged"] is True
+    assert out.rejudge["result"]["passed"] is False and "还没通过" in out.rejudge["why"]
+    row = flow.row(second)
+    assert row["status"] == "not_converged" and pl.BLOCK_REASON_MUST_FIX in str(row["reason"])
+
+
+@pytest.mark.parametrize(
+    "reply, decision, counted, table_row, passes",
+    [
+        ('{"own":"是","side":"author"}', pl.USER_DECISION_AUTHOR, None, pl.ROW_USER_AUTHOR, True),
+        ('{"own":"是","side":"reviewer"}', pl.USER_DECISION_REVIEWER, None, pl.ROW_USER_REVIEWER, False),
+        ('{"own":"是","side":"rule_gap","rule_change":"新号","this_time":"author","effective_from":"下一轮送审"}',
+         pl.USER_DECISION_RULE_GAP, pl.COUNTED_SIDE_AUTHOR, pl.ROW_GAP_AUTHOR, True),
+        ('{"own":"是","side":"rule_gap","rule_change":"新号","this_time":"reviewer","effective_from":"下一轮送审"}',
+         pl.USER_DECISION_RULE_GAP, pl.COUNTED_SIDE_REVIEWER, pl.ROW_GAP_REVIEWER, False),
+    ],
+)
+def test_decide_writes_what_t12_judgment_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: str, decision: str, counted: str | None,
+    table_row: str, passes: bool,
+) -> None:
+    """decide 写进 plan_objections 的值就是 T12 判定读的那几列、那套常量：四种结论各落在表里自己那一行。"""
+    import test_plan_settle as tps
+
+    flow = tps.Flow(tmp_path, monkeypatch)
+    first = flow.submit(adv={57: tps.S_BAD})
+    finding = flow.one(first, kind="violation")
+    obj = flow.object(finding["id"], status=pr.OBJECTION_STATUS_TO_USER)
+    answer = "这一条我的结论在这句话里"
+    _flow_say(tmp_path, answer, ts=time.time() + 5)
+    out = uq.decide(flow.db, _flow_env(flow, tmp_path, FakeChecker("DECIDE_CHECK " + reply)),
+                    finding_id=finding["id"], quote=answer)
+    assert out.outcome == uq.OUTCOME_DECIDED
+    row = flow.objection(obj)
+    assert (row["status"], row["user_decision"], row["counted_side"]) == (pr.OBJECTION_STATUS_SETTLED, decision, counted)
+    verdict = flow.verdict(first, finding["id"])
+    assert verdict.row == table_row and verdict.blocks is (not passes)
+    if passes:
+        # 作者一边：这条记已定，重算以后这一轮改成通过。
+        assert flow.finding(finding["id"])["status"] == ps.FINDING_STATUS_SETTLED
+        assert out.rejudge["result"]["rejudged"] is True and flow.row(first)["status"] == "converged"
+    else:
+        # 审核一边：这条回到未处理，继续挡着；只有使用者判「审核对」才算驳回过。
+        assert flow.finding(finding["id"])["status"] == ps.FINDING_STATUS_OPEN and out.rejudge is None
+        assert flow.row(first)["status"] == "not_converged"
+        assert verdict.rejected is (decision == pl.USER_DECISION_REVIEWER)
+
+
+def test_record_user_decision_accepts_only_shared_constants(tmp_path: Path) -> None:
+    sc = _scene(tmp_path)
+    obj = _pending_objection(sc)
+    for bad in ({"user_decision": "author"}, {"user_decision": pl.USER_DECISION_RULE_GAP},
+                {"user_decision": pl.USER_DECISION_RULE_GAP, "counted_side": "reviewer"},
+                {"user_decision": pl.USER_DECISION_AUTHOR, "binding": "正文"}):
+        with pytest.raises(ValueError):
+            uq.record_user_decision(sc.db, objection_id=obj, finding_id=sc.finding_id, **bad)
+    assert _rows(sc.db, "SELECT status FROM plan_objections WHERE id=?", (obj,))[0]["status"] == pr.OBJECTION_STATUS_TO_USER
+
+
+def test_quote_check_child_gets_full_brief_and_is_not_a_lane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """核对子任务拿到的是完整任务书；它不是三路里的一路：不写 plan_lanes、不进三路统计、不影响判定。"""
+    import test_plan_triple as tpt
+
+    from agent_broker import analytics
+
+    # 回答比一轮摘要留得下的长度长：读回来的必须是完整回答，结论那一行在最后。
+    reply = "先说一下我是怎么核的。" * 400 + "\n" + OK_REPLY
+    svc, repo, _plan, _ = tpt._setup(
+        tmp_path, monkeypatch, behavior={"glm_acc01": {"ok": True, "reply": reply}},
+        exam_lanes={"forward1": ["claude-opus"], "forward2": ["gemini-neon"], "adversary": ["minimax"]},
+    )
+    tpt._fake_child_runner(svc, monkeypatch, [])
+    task = svc.create_task(role="plan_review", prompt="审第 1 部分", workdir=str(repo), plan_path="wip/plan.md", plan_part=1)
+    svc.run_turn(task["task_id"], 1)
+    review = dict(svc.db.get_plan_review(task["task_id"], 1))
+
+    def snapshot() -> dict[str, Any]:
+        with svc.db.readonly() as conn:
+            schema = analytics.SchemaInfo(conn)
+            return {
+                "review": dict(conn.execute("SELECT * FROM plan_reviews WHERE id=?", (review["id"],)).fetchone()),
+                "plan_lanes": [tuple(r) for r in conn.execute("SELECT * FROM plan_lanes ORDER BY id").fetchall()],
+                "lane_turns": [tuple(r) for r in conn.execute("SELECT * FROM plan_lane_turns ORDER BY id").fetchall()],
+                "rounds": json.dumps(analytics.extract_triple_rounds(conn, schema)[(task["task_id"], 1)], sort_keys=True),
+                "status": json.dumps(analytics.plan_lane_status(conn, schema, plan="wip/plan.md"), sort_keys=True),
+                "overview": json.dumps(uq.status_overview(conn, plan="wip/plan.md", now=0.0)["reviews"], sort_keys=True),
+            }
+
+    before = snapshot()
+    result_before = svc.get_result(task["task_id"], 1)["plan_review"]
+    sent: dict[str, str] = {}
+    build = svc._build_full_prompt
+
+    def recording(t: dict[str, Any], turn: dict[str, Any], workdir: Path, driver_id: str) -> str:
+        sent[str(t["task_id"])] = build(t, turn, workdir, driver_id)
+        return sent[str(t["task_id"])]
+
+    monkeypatch.setattr(svc, "_build_full_prompt", recording)
+    brief = pl.build_quote_check_brief(
+        pl.ReviewContext(lane=uq.LANE_QUOTE_CHECK, plan_title="样例计划"), quote=QUOTE,
+        context_text="→ [使用者] " + QUOTE, rule_body="覆盖旧文件之前先备份。", plan_title="样例计划",
+        plan_sections="被判违反的那一处：" + SENTENCE,
+    )
+    request = uq.CheckRequest(
+        kind="waive", brief=brief, worker_id="glm_acc01", model="glm-5.4[1m]", model_family="glm", finding_id=1,
+        review_id=int(review["id"]), parent_task_id=task["task_id"], parent_turn_id=1,
+    )
+    run = lambda service, child_id, worker_id: service.run_turn(child_id, 1, worker=worker_id)  # noqa: E731
+    got = uq.dispatch_check_child(svc, request, run_child=run)
+    assert got.ran is True and got.text == reply
+    assert uq.quote_check_passed(uq.parse_check_line(got.text, "QUOTE_CHECK"))[0] is True
+
+    children = _rows(svc.db, "SELECT * FROM tasks WHERE review_lane=?", (uq.LANE_QUOTE_CHECK,))
+    assert len(children) == 1 and children[0]["parent_task_id"] == task["task_id"]
+    assert children[0]["mode"] == "read_only" and children[0]["requested_worker"] == "glm_acc01"
+    # 发给模型的就是整份任务书：原话、规则正文、那一处都在，没有被从冻结清单生成的空任务书盖掉。
+    prompt = sent[children[0]["task_id"]]
+    assert brief in prompt and prompt.count("# 原话核对的任务书") == 1
+    assert "- 使用者的原话：" + QUOTE in prompt and "（没有前后文）" not in prompt
+    # 这一轮下面一行都没多：plan_lanes、plan_lane_turns、审核记录、三路统计、status 都和原来一样。
+    assert snapshot() == before
+    assert svc.get_result(task["task_id"], 1)["plan_review"] == result_before
+    summary = svc.get_result(children[0]["task_id"], 1)["summary"]
+    assert "plan_review_lane" not in summary
+
+    # 父任务正好有新一轮在跑时也一样：核对子任务不会被当成那一轮的一路。
+    with svc.db.immediate() as conn:
+        conn.execute("UPDATE plan_reviews SET status='pending' WHERE id=?", (review["id"],))
+    again = uq.dispatch_check_child(svc, request, run_child=run)
+    assert again.ran is True and again.text == reply
+    with svc.db.readonly() as conn:
+        assert [tuple(r) for r in conn.execute("SELECT * FROM plan_lanes ORDER BY id").fetchall()] == before["plan_lanes"]
+        assert [tuple(r) for r in conn.execute("SELECT * FROM plan_lane_turns ORDER BY id").fetchall()] == before["lane_turns"]
+    for child in _rows(svc.db, "SELECT task_id FROM tasks WHERE review_lane=?", (uq.LANE_QUOTE_CHECK,)):
+        assert "plan_review_lane" not in svc.get_result(child["task_id"], 1)["summary"]
+
+    # 没跑成就是没跑成：不放行由调用方处理。
+    failed = uq.dispatch_check_child(svc, request, run_child=lambda service, child_id, worker_id: None)
+    assert failed.ran is False

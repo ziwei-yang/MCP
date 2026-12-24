@@ -1103,6 +1103,28 @@ class AskReply:
 Asker = Callable[[AskRequest], AskReply]
 
 
+def full_reply_text(service: Any, model: str | None, result: Mapping[str, Any]) -> str:
+    """一轮跑完以后的完整回答。
+
+    一轮的摘要是截短的，所以从这一轮的输出记录里把完整回答重新解析出来；解析不出来才退回
+    用摘要里的那一段。考试和原话核对的子任务都这样读（它们不是三路里的一路，不写
+    plan_lane_turns）。
+    """
+    summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
+    log_path = str(summary.get("log_path") or "")
+    driver = str(summary.get("driver") or "")
+    text = ""
+    if log_path and driver and model:
+        try:
+            stdout_text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+            adapter = service.registry.get(driver)
+            parsed = adapter.parse_turn_output(stdout_text, "", 0, model)
+            text = str(getattr(parsed, "final_reply_text", None) or "")
+        except Exception:
+            text = ""
+    return text or str(summary.get("conclusion") or "")
+
+
 class BrokerAsker:
     """真考用：直接在库里建考试任务，起子进程跑一轮，再把完整回答读回来。
 
@@ -1148,20 +1170,11 @@ class BrokerAsker:
 
     def _full_reply(self, result: Mapping[str, Any]) -> str:
         """一轮的摘要是截短的，所以从这一轮的输出记录里把完整回答重新解析出来。"""
-        summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
-        log_path = str(summary.get("log_path") or "")
-        driver = str(summary.get("driver") or "")
-        text = ""
-        if log_path and driver:
-            try:
-                stdout_text = Path(log_path).read_text(encoding="utf-8", errors="replace")
-                adapter = self.service.registry.get(driver)
-                worker = self.config.workers[self.worker_id]
-                parsed = adapter.parse_turn_output(stdout_text, "", 0, worker.model)
-                text = str(getattr(parsed, "final_reply_text", None) or "")
-            except Exception:
-                text = ""
-        return text or str(summary.get("conclusion") or "")
+        try:
+            model = str(self.config.workers[self.worker_id].model)
+        except Exception:
+            model = None  # 认不出型号时解析会失败，退回用摘要里的那一段
+        return full_reply_text(self.service, model, result)
 
     def _tokens(self, task_id: str, turn_id: int) -> dict[str, int] | None:
         try:
@@ -1755,6 +1768,13 @@ def run_program_exam(
 
 
 def load_quote_samples(exam_dir: Path | str | None = None) -> list[dict[str, Any]]:
+    """原话核对的样题（T14 的五道）：`<考题目录>/quote_samples/*.json`，一道一个文件，按文件名排。
+
+    全仓只有这一个读法，`plan-exam run --with-quote-samples` 和 user_quotes 都用它。
+    每道题有 quote、context、rule_body、plan_title、plan_sections；expect 是四问的标准答案，
+    expect_release 是照 plan_lanes.quote_check_passed 算出来该不该放行。样题里的对话都是编的。
+    上线前在 T25 用真实模型各跑一遍，结果由 T26 写进成绩单，不算成绩。
+    """
     root = (Path(exam_dir) if exam_dir is not None else default_exam_dir()) / "quote_samples"
     samples: list[dict[str, Any]] = []
     if not root.is_dir():
@@ -1765,8 +1785,24 @@ def load_quote_samples(exam_dir: Path | str | None = None) -> list[dict[str, Any
         except (OSError, ValueError):
             continue
         if isinstance(data, dict):
-            samples.append({"sample": str(data.get("sample") or path.stem), **data})
+            name = str(data.get("sample") or data.get("id") or path.stem)
+            samples.append({**data, "sample": name})
     return samples
+
+
+def quote_sample_brief(sample: Mapping[str, Any], *, inputs_dir: str = "") -> str:
+    """一道样题的任务书：和真的原话核对用同一份模板，整份再过一遍凭证过滤。"""
+    brief = pl.build_quote_check_brief(
+        pl.ReviewContext(
+            lane="quote_check", inputs_dir=inputs_dir, plan_title=str(sample.get("plan_title") or "")
+        ),
+        quote=str(sample.get("quote") or ""),
+        context_text=str(sample.get("context") or ""),
+        rule_body=str(sample.get("rule_body") or ""),
+        plan_title=str(sample.get("plan_title") or ""),
+        plan_sections=str(sample.get("plan_sections") or ""),
+    )
+    return pl.redact_credentials(brief)
 
 
 def run_quote_samples(
@@ -1781,14 +1817,7 @@ def run_quote_samples(
     for sample in samples:
         inputs = exam_inputs_dir(state_dir, new_run_id())
         inputs.mkdir(parents=True, exist_ok=True)
-        prompt = pl.build_quote_check_brief(
-            pl.ReviewContext(lane="quote_check", inputs_dir=str(inputs)),
-            quote=str(sample.get("quote") or ""),
-            context_text=pl.redact_credentials(str(sample.get("context") or "")),
-            rule_body=str(sample.get("rule_body") or ""),
-            plan_title=str(sample.get("plan_title") or ""),
-            plan_sections=str(sample.get("plan_sections") or ""),
-        )
+        prompt = quote_sample_brief(sample, inputs_dir=str(inputs))
         name = str(sample.get("sample") or "")
         reply = ask(AskRequest(key, f"quote:{name}", 1, 1, prompt, inputs, {}))
         out.append(
