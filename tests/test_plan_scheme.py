@@ -420,6 +420,243 @@ def test_enable_triple_needs_three_distinct_families(
     assert flags[PLAN_GATE_REVIEW_SCHEME_FLAG_KEY] == "triple"
 
 
+# Every command sequence that ends with "scheme triple and the total switch on".
+# The last step is the one that makes it so; it has to run the enable check.
+_ROUTES_TO_TRIPLE_ON: dict[str, tuple[tuple[str, str | None], ...]] = {
+    "enable_with_scheme": (("enable", "triple"),),
+    "set_scheme_while_off_then_enable": (("set-scheme", "triple"), ("enable", None)),
+    "set_scheme_while_off_then_enable_with_scheme": (("set-scheme", "triple"), ("enable", "triple")),
+    "enable_then_set_scheme": (("enable", None), ("set-scheme", "triple")),
+    "enable_legacy_then_set_scheme": (("enable", "legacy"), ("set-scheme", "triple")),
+    "enable_legacy_then_enable_with_scheme": (("enable", "legacy"), ("enable", "triple")),
+    "enable_disable_set_scheme_enable": (
+        ("enable", None),
+        ("disable", None),
+        ("set-scheme", "triple"),
+        ("enable", None),
+    ),
+}
+
+
+def _gate_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, exam_passed: bool) -> tuple[Path, BrokerDB, Path]:
+    """A state dir whose table is final and whose limit is set; the exam is passed or not taken."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    yaml_path = _write_plan_review_yaml(tmp_path / "plan_review.yaml", "exam_max_false_positives: 0.5\n")
+    monkeypatch.setenv("AGENT_BROKER_PLAN_REVIEW", str(yaml_path))
+    rules_repo = _write_rules_repo(tmp_path, approved=True)
+    db = BrokerDB(state_dir / "state.db")
+    db.set_plan_gate_settings(shared_rule_dictionary_path=str(rules_repo / "rules" / "rule_dictionary.md"))
+    if exam_passed:
+        _insert_exam_results(db)
+    return state_dir, db, yaml_path
+
+
+def _gate_flags(state_dir: Path) -> dict[str, str]:
+    with sqlite3.connect(state_dir / "state.db") as conn:
+        return dict(conn.execute("SELECT key, value FROM runtime_flags").fetchall())
+
+
+def _triple_is_on(flags: dict[str, str]) -> bool:
+    return flags.get("plan_gate.enabled") == "1" and flags.get(PLAN_GATE_REVIEW_SCHEME_FLAG_KEY) == "triple"
+
+
+@pytest.mark.parametrize("route", sorted(_ROUTES_TO_TRIPLE_ON))
+def test_every_route_to_triple_on_runs_the_enable_check(
+    route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_dir, _db_, _yaml = _gate_rig(tmp_path, monkeypatch, exam_passed=False)
+    *lead, last = _ROUTES_TO_TRIPLE_ON[route]
+    for action, scheme in lead:
+        rc, _out, err = _run_plan_gate(action, state_dir=state_dir, scheme=scheme)
+        assert rc == 0, (action, scheme, err)
+    before = _gate_flags(state_dir)
+    assert not _triple_is_on(before)
+
+    rc, out, err = _run_plan_gate(last[0], state_dir=state_dir, scheme=last[1])
+    assert rc != 0, (route, out)
+    assert out == ""
+    assert "考试" in err
+    # The refused step wrote nothing: the switch and the scheme are what they were.
+    assert _gate_flags(state_dir) == before
+
+
+@pytest.mark.parametrize("route", sorted(_ROUTES_TO_TRIPLE_ON))
+def test_every_route_to_triple_on_opens_once_the_check_passes(
+    route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_dir, _db_, _yaml = _gate_rig(tmp_path, monkeypatch, exam_passed=True)
+    for action, scheme in _ROUTES_TO_TRIPLE_ON[route]:
+        rc, _out, err = _run_plan_gate(action, state_dir=state_dir, scheme=scheme)
+        assert rc == 0, (action, scheme, err)
+    assert _triple_is_on(_gate_flags(state_dir))
+    status = json.loads(_run_plan_gate("status", state_dir=state_dir)[1])
+    assert (status["enabled"], status["scheme"]) == (True, "triple")
+
+
+def test_set_scheme_triple_while_off_is_recorded_but_not_in_force(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Writing the scheme down while the total switch is off needs no exam; status shows both."""
+    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, exam_passed=False)
+    rc, out, err = _run_plan_gate("set-scheme", state_dir=state_dir, scheme="triple")
+    assert rc == 0, err
+    payload = json.loads(out)
+    assert (payload["scheme"], payload["enabled"]) == ("triple", False)
+
+    rc2, out2, err2 = _run_plan_gate("status", state_dir=state_dir)
+    assert rc2 == 0, err2
+    status = json.loads(out2)
+    assert (status["scheme"], status["enabled"]) == ("triple", False)
+    # Not in force: with the total switch off every plan still goes the old way.
+    with db.readonly() as conn:
+        assert pr.scheme_for_plan(conn, REPO, REL) == pr.REVIEW_SCHEME_LEGACY
+
+    # The reported hole: a plain enable now ends in "triple and on", so it is checked.
+    rc3, out3, err3 = _run_plan_gate("enable", state_dir=state_dir)
+    assert rc3 != 0
+    assert out3 == ""
+    assert "triple" in err3 and "考试" in err3
+    assert _gate_flags(state_dir).get("plan_gate.enabled") != "1"
+    assert json.loads(_run_plan_gate("status", state_dir=state_dir)[1])["enabled"] is False
+
+
+def test_reenable_with_stored_triple_is_checked_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Off and on again: the scheme stays triple in the DB, so the plain enable checks again."""
+    state_dir, _db_, yaml_path = _gate_rig(tmp_path, monkeypatch, exam_passed=True)
+    assert _run_plan_gate("enable", state_dir=state_dir, scheme="triple")[0] == 0
+    assert _run_plan_gate("disable", state_dir=state_dir)[0] == 0
+    # Still fine: it opens again.
+    assert _run_plan_gate("enable", state_dir=state_dir)[0] == 0
+    assert _run_plan_gate("disable", state_dir=state_dir)[0] == 0
+
+    # A condition is gone meanwhile (the false-positive limit is no longer set).
+    yaml_path.write_text("part1_char_limit: 3000\n", encoding="utf-8")
+    rc, out, err = _run_plan_gate("enable", state_dir=state_dir)
+    assert rc != 0
+    assert out == ""
+    assert "exam_max_false_positives" in err
+    flags = _gate_flags(state_dir)
+    assert flags["plan_gate.enabled"] == "0"
+    assert flags[PLAN_GATE_REVIEW_SCHEME_FLAG_KEY] == "triple"
+
+
+def test_enable_with_other_shared_dict_while_triple_on_is_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pointing a running new review at a rule repo whose table is not final is refused."""
+    state_dir, _db_, _yaml = _gate_rig(tmp_path, monkeypatch, exam_passed=True)
+    assert _run_plan_gate("enable", state_dir=state_dir, scheme="triple")[0] == 0
+    before = _gate_flags(state_dir)
+
+    other_repo = _write_rules_repo(tmp_path / "other", approved=False)
+    other_dict = other_repo / "rules" / "rule_dictionary.md"
+    cfg = {
+        "version": 1,
+        "fresh_calls": 50,
+        "notes": {"block": "blocked", "stop": "stop", "danger": "danger"},
+        "edit_code": {
+            "code_exts": [".py"],
+            "code_names": ["Makefile"],
+            "config_exts": [".yaml"],
+            "draft_dirs": ["wip"],
+        },
+        "wrappers": {},
+        "command_triggers": [],
+        "deny": [],
+    }
+    other_dict.write_text(
+        "# Shared Rule Dictionary\n\n"
+        "<!-- rule-dict:index:start -->\n- test\n<!-- rule-dict:index:end -->\n\n"
+        "<!-- rule-dict:config:start -->\n```json\n"
+        + json.dumps(cfg, indent=2)
+        + "\n```\n<!-- rule-dict:config:end -->\n",
+        encoding="utf-8",
+    )
+    rc, out, err = _run_plan_gate("enable", state_dir=state_dir, shared_dict=str(other_dict))
+    assert rc != 0, out
+    assert out == ""
+    assert "定稿" in err
+    assert _gate_flags(state_dir) == before
+
+
+def test_legacy_plan_gate_never_runs_the_triple_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under the old way enable, disable and status print what they always printed, and check nothing."""
+    from agent_broker import cli as cli_mod
+
+    def _boom(*_args: object, **_kwargs: object) -> list[str]:
+        raise AssertionError("the triple enable check must not run under the old way")
+
+    monkeypatch.setattr(cli_mod, "_triple_enable_blockers", _boom)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    db_path = str(state_dir / "state.db")
+
+    def _dump(payload: dict[str, object]) -> str:
+        return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+    off = {"enabled": False, "shared_rule_dictionary_path": None, "db_path": db_path}
+    on = {"enabled": True, "shared_rule_dictionary_path": None, "db_path": db_path}
+    expected = [
+        ("status", None, {"action": "status", "enabled": False, "scheme": "legacy",
+                          "shared_rule_dictionary_path": None, "db_path": db_path, "db_exists": False}),
+        ("enable", None, {"action": "enable", **on}),
+        ("status", None, {"action": "status", "enabled": True, "scheme": "legacy",
+                          "shared_rule_dictionary_path": None, "db_path": db_path, "db_exists": True}),
+        ("disable", None, {"action": "disable", **off}),
+        ("enable", "legacy", {"action": "enable", **on}),
+        ("set-scheme", "legacy", {"action": "set-scheme", "scheme": "legacy", **on}),
+        ("enable", None, {"action": "enable", **on}),
+        ("disable", None, {"action": "disable", **off}),
+        ("status", None, {"action": "status", "enabled": False, "scheme": "legacy",
+                          "shared_rule_dictionary_path": None, "db_path": db_path, "db_exists": True}),
+    ]
+    for action, scheme, payload in expected:
+        rc, out, err = _run_plan_gate(action, state_dir=state_dir, scheme=scheme)
+        assert rc == 0, (action, err)
+        assert err == ""
+        assert out == _dump(payload), action
+
+
+def test_plan_command_help_says_what_the_commands_do() -> None:
+    """The four help texts that were behind the code."""
+    from agent_broker import cli as cli_mod
+
+    class _Captured(Exception):
+        def __init__(self, parser: argparse.ArgumentParser) -> None:
+            self.parser = parser
+
+    def _capture(self: argparse.ArgumentParser, args: object = None, namespace: object = None) -> None:
+        raise _Captured(self)
+
+    # cli.main builds its parser on the spot: let parse_args hand it over, nothing is run.
+    with pytest.MonkeyPatch.context() as m:
+        m.delenv("AGENT_BROKER_WORKER", raising=False)
+        m.setattr(argparse.ArgumentParser, "parse_args", _capture)
+        with pytest.raises(_Captured) as info:
+            cli_mod.main(["status"])
+
+    def _subparsers(parser: argparse.ArgumentParser) -> argparse._SubParsersAction:
+        return next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+
+    def _option_help(parser: argparse.ArgumentParser, flag: str) -> str:
+        return str(next(a for a in parser._actions if flag in a.option_strings).help or "")
+
+    top = _subparsers(info.value.parser)
+    listed = {str(a.dest): str(a.help or "") for a in top._choices_actions}
+
+    review_help = listed["plan-review"]
+    for word in ("status", "waive", "continue", "decide"):
+        assert word in review_help, word
+    assert "write" in review_help  # waive, continue and decide write the DB
+    assert not review_help.rstrip().endswith("(read-only)")  # only status is read-only
+    assert "set-scheme" in listed["plan-gate"]
+
+    assert "JSON" in _option_help(top.choices["plan-review"], "--json")
+    run_parser = _subparsers(top.choices["plan-exam"]).choices["run"]
+    assert "quote" in _option_help(run_parser, "--with-quote-samples").lower()
+
+
 # ------------------------------------------------------------------ state query
 
 

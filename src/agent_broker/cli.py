@@ -379,6 +379,30 @@ def _triple_enable_blockers(db: BrokerDB, shared_dict_path: str | None) -> list[
     return list(check.blockers)
 
 
+def _triple_on_blockers_after(
+    db: BrokerDB,
+    *,
+    enabled: bool | None = None,
+    scheme: str | None = None,
+    shared_dict: str | None = None,
+) -> list[str]:
+    """What forbids a plan-gate write that would leave "scheme triple and the total switch on".
+
+    Every command that writes the total switch, the scheme or the shared dictionary calls
+    this first, with the values it is about to write (None: left as it is in the DB). The
+    question is what the DB will say afterwards, not which option was typed: a scheme
+    written down while the switch was off counts when the switch is turned on later.
+    Empty when the write does not end in that state (the old way is never checked) or
+    when the enable check passes.
+    """
+    enabled_now, shared_dict_now = db.get_plan_gate_settings()
+    enabled_after = enabled_now if enabled is None else bool(enabled)
+    scheme_after = scheme if scheme is not None else db.get_plan_gate_scheme()
+    if not (enabled_after and scheme_after == "triple"):
+        return []
+    return _triple_enable_blockers(db, shared_dict if shared_dict is not None else shared_dict_now)
+
+
 def _cmd_plan_gate(ns: argparse.Namespace) -> int:
     """`agent-broker plan-gate {status,enable,disable,set-scheme}`: manage DB-backed apply plan gate without load_config()."""
     from agent_broker.db import (
@@ -445,12 +469,15 @@ def _cmd_plan_gate(ns: argparse.Namespace) -> int:
                     f"--shared-dict at {sp} is unreadable or has no usable edit_code classification config"
                 )
             resolved_shared_dict = str(sp)
-        _enabled_now, shared_dict_now = db.get_plan_gate_settings()
-        effective_shared_dict = resolved_shared_dict or shared_dict_now
-        if scheme_arg == "triple":
-            blockers = _triple_enable_blockers(db, effective_shared_dict)
-            if blockers:
+        blockers = _triple_on_blockers_after(
+            db, enabled=True, scheme=scheme_arg, shared_dict=resolved_shared_dict
+        )
+        if blockers:
+            if scheme_arg == "triple":
                 return _err("plan-gate enable --scheme triple 还不能开：" + "；".join(blockers))
+            return _err(
+                "plan-gate enable 还不能开（库里记的方案是 triple，开了就是新审核）：" + "；".join(blockers)
+            )
         settings: dict[str, object] = {"enabled": True}
         if resolved_shared_dict is not None:
             settings["shared_rule_dictionary_path"] = resolved_shared_dict
@@ -474,10 +501,9 @@ def _cmd_plan_gate(ns: argparse.Namespace) -> int:
     if action == "set-scheme":
         db = BrokerDB(db_path)
         enabled_now, shared_dict_now = db.get_plan_gate_settings()
-        if enabled_now and scheme_arg == "triple":
-            blockers = _triple_enable_blockers(db, shared_dict_now)
-            if blockers:
-                return _err("plan-gate set-scheme triple 还不能开：" + "；".join(blockers))
+        blockers = _triple_on_blockers_after(db, scheme=str(scheme_arg))
+        if blockers:
+            return _err("plan-gate set-scheme triple 还不能开：" + "；".join(blockers))
         db.set_plan_gate_scheme(str(scheme_arg))
         print(
             json.dumps(
@@ -710,7 +736,13 @@ def _add_plan_exam_parser(sub: Any) -> None:
     p_run = exam_sub.add_parser("run", help="Run the model papers (starts real model tasks)")
     _common(p_run, rules=True)
     p_run.add_argument("--papers", default=None, help="Comma-separated paper numbers: only these, one pass")
-    p_run.add_argument("--with-quote-samples", dest="with_quote_samples", action="store_true", default=False)
+    p_run.add_argument(
+        "--with-quote-samples",
+        dest="with_quote_samples",
+        action="store_true",
+        default=False,
+        help="Also ask each model the user-quote check samples; replies are kept as they are, not scored",
+    )
     p_run.add_argument("--worker", default=None, help="Examine only this worker (default: one process per model)")
     p_run.add_argument("--lanes", default=None, help="Comma-separated: adversary,forward,checker (default: all)")
     p_run.add_argument("--periodic", action="store_true", default=False, help="Periodic re-exam (one pass)")
@@ -1169,7 +1201,10 @@ def main(argv: list[str] | None = None) -> int:
 
     p_pg = sub.add_parser(
         "plan-gate",
-        help="Inspect, enable, or disable the DB-backed apply plan-review gate",
+        help=(
+            "Inspect, enable, or disable the DB-backed apply plan-review gate; "
+            "set-scheme picks the review scheme (legacy or triple)"
+        ),
     )
     p_pg.add_argument("action", choices=("status", "enable", "disable", "set-scheme"))
     p_pg.add_argument(
@@ -1187,7 +1222,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_pg.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
 
-    p_prv = sub.add_parser("plan-review", help="Three-lane plan review: show the state of each lane (read-only)")
+    p_prv = sub.add_parser(
+        "plan-review",
+        help=(
+            "Three-lane plan review: status shows the state of each lane (read-only); "
+            "waive, continue and decide act on the user's own words and write the DB "
+            "(waive and decide also start a model check of the quote)"
+        ),
+    )
     p_prv.add_argument("action", choices=("status", "waive", "continue", "decide"))
     p_prv.add_argument("--plan", dest="plan", default=None, help="Plan path; without it, list the reviews still running")
     p_prv.add_argument("--finding", dest="finding", type=int, default=None, help="Finding ID (waive, decide)")
@@ -1199,7 +1241,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Model family of the plan's author; the quote checker is never picked from it",
     )
-    p_prv.add_argument("--json", dest="as_json", action="store_true")
+    p_prv.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Print JSON instead of text lines (status and the outcome of waive, continue, decide)",
+    )
     p_prv.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
 
     _add_plan_text_parsers(sub)  # listed in --help; dispatched before the worker guard above
