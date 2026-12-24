@@ -42,6 +42,18 @@ from .subscriptions import (
 
 STATUS_ORDER: tuple[str, ...] = ("ok", "insufficient_sample", "quota_saturated", "high_unattributed", "field_missing")
 BENCHMARK_ORIGIN = "benchmark"
+# Exam tasks of the plan review (plan 4.11) are left out of the same statistics as benchmark tasks.
+PLAN_EXAM_ORIGIN = "plan_exam"
+# The one set of task origins every statistic leaves out; all filters below use it.
+EXCLUDED_ORIGINS: frozenset[str] = frozenset({BENCHMARK_ORIGIN, PLAN_EXAM_ORIGIN})
+_EXCLUDED_ORIGINS_SQL = ", ".join(f"'{o}'" for o in sorted(EXCLUDED_ORIGINS))
+_EXCLUDED_TASK_IDS_SQL = f"SELECT task_id FROM tasks WHERE origin IN ({_EXCLUDED_ORIGINS_SQL})"
+
+
+def is_excluded_origin(origin: Any) -> bool:
+    """True for tasks the statistics leave out (benchmark runs and plan-review exams)."""
+    return str(origin or "") in EXCLUDED_ORIGINS
+
 
 TOKEN_KEYS: tuple[str, ...] = ("input", "cache_read", "cache_write", "output")
 TOKEN_COLS: tuple[str, ...] = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
@@ -180,9 +192,9 @@ def _col(schema: SchemaInfo, table: str, col: str, alias: str = "") -> str:
 
 
 def benchmark_filter_sql(schema: SchemaInfo, alias: str = "t") -> str:
-    """SQL predicate excluding benchmark tasks (§3.2); ``1=1`` when ``tasks.origin`` is not migrated."""
+    """SQL predicate excluding benchmark and exam tasks (§3.2); ``1=1`` when ``tasks.origin`` is not migrated."""
     if "origin" in schema.cols("tasks"):
-        return f"COALESCE({alias}.origin, '') != '{BENCHMARK_ORIGIN}'"
+        return f"COALESCE({alias}.origin, '') NOT IN ({_EXCLUDED_ORIGINS_SQL})"
     return "1=1"
 
 
@@ -568,7 +580,7 @@ def extract_dual_review_routes(
             children[str(r["parent_task_id"])].add(str(r["task_id"]))
     bench: set[str] = set()
     if "origin" in tcols:
-        bench = {str(r[0]) for r in conn.execute("SELECT task_id FROM tasks WHERE origin = ?", (BENCHMARK_ORIGIN,))}
+        bench = {str(r[0]) for r in conn.execute(_EXCLUDED_TASK_IDS_SQL)}
 
     wsql, params = _window_sql(_turn_time_expr(schema), since, until)
     turn_rows = _cursor(conn).execute(
@@ -731,7 +743,7 @@ def extract_start_new_task_adoptions(
         tasks[str(r["task_id"])] = dict(r)
 
     def _plain(t: dict[str, Any]) -> bool:
-        return t.get("parent_task_id") is None and (t.get("origin") or "") != BENCHMARK_ORIGIN
+        return t.get("parent_task_id") is None and not is_excluded_origin(t.get("origin"))
 
     new_by_key: dict[tuple[str, str], list[tuple[float, str]]] = defaultdict(list)
     for tid, t in tasks.items():
@@ -986,7 +998,7 @@ def _attempt_agg(row: Any, subs: Subscriptions | None) -> _Agg:
         agg.unpriced.add(str(model) if model else "<none>")
     else:
         agg.cost = token_cost(agg.tokens, price) or 0.0
-    if _get(row, "origin") == BENCHMARK_ORIGIN:
+    if is_excluded_origin(_get(row, "origin")):
         agg.benchmark = 1
     return agg
 
@@ -1465,7 +1477,7 @@ def load_attempt_rows(
             start=start,
             duration=dur,
             peak=peak.is_peak(start) if start is not None else None,
-            benchmark=d.get("origin") == BENCHMARK_ORIGIN,
+            benchmark=is_excluded_origin(d.get("origin")),
         )
         out.append(d)
     return out
@@ -1623,8 +1635,7 @@ def _dual_pairs(ctx: _Ctx) -> list[dict[str, Any]]:
         return []
     bench_parents: set[str] = set()
     if "origin" in schema.cols("tasks"):
-        bench_parents = {str(x[0]) for x in conn.execute("SELECT task_id FROM tasks WHERE origin = ?",
-                                                         (BENCHMARK_ORIGIN,))}
+        bench_parents = {str(x[0]) for x in conn.execute(_EXCLUDED_TASK_IDS_SQL)}
     final_status: dict[str, str] = {}
     reports: dict[str, dict[str, Any]] = {}
     has_reports: set[str] = set()
@@ -2984,8 +2995,7 @@ def extract_dual_review_pairs(
 
     bench_tasks: set[str] = set()
     if "origin" in tcols:
-        bench_tasks = {str(x[0]) for x in conn.execute(
-            "SELECT task_id FROM tasks WHERE origin = ?", (BENCHMARK_ORIGIN,))}
+        bench_tasks = {str(x[0]) for x in conn.execute(_EXCLUDED_TASK_IDS_SQL)}
 
     attempts_by_id: dict[str, dict[str, Any]] = {}
     attempts_by_turn: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)

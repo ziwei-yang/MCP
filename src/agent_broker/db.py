@@ -439,6 +439,7 @@ CREATE TABLE IF NOT EXISTS plan_exam_due (
     next_due_at REAL,
     last_started_at REAL,
     failed_starts INTEGER NOT NULL DEFAULT 0,
+    failed_paper TEXT,
     created_at REAL NOT NULL,
     updated_at REAL,
     PRIMARY KEY (lane, model_family, model, taskbook_version)
@@ -895,6 +896,10 @@ class BrokerDB:
                     conn.execute(
                         "ALTER TABLE plan_objections ADD COLUMN status TEXT NOT NULL DEFAULT '待核对'"
                     )
+                # T16: which paper the failed-start counter of an exam belongs to.
+                due_cols = {row["name"] for row in conn.execute("PRAGMA table_info(plan_exam_due)").fetchall()}
+                if "failed_paper" not in due_cols:
+                    conn.execute("ALTER TABLE plan_exam_due ADD COLUMN failed_paper TEXT")
                 aj_cols = {row["name"] for row in conn.execute("PRAGMA table_info(apply_journals)").fetchall()}
                 for aj_col, aj_type in (
                     ("apply_category", "TEXT"),
@@ -2755,6 +2760,43 @@ class BrokerDB:
                 )
                 children.append((ctid, wid))
             return children
+
+    # --- Exam tasks (plan 4.11, T16) ---
+
+    def create_exam_task(
+        self,
+        *,
+        workdir: str,
+        prompt: str,
+        worker_id: str,
+        role: str = "review",
+        title: str | None = None,
+        now: float | None = None,
+    ) -> str:
+        """Create one exam task and its first queued turn in one transaction.
+
+        An exam task lives in a frozen directory outside any git repo, so it cannot
+        go through create_task (that one checks the git baseline first). The rows are
+        written directly, the way claim_dual_review_turn writes its child tasks. The
+        task is marked with origin = plan_exam so the usage statistics leave it out.
+        """
+        ts = time.time() if now is None else now
+        task_id = f"t-{uuid.uuid4().hex[:10]}"
+        with self.immediate() as conn:
+            conn.execute(
+                "INSERT INTO tasks("
+                "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
+                "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
+                "title, caller, step, requested_worker, parent_task_id, origin, created_at, updated_at"
+                ") VALUES (?, ?, 'read_only', ?, ?, '', '', 1, 'none', NULL, NULL, NULL, "
+                "?, 'plan-exam', NULL, ?, NULL, 'plan_exam', ?, ?)",
+                (task_id, str(role), str(workdir), str(workdir), title, str(worker_id), ts, ts),
+            )
+            conn.execute(
+                "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES (?, 1, ?, 'queued', ?)",
+                (task_id, str(prompt), ts),
+            )
+        return task_id
 
     # --- Notices for the user (plan 4.3; written here once, used by T13/T14/T16/T18) ---
 

@@ -149,20 +149,15 @@ def _insert_exam_results(
     families: tuple[str, ...] = ("claude", "gemini", "glm"),
     period: float = 1_700_000_000.0,
 ) -> None:
-    with db.immediate() as conn:
-        conn.execute(
-            "INSERT INTO plan_exam_results(lane, model_family, model, taskbook_version, period_start,"
-            " question_no, repeat_no, rules_commit, expected, actual, passed, reason, created_at)"
-            " VALUES ('program', 'program', 'program', 'v1', ?, 'q1', 1, 'abc', 'ok', 'ok', 1, '', ?)",
-            (period, time.time()),
-        )
-        for lane, family in zip(("forward1", "forward2", "adversary"), families):
-            conn.execute(
-                "INSERT INTO plan_exam_results(lane, model_family, model, taskbook_version, period_start,"
-                " question_no, repeat_no, rules_commit, expected, actual, passed, reason, created_at)"
-                " VALUES (?, ?, ?, 'v1', ?, 'q1', 1, 'abc', 'ok', 'ok', 1, '', ?)",
-                (lane, family, f"{family}-model", period, time.time()),
-            )
+    # A passed exam is a finished exam period under the current taskbook version (plan 4.11).
+    from agent_broker import plan_exam
+
+    plan_exam.write_result(db, plan_exam.program_key(), period, "q1", 1, passed=True, now=period)
+    for lane, family in zip(("forward1", "forward2", "adversary"), families):
+        key = plan_exam.ExamKey(lane, family, f"{family}-model", plan_exam.taskbook_version())
+        plan_exam.ensure_due_row(db, key, now=period)
+        plan_exam.write_result(db, key, period, "q1", 1, passed=True, now=period)
+        plan_exam.advance_period(db, key, period, now=period, interval_s=14 * 86400.0)
 
 
 # ------------------------------------------------------------------ scheme marker

@@ -142,11 +142,15 @@ class TripleSettlement:
         }
 
 
-def exam_passed_families(conn: Any) -> dict[str, list[str]]:
-    """The model families that passed the exam for each lane (plan 4.11)."""
-    status = pr.exam_lane_status(conn)
-    lanes = status.get("lanes") or {}
-    return {str(lane): list(families or []) for lane, families in lanes.items()}
+def exam_passed_families(conn: Any, settings: Any = None) -> dict[str, list[str]]:
+    """The models that passed the exam for each lane (plan 4.11).
+
+    The lists hold model ids, not families: a new model id of a passed family has
+    to pass the exam itself before it may enter a lane.
+    """
+    from agent_broker import plan_exam
+
+    return plan_exam.passed_models_by_lane(conn, settings)
 
 
 def plan_inputs_dir(state_dir: Path | str) -> Path:
@@ -892,8 +896,12 @@ def run_triple_turn(
     tried_families: dict[str, list[str]] = {}
     tried_workers: dict[str, list[str]] = {}
 
+    try:
+        exam_settings = service.plan_review_settings()
+    except Exception:
+        exam_settings = None
     with service.db.readonly() as conn:
-        passed = exam_passed_families(conn)
+        passed = exam_passed_families(conn, settings=exam_settings)
 
     attempts: list[dict[str, Any]] = []
     while True:

@@ -1195,6 +1195,93 @@ def _compact_rule_dict(
 
 
 # ---------------------------------------------------------------------------
+# Notices for the user (plan 4.11): posted into the main conversation, each one once
+# ---------------------------------------------------------------------------
+
+# Only the hooks whose output is plain added context carry a notice.
+_NOTICE_MODES = ("claude-post-tool", "agy")
+_NOTICE_MAX_ITEMS = 5
+_NOTICE_MAX_CHARS = 4000
+_NOTICE_DB_TIMEOUT_MS = 200
+_NOTICE_MIN_BUDGET_S = 1.0
+_NOTICE_FLAG_ENABLED = "plan_gate.enabled"
+_NOTICE_FLAG_SCHEME = "plan_gate.review_scheme"
+
+
+def _take_plan_notices(state_dir: str | None, deadline: float) -> str | None:
+    """The notices nobody has passed on yet, marked as passed on. None when there is nothing to post.
+
+    Nothing is read while the new review is off, so the hook output stays what it was.
+    A notice is posted only by the process whose conditional update marked it, so two
+    hooks running at once never post the same one twice. When the database is busy or
+    the time budget is short this gives up; the notice stays for the next hook call.
+    """
+    if os.environ.get("AGENT_BROKER_WORKER") == "1":
+        return None
+    try:
+        if deadline - time.monotonic() < _NOTICE_MIN_BUDGET_S:
+            return None
+        sdir = state_dir if state_dir else _default_state_dir()
+        db_path = os.path.join(sdir, "state.db")
+        if not os.path.isfile(db_path):
+            return None
+        import sqlite3  # stdlib only: the hook must stay light while the new review is off
+
+        timeout_s = _NOTICE_DB_TIMEOUT_MS / 1000.0
+        bodies: list[str] = []
+        # Looking is read-only; the database is opened for writing only when there is something to mark.
+        from urllib.parse import quote
+
+        reader = sqlite3.connect("file:" + quote(db_path) + "?mode=ro", uri=True, timeout=timeout_s)
+        try:
+            reader.execute(f"PRAGMA busy_timeout={_NOTICE_DB_TIMEOUT_MS};")
+            flags = {
+                str(key): str(value).strip()
+                for key, value in reader.execute(
+                    "SELECT key, value FROM runtime_flags WHERE key IN (?, ?)",
+                    (_NOTICE_FLAG_ENABLED, _NOTICE_FLAG_SCHEME),
+                ).fetchall()
+            }
+            if flags.get(_NOTICE_FLAG_ENABLED) != "1" or flags.get(_NOTICE_FLAG_SCHEME) != "triple":
+                return None
+            rows = reader.execute(
+                "SELECT id, body FROM plan_notices WHERE delivered_at IS NULL ORDER BY id LIMIT ?",
+                (_NOTICE_MAX_ITEMS,),
+            ).fetchall()
+        finally:
+            reader.close()
+        if not rows:
+            return None
+        conn = sqlite3.connect(db_path, timeout=timeout_s)
+        try:
+            conn.execute(f"PRAGMA busy_timeout={_NOTICE_DB_TIMEOUT_MS};")
+            for notice_id, body in rows:
+                if deadline - time.monotonic() < _NOTICE_MIN_BUDGET_S / 2:
+                    break
+                cur = conn.execute(
+                    "UPDATE plan_notices SET delivered_at=? WHERE id=? AND delivered_at IS NULL",
+                    (time.time(), int(notice_id)),
+                )
+                conn.commit()
+                if cur.rowcount == 1:
+                    bodies.append(str(body))
+        finally:
+            conn.close()
+    except Exception:
+        return None
+    if not bodies:
+        return None
+    text = "【计划审核通知】下面的事请原样转告使用者：\n" + "\n".join(f"- {b}" for b in bodies)
+    return text[:_NOTICE_MAX_CHARS]
+
+
+def _notice_output(mode: str, text: str) -> str:
+    if mode == "agy":
+        return _dump({"injectSteps": [{"systemMessage": {"systemMessage": text}}]})
+    return _dump({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}})
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
@@ -1222,6 +1309,11 @@ def handle_hook(
         return _silent_output(mode)
 
     cdir = cache_dir if cache_dir else _default_cache_dir()
+
+    if mode in _NOTICE_MODES:
+        notice = _take_plan_notices(state_dir, deadline)
+        if notice:
+            return _notice_output(mode, notice)
 
     if mode in RULE_DICT_MODES:
         try:
