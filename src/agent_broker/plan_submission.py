@@ -248,24 +248,49 @@ def prior_spot_status(
     locator: str,
     *,
     exclude_review_id: int | None = None,
+    rule_hashes: Any = None,
 ) -> tuple[bool, str]:
     """同一处以前是不是已经「已定」或者「已放行」，或者还有异议没定。
 
     返回 (不再退回, 说明)。
+
+    是不是同一处用 plan_text.same_place，和判定（T12）是同一个函数。已定、已放行的结论
+    还算不算数（规则正文改了、还没重新确认的不算）用 plan_text.decision_binding_holds，
+    也和判定是同一个函数。rule_hashes 是现在规则库里每一号规则正文的指纹（或者一个
+    用到时才去读的函数）；不给就不比。
     """
     sql = (
-        "SELECT f.status AS fstatus, o.id AS oid "
+        "SELECT f.status AS fstatus, f.locator AS locator, f.rule_id AS rule_id, "
+        "f.binding AS binding, f.rule_body_hash AS rule_body_hash, "
+        "f.needs_reconfirm AS needs_reconfirm, o.id AS oid "
         "FROM plan_findings f JOIN plan_reviews r ON r.id = f.review_id "
         "LEFT JOIN plan_objections o ON o.finding_id = f.id "
-        "WHERE r.plan_repo_root=? AND r.plan_rel_path=? AND f.locator=?"
+        "WHERE r.plan_repo_root=? AND r.plan_rel_path=?"
     )
-    params: list[Any] = [plan_repo_root, plan_rel_path, locator]
+    params: list[Any] = [plan_repo_root, plan_rel_path]
     if exclude_review_id is not None:
         sql += " AND f.review_id <> ?"
         params.append(int(exclude_review_id))
+    hashes: Any = None
+    hashes_loaded = False
     for row in conn.execute(sql, tuple(params)).fetchall():
+        if not plan_text.same_place(row["locator"], locator):
+            continue
         status = str(row["fstatus"] or "")
         if status in (FINDING_STATUS_WAIVED, FINDING_STATUS_SETTLED):
+            if rule_hashes is not None and not hashes_loaded:
+                hashes = rule_hashes() if callable(rule_hashes) else rule_hashes
+                hashes_loaded = True
+            holds = plan_text.decision_binding_holds(
+                binding=row["binding"],
+                rule_id=row["rule_id"],
+                bound_hash=row["rule_body_hash"],
+                needs_reconfirm=row["needs_reconfirm"],
+                rule_hashes=hashes,
+            )
+            if not holds:
+                # 4.9 的表：规则正文改了、结论还没重新确认的，不算已定，照样退回。
+                continue
             return True, "已定" if status == FINDING_STATUS_SETTLED else "已放行"
         if status == FINDING_STATUS_TO_USER and row["oid"] is not None:
             return True, "还有异议没定"
@@ -503,6 +528,14 @@ def gate_submission(
     # 同一处以前已经「已定」「已放行」，或者还有异议没定的，不再退回（4.9、4.10）。
     kept: list[ProgramHit] = []
     skipped: list[tuple[ProgramHit, str]] = []
+
+    def _rule_hashes() -> dict[str, str] | None:
+        # 只有碰到已定、已放行的同一处才去读规则库；读不到就不比。
+        loaded = _load_book()
+        if loaded is None:
+            return None
+        return {str(rule_id): rule.body_hash for rule_id, rule in loaded.rules.items()}
+
     with db.readonly() as conn:
         for hit in hits:
             done, why = prior_spot_status(
@@ -511,6 +544,7 @@ def gate_submission(
                 rel_path,
                 hit.locator,
                 exclude_review_id=int(pr.get("id") or 0) or None,
+                rule_hashes=_rule_hashes,
             )
             if done:
                 skipped.append((hit, why))
