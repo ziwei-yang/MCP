@@ -38,6 +38,7 @@ from agent_broker.plan_review import (
     REVIEW_SCHEME_TRIPLE,
     _PROMPT_REVIEW_DECL_USAGE,
     current_scheme,
+    is_pre_enable_in_flight_plan,
     plan_gate_enabled,
     query_plan_part_state,
 )
@@ -578,7 +579,10 @@ def gate_submission(
     if part == 2:
         with db.readonly() as conn:
             state1 = query_plan_part_state(conn, repo_root, rel_path, 1, plan_path=submitted_path)
-        if not state1.passed:
+            pre_enable = (
+                not state1.passed and is_pre_enable_in_flight_plan(conn, repo_root, rel_path)
+            )
+        if not state1.passed and not pre_enable:
             reason = _part1_reason(state1)
             conclusion = _reject_conclusion(
                 f"退回：{reason}，不能送第 2 部分。这一轮没有派任何模型。",
@@ -597,6 +601,15 @@ def gate_submission(
                 reason=reason,
                 conclusion=conclusion,
                 detail={"part": part, "part1_state": state1.to_dict()},
+            )
+        if pre_enable:
+            return SubmissionGateResult(
+                ok=True,
+                applied=True,
+                status="",
+                reason="启用前已在途的旧计划，照旧放行送第 2 部分",
+                conclusion="",
+                detail={"part": part, "part1_state": state1.to_dict(), "pre_enable_in_flight": True},
             )
         return SubmissionGateResult(
             ok=True,

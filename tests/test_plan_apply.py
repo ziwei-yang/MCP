@@ -2124,18 +2124,21 @@ def test_legacy_plan_apply_unchanged(tmp_path: Path) -> None:
     )
     assert res["status"] == "applied"
 
-    # 打开以后不分新旧计划：每一份都先查第 1 部分。
+    # 打开以后（T32g，恢复 1A）：启用前已在途且未进过 triple 第 1 部分的旧计划照旧放行到第 2 部分检查；
+    # 启用之后才新建的计划仍严格要求第 1 部分通过。
     svc.db.set_plan_gate_scheme("triple")
     codes = [None if rej is None else rej[0] for _ok, rej in _all_verdicts()]
     assert codes == [
-        "part1_not_reviewed",
-        "part1_not_converged",
-        "part2_not_reviewed",  # 启用前收敛的第 1 部分照认，轮到第 2 部分
-        "part1_not_reviewed",
-        "part1_not_reviewed",
-        "part1_not_reviewed",
+        None,  # 启用前已在途（仅第 2 部分收敛）照旧放行
+        None,  # 启用前已在途（旧第 1 部分未收敛但第 2 部分已收敛）照旧放行
+        "part2_not_reviewed",  # 启用前仅审过第 1 部分，轮到第 2 部分
+        "review_not_converged",  # 启用前第 2 部分未收敛
+        None,  # 启用前已在途且仅改了状态行：按规范正文指纹照认
+        "review_not_converged",  # 启用前第 2 部分最近一轮失败
         "missing_plan_path",
     ]
+    p_new = _write_triple_plan(plan_repo / "wip/new_after_enable/plan.md")
+    assert _verdict(svc, plan_repo, p_new) == "part1_not_reviewed"
 
 
 def test_docs_only_apply_not_blocked(tmp_path: Path) -> None:
@@ -2260,16 +2263,90 @@ def test_apply_accepts_pre_enable_converged_part1_without_part1_sha256(tmp_path:
     assert _verdict(svc, plan_repo, plan) == "part1_changed_after_review"
 
 
-def test_apply_blocks_in_flight_plan_without_part1_review_after_enable(tmp_path: Path) -> None:
-    """第 1 部分从没审过：第 2 部分启用前已经收敛也拦，补审第 1 部分通过、正文没变就放行。"""
-    svc, _repo, plan_repo = _dual_service(tmp_path)
+def test_apply_allows_pre_enable_in_flight_plan_without_part1_review_after_enable(tmp_path: Path) -> None:
+    """T32g（1A）：启用前已在途（仅有第 2 部分记录或有早期合入记录）的老计划，启用后合入照旧放行。"""
+    from agent_broker.plan_review import is_pre_enable_in_flight_plan, triple_enabled_at
+
+    svc, repo, plan_repo = _dual_service(tmp_path)
+    # 1. 启用前仅有第 2 部分收敛记录的老计划。
     plan = _write_triple_plan(plan_repo / "wip/skip/plan.md")
     _record_plan_review_round(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2)
     assert _verdict(svc, plan_repo, plan) is None
+
+    # 2. 启用前仅有 apply_journals 记录（无 plan_reviews 行）的老计划。
+    plan_aj = _write_triple_plan(plan_repo / "wip/from_journal/plan.md")
+    aj_root = str(plan_repo.resolve())
+    aj_rel = "wip/from_journal/plan.md"
+    early_ts = time.time() - 60.0
+    with svc.db.immediate() as conn:
+        conn.execute(
+            "INSERT INTO apply_journals(journal_id, task_id, turn_id, repo_root, target_branch, "
+            "base_oid, pre_index_tree, patch_sha256, per_path_hashes_json, status, created_at, "
+            "updated_at, plan_paths_json) "
+            "VALUES ('j-pre-1', 't-pre-1', 1, ?, 'main', 'abc', 'tree', 'sha', '[]', 'applied', ?, ?, ?)",
+            (
+                aj_root,
+                early_ts,
+                early_ts,
+                json.dumps([{"plan_repo_root": aj_root, "plan_rel_path": aj_rel}]),
+            ),
+        )
+
     svc.db.set_plan_gate_scheme("triple")
+    with svc.db.readonly() as conn:
+        first_enabled_at = triple_enabled_at(conn)
+        assert first_enabled_at is not None
+        assert is_pre_enable_in_flight_plan(conn, aj_root, "wip/skip/plan.md") is True
+        assert is_pre_enable_in_flight_plan(conn, aj_root, aj_rel) is True
+
+    # 重复写入 scheme='triple' 不冲掉初次启用时间点。
+    svc.db.set_plan_gate_scheme("triple", now=first_enabled_at + 100.0)
+    svc.db.set_plan_gate_settings(enabled=True, review_scheme="triple", now=first_enabled_at + 200.0)
+    with svc.db.readonly() as conn:
+        assert triple_enabled_at(conn) == first_enabled_at
+
+    # 仅有第 2 部分记录的老计划直接合入放行。
+    assert _verdict(svc, plan_repo, plan) is None
+    tid, sha, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('v2')\n"})
+    res = svc.worktree_action(
+        tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(plan)]
+    )
+    assert res["status"] == "applied"
+
+    # 仅有早期 apply_journals 记录的老计划：启用后补完第 2 部分收敛，不倒追第 1 部分，照旧放行。
+    _record_plan_review_round(svc, plan_path=plan_aj, base_repo_root=plan_repo, plan_part=2)
+    assert _verdict(svc, plan_repo, plan_aj) is None
+
+
+def test_apply_still_blocks_new_post_enable_plan_without_part1_review(tmp_path: Path) -> None:
+    """启用之后新建、第 1 部分没审过的计划，即使第 2 部分收敛，合入仍必须拦在 part1_not_reviewed。"""
+    from agent_broker.plan_review import is_pre_enable_in_flight_plan
+
+    svc, repo, plan_repo = _triple_service(tmp_path)
+    plan = _write_triple_plan(plan_repo / "wip/post_enable_new/plan.md")
+    _record_plan_review_round(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2)
+    with svc.db.readonly() as conn:
+        assert is_pre_enable_in_flight_plan(conn, str(plan_repo.resolve()), "wip/post_enable_new/plan.md") is False
     assert _verdict(svc, plan_repo, plan) == "part1_not_reviewed"
-    rt, _ = _record_review_row(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=1)
+    tid, sha, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('v2')\n"})
+    assert _apply_reject_code(svc, tid, sha, plan)[0] == "part1_not_reviewed"
+
+
+def test_apply_blocks_pre_enable_plan_once_it_enters_triple_part1_and_fails(tmp_path: Path) -> None:
+    """启用前老计划一旦主动走过 scheme='triple' 审第 1 部分且未通过，此后按新门禁拦在 part1_not_converged。"""
+    svc, _repo, plan_repo = _dual_service(tmp_path)
+    plan = _write_triple_plan(plan_repo / "wip/enter_triple/plan.md")
+    _record_plan_review_round(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2)
+    svc.db.set_plan_gate_scheme("triple")
+    assert _verdict(svc, plan_repo, plan) is None
+
+    rt, _ = _record_review_row(
+        svc, plan_path=plan, base_repo_root=plan_repo, plan_part=1, status="not_converged"
+    )
     assert _review_row_scheme(svc, rt) == "triple"
+    assert _verdict(svc, plan_repo, plan) == "part1_not_converged"
+
+    _record_review_row(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=1, status="converged")
     assert _verdict(svc, plan_repo, plan) is None
 
 
@@ -2327,7 +2404,8 @@ def test_adding_end_marker_only_keeps_part2_with_norm_hash(tmp_path: Path) -> No
 
 
 def test_apply_blocks_converged_part2_when_latest_part1_not_converged(tmp_path: Path) -> None:
-    """启用前第 2 部分收敛、第 1 部分最新一条却没收敛（6.2 状态 4）：拦，先前收敛过也不算。"""
+    """启用前第 2 部分已收敛、旧第 1 部分未收敛的老计划（T32g 1A）照旧放行；
+    一旦进入 triple 第 1 部分且未收敛（或启用后新建计划如此），照旧拦在 part1_not_converged。"""
     svc, _repo, plan_repo = _dual_service(tmp_path)
     plan = _write_triple_plan(plan_repo / "wip/p1bad/plan.md")
     _record_plan_review_round(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=1)
@@ -2335,7 +2413,110 @@ def test_apply_blocks_converged_part2_when_latest_part1_not_converged(tmp_path: 
     _record_plan_review_round(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2)
     assert _verdict(svc, plan_repo, plan) is None
     svc.db.set_plan_gate_scheme("triple")
+    # 启用前已在途、未进过 triple 第 1 部分：照旧放行。
+    assert _verdict(svc, plan_repo, plan) is None
+    # 一旦进入 triple 审第 1 部分且未收敛：即便第 2 部分已收敛，也拦在 part1_not_converged；
+    # 之后第 1 部分再改过，按指纹核对拦在 part1_changed_after_review。
+    _record_review_row(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=1, status="not_converged")
     assert _verdict(svc, plan_repo, plan) == "part1_not_converged"
-    # 正文改过也还是这个原因，不说成「审完以后改过」。
     _write_triple_plan(plan, front="第 1 部分改过了。")
-    assert _verdict(svc, plan_repo, plan) == "part1_not_converged"
+    assert _verdict(svc, plan_repo, plan) == "part1_changed_after_review"
+
+
+def test_repeat_enable_keeps_enabled_at_and_still_blocks_rejected_new_plan(tmp_path: Path) -> None:
+    """T32g：重复执行启用命令（含换 --shared-dict）不冲掉启用时间，启用后新建且曾被退回的新计划仍被拦。"""
+    from agent_broker import plan_submission as ps
+    from agent_broker.config import PlanReviewSettings
+    from agent_broker.plan_review import is_pre_enable_in_flight_plan, triple_enabled_at
+
+    svc, repo, plan_repo = _dual_service(tmp_path)
+    t0 = time.time()
+    svc.db.set_plan_gate_settings(enabled=True, review_scheme="triple", now=t0)
+    with svc.db.readonly() as conn:
+        assert triple_enabled_at(conn) == t0
+
+    plan = _write_triple_plan(plan_repo / "wip/repeat_new/plan.md")
+    root = str(plan_repo.resolve())
+    rel = "wip/repeat_new/plan.md"
+
+    # 启用后新建计划没审第 1 部分就送第 2 部分，被退回并留下 status='part1_not_passed' 记录。
+    _record_review_row(
+        svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2, status="part1_not_passed"
+    )
+
+    # 重复执行 enable（含换 shared_dict）与 set-scheme triple：初次启用时间点保持不变。
+    alt_dict = tmp_path / "alt_rule_dictionary.md"
+    alt_dict.write_text("# alt dict\n", encoding="utf-8")
+    svc.db.set_plan_gate_settings(
+        enabled=True,
+        shared_rule_dictionary_path=str(alt_dict),
+        review_scheme="triple",
+        now=t0 + 100.0,
+    )
+    svc.db.set_plan_gate_scheme("triple", now=t0 + 200.0)
+
+    with svc.db.readonly() as conn:
+        assert triple_enabled_at(conn) == t0
+        assert is_pre_enable_in_flight_plan(conn, root, rel) is False
+
+    # 合入仍拦在 part1_not_reviewed，再送第 2 部分仍退回 part1_not_passed。
+    assert _verdict(svc, plan_repo, plan) == "part1_not_reviewed"
+    rt_p2, turn_p2 = _record_review_row(
+        svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2, status="pending"
+    )
+    task, turn = svc.db.get_task_and_turn(rt_p2, turn_p2)
+    pr_row = svc.db.get_plan_review(rt_p2, turn_p2)
+    assert pr_row is not None
+    gate_res = ps.gate_submission(svc.db, task=task, turn=turn, pr=pr_row, settings=PlanReviewSettings())
+    assert (gate_res.ok, gate_res.status) == (False, "part1_not_passed")
+
+
+def test_fallback_to_legacy_and_reenable_still_blocks_rejected_new_plan(tmp_path: Path) -> None:
+    """T32g：先退回 legacy 再重新打开 triple，之前仅留下 part1_not_passed / precheck_rejected 的新计划仍被拦。"""
+    from agent_broker import plan_submission as ps
+    from agent_broker.config import PlanReviewSettings
+    from agent_broker.plan_review import is_pre_enable_in_flight_plan, triple_enabled_at
+
+    svc, _repo, plan_repo = _dual_service(tmp_path)
+    root = str(plan_repo.resolve())
+    t1 = time.time() - 60.0
+    svc.db.set_plan_gate_settings(enabled=True, review_scheme="triple", now=t1)
+
+    plan_a = _write_triple_plan(plan_repo / "wip/rej_p2/plan.md")
+    plan_b = _write_triple_plan(plan_repo / "wip/rej_precheck/plan.md")
+    rt_a, _ = _record_review_row(
+        svc, plan_path=plan_a, base_repo_root=plan_repo, plan_part=2, status="part1_not_passed"
+    )
+    rt_b, _ = _record_review_row(
+        svc, plan_path=plan_b, base_repo_root=plan_repo, plan_part=1, status="precheck_rejected"
+    )
+    # 模拟该退回记录发生在稍早时间，且把 plan_b 的 scheme 置为 legacy 验证状态过滤本身独立生效。
+    t2 = t1 + 10.0
+    with svc.db.immediate() as conn:
+        conn.execute("UPDATE plan_reviews SET created_at=? WHERE review_task_id=?", (t2, rt_a))
+        conn.execute(
+            "UPDATE plan_reviews SET created_at=?, scheme='legacy' WHERE review_task_id=?",
+            (t2, rt_b),
+        )
+
+    # 先退回 legacy，再在更晚的 t4 重新启用 triple：此时 t2 < enabled_at。
+    t3 = t1 + 20.0
+    t4 = t1 + 30.0
+    svc.db.set_plan_gate_scheme("legacy", now=t3)
+    svc.db.set_plan_gate_settings(enabled=True, review_scheme="triple", now=t4)
+
+    with svc.db.readonly() as conn:
+        assert triple_enabled_at(conn) == t4
+        assert is_pre_enable_in_flight_plan(conn, root, "wip/rej_p2/plan.md") is False
+        assert is_pre_enable_in_flight_plan(conn, root, "wip/rej_precheck/plan.md") is False
+
+    for plan in (plan_a, plan_b):
+        assert _verdict(svc, plan_repo, plan) == "part1_not_reviewed"
+        rt_p2, turn_p2 = _record_review_row(
+            svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2, status="pending"
+        )
+        task, turn = svc.db.get_task_and_turn(rt_p2, turn_p2)
+        pr_row = svc.db.get_plan_review(rt_p2, turn_p2)
+        assert pr_row is not None
+        gate_res = ps.gate_submission(svc.db, task=task, turn=turn, pr=pr_row, settings=PlanReviewSettings())
+        assert (gate_res.ok, gate_res.status) == (False, "part1_not_passed")

@@ -547,7 +547,8 @@ def test_legacy_plan_not_checked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
 
 def test_part2_accepted_when_pre_enable_part1_converged(tmp_path: Path) -> None:
-    """启用前两路收敛的第 1 部分照认，第 2 部分照收；最新一条没收敛的退回。"""
+    """启用前两路收敛的第 1 部分照认，第 2 部分照收；启用前已在途且未进 triple 的仍放行，
+    一旦走过 triple 第 1 部分且没通过就退回 part1_not_passed。"""
     db = BrokerDB(tmp_path / "state.db")
     repo = _init_git_repo(tmp_path / "repo")
     plan = _write_plan(repo, _plan_text())
@@ -561,12 +562,152 @@ def test_part2_accepted_when_pre_enable_part1_converged(tmp_path: Path) -> None:
     res = _gate(db, pr)
     assert (res.ok, res.applied, res.reason) == (True, True, "第 1 部分通过了，可以送第 2 部分")
 
+    # 启用前已在途且未进过 triple 第 1 部分：即便有两路未收敛记录，1A 下第 2 部分仍放行。
     _insert_review(
         db, repo_root=repo_root, part=1, status="not_converged", scheme="legacy", submitted_path=str(plan)
     )
     pr = _insert_review(db, repo_root=repo_root, part=2, scheme="legacy", submitted_path=str(plan))
     res = _gate(db, pr)
+    assert (res.ok, res.status) == (True, "")
+
+    # 一旦进入 scheme='triple' 审第 1 部分且未通过，送第 2 部分就必须退回。
+    _insert_review(
+        db, repo_root=repo_root, part=1, status="not_converged", scheme="triple", submitted_path=str(plan)
+    )
+    pr = _insert_review(db, repo_root=repo_root, part=2, scheme="legacy", submitted_path=str(plan))
+    res = _gate(db, pr)
     assert (res.ok, res.status) == (False, "part1_not_passed")
+
+
+def test_part2_submission_allows_pre_enable_in_flight_plan_without_part1(tmp_path: Path) -> None:
+    """T32g（1A）：启用前已在途（仅有第 2 部分审核记录或早期合入记录）的老计划送审第 2 部分放行；
+    启用后新建且没审过第 1 部分的计划仍退回 part1_not_passed。"""
+    db = BrokerDB(tmp_path / "state.db")
+    repo = _init_git_repo(tmp_path / "repo")
+    plan = _write_plan(repo, _plan_text())
+    repo_root = str(repo.resolve())
+
+    # 场景 A：启用前仅有第 2 部分审核记录（从没审过第 1 部分）。
+    _insert_review(
+        db,
+        repo_root=repo_root,
+        part=2,
+        status="not_converged",
+        scheme="legacy",
+        created_at=time.time() - 60.0,
+        submitted_path=str(plan),
+    )
+    _enable_new_review(db)
+    pr = _insert_review(db, repo_root=repo_root, part=2, scheme="legacy", submitted_path=str(plan))
+    res = _gate(db, pr)
+    assert (res.ok, res.applied, res.status) == (True, True, "")
+
+    # 场景 B：启用前仅有 apply_journals 合入记录，无 plan_reviews 记录。
+    rel_aj = "wip/pre_from_journal.md"
+    plan_aj = repo / rel_aj
+    plan_aj.write_text(_plan_text(), encoding="utf-8")
+    early_ts = time.time() - 120.0
+    with db.immediate() as conn:
+        conn.execute(
+            "INSERT INTO apply_journals(journal_id, task_id, turn_id, repo_root, target_branch, "
+            "base_oid, pre_index_tree, patch_sha256, per_path_hashes_json, status, created_at, "
+            "updated_at, plan_paths_json) "
+            "VALUES ('j-sub-1', 't-sub-1', 1, ?, 'main', 'abc', 'tree', 'sha', '[]', 'applied', ?, ?, ?)",
+            (
+                repo_root,
+                early_ts,
+                early_ts,
+                json.dumps([{"plan_repo_root": repo_root, "plan_rel_path": rel_aj}]),
+            ),
+        )
+    pr_aj = _insert_review(db, repo_root=repo_root, part=2, scheme="legacy", submitted_path=str(plan_aj))
+    with db.immediate() as conn:
+        conn.execute(
+            "UPDATE plan_reviews SET plan_rel_path=? WHERE review_task_id=? AND review_turn_id=1",
+            (rel_aj, pr_aj["review_task_id"]),
+        )
+    pr_aj["plan_rel_path"] = rel_aj
+    res_aj = _gate(db, pr_aj)
+    assert (res_aj.ok, res_aj.applied, res_aj.status) == (True, True, "")
+
+    # 场景 C：启用后新建、第 1 部分没审过的计划仍拦在 part1_not_passed。
+    rel_new = "wip/post_new_plan.md"
+    plan_new = repo / rel_new
+    plan_new.write_text(_plan_text(), encoding="utf-8")
+    pr_new = _insert_review(db, repo_root=repo_root, part=2, scheme="legacy", submitted_path=str(plan_new))
+    with db.immediate() as conn:
+        conn.execute(
+            "UPDATE plan_reviews SET plan_rel_path=? WHERE review_task_id=? AND review_turn_id=1",
+            (rel_new, pr_new["review_task_id"]),
+        )
+    pr_new["plan_rel_path"] = rel_new
+    res_new = _gate(db, pr_new)
+    assert (res_new.ok, res_new.status) == (False, "part1_not_passed")
+
+
+def test_part2_submission_still_blocks_new_plan_without_part1(tmp_path: Path) -> None:
+    """T32g：启用后新建、没审第 1 部分的计划送第 2 部分被拦；重复启用或退回 legacy 再启用后仍被拦。"""
+    db = BrokerDB(tmp_path / "state.db")
+    repo = _init_git_repo(tmp_path / "repo")
+    plan = _write_plan(repo, _plan_text())
+    repo_root = str(repo.resolve())
+
+    t0 = time.time() - 60.0
+    db.set_plan_gate_settings(enabled=True, review_scheme="triple", now=t0)
+
+    # 1. 初次送审第 2 部分：被退回并写入 status='part1_not_passed'。
+    pr1 = _insert_review(
+        db, repo_root=repo_root, part=2, scheme="legacy", created_at=t0 + 10.0, submitted_path=str(plan)
+    )
+    res1 = _gate(db, pr1)
+    assert (res1.ok, res1.status) == (False, "part1_not_passed")
+
+    # 2. 重复执行启用命令后，启用时间不漂移，新计划仍被拦。
+    db.set_plan_gate_settings(enabled=True, review_scheme="triple", now=t0 + 20.0)
+    pr2 = _insert_review(
+        db, repo_root=repo_root, part=2, scheme="legacy", created_at=t0 + 25.0, submitted_path=str(plan)
+    )
+    res2 = _gate(db, pr2)
+    assert (res2.ok, res2.status) == (False, "part1_not_passed")
+
+    # 3. 退回 legacy 再重新启用 triple：退回记录不算有效历史，新计划仍被拦。
+    db.set_plan_gate_scheme("legacy", now=t0 + 30.0)
+    db.set_plan_gate_settings(enabled=True, review_scheme="triple", now=t0 + 40.0)
+    pr3 = _insert_review(
+        db, repo_root=repo_root, part=2, scheme="legacy", created_at=t0 + 45.0, submitted_path=str(plan)
+    )
+    res3 = _gate(db, pr3)
+    assert (res3.ok, res3.status) == (False, "part1_not_passed")
+
+    # 4. 仅留下 legacy/NULL precheck_rejected 的新计划，退回重开后同样不被误判为旧计划。
+    rel_pre = "wip/post_precheck_only.md"
+    plan_pre = repo / rel_pre
+    plan_pre.write_text(_plan_text(), encoding="utf-8")
+    pr_pre = _insert_review(
+        db,
+        repo_root=repo_root,
+        part=1,
+        status="precheck_rejected",
+        scheme="legacy",
+        created_at=t0 + 15.0,
+        submitted_path=str(plan_pre),
+    )
+    with db.immediate() as conn:
+        conn.execute(
+            "UPDATE plan_reviews SET plan_rel_path=? WHERE review_task_id=? AND review_turn_id=1",
+            (rel_pre, pr_pre["review_task_id"]),
+        )
+    pr_pre_p2 = _insert_review(
+        db, repo_root=repo_root, part=2, scheme="legacy", created_at=t0 + 50.0, submitted_path=str(plan_pre)
+    )
+    with db.immediate() as conn:
+        conn.execute(
+            "UPDATE plan_reviews SET plan_rel_path=? WHERE review_task_id=? AND review_turn_id=1",
+            (rel_pre, pr_pre_p2["review_task_id"]),
+        )
+    pr_pre_p2["plan_rel_path"] = rel_pre
+    res_pre = _gate(db, pr_pre_p2)
+    assert (res_pre.ok, res_pre.status) == (False, "part1_not_passed")
 
 
 def test_part2_does_not_hit_triple_round_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

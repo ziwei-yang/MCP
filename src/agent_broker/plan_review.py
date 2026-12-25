@@ -925,13 +925,17 @@ def _evaluate_part1_for_apply(
     prints: PlanFingerprints | None,
     reviewed_summary: str,
 ) -> tuple[str, str] | None:
-    """开着新审核时，合入前先查第 1 部分（计划 T15、T28）；所有计划都查，不分新旧。
+    """开着新审核时，合入前先查第 1 部分（计划 T15、T28、T32g）。
+
+    启用前已在途、且尚未走过 ``scheme='triple'`` 审第 1 部分的旧计划照旧放行（1A），直接继续走
+    原有第 2 部分合入检查，不倒回去补审第 1 部分。启用后新建的计划与已进入多路正反审核的计划仍严格
+    按 ``query_plan_part_state`` 拦。
 
     放行返回 ``None``，并把核对用的记录写进 ``plan_entry``；拦下返回 ``(原因代码, 提示文字)``。
-    第 1 部分现在是什么状态只读 ``query_plan_part_state`` 的结果，这里不另写一套判定。三路审的
-    记录没存指纹、没法核对时按内容变过拦；启用前两路收敛的记录没有指纹是正常的，照认。
     """
     root, rel = ident.plan_repo_root, ident.plan_rel_path
+    if is_pre_enable_in_flight_plan(conn, root, rel):
+        return None
     current_part1 = prints.part1_sha256[:12] if prints is not None else "unreadable"
 
     p1_label = f"{root} + {rel} (Part 1)"
@@ -1989,6 +1993,107 @@ def current_scheme(conn: sqlite3.Connection) -> str:
     return value if value in (REVIEW_SCHEME_LEGACY, REVIEW_SCHEME_TRIPLE) else REVIEW_SCHEME_LEGACY
 
 
+def triple_enabled_at(conn: sqlite3.Connection) -> float | None:
+    """Return the timestamp when ``plan_gate.review_scheme`` was enabled as ``'triple'``."""
+    try:
+        row = conn.execute(
+            "SELECT value, updated_at FROM runtime_flags WHERE key=?",
+            (PLAN_GATE_REVIEW_SCHEME_FLAG_KEY,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if row is None or str(row[0] or "").strip() != REVIEW_SCHEME_TRIPLE:
+        return None
+    try:
+        return float(row[1])
+    except (TypeError, ValueError):
+        return None
+
+
+def is_pre_enable_in_flight_plan(
+    conn: sqlite3.Connection,
+    plan_repo_root: str,
+    plan_rel_path: str,
+) -> bool:
+    """Whether a plan was already in-flight before ``triple`` was enabled (plan T32g, 1A).
+
+    True iff the plan has never entered ``scheme='triple'`` for Part 1, AND either:
+    1. ``plan_reviews`` has any pre-enable non-rejected row for ``(plan_repo_root, plan_rel_path)``
+       with ``created_at < enabled_at``, ``(scheme IS NULL OR scheme='legacy')``, and
+       ``status NOT IN ('part1_not_passed', 'precheck_rejected')`` (or, when no ``enabled_at``
+       timestamp is recorded in an older DB, any ``scheme IS NULL`` row with that status filter); or
+    2. ``apply_journals`` has any row with ``created_at < enabled_at`` whose ``plan_paths_json``
+       contains ``(plan_repo_root, plan_rel_path)``.
+    """
+    if not plan_repo_root or not plan_rel_path:
+        return False
+
+    has_triple_part1 = (
+        conn.execute(
+            "SELECT 1 FROM plan_reviews "
+            "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=1 AND scheme=? LIMIT 1",
+            (plan_repo_root, plan_rel_path, REVIEW_SCHEME_TRIPLE),
+        ).fetchone()
+        is not None
+    )
+    if has_triple_part1:
+        return False
+
+    enabled_at = triple_enabled_at(conn)
+    if enabled_at is not None:
+        has_pre_review = (
+            conn.execute(
+                "SELECT 1 FROM plan_reviews "
+                "WHERE plan_repo_root=? AND plan_rel_path=? "
+                "AND created_at < ? AND (scheme IS NULL OR scheme=?) "
+                "AND status NOT IN ('part1_not_passed', 'precheck_rejected') LIMIT 1",
+                (plan_repo_root, plan_rel_path, enabled_at, REVIEW_SCHEME_LEGACY),
+            ).fetchone()
+            is not None
+        )
+    else:
+        has_pre_review = (
+            conn.execute(
+                "SELECT 1 FROM plan_reviews "
+                "WHERE plan_repo_root=? AND plan_rel_path=? AND scheme IS NULL "
+                "AND status NOT IN ('part1_not_passed', 'precheck_rejected') LIMIT 1",
+                (plan_repo_root, plan_rel_path),
+            ).fetchone()
+            is not None
+        )
+    if has_pre_review:
+        return True
+
+    if enabled_at is None:
+        return False
+    try:
+        aj_rows = conn.execute(
+            "SELECT plan_paths_json FROM apply_journals "
+            "WHERE created_at < ? AND plan_paths_json IS NOT NULL",
+            (enabled_at,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return False
+    for aj_row in aj_rows:
+        raw_json = aj_row[0]
+        if not raw_json:
+            continue
+        try:
+            entries = json.loads(raw_json)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if (
+                isinstance(entry, dict)
+                and str(entry.get("plan_repo_root") or "") == plan_repo_root
+                and str(entry.get("plan_rel_path") or "") == plan_rel_path
+            ):
+                return True
+    return False
+
+
 def first_plan_review_row(
     conn: sqlite3.Connection,
     plan_repo_root: str,
@@ -2142,59 +2247,6 @@ def query_plan_part_state(
     return PlanPartState(PART_STATE_NOT_PASSED, record, "没通过")
 
 
-def _part1_baseline_of(submitted: Path, main: Path) -> tuple[str | None, str]:
-    """这份计划现在能不能补记第 1 部分的指纹：（指纹, 不能补的原因）。"""
-    prints: list[str] = []
-    for label, path in (("送审的那份", submitted), ("主仓的那份", main)):
-        if not path.is_file():
-            return None, f"{label}文件不在了：{path}"
-        part1_sha256, body_norm_sha256 = fingerprints_to_store(path)
-        if body_norm_sha256 is None:
-            return None, f"{label}文件读不出来：{path}"
-        if part1_sha256 is None:
-            return None, f"{label}没有唯一合法的第 1 部分结束标记：{path}"
-        prints.append(part1_sha256)
-    if prints[0] != prints[1]:
-        return None, f"送审的那份和主仓的那份第 1 部分不一样：{submitted}"
-    return prints[0], ""
-
-
-def backfill_part1_baseline(db: "BrokerDB") -> dict[str, list[dict[str, Any]]]:
-    """打开三路时，给启用前收敛、没存指纹的第 1 部分记录补记一次指纹（计划 T28）。
-
-    只看每份计划第 1 部分最新一条有效记录。记的是补记这一刻的样子：收敛以后到现在之间改过的
-    查不出来。补不了的留空、继续照认。已经有指纹的不覆盖，靠更新语句自己的条件，不加锁。
-    返回 ``{"filled": [...], "skipped": [...]}``：补了哪几份，没补的哪几份、各因为什么。
-    """
-    with db.readonly() as conn:
-        plans = conn.execute(
-            "SELECT DISTINCT plan_repo_root, plan_rel_path FROM plan_reviews WHERE plan_part=1 "
-            "ORDER BY plan_repo_root, plan_rel_path"
-        ).fetchall()
-        rows = [latest_part_verdict_row(conn, str(root), str(rel), 1) for root, rel in plans]
-
-    filled: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = []
-    for row in rows:
-        if row is None or not _is_pre_triple_row(row) or not is_plan_review_converged(row):
-            continue
-        if row.get("part1_sha256") is not None:
-            continue
-        main = main_checkout_plan_path(str(row["plan_repo_root"]), str(row["plan_rel_path"]))
-        item: dict[str, Any] = {"plan": str(main), "review_task_id": row["review_task_id"]}
-        part1_sha256, reason = _part1_baseline_of(Path(str(row["submitted_path"])), main)
-        if part1_sha256 is not None:
-            with db.immediate() as conn:
-                changed = conn.execute(
-                    "UPDATE plan_reviews SET part1_sha256=? WHERE id=? AND part1_sha256 IS NULL",
-                    (part1_sha256, int(row["id"])),
-                ).rowcount
-            if changed:
-                filled.append(item)
-                continue
-            reason = "这期间已经有别处补上了指纹，不覆盖"
-        skipped.append({**item, "reason": reason})
-    return {"filled": filled, "skipped": skipped}
 
 
 @dataclass(frozen=True)

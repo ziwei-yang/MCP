@@ -1179,133 +1179,52 @@ def test_part1_hash_not_stored_without_unique_end_marker(tmp_path: Path, case: s
     assert (row["part1_sha256"], row["body_norm_sha256"]) == (want_part1, want_norm)
 
 
-# ------------------------------------------------------------------ T28：启用时补记第 1 部分的基线
+# ------------------------------------------------------------------ T32g：恢复 1A 后删掉补记基线，并保留初次启用时间
 
 
 @pytest.mark.parametrize("route", ["enable", "set-scheme"])
-def test_enable_backfills_part1_baseline(route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_enable_and_set_scheme_do_not_backfill_part1_baseline(
+    route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T32g 删掉已无用的补记基线：enable 与 set-scheme 输出不再含 part1_baseline，也不回写旧记录指纹。"""
+    assert not hasattr(pr, "backfill_part1_baseline")
     state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, table_approved=True)
-    repo, plan = _repo_with_plan(tmp_path / "plan_repo", _plan_text())
+    repo, _plan = _repo_with_plan(tmp_path / "plan_repo", _plan_text())
     _legacy_part1(db, "t-old", repo)
     if route == "enable":
         rc, out, err = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
     else:
         rc0, out0, _ = _run_plan_gate("enable", state_dir=state_dir)
-        # 写完还不是三路的，不补、输出里也没有这一项。
         assert rc0 == 0 and "part1_baseline" not in json.loads(out0)
-        assert _stored_part1(db, "t-old") is None
         rc, out, err = _run_plan_gate("set-scheme", state_dir=state_dir, scheme="triple")
     assert rc == 0, err
-    baseline = json.loads(out)["part1_baseline"]
-    assert [item["plan"] for item in baseline["filled"]] == [str(plan)] and baseline["skipped"] == []
-    assert _stored_part1(db, "t-old") == pt.part1_sha256(plan.read_bytes())
-
-    # 补记过的：启用后改了第 1 部分，查得出来；只改第 2 部分不算。
-    def _state() -> str:
-        with db.readonly() as conn:
-            return pr.query_plan_part_state(conn, str(repo), REL, 1).state
-
-    plan.write_text(_plan_text(part2="第 2 部分改了。"), encoding="utf-8")
-    assert _state() == pr.PART_STATE_PASSED
-    plan.write_text(_plan_text(snapshot="口径改了。"), encoding="utf-8")
-    assert _state() == pr.PART_STATE_CHANGED
+    assert "part1_baseline" not in json.loads(out)
+    assert _stored_part1(db, "t-old") is None
+    with db.readonly() as conn:
+        assert pr.is_pre_enable_in_flight_plan(conn, str(repo), REL) is True
+        assert pr.query_plan_part_state(conn, str(repo), REL, 1).passed
 
 
-def test_baseline_skips_unmarked_missing_or_differing_copies(
+def test_repeat_enable_preserves_triple_enabled_at_via_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """三样不全的留空、写明原因、不拦启用；送审那份和主仓那份第 1 部分相同的照补。"""
+    """重复执行 plan-gate enable --scheme triple 与 set-scheme triple 不冲掉初次启用时间点。"""
     state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, table_approved=True)
-    repo, _plan = _repo_with_plan(tmp_path / "plan_repo", _plan_text())
-    copies = tmp_path / "copies"
-    copies.mkdir()
-
-    def _add(name: str, main: str | None, submitted: str | None, **kw: object) -> str:
-        rel = f"wip/{name}/plan.md"
-        if main is not None:
-            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
-            (repo / rel).write_text(main, encoding="utf-8")
-        copy = copies / f"{name}.md"
-        if submitted is not None:
-            copy.write_text(submitted, encoding="utf-8")
-        _legacy_part1(db, f"t-{name}", repo, rel=rel, submitted=copy, **kw)
-        return str(repo / rel)
-
-    good = _plan_text()
-    bad = _bad_marker_texts()
-    same = _add("same", good, _plan_text(part2="另一份第 2 部分。"))
-    skipped = {
-        _add("nomark", bad["missing"], bad["missing"]),
-        _add("dup", bad["duplicate"], good),
-        _add("before", good, bad["before_snapshot"]),
-        _add("nomain", None, good),
-        _add("nocopy", good, None),
-        _add("differ", good, _plan_text(snapshot="不一样的口径。")),
-    }
-    # 最新一条没收敛的不补，也不算「没补上」；没审过第 1 部分的更不在里面。
-    _add("notconv", good, good, status="not_converged", converged=0)
-
-    rc, out, err = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
-    assert rc == 0, err
-    baseline = json.loads(out)["part1_baseline"]
-    assert [item["plan"] for item in baseline["filled"]] == [same]
-    assert {item["plan"] for item in baseline["skipped"]} == skipped
-    reasons = {Path(item["plan"]).parent.name: item["reason"] for item in baseline["skipped"]}
-    assert all("结束标记" in reasons[name] for name in ("nomark", "dup", "before"))
-    assert all("不在" in reasons[name] for name in ("nomain", "nocopy"))
-    assert "不一样" in reasons["differ"]
-    for name in ("nomark", "dup", "before", "nomain", "nocopy", "differ", "notconv"):
-        assert _stored_part1(db, f"t-{name}") is None, name
-    # 留空的继续照认。
+    rc1, out1, err1 = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
+    assert rc1 == 0, err1
+    assert "part1_baseline" not in json.loads(out1)
     with db.readonly() as conn:
-        assert pr.query_plan_part_state(conn, str(repo), "wip/nomark/plan.md", 1).passed
+        first_ts = pr.triple_enabled_at(conn)
+    assert first_ts is not None
 
-
-def test_baseline_never_overwrites_and_is_repeatable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, table_approved=True)
-    repo, plan = _repo_with_plan(tmp_path / "plan_repo", _plan_text())
-    _legacy_part1(db, "t-old", repo)
-    assert _run_plan_gate("enable", state_dir=state_dir, scheme="triple")[0] == 0
-    first = _stored_part1(db, "t-old")
-    assert first is not None
-    # 第 1 部分改了以后再敲一次：已经有指纹的不覆盖。
-    plan.write_text(_plan_text(snapshot="口径改了。"), encoding="utf-8")
-    rc, out, _err = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
-    assert rc == 0 and json.loads(out)["part1_baseline"] == {"filled": [], "skipped": []}
-    assert _stored_part1(db, "t-old") == first
-    # 三路审的记录不归它补。
-    _insert_plan_review(db, task_id="t-new", repo=str(repo), scheme="triple")
-    _set_submitted_path(db, "t-new", plan)
-    assert pr.backfill_part1_baseline(db) == {"filled": [], "skipped": []}
-    assert _stored_part1(db, "t-new") is None
-
-
-def test_second_enable_records_content_at_that_moment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """第一次没补上、这期间才补上结束标记的，按第二次那一刻的内容记。"""
-    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, table_approved=True)
-    repo, plan = _repo_with_plan(tmp_path / "plan_repo", _bad_marker_texts()["missing"])
-    _legacy_part1(db, "t-old", repo)
-    rc, out, _err = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
-    assert rc == 0 and [i["plan"] for i in json.loads(out)["part1_baseline"]["skipped"]] == [str(plan)]
-    assert _stored_part1(db, "t-old") is None
-
-    plan.write_text(_plan_text(snapshot="中间改过的口径。"), encoding="utf-8")
-    rc, out, _err = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
-    assert rc == 0 and [i["plan"] for i in json.loads(out)["part1_baseline"]["filled"]] == [str(plan)]
-    assert _stored_part1(db, "t-old") == pt.part1_sha256(plan.read_bytes())
-
-
-def test_baseline_not_written_when_enable_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, table_approved=False)
-    repo, _plan = _repo_with_plan(tmp_path / "plan_repo", _plan_text())
-    _legacy_part1(db, "t-old", repo)
-    rc, out, _err = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
-    assert rc != 0 and out == ""
-    assert _stored_part1(db, "t-old") is None
-    # 总开关关着时先记下 triple，不算启用，也不补。
-    rc, out, _err = _run_plan_gate("set-scheme", state_dir=state_dir, scheme="triple")
-    assert rc == 0 and "part1_baseline" not in json.loads(out)
-    assert _stored_part1(db, "t-old") is None
+    rc2, out2, err2 = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
+    assert rc2 == 0, err2
+    assert "part1_baseline" not in json.loads(out2)
+    rc3, out3, err3 = _run_plan_gate("set-scheme", state_dir=state_dir, scheme="triple")
+    assert rc3 == 0, err3
+    assert "part1_baseline" not in json.loads(out3)
+    with db.readonly() as conn:
+        assert pr.triple_enabled_at(conn) == first_ts
 
 
 def test_max_lane_families_removed_and_treated_as_unknown_key(tmp_path: Path) -> None:

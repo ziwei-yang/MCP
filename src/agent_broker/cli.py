@@ -416,21 +416,6 @@ def _triple_on_blockers_after(
     return _triple_enable_blockers(db, shared_dict if shared_dict is not None else db.get_plan_gate_settings()[1])
 
 
-def _part1_baseline_payload(
-    db: BrokerDB, *, enabled: bool | None = None, scheme: str | None = None
-) -> dict[str, Any]:
-    """The Part 1 baseline of plans that passed before the three lanes were on (plan T28).
-
-    Called after the enable check passed and before the flags are written. Only a write
-    that ends with the three lanes on records it; any other write adds nothing to the output.
-    """
-    if not _triple_on_after(db, enabled=enabled, scheme=scheme):
-        return {}
-    from agent_broker.plan_review import backfill_part1_baseline
-
-    return {"part1_baseline": backfill_part1_baseline(db)}
-
-
 def _cmd_plan_gate(ns: argparse.Namespace) -> int:
     """`agent-broker plan-gate {status,enable,disable,set-scheme}`: manage DB-backed apply plan gate without load_config()."""
     from agent_broker.db import (
@@ -511,7 +496,6 @@ def _cmd_plan_gate(ns: argparse.Namespace) -> int:
             settings["shared_rule_dictionary_path"] = resolved_shared_dict
         if scheme_arg is not None:
             settings["review_scheme"] = scheme_arg
-        baseline = _part1_baseline_payload(db, enabled=True, scheme=scheme_arg)
         enabled, shared_dict = db.set_plan_gate_settings(**settings)
         print(
             json.dumps(
@@ -520,7 +504,6 @@ def _cmd_plan_gate(ns: argparse.Namespace) -> int:
                     "enabled": enabled,
                     "shared_rule_dictionary_path": shared_dict,
                     "db_path": str(db_path),
-                    **baseline,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -534,7 +517,6 @@ def _cmd_plan_gate(ns: argparse.Namespace) -> int:
         blockers = _triple_on_blockers_after(db, scheme=str(scheme_arg))
         if blockers:
             return _err("plan-gate set-scheme triple 还不能开：" + "；".join(blockers))
-        baseline = _part1_baseline_payload(db, scheme=str(scheme_arg))
         db.set_plan_gate_scheme(str(scheme_arg))
         print(
             json.dumps(
@@ -544,7 +526,6 @@ def _cmd_plan_gate(ns: argparse.Namespace) -> int:
                     "enabled": enabled_now,
                     "shared_rule_dictionary_path": shared_dict_now,
                     "db_path": str(db_path),
-                    **baseline,
                 },
                 ensure_ascii=False,
                 indent=2,

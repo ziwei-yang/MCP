@@ -3619,14 +3619,21 @@ class BrokerDB:
             return _read_plan_gate_scheme_from_conn(conn)
 
     def set_plan_gate_scheme(self, scheme: str, *, now: float | None = None) -> str:
-        """Write the review scheme marker; it only matters while the total switch is on."""
+        """Write the review scheme marker; it only matters while the total switch is on.
+
+        If ``plan_gate.review_scheme`` is already ``'triple'`` and is written as ``'triple'``
+        again, keep the original ``updated_at`` so the initial triple enable timestamp is not
+        clobbered (plan T32g).
+        """
         if scheme not in PLAN_GATE_REVIEW_SCHEMES:
             raise ValueError(f"review scheme must be one of {PLAN_GATE_REVIEW_SCHEMES} (got {scheme!r})")
         ts = time.time() if now is None else now
         with self.immediate() as conn:
             conn.execute(
                 "INSERT INTO runtime_flags(key, value, updated_at) VALUES (?, ?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
+                "updated_at=CASE WHEN runtime_flags.value='triple' AND excluded.value='triple' "
+                "THEN runtime_flags.updated_at ELSE excluded.updated_at END",
                 (PLAN_GATE_REVIEW_SCHEME_FLAG_KEY, scheme, ts),
             )
         return scheme
@@ -3667,7 +3674,9 @@ class BrokerDB:
                     )
                 conn.execute(
                     "INSERT INTO runtime_flags(key, value, updated_at) VALUES (?, ?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
+                    "updated_at=CASE WHEN runtime_flags.value='triple' AND excluded.value='triple' "
+                    "THEN runtime_flags.updated_at ELSE excluded.updated_at END",
                     (PLAN_GATE_REVIEW_SCHEME_FLAG_KEY, review_scheme, ts),
                 )
             return _read_plan_gate_settings_from_conn(conn)

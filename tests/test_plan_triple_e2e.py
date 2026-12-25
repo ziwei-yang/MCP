@@ -1598,12 +1598,14 @@ def test_s2_col_flag_off_legacy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 
 
 def _enable_now(w: World) -> dict[str, Any]:
-    """打开三路，返回启用命令输出里补记基线的那一项。"""
+    """打开新审核，返回启用命令输出的 JSON（T32g 后不再含 part1_baseline）。"""
     w.seed_exams()
     buf = io.StringIO()
     with redirect_stdout(buf):
         assert w.gate("enable", scheme="triple") == 0
-    return json.loads(buf.getvalue())["part1_baseline"]
+    payload = json.loads(buf.getvalue())
+    assert "part1_baseline" not in payload
+    return payload
 
 
 def test_s2_in_flight_1_both_parts_passed_before_enable(world: World) -> None:
@@ -1640,18 +1642,14 @@ def test_s2_in_flight_2_part1_passed_part2_under_review(world: World) -> None:
 
 
 def test_s2_in_flight_3_part1_never_reviewed(world: World) -> None:
-    """状态 3：第 1 部分没审过就在做第 2 部分。启用后再送第 2 部分、合入都拦；补审第 1 部分三路通过后放行。"""
+    """状态 3（T32g 1A）：第 1 部分没审过、启用前已在做第 2 部分的老计划照旧放行：
+    合入只查第 2 部分（未收敛仍拦 review_not_converged），第 2 部分照常送审两路并合入，不倒追第 1 部分。"""
     w = world
     w.script = Script(legacy_reply=LEGACY_P1)
     assert w.submit(2).row["status"] == "not_converged"
     w.script = Script()
     tid, sha = w.write_task()
     _enable_now(w)
-    back = w.submit(2)
-    assert back.row["status"] == "part1_not_passed" and back.spawned == []
-    assert w.apply(tid, sha) == "part1_not_reviewed"
-    r1 = w.submit(1)
-    assert (r1.row["scheme"], r1.row["status"]) == ("triple", "converged"), r1.row["reason"]
     assert w.apply(tid, sha) == "review_not_converged"
     r2 = w.submit(2)
     assert (r2.row["scheme"], r2.row["status"]) == ("legacy", "converged")
@@ -1660,7 +1658,8 @@ def test_s2_in_flight_3_part1_never_reviewed(world: World) -> None:
 
 @pytest.mark.parametrize("last_round_converges", [True, False])
 def test_s2_in_flight_4_part1_under_review(world: World, last_round_converges: bool) -> None:
-    """状态 4：第 1 部分审到一半。正在跑的两路照常跑完：收敛照认；没收敛的，下一次送审进三路、轮次从 1 数。"""
+    """状态 4（T32g 1A）：第 1 部分审到一半。正在跑的两路照常跑完；未进 triple 前送第 2 部分和合入
+    照旧放行；一旦主动送审第 1 部分进入 triple（轮次从 1 数）且未通过，再送第 2 部分与合入按新门禁拦。"""
     w = world
     w.script = Script(legacy_reply=LEGACY_P1)
     assert w.submit(1).row["status"] == "not_converged"
@@ -1678,18 +1677,28 @@ def test_s2_in_flight_4_part1_under_review(world: World, last_round_converges: b
     w.script = Script()
     if last_round_converges:
         assert w.part_state(1) == prv.PART_STATE_PASSED
+        r2 = w.submit(2)
+        assert (r2.row["scheme"], r2.row["status"]) == ("legacy", "converged")
+        tid, sha = w.write_task()
+        assert w.apply(tid, sha) == "applied"
     else:
         assert w.part_state(1) == prv.PART_STATE_NOT_PASSED
-        assert w.submit(2).row["status"] == "part1_not_passed"
+        # 尚未走过 scheme='triple' 审第 1 部分：1A 放行第 2 部分送审与合入。
+        r2 = w.submit(2)
+        assert (r2.row["scheme"], r2.row["status"]) == ("legacy", "converged")
+        tid, sha = w.write_task()
+        assert w.apply(tid, sha) == "applied"
+        # 一旦主动送审第 1 部分进入 triple 且未通过，第 2 部分送审和合入按新门禁拦截，通过后放行。
         w.script = Script(adv_violations={"57": S_BAD})
         t1 = w.submit(1)
         assert (t1.row["scheme"], t1.row["status"], t1.row["round_no"]) == ("triple", "not_converged", 1)
+        assert w.submit(2).row["status"] == "part1_not_passed"
+        _apply._commit_all(w.code_repo)
+        tid2, sha2 = w.write_task("print('after_triple_p1')\n")
+        assert w.apply(tid2, sha2) == "part1_not_converged"
         w.script = Script()
         assert w.submit(1).row["status"] == "converged"
-    r2 = w.submit(2)
-    assert (r2.row["scheme"], r2.row["status"]) == ("legacy", "converged")
-    tid, sha = w.write_task()
-    assert w.apply(tid, sha) == "applied"
+        assert w.apply(tid2, sha2) == "applied"
 
 
 def test_unmarked_part1_converged_after_u0_then_part2_added_passes_after_enable(world: World) -> None:
@@ -1701,8 +1710,7 @@ def test_unmarked_part1_converged_after_u0_then_part2_added_passes_after_enable(
     r1 = w.submit(1)
     assert r1.row["status"] == "converged" and r1.row["part1_sha256"] is None
     w.write_plan(unmarked)
-    baseline = _enable_now(w)
-    assert baseline["filled"] == [] and "结束标记" in baseline["skipped"][0]["reason"]
+    _enable_now(w)
     r2 = w.submit(2)
     assert (r2.row["scheme"], r2.row["status"]) == ("legacy", "converged"), r2.row["reason"]
     tid, sha = w.write_task()
@@ -1710,12 +1718,15 @@ def test_unmarked_part1_converged_after_u0_then_part2_added_passes_after_enable(
 
 
 def test_s2_in_flight_6_refused_part2_does_not_void_converged_part2(world: World) -> None:
-    """在途 6：第 2 部分启用前已收敛、第 1 部分没审过，先误送一次第 2 部分被退回；
+    """在途 6：第 2 部分启用前已收敛，启用后走过 triple 第 1 部分未通过时误送一次第 2 部分被退回；
     补审通过第 1 部分、正文没变时，原来那条第 2 部分收敛记录还算数。"""
     w = world
     r2 = w.submit(2)
     assert r2.row["status"] == "converged"
     _enable_now(w)
+    w.script = Script(adv_violations={"57": S_BAD})
+    assert w.submit(1).row["status"] == "not_converged"
+    w.script = Script()
     assert w.submit(2).row["status"] == "part1_not_passed"
     assert w.submit(1).row["status"] == "converged"
     tid, sha = w.write_task()
@@ -1726,19 +1737,19 @@ def test_s2_in_flight_6_refused_part2_does_not_void_converged_part2(world: World
 
 
 def test_s2_in_flight_7_baseline_catches_part1_change_after_enable(world: World) -> None:
-    """在途 7：带结束标记、启用时补记过基线的计划，启用后改了第 1 部分查得出来。"""
+    """在途 7（T32g 1A）：启用前两路审过、旧代码没存指纹的计划，启用时不再补记基线；
+    启用后改了正文时合入由第 2 部分正文核对拦住（body_changed_after_review），第 2 部分照常可送审。"""
     w = world
     for part in (1, 2):
         assert w.submit(part).row["status"] == "converged"
     with w.db.immediate() as conn:  # U0 之前旧代码审的：没有方案、没有指纹
         conn.execute("UPDATE plan_reviews SET scheme=NULL, part1_sha256=NULL, body_norm_sha256=NULL")
-    baseline = _enable_now(w)
-    assert [item["plan"] for item in baseline["filled"]] == [str(w.plan.resolve())]
+    _enable_now(w)
     assert w.part_state(1) == prv.PART_STATE_PASSED
     w.write_plan(plan_text(purpose=(S_BAD_CHANGED, S_THIRD)))
     tid, sha = w.write_task()
-    assert w.apply(tid, sha) == "part1_changed_after_review"
-    assert w.submit(2).row["status"] == "part1_not_passed"
+    assert w.apply(tid, sha) == "body_changed_after_review"
+    assert w.submit(2).row["status"] == "converged"
 
 
 def test_s2_col_flag_on_new_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
