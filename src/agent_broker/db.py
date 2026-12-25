@@ -3277,23 +3277,6 @@ class BrokerDB:
         ).fetchone()
         return int(found["id"]) if found is not None and found["id"] is not None else 0
 
-    def current_cycle_round(self, plan_repo_root: str, plan_rel_path: str, plan_part: int) -> int:
-        """The newest counted round of this plan part since it last passed; 0 before the first one ends.
-
-        Same counting as finalize_triple_round: multi-lane forward/adversary rounds only, and a pass
-        starts the count again (plan 4.9).
-        """
-        plan = (str(plan_repo_root), str(plan_rel_path), int(plan_part))
-        with self.readonly() as conn:
-            row = conn.execute(
-                "SELECT MAX(round_no) AS n FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? "
-                "AND plan_part=? AND scheme='triple' AND id>COALESCE(("
-                "SELECT MAX(id) FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
-                "AND scheme='triple' AND status='converged'), 0)",
-                (*plan, *plan),
-            ).fetchone()
-        return int(row["n"] or 0)
-
     def finalize_triple_round(
         self,
         task_id: str,

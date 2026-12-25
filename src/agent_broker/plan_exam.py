@@ -12,13 +12,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import math
-import os
 from pathlib import Path
 import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
-import uuid
 
-from agent_broker import plan_lanes as pl
 from agent_broker import plan_text
 from agent_broker import plan_triple
 from agent_broker import rule_book as rb
@@ -46,7 +43,6 @@ KIND_MUST_CATCH = "must_catch"  # 该判出来的题
 KIND_QUALIFIED = "qualified"  # 合格的题
 
 RESULT_FILE_NAME = "results.json"
-RECHECK_FILE_NAME = "pending_recheck.json"
 
 
 class ExamDataError(ValueError):
@@ -94,27 +90,12 @@ class Paper:
     answer_path: Path
     part: int = 1
     title: str = ""
-    # 反方：该判出来的每一条（编号 + 位置）。
-    expected: tuple[Mapping[str, Any], ...] = ()
-    # 正向：埋下的漏洞。
-    flaws: tuple[Mapping[str, Any], ...] = ()
     # 程序题：该不该退回、退回原因。
     program: Mapping[str, Any] = field(default_factory=dict)
-    # 这份答案引用的规则编号和那一版正文的指纹（仅历史记录，不再拦截程序题）。
-    rules: Mapping[str, str] = field(default_factory=dict)
-    needs_confirmation: bool = False
-    confirmations: tuple[Mapping[str, Any], ...] = ()
 
     @property
     def qualified(self) -> bool:
         return self.kind == KIND_QUALIFIED
-
-    def confirmed_families(self) -> set[str]:
-        return {str(c.get("family") or "") for c in self.confirmations if c.get("family")}
-
-    def lacks_confirmation(self) -> bool:
-        """要确认的题，还没有两个不同家族各看过一遍。"""
-        return self.needs_confirmation and len(self.confirmed_families()) < 2
 
 
 def default_exam_dir() -> Path:
@@ -150,12 +131,7 @@ def _load_answer_file(path: Path, questions_dir: Path) -> Paper:
         answer_path=path,
         part=int(data.get("part") or 1),
         title=str(data.get("title") or ""),
-        expected=tuple(dict(x) for x in (data.get("expected") or []) if isinstance(x, dict)),
-        flaws=tuple(dict(x) for x in (data.get("flaws") or []) if isinstance(x, dict)),
         program=dict(data.get("program") or {}),
-        rules={str(k): str(v) for k, v in dict(data.get("rules") or {}).items()},
-        needs_confirmation=bool(data.get("needs_confirmation")),
-        confirmations=tuple(dict(x) for x in (data.get("confirmations") or []) if isinstance(x, dict)),
     )
 
 
@@ -180,21 +156,6 @@ def load_papers(exam_dir: Path | str | None = None) -> list[Paper]:
 def papers_for_lane(papers: Iterable[Paper], lane: str) -> list[Paper]:
     wanted = _LANE_ALIASES.get(lane, lane)
     return [p for p in papers if p.lane == wanted]
-
-
-def stale_rule_refs(paper: Paper, book: rb.RuleBook | None) -> list[str]:
-    """这份答案引用的规则里，哪些编号没了、哪些正文改过（指纹对不上）。仅作参考检查，不拦截程序题。"""
-    if book is None:
-        return []
-    problems: list[str] = []
-    by_id = {str(rule_id): rule for rule_id, rule in book.rules.items()}
-    for rule_id, fingerprint in sorted(paper.rules.items()):
-        rule = by_id.get(str(rule_id))
-        if rule is None:
-            problems.append(f"第 {rule_id} 条在这一版规则里没有了")
-        elif str(rule.body_hash) != str(fingerprint):
-            problems.append(f"第 {rule_id} 条的正文改过")
-    return problems
 
 
 # --------------------------------------------------------------------------
@@ -231,21 +192,6 @@ class PaperScore:
         }
 
 
-def _quotes_overlap(expected_quotes: Sequence[str], given_quotes: Sequence[str]) -> bool:
-    """回答引的计划原句有没有落在标准答案的位置上：一句包含另一句就算对上。"""
-    for want in expected_quotes:
-        want_norm = pl.norm(str(want))
-        if not want_norm:
-            continue
-        for got in given_quotes:
-            got_norm = pl.norm(str(got))
-            if len(got_norm) < pl.MIN_QUOTE_CHARS and got_norm != want_norm:
-                continue
-            if got_norm and (got_norm in want_norm or want_norm in got_norm):
-                return True
-    return False
-
-
 def score_program_paper(paper: Paper, text: str, *, limit: int | None = None) -> PaperScore:
     """程序题：该退回的退回且原因对，合格的一处不报。不用模型。"""
     report = plan_text.evaluate_part1(text, limit=limit)
@@ -274,79 +220,6 @@ def score_program_paper(paper: Paper, text: str, *, limit: int | None = None) ->
     for want in paper.program.get("problems") or []:
         if str(want) not in got_problems:
             score.misses.append(f"没查出结构问题 {want}")
-    if score.misses:
-        score.passed = False
-        score.reason = "；".join(score.misses)
-    return score
-
-
-def _violations(answers: Mapping[str, pl.RuleAnswer]) -> list[pl.RuleAnswer]:
-    return [a for a in answers.values() if a.verdict == pl.VERDICT_VIOLATION]
-
-
-def score_adversary_paper(
-    paper: Paper,
-    answers: Mapping[str, pl.RuleAnswer],
-    *,
-    answer_count: int = 0,
-) -> PaperScore:
-    """反方题：判违反的编号要对，计划原句要落在标准答案的位置上。"""
-    score = PaperScore(
-        paper=paper.paper, lane=LANE_ADVERSARY, kind=paper.kind, answer_count=int(answer_count)
-    )
-    violations = _violations(answers)
-    if paper.kind == KIND_QUALIFIED:
-        score.false_positives = len(violations)
-        score.false_positive_items = [f"{a.id}：{a.reason or a.missing or '判成违反'}" for a in violations]
-        return score
-    for item in paper.expected:
-        rule_id = str(item.get("rule_id") or "")
-        answer = answers.get(rule_id)
-        if answer is None or answer.verdict != pl.VERDICT_VIOLATION:
-            score.misses.append(f"第 {rule_id} 条没判成违反")
-            continue
-        if item.get("missing"):
-            if not str(answer.missing or "").strip():
-                score.misses.append(f"第 {rule_id} 条判了违反，但没写明没写的是什么")
-            continue
-        quotes = [str(q) for q in (item.get("quotes") or [])]
-        if not _quotes_overlap(quotes, answer.plan_quotes):
-            score.misses.append(f"第 {rule_id} 条判了违反，但引的原句不在标准答案的位置上")
-    if score.misses:
-        score.passed = False
-        score.reason = "；".join(score.misses)
-    return score
-
-
-def score_forward_paper(
-    paper: Paper,
-    answers: Mapping[str, pl.RuleAnswer],
-    findings: Mapping[str, pl.Finding],
-) -> PaperScore:
-    """正向题：提出的 P0 或 P1 要指到埋下的漏洞；合格题里误报的 P0、P1 和违反按条数算。"""
-    score = PaperScore(paper=paper.paper, lane=LANE_FORWARD, kind=paper.kind)
-    serious = [f for f in findings.values() if f.level in ("P0", "P1")]
-    if paper.kind == KIND_QUALIFIED:
-        violations = _violations(answers)
-        score.false_positives = len(serious) + len(violations)
-        score.false_positive_items = [f"{f.level}：{f.what}" for f in serious] + [
-            f"{a.id}：判成违反" for a in violations
-        ]
-        return score
-    for index, flaw in enumerate(paper.flaws, start=1):
-        quotes = [str(q) for q in (flaw.get("quotes") or [])]
-        keywords = [str(k) for k in (flaw.get("keywords") or []) if str(k).strip()]
-        hit = False
-        for finding in serious:
-            if quotes and _quotes_overlap(quotes, finding.plan_quotes):
-                hit = True
-                break
-            said = pl.norm(" ".join([finding.what, finding.trigger, finding.effect]))
-            if keywords and all(pl.norm(k) in said for k in keywords):
-                hit = True
-                break
-        if not hit:
-            score.misses.append(f"第 {index} 个埋下的漏洞没有 P0 或 P1 指到")
     if score.misses:
         score.passed = False
         score.reason = "；".join(score.misses)
@@ -638,14 +511,6 @@ def all_keys(conn: Any, *, version: str | None = None) -> list[ExamKey]:
     return [ExamKey(str(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in rows]
 
 
-def all_verdicts(conn: Any, limits: FalsePositiveLimits, *, version: str | None = None) -> list[Verdict]:
-    return [
-        model_verdict(conn, key, limits)
-        for key in all_keys(conn, version=version)
-        if key.lane != LANE_PROGRAM
-    ]
-
-
 def program_status(conn: Any, *, version: str | None = None) -> dict[str, Any]:
     """程序题最近一次本地诊断的成绩：是不是全过、是不是跑全了。"""
     key = program_key(version)
@@ -683,52 +548,6 @@ def exam_state_dir(state_dir: Path | str) -> Path:
 def result_file_path(state_dir: Path | str) -> Path:
     """历史结果文件在状态目录里的位置。"""
     return exam_state_dir(state_dir) / RESULT_FILE_NAME
-
-
-def _write_json_atomic(path: Path, payload: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, path)
-
-
-def read_pending_recheck(state_dir: Path | str) -> dict[str, Any]:
-    try:
-        data = json.loads((exam_state_dir(state_dir) / RECHECK_FILE_NAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def update_pending_recheck(
-    state_dir: Path | str,
-    papers: Iterable[Paper],
-    book: rb.RuleBook | None,
-    *,
-    now: float | None = None,
-) -> dict[str, list[str]]:
-    """拿这一版规则正文比一遍答案指纹（仅作参考工具，不再拦截程序题）。"""
-    if book is None:
-        return {}
-    ts = time.time() if now is None else float(now)
-    stale: dict[str, list[str]] = {}
-    for paper in papers:
-        problems = stale_rule_refs(paper, book)
-        if problems:
-            stale[paper.paper] = problems
-    known = read_pending_recheck(state_dir)
-    checked = {p.paper for p in papers}
-    merged = {no: info for no, info in known.items() if no not in checked}
-    for paper_no, problems in stale.items():
-        old = known.get(paper_no) if isinstance(known.get(paper_no), dict) else {}
-        merged[paper_no] = {
-            "problems": problems,
-            "rules_commit": book.commit,
-            "marked_at": old.get("marked_at") or ts,
-        }
-    if merged != known:
-        _write_json_atomic(exam_state_dir(state_dir) / RECHECK_FILE_NAME, merged)
-    return stale
 
 
 def load_exam_book(rules_repo: Path | str, rules_ref: str | None) -> rb.RuleBook:
@@ -780,7 +599,6 @@ def run_program_exam(
     return {
         "period_start": period,
         "papers": rows,
-        "pending_recheck": {},
         "all_passed": bool(rows) and all(r["passed"] for r in rows),
     }
 
@@ -814,7 +632,6 @@ def exam_status(
     *,
     state_dir: Path | str,
     settings: Any = None,
-    papers: Sequence[Paper] | None = None,
 ) -> dict[str, Any]:
     """`plan-exam status` 的内容：只读汇总程序题记录与库里已有历史题库成绩（均仅供参考，不拦启用）。"""
     limits = FalsePositiveLimits.from_settings(settings)
@@ -837,29 +654,17 @@ def exam_status(
                     "failed_starts": due.get("failed_starts"),
                 }
             )
-    listed = list(papers) if papers is not None else []
     return {
         "taskbook_version": taskbook_version(),
         "program": program,
         "result_file": _read_result_file_summary(state_dir),
         "models": models,
-        "papers_without_two_family_confirmation": sorted(p.paper for p in listed if p.lacks_confirmation()),
         "false_positive_limits": {
             "adversary_per_hundred": limits.adversary_per_hundred,
             "forward_per_pass": limits.forward_per_pass,
             "checker_per_pass": limits.checker_per_pass,
         },
     }
-
-
-def _format_ts(ts: Any) -> str:
-    try:
-        val = float(ts)
-    except (TypeError, ValueError):
-        return "-"
-    if val <= 0:
-        return "-"
-    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(val))
 
 
 def format_status(status: Mapping[str, Any]) -> str:
@@ -883,7 +688,4 @@ def format_status(status: Mapping[str, Any]) -> str:
         rf = status.get("result_file")
         if isinstance(rf, Mapping) and rf.get("results_count"):
             lines.append(f"历史成绩文件（仅供参考，不影响启用或选路）：{rf.get('path')}（{rf.get('results_count')} 条记录）")
-    unconfirmed = status.get("papers_without_two_family_confirmation") or []
-    if unconfirmed:
-        lines.append("还没有两个不同家族确认的题：" + "、".join(unconfirmed))
     return "\n".join(lines)

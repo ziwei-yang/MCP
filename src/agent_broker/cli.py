@@ -933,18 +933,18 @@ def _cmd_plan_exam(ns: argparse.Namespace) -> int:
     settings, _warnings = load_plan_review_settings(_cli_plan_review_settings_path())
     action = ns.exam_cmd
 
+    if action == "status":
+        if not (sdir / "state.db").is_file():
+            return _err(f"这个状态目录里没有库：{sdir}")
+        status = px.exam_status(BrokerDB(sdir / "state.db"), state_dir=sdir, settings=settings)
+        print(json.dumps(status, ensure_ascii=False))
+        print(px.format_status(status))
+        return 0
+
     try:
         papers = px.load_papers(getattr(ns, "exam_dir", None))
     except px.ExamDataError as exc:
         return _err(str(exc))
-
-    if action == "status":
-        if not (sdir / "state.db").is_file():
-            return _err(f"这个状态目录里没有库：{sdir}")
-        status = px.exam_status(BrokerDB(sdir / "state.db"), state_dir=sdir, settings=settings, papers=papers)
-        print(json.dumps(status, ensure_ascii=False))
-        print(px.format_status(status))
-        return 0
 
     book = None
     if getattr(ns, "rules_ref", None):

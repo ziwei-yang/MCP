@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -85,11 +84,21 @@ class Clock:
 
 
 def test_packaged_program_paper_count_and_five_kinds_covered() -> None:
-    """随包带的 20 份程序题完整，且精确覆盖 T32a 全部 5 个内部键；旧核对题已删除。"""
+    """随包带的 20 份程序题完整，且精确覆盖 T32a 全部 5 个内部键；旧核对题与虚构零售题库已删除。"""
     exam_dir = px.default_exam_dir()
-    assert not (exam_dir / "answers" / "checker").exists()
-    assert not (exam_dir / "questions" / "checker").exists()
-    assert all(p.lane != "checker" for p in px.load_papers())
+    for removed in (
+        exam_dir / "answers" / "checker",
+        exam_dir / "questions" / "checker",
+        exam_dir / "answers" / "adversary",
+        exam_dir / "questions" / "adversary",
+        exam_dir / "answers" / "forward",
+        exam_dir / "questions" / "forward",
+        exam_dir / "questions" / "plans",
+    ):
+        assert not removed.exists(), removed
+    loaded = px.load_papers()
+    assert len(loaded) == 20
+    assert all(p.lane == px.LANE_PROGRAM for p in loaded)
     assert len(_PACKAGED_PROGRAM_PAPERS) == 20
     violation_kinds = [
         paper.program["kinds"][0]
@@ -100,7 +109,7 @@ def test_packaged_program_paper_count_and_five_kinds_covered() -> None:
 
 
 def test_historical_checker_exam_rows_still_readable_in_status(tmp_path: Path) -> None:
-    """删掉旧核对题文件后，旧库里已有的 lane='checker' 历史成绩行仍能只读展示不报错。"""
+    """删掉旧题库文件后，旧库里已有的 lane='checker' 历史成绩行仍能只读展示不报错。"""
     db = _db(tmp_path, "legacy_checker")
     state_dir = tmp_path / "legacy_checker"
     period = 1_700_000_000.0
@@ -122,11 +131,13 @@ def test_historical_checker_exam_rows_still_readable_in_status(tmp_path: Path) -
             "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (*key.as_tuple(), period, period, period, period),
         )
-    status = px.exam_status(db, state_dir=state_dir, settings=SETTINGS, papers=px.load_papers())
+    status = px.exam_status(db, state_dir=state_dir, settings=SETTINGS)
     assert len(status["models"]) == 1
     assert status["models"][0]["lane"] == "checker" and status["models"][0]["passed"] is True
+    assert set(status.keys()) == {"taskbook_version", "program", "result_file", "models", "false_positive_limits"}
     rendered = px.format_status(status)
     assert "checker／glm／glm-legacy：考过" in rendered
+    assert "还没有两个不同家族确认的题" not in rendered
     assert "核对通过" not in pl.TABLE_ROWS_ZH[pl.ROW_WAIVED]
     assert "核对没通过" not in pl.TABLE_ROWS_ZH[pl.ROW_WAIVE_NOT_CONFIRMED]
 
@@ -172,7 +183,7 @@ def test_program_exam_not_blocked_by_rule_text_change(tmp_path: Path) -> None:
     )
     assert out["all_passed"] is True
     assert len(out["papers"]) == 20
-    assert out["pending_recheck"] == {}
+    assert set(out.keys()) == {"period_start", "papers", "all_passed"}
 
 
 # ------------------------------------------------------------------ 启用检查与 plan-exam CLI（T32e）
@@ -284,64 +295,6 @@ def test_exam_tasks_excluded_everywhere_in_analytics() -> None:
         "EXCLUDED_ORIGINS: frozenset[str] = frozenset({BENCHMARK_ORIGIN, PLAN_EXAM_ORIGIN})",
     ]
     assert not re.search(r"origin\s*=\s*\?", source)
-
-
-def test_papers_without_two_family_confirmation_listed(tmp_path: Path) -> None:
-    """未获两个不同家族确认的历史题在 status 中列出；同一个家族看两遍不算。"""
-    bank = px.load_papers()
-    needing = sorted(p.paper for p in bank if p.needs_confirmation)
-    assert needing
-    status = px.exam_status(_db(tmp_path, "bank"), state_dir=tmp_path / "bank", settings=SETTINGS, papers=bank)
-    assert status["papers_without_two_family_confirmation"] == needing
-    assert "还没有两个不同家族确认的题：" + "、".join(needing) in px.format_status(status)
-
-    first = next(p for p in bank if p.paper == needing[0])
-    same_family = replace(first, confirmations=({"family": "glm"}, {"family": "glm"}))
-    two_families = replace(first, confirmations=({"family": "glm"}, {"family": "minimax"}))
-    rest = [p for p in bank if p.paper != first.paper]
-    assert (
-        px.exam_status(_db(tmp_path, "bank"), state_dir=tmp_path / "bank", settings=SETTINGS, papers=[same_family, *rest])[
-            "papers_without_two_family_confirmation"
-        ]
-        == needing
-    )
-    assert (
-        px.exam_status(_db(tmp_path, "bank"), state_dir=tmp_path / "bank", settings=SETTINGS, papers=[two_families, *rest])[
-            "papers_without_two_family_confirmation"
-        ]
-        == needing[1:]
-    )
-
-
-def test_adversary_and_forward_scoring_helpers() -> None:
-    """随包带的反方、正向历史题判分辅助函数仍能正常校验标准答案。"""
-    bank = px.load_papers()
-    for paper in px.papers_for_lane(bank, "adversary"):
-        if paper.qualified:
-            assert px.score_adversary_paper(paper, {}).false_positives == 0
-            continue
-        answers = {}
-        for item in paper.expected:
-            rid = str(item["rule_id"])
-            if item.get("missing"):
-                answers[rid] = pl.RuleAnswer(
-                    id=rid, verdict=pl.VERDICT_VIOLATION, rule_quote="规则原句", missing=str(item["missing_what"])
-                )
-            else:
-                answers[rid] = pl.RuleAnswer(
-                    id=rid, verdict=pl.VERDICT_VIOLATION, rule_quote="规则原句", plan_quotes=(str(item["quotes"][0]),)
-                )
-        assert px.score_adversary_paper(paper, answers).passed, paper.paper
-
-    for paper in px.papers_for_lane(bank, "forward"):
-        if paper.qualified:
-            assert px.score_forward_paper(paper, {}, {}).false_positives == 0
-            continue
-        findings = {
-            str(n): pl.Finding(level="P1", plan_quotes=(str(flaw["quotes"][0]),), what=f"漏洞{n}")
-            for n, flaw in enumerate(paper.flaws)
-        }
-        assert px.score_forward_paper(paper, {}, findings).passed, paper.paper
 
 
 # ------------------------------------------------------------------ 规则库不完整、通知截断与 plan-review notice

@@ -2570,3 +2570,76 @@ def test_fallback_to_legacy_and_reenable_still_blocks_new_plan_with_non_outcome_
     assert pr_row is not None
     gate_res = ps.gate_submission(svc.db, task=task, turn=turn, pr=pr_row, settings=PlanReviewSettings())
     assert (gate_res.ok, gate_res.status) == (False, "part1_not_passed")
+
+
+def test_pre_enable_plan_stays_allowed_after_part1_precheck_rejection_but_blocks_after_real_verdict(
+    tmp_path: Path,
+) -> None:
+    """启用前已在做的老计划：第 1 部分送审被程序当场退回后，送第 2 部分和合入仍照旧放行；
+    一旦真审出结果且没通过（not_converged / needs_user），送第 2 部分和合入都拦。"""
+    from agent_broker import plan_submission as ps
+    from agent_broker import user_quotes as uq
+    from agent_broker.config import PlanReviewSettings
+    from agent_broker.plan_review import is_pre_enable_in_flight_plan
+
+    svc, repo, plan_repo = _dual_service(tmp_path)
+    root = str(plan_repo.resolve())
+    rel = "wip/old_precheck_reject/plan.md"
+    plan = _write_triple_plan(plan_repo / rel)
+    _record_plan_review_round(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2)
+
+    svc.db.set_plan_gate_scheme("triple")
+    assert _verdict(svc, plan_repo, plan) is None
+
+    # 启用后送审一次第 1 部分，被程序当场退回（未派任何模型，行上已写 scheme='triple'）。
+    rt_rej, _ = _record_review_row(
+        svc, plan_path=plan, base_repo_root=plan_repo, plan_part=1, status="precheck_rejected"
+    )
+    assert _review_row_scheme(svc, rt_rej) == "triple"
+
+    # 仍算启用前已在途：plan-review status 标明放行、合入照旧放行、再送第 2 部分照旧放行。
+    with svc.db.readonly() as conn:
+        assert is_pre_enable_in_flight_plan(conn, root, rel) is True
+        overview = uq.status_overview(conn, plan=str(plan))
+    part1_entry = next(p for p in overview["parts"] if p["part"] == 1)
+    assert part1_entry.get("pre_enable_in_flight") is True
+    assert any("启用前已在做，照旧放行" in line for line in overview["lines"])
+
+    assert _verdict(svc, plan_repo, plan) is None
+    tid, sha, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('v2')\n"})
+    res = svc.worktree_action(
+        tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(plan)]
+    )
+    assert res["status"] == "applied"
+
+    rt_p2, turn_p2 = _record_review_row(
+        svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2, status="pending"
+    )
+    task, turn = svc.db.get_task_and_turn(rt_p2, turn_p2)
+    pr_row = svc.db.get_plan_review(rt_p2, turn_p2)
+    assert pr_row is not None
+    gate_ok = ps.gate_submission(svc.db, task=task, turn=turn, pr=pr_row, settings=PlanReviewSettings())
+    assert gate_ok.ok is True and gate_ok.detail.get("pre_enable_in_flight") is True
+
+    # 新一轮第 2 部分收敛后，仍照旧放行；一旦第 1 部分真审出结果且没通过（not_converged），
+    # 不再算启用前已在途，送第 2 部分和合入都被拦。
+    _record_plan_review_round(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2)
+    assert _verdict(svc, plan_repo, plan) is None
+
+    _record_review_row(
+        svc, plan_path=plan, base_repo_root=plan_repo, plan_part=1, status="not_converged"
+    )
+    with svc.db.readonly() as conn:
+        assert is_pre_enable_in_flight_plan(conn, root, rel) is False
+        overview2 = uq.status_overview(conn, plan=str(plan))
+    assert not any("启用前已在做，照旧放行" in line for line in overview2["lines"])
+    assert _verdict(svc, plan_repo, plan) == "part1_not_converged"
+
+    rt_p2b, turn_p2b = _record_review_row(
+        svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2, status="pending"
+    )
+    task2, turn2 = svc.db.get_task_and_turn(rt_p2b, turn_p2b)
+    pr_row2 = svc.db.get_plan_review(rt_p2b, turn_p2b)
+    assert pr_row2 is not None
+    gate_block = ps.gate_submission(svc.db, task=task2, turn=turn2, pr=pr_row2, settings=PlanReviewSettings())
+    assert (gate_block.ok, gate_block.status) == (False, "part1_not_passed")

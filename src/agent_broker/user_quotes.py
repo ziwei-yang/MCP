@@ -196,36 +196,6 @@ class QuoteOutcome:
 
 
 # ---------------------------------------------------------------------------
-# 同一处（4.10）
-# ---------------------------------------------------------------------------
-
-
-def finding_place(row: Mapping[str, Any], text: str = "") -> str:
-    """一条问题的「同一处」定位串。
-
-    写进 plan_findings 的行都带着 locator（T12 用 plan_text.quote_place / missing_place 写的），
-    直接用它。没存 locator 的行，照同一套函数现算；认不准时返回空串。
-    """
-    locator = str(row.get("locator") or "").strip()
-    if locator:
-        return locator
-    rule = row.get("rule_id")
-    quote = str(row.get("plan_quote") or "").strip()
-    if quote:
-        sections = pl.quote_sections(text, quote)
-        if len(sections) != 1 or not pl.quote_found(quote, text):
-            return ""
-        return pt.quote_place(rule if rule is not None else "", quote, sections[0])
-    missing = str(row.get("missing_content") or "").strip()
-    return pt.missing_place(rule if rule is not None else "", missing) if missing else ""
-
-
-def same_spot(a: Mapping[str, Any], b: Mapping[str, Any], text_a: str = "", text_b: str = "") -> bool:
-    """两条问题是不是同一处：把两行各自变成定位串，交给 plan_text.same_place 判。"""
-    return pt.same_place(finding_place(a, text_a), finding_place(b, text_b))
-
-
-# ---------------------------------------------------------------------------
 # 库：读 / 写
 # ---------------------------------------------------------------------------
 
@@ -795,7 +765,9 @@ def status_overview(
                 if _plan_matches(str(plan), str(row["plan_repo_root"]), str(row["plan_rel_path"]))
             }
         )
+        triple_on = _is_triple(conn)
         for root, rel in idents:
+            pre_enable = triple_on and pr.is_pre_enable_in_flight_plan(conn, root, rel)
             for part in (1, 2):
                 state = pr.query_plan_part_state(conn, root, rel, 1) if part == 1 else _part2_state(conn, root, rel)
                 record = state.record or {}
@@ -817,20 +789,28 @@ def status_overview(
                         (root, rel, part, pr.OBJECTION_STATUS_PENDING, pr.OBJECTION_STATUS_TO_USER),
                     ).fetchall()
                 ]
-                parts.append(
-                    {
-                        "plan_repo_root": root,
-                        "plan_rel_path": rel,
-                        "part": part,
-                        "state": state.state,
-                        "reason": state.reason,
-                        "verdict_review_id": record.get("id"),
-                        "verdict_status": record.get("status"),
-                        "open_findings": findings,
-                        "pending_objections": objections,
-                    }
-                )
-                lines.append(f"{rel} 第 {part} 部分：{_PART_STATE_ZH.get(state.state, state.state)}（{state.reason}）")
+                pre_enable_part1 = part == 1 and pre_enable
+                part_entry: dict[str, Any] = {
+                    "plan_repo_root": root,
+                    "plan_rel_path": rel,
+                    "part": part,
+                    "state": state.state,
+                    "reason": state.reason,
+                    "verdict_review_id": record.get("id"),
+                    "verdict_status": record.get("status"),
+                    "open_findings": findings,
+                    "pending_objections": objections,
+                }
+                if pre_enable_part1:
+                    part_entry["pre_enable_in_flight"] = True
+                parts.append(part_entry)
+                if pre_enable_part1:
+                    lines.append(
+                        f"{rel} 第 {part} 部分：{_PART_STATE_ZH.get(state.state, state.state)}"
+                        f"（{state.reason}；启用前已在做，照旧放行）"
+                    )
+                else:
+                    lines.append(f"{rel} 第 {part} 部分：{_PART_STATE_ZH.get(state.state, state.state)}（{state.reason}）")
                 for f in findings:
                     mark = "交使用者" if f["status"] == FINDING_STATUS_TO_USER else "未处理"
                     rule = f"第 {f['rule_id']} 条" if f["rule_id"] is not None else "没有编号"

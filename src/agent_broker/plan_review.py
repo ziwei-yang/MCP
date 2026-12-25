@@ -927,9 +927,9 @@ def _evaluate_part1_for_apply(
 ) -> tuple[str, str] | None:
     """开着新审核时，合入前先查第 1 部分（计划 T15、T28、T32g）。
 
-    启用前已在途、且尚未走过 ``scheme='triple'`` 审第 1 部分的旧计划照旧放行（1A），直接继续走
-    原有第 2 部分合入检查，不倒回去补审第 1 部分。启用后新建的计划与已进入多路正反审核的计划仍严格
-    按 ``query_plan_part_state`` 拦。
+    启用前已在途、且尚未在 ``scheme='triple'`` 下审出第 1 部分真实结果的旧计划照旧放行（1A），
+    直接继续走原有第 2 部分合入检查，不倒回去补审第 1 部分（被程序当场退回、未派模型的记录不算）。
+    启用后新建的计划与已在多路正反审核下审出第 1 部分结果的计划仍严格按 ``query_plan_part_state`` 拦。
 
     放行返回 ``None``，并把核对用的记录写进 ``plan_entry``；拦下返回 ``(原因代码, 提示文字)``。
     """
@@ -2017,7 +2017,10 @@ def is_pre_enable_in_flight_plan(
 ) -> bool:
     """Whether a plan was already in-flight before ``triple`` was enabled (plan T32g, 1A).
 
-    True iff the plan has never entered ``scheme='triple'`` for Part 1, AND either:
+    True iff the plan has never received a real multi-lane review outcome
+    (``status IN ('converged', 'not_converged', 'needs_user')``) under ``scheme='triple'``
+    for Part 1 (program-rejected rows like ``precheck_rejected`` that dispatched no models
+    do not count), AND either:
     1. ``plan_reviews`` has any pre-enable row with a real review outcome for
        ``(plan_repo_root, plan_rel_path)`` with ``created_at < enabled_at``,
        ``(scheme IS NULL OR scheme='legacy')``, and
@@ -2032,7 +2035,8 @@ def is_pre_enable_in_flight_plan(
     has_triple_part1 = (
         conn.execute(
             "SELECT 1 FROM plan_reviews "
-            "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=1 AND scheme=? LIMIT 1",
+            "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=1 AND scheme=? "
+            "AND status IN ('converged', 'not_converged', 'needs_user') LIMIT 1",
             (plan_repo_root, plan_rel_path, REVIEW_SCHEME_TRIPLE),
         ).fetchone()
         is not None
@@ -2093,19 +2097,6 @@ def is_pre_enable_in_flight_plan(
             ):
                 return True
     return False
-
-
-def first_plan_review_row(
-    conn: sqlite3.Connection,
-    plan_repo_root: str,
-    plan_rel_path: str,
-) -> dict[str, Any] | None:
-    """The first review row ever written for this plan file (lowest id)."""
-    row = conn.execute(
-        "SELECT * FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? ORDER BY id ASC LIMIT 1",
-        (plan_repo_root, plan_rel_path),
-    ).fetchone()
-    return dict(row) if row is not None else None
 
 
 def scheme_for_plan(

@@ -176,7 +176,10 @@ def test_plan_reviewed_before_enable_stays_legacy(tmp_path: Path) -> None:
     db.set_plan_gate_settings(enabled=True)
     db.set_plan_gate_scheme("triple")
     with db.readonly() as conn:
-        first = pr.first_plan_review_row(conn, REPO, REL)
+        first = conn.execute(
+            "SELECT scheme FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? ORDER BY id ASC LIMIT 1",
+            (REPO, REL),
+        ).fetchone()
         assert first is not None
         assert first["scheme"] is None
         assert pr.scheme_for_plan(conn, REPO, REL, 1) == "triple"

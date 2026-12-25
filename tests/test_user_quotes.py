@@ -635,21 +635,6 @@ def test_cli_waive_and_continue_without_author_family_and_with_optional_source(
 
 
 # ---------------------------------------------------------------------------
-# 同一处辅助函数
-# ---------------------------------------------------------------------------
-
-
-def test_same_spot_uses_locator_or_plan_quote() -> None:
-    loc = pt.quote_place(68, SENTENCE, "逻辑步骤")
-    stored = {"rule_id": 68, "locator": loc}
-    assert uq.same_spot(stored, {"rule_id": 68, "locator": loc}) is True
-    assert uq.same_spot(stored, {"rule_id": 68, "locator": pt.quote_place(68, SENTENCE, "回退")}) is False
-    # 同句在两个小节都出现、且没存 locator 时认不准，返回空串不算同一处。
-    assert uq.finding_place({"rule_id": 68, "plan_quote": SENTENCE, "locator": None}, PLAN_TEXT) == ""
-    assert uq.same_spot(stored, {"rule_id": 68, "plan_quote": SENTENCE, "locator": None}, PLAN_TEXT, PLAN_TEXT) is False
-
-
-# ---------------------------------------------------------------------------
 # status_overview（只读状态总览）
 # ---------------------------------------------------------------------------
 
@@ -798,3 +783,32 @@ def test_status_plan_without_any_review(tmp_path: Path, monkeypatch: pytest.Monk
     assert _cli_status(sc, monkeypatch, "--plan", "wip/never/plan.md") == "这份计划没有审核记录。\n"
     payload = json.loads(_cli_status(sc, monkeypatch, "--plan", "wip/never/plan.md", "--json"))
     assert payload["parts"] == [] and payload["reviews"] == []
+
+
+def test_status_marks_pre_enable_in_flight_plan_even_after_precheck_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """启用前已在做的老计划：plan-review status 写清「启用前已在做，照旧放行」，
+    被程序当场退回一次第 1 部分后不变，真审出结果后不再标放行。"""
+    sc = _dual_only_scene(tmp_path)
+    with sc.db.immediate() as conn:
+        conn.execute("DELETE FROM plan_reviews")
+        conn.execute(
+            "INSERT OR REPLACE INTO runtime_flags(key, value, updated_at) VALUES (?, ?, ?)",
+            (PLAN_GATE_REVIEW_SCHEME_FLAG_KEY, pr.REVIEW_SCHEME_TRIPLE, sc.t0 + 50.0),
+        )
+    _legacy_row(sc, part=2, status="converged", created_at=sc.t0 + 10.0)
+
+    out = _cli_status(sc, monkeypatch, "--plan", str(sc.plan))
+    assert f"{REL} 第 1 部分：没审过" in out and "启用前已在做，照旧放行" in out
+    payload = json.loads(_cli_status(sc, monkeypatch, "--plan", str(sc.plan), "--json"))
+    part1 = next(p for p in payload["parts"] if p["part"] == 1)
+    assert part1.get("pre_enable_in_flight") is True
+
+    _insert_review(sc.db, str(sc.repo), part=1, status="precheck_rejected", created_at=sc.t0 + 60.0)
+    out_after_rej = _cli_status(sc, monkeypatch, "--plan", str(sc.plan))
+    assert "启用前已在做，照旧放行" in out_after_rej
+
+    _insert_review(sc.db, str(sc.repo), part=1, status="not_converged", created_at=sc.t0 + 70.0)
+    out_after_verdict = _cli_status(sc, monkeypatch, "--plan", str(sc.plan))
+    assert "启用前已在做，照旧放行" not in out_after_verdict
