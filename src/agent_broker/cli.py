@@ -564,13 +564,13 @@ def _cmd_plan_review(ns: argparse.Namespace) -> int:
 
     action = getattr(ns, "action", "status")
     if action in _PLAN_REVIEW_WRITE_ACTIONS:
-        # T13：提异议要写库、要派复核，走完整的服务。
+        # 提异议写库并生成交使用者定的询问通知。
         svc = BrokerService(state_dir=_state_dir_arg(ns)) if getattr(ns, "state_dir", None) else BrokerService()
         return _PLAN_REVIEW_WRITE_ACTIONS[action](ns, svc)
     if action == "notice":
         return _plan_review_notice(ns)
     if action != "status":
-        # T14：waive / continue / decide 先在对话记录里核对使用者原话。
+        # waive / continue / decide 记录使用者原话写库。
         return _cmd_plan_review_write(ns)
     db_path = _state_dir_arg(ns) / "state.db"
     plan = getattr(ns, "plan", None)
@@ -715,60 +715,39 @@ def _print_pending_objections(pending: list[dict[str, Any]]) -> None:
     print(po.format_pending(pending))
 
 
-def _plan_review_object(ns: argparse.Namespace, svc: BrokerService, *, rechecker: Any = None) -> int:
-    """`plan-review object --finding <问题 ID> --reason-file <文件>`：提异议并派复核（T13）。
+def _plan_review_object(ns: argparse.Namespace, svc: BrokerService) -> int:
+    """`plan-review object --finding <问题 ID> --reason-file <文件>`：提异议并直接交使用者定（计划 4.10）。
 
     --finding 和 --reason-file 可以各给几次，一一对应（只给一个理由文件就几条共用），同一次
-    提的几条合成一次复核。`--rerun` 把停在「待核对」的异议照同一条再派一次。
-    退出码：0 都登记了，1 有没登记的，2 参数不对。
+    提的几条合成一份询问通知。退出码：0 都登记了，1 有没登记的，2 参数不对。
     """
     from agent_broker import plan_objection as po
 
-    author_family = getattr(ns, "author_family", None)
-    if getattr(ns, "rerun", False):
-        identity = _plan_identity(getattr(ns, "plan", None))
-        result = po.rerun_rechecks(
-            svc,
-            plan_repo_root=identity.plan_repo_root if identity else None,
-            plan_rel_path=identity.plan_rel_path if identity else None,
-            rechecker=rechecker,
-            author_family=author_family,
-        )
-    else:
-        findings = [str(f) for f in (getattr(ns, "finding", None) or [])]
-        files = [str(f) for f in (getattr(ns, "reason_file", None) or [])]
-        if not findings or not files or len(files) not in (1, len(findings)):
-            return _err("plan-review object 要给 --finding 和 --reason-file（一一对应，或者几条共用一个理由文件）")
-        items: list[tuple[int, str]] = []
-        for index, raw in enumerate(findings):
-            number = raw.strip().lstrip("Ff")
-            if not number.isdigit():
-                return _err(f"问题 ID 认不出来：{raw}")
-            try:
-                reason = Path(files[index if len(files) > 1 else 0]).expanduser().read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                return _err(f"理由文件读不出来：{exc}")
-            items.append((int(number), reason))
-        result = po.file_objections(svc, items, rechecker=rechecker, author_family=author_family)
+    findings = [str(f) for f in (getattr(ns, "finding", None) or [])]
+    files = [str(f) for f in (getattr(ns, "reason_file", None) or [])]
+    if not findings or not files or len(files) not in (1, len(findings)):
+        return _err("plan-review object 要给 --finding 和 --reason-file（一一对应，或者几条共用一个理由文件）")
+    items: list[tuple[int, str]] = []
+    for index, raw in enumerate(findings):
+        number = raw.strip().lstrip("Ff")
+        if not number.isdigit():
+            return _err(f"问题 ID 认不出来：{raw}")
+        try:
+            reason = Path(files[index if len(files) > 1 else 0]).expanduser().read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            return _err(f"理由文件读不出来：{exc}")
+        items.append((int(number), reason))
+    result = po.file_objections(svc, items)
     if getattr(ns, "as_json", False):
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         for row in result["filed"]:
-            verdict = row.get("review_verdict") or row.get("recheck_state") or ""
-            print(f"问题 F{row['finding_id']}：异议已登记，现在是「{row['status']}」（复核：{verdict}）")
+            print(f"问题 F{row['finding_id']}：异议已登记，现在是「{row['status']}」")
         for row in result["refused"]:
             print(f"问题 F{row['finding_id']}：没有登记。{row['reason']}")
         if result.get("notice"):
             print(result["notice"])
     return 1 if result["refused"] else 0
-
-
-def _plan_identity(plan: str | None) -> Any:
-    if not plan:
-        return None
-    from agent_broker.plan_review import resolve_plan_identity
-
-    return resolve_plan_identity(str(plan), base_repo_root=Path.cwd())
 
 
 _PLAN_REVIEW_WRITE_ACTIONS: dict[str, Any] = {
@@ -813,7 +792,11 @@ def _cmd_plan_review_write(ns: argparse.Namespace) -> int:
         if not raw_num.isdigit():
             return _err(f"问题 ID 认不出来：{finding}")
         finding_num = int(raw_num)
-    if action in ("waive", "continue") and not (quote or "").strip():
+    if action == "decide":
+        decision = getattr(ns, "decision", None)
+        if decision not in (uq.SIDE_AUTHOR, uq.SIDE_REVIEWER):
+            return _err("plan-review decide 必须明确带 --decision author 或 --decision reviewer（没有默认值）")
+    if action in ("waive", "continue", "decide") and not (quote or "").strip():
         return _err(f"plan-review {action} 要带 --quote \"<使用者原话>\"")
     if action == "continue" and (not getattr(ns, "plan", None) or getattr(ns, "part", None) is None):
         return _err("plan-review continue 要带 --plan <路径> --part 1")
@@ -843,8 +826,10 @@ def _cmd_plan_review_write(ns: argparse.Namespace) -> int:
             db,
             env,
             finding_id=finding_num,
-            quote=quote if (quote or "").strip() else None,
+            decision=getattr(ns, "decision", None),
+            quote=str(quote),
             source=source,
+            rule_gap=bool(getattr(ns, "rule_gap", False)),
         )
     else:
         try:
@@ -1329,7 +1314,19 @@ def main(argv: list[str] | None = None) -> int:
         "--reason-file", dest="reason_file", action="append", default=None,
         help="object: the author's reason; line 1 is one plain sentence",
     )
-    p_prv.add_argument("--rerun", dest="rerun", action="store_true", help="object: run the pending rechecks again")
+    p_prv.add_argument(
+        "--decision",
+        dest="decision",
+        choices=("author", "reviewer"),
+        default=None,
+        help="decide: explicit user decision (author or reviewer, required, no default)",
+    )
+    p_prv.add_argument(
+        "--rule-gap",
+        dest="rule_gap",
+        action="store_true",
+        help="decide: optional flag noting the rule did not cover this case or was unclear",
+    )
     p_prv.add_argument("--quote", dest="quote", default=None, help="The user's own words (not an AI paraphrase)")
     p_prv.add_argument(
         "--source",
@@ -1339,16 +1336,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_prv.add_argument("--part", dest="part", type=int, choices=(1,), default=None, help="Plan part (continue): only Part 1 has a round cap")
     p_prv.add_argument(
-        "--author-family",
-        dest="author_family",
-        default=None,
-        help="Model family of the plan's author (object)",
-    )
-    p_prv.add_argument(
         "--json",
         dest="as_json",
         action="store_true",
-        help="Print JSON instead of text lines (status and the outcome of waive, continue, decide)",
+        help="Print JSON instead of text lines (status and the outcome of object, waive, continue, decide)",
     )
     p_prv.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
 

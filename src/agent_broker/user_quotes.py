@@ -69,21 +69,6 @@ COUNTED_SIDE_REVIEWER = pl.COUNTED_SIDE_REVIEWER
 
 SIDE_AUTHOR = "author"
 SIDE_REVIEWER = "reviewer"
-SIDE_RULE_GAP = "rule_gap"
-_COUNTED_SIDE_OF = {
-    SIDE_AUTHOR: COUNTED_SIDE_AUTHOR,
-    SIDE_REVIEWER: COUNTED_SIDE_REVIEWER,
-    COUNTED_SIDE_AUTHOR: COUNTED_SIDE_AUTHOR,
-    COUNTED_SIDE_REVIEWER: COUNTED_SIDE_REVIEWER,
-}
-_DECISION_OF = {
-    SIDE_AUTHOR: DECISION_AUTHOR,
-    SIDE_REVIEWER: DECISION_REVIEWER,
-    SIDE_RULE_GAP: DECISION_RULE_GAP,
-    DECISION_AUTHOR: DECISION_AUTHOR,
-    DECISION_REVIEWER: DECISION_REVIEWER,
-    DECISION_RULE_GAP: DECISION_RULE_GAP,
-}
 
 AI_PARAPHRASE_REASON = "请附使用者本人的原话，不要写 AI 转述句"
 
@@ -188,6 +173,7 @@ class QuoteOutcome:
     check_model: str | None = None
     check_result: str | None = None
     side: str | None = None
+    rule_gap: bool = False
     marked_finding_ids: tuple[int, ...] = ()
     rejudge: dict[str, Any] | None = None
 
@@ -203,6 +189,7 @@ class QuoteOutcome:
             "check_model": self.check_model,
             "check_result": self.check_result,
             "side": self.side,
+            "rule_gap": self.rule_gap,
             "marked_finding_ids": list(self.marked_finding_ids),
             "rejudge": self.rejudge,
         }
@@ -369,9 +356,11 @@ def record_user_decision(
     quote_id: int | None = None,
     decision_quote: str | None = None,
     check_model: str | None = None,
+    check_result: str = CHECK_PROGRAM_ONLY,
     rule_note: str = "",
     now: float | None = None,
     settings: Any = None,
+    require_to_user: bool = False,
 ) -> list[int]:
     """把使用者对一条异议的决定写进库：统一走 plan_objection.record_user_decision，不另写一份。"""
     return po.record_user_decision(
@@ -388,9 +377,11 @@ def record_user_decision(
         quote_id=quote_id,
         decision_quote=decision_quote,
         check_model=check_model,
+        check_result=check_result,
         rule_note=rule_note,
         now=now,
         settings=settings,
+        require_to_user=require_to_user,
     )
 
 
@@ -551,16 +542,21 @@ def decide(
     env: QuoteEnv,
     *,
     finding_id: int,
-    quote: str | None = None,
     decision: str | None = None,
+    quote: str | None = None,
     source: str | None = None,
-    counted_side: str | None = None,
-    rule_change: str | None = None,
-    rule_effective_from: str | None = None,
+    rule_gap: bool = False,
 ) -> QuoteOutcome:
-    """plan-review decide：登记使用者对一条异议的决定（不再扫描对话日志或派核对模型）。"""
+    """plan-review decide：登记使用者对一条异议的决定（不再扫描对话日志或派核对模型）。
+
+    decision 必须明确是 author（作者对）或 reviewer（审核对），没有默认值；rule_gap 只是
+    可选标记，不决定算哪一边。兼容接收升级前遗留停在「待核对」状态的异议。
+    """
     action = PURPOSE_DECIDE
     now = time.time() if env.now is None else float(env.now)
+    raw_decision = str(decision or "").strip()
+    if raw_decision not in (SIDE_AUTHOR, SIDE_REVIEWER):
+        return _refused(action, "请明确指定使用者决定（author 或 reviewer），没有默认值", finding_id)
     with db.readonly() as conn:
         loaded = _load_finding(conn, finding_id)
         if loaded is None:
@@ -571,26 +567,30 @@ def decide(
             return _refused(action, "这份计划不走新审核（开关关着），不适用", finding_id)
         if part != 1:
             return _refused(action, "第 2 部分走两路，没有异议这一步", finding_id)
-        objection = conn.execute(
-            "SELECT * FROM plan_objections WHERE finding_id=? AND status=? ORDER BY id DESC LIMIT 1",
-            (int(finding_id), pr.OBJECTION_STATUS_TO_USER),
+        latest_obj = conn.execute(
+            "SELECT * FROM plan_objections WHERE finding_id=? ORDER BY id DESC LIMIT 1",
+            (int(finding_id),),
         ).fetchone()
-        if objection is None:
+        if latest_obj is None or str(latest_obj["status"]) not in (
+            pr.OBJECTION_STATUS_TO_USER,
+            pr.OBJECTION_STATUS_PENDING,
+        ):
             return _refused(action, "这条问题没有待使用者定的异议", finding_id)
-        objection = dict(objection)
+        objection = dict(latest_obj)
     refusal = _rule_book_refusal(env, finding)
     if refusal:
         return _refused(action, refusal, finding_id)
     if is_ai_paraphrase(quote or ""):
         return _refused(action, AI_PARAPHRASE_REASON, finding_id)
 
-    mapped_decision = _DECISION_OF.get(str(decision or "").strip())
-    if mapped_decision is None:
-        return _refused(action, "请明确指定使用者决定（author 或 reviewer）", finding_id)
-    gap = mapped_decision == DECISION_RULE_GAP
-    mapped_counted = _COUNTED_SIDE_OF.get(str(counted_side or "").strip()) if gap else None
-    if gap and mapped_counted is None:
-        return _refused(action, "规则没管到或没写清时，需要明确这一次按哪边算（author 或 reviewer）", finding_id)
+    is_author = raw_decision == SIDE_AUTHOR
+    gap = bool(rule_gap)
+    if gap:
+        mapped_decision = DECISION_RULE_GAP
+        mapped_counted: str | None = COUNTED_SIDE_AUTHOR if is_author else COUNTED_SIDE_REVIEWER
+    else:
+        mapped_decision = DECISION_AUTHOR if is_author else DECISION_REVIEWER
+        mapped_counted = None
 
     rule = env.rule_lookup(int(finding["rule_id"])) if env.rule_lookup and finding.get("rule_id") is not None else None
     void = po.void_rule_words(finding["rule_id"]) if finding.get("rule_id") is not None and rule is None else ""
@@ -619,9 +619,9 @@ def decide(
         "objection_id": int(objection["id"]),
         "finding_id": int(finding_id),
         "user_decision": mapped_decision,
-        "counted_side": mapped_counted if gap else None,
-        "rule_change": rule_change if gap else None,
-        "rule_effective_from": rule_effective_from if gap else None,
+        "counted_side": mapped_counted,
+        "rule_change": None,
+        "rule_effective_from": None,
         "binding": binding,
         "rule_body_hash": rule_hash,
         "quote_id": quote_id,
@@ -630,24 +630,24 @@ def decide(
     }
     if record is record_user_decision:
         record_kwargs["decision_quote"] = clean_quote
+        record_kwargs["check_result"] = CHECK_PROGRAM_ONLY
         record_kwargs["settings"] = env.settings
         record_kwargs["rule_note"] = void
-    ids = record(db, **record_kwargs)
+        record_kwargs["require_to_user"] = True
+    try:
+        ids = record(db, **record_kwargs)
+    except po._AlreadyDecidedError as exc:
+        return _refused(action, str(exc), finding_id)
 
     rejudge = request_rejudge(
         db, env, root=root, rel=rel, part=part, trigger=PURPOSE_DECIDE, finding_id=int(finding_id), now=now
     )
-    reason = f"使用者定的是：{mapped_decision}"
+    side_zh = "作者对（这一条不用改）" if is_author else "审核对（这一条要改）"
+    reason = f"使用者定的是：{side_zh}"
+    if gap:
+        reason += "；已标记「规则没管到或没写清」（规则库的补充或修改另走规则库流程）"
     if void:
-        author_side = mapped_decision == DECISION_AUTHOR or (gap and mapped_counted == COUNTED_SIDE_AUTHOR)
-        reason += "。" + po.void_rule_receipt(void, author_side=author_side, passed=_rejudge_passed(rejudge))
-    side = (
-        SIDE_AUTHOR
-        if mapped_decision == DECISION_AUTHOR
-        else SIDE_REVIEWER
-        if mapped_decision == DECISION_REVIEWER
-        else SIDE_RULE_GAP
-    )
+        reason += "。" + po.void_rule_receipt(void, author_side=is_author, passed=_rejudge_passed(rejudge))
     return QuoteOutcome(
         action=action,
         outcome=OUTCOME_DECIDED,
@@ -655,7 +655,8 @@ def decide(
         finding_id=int(finding_id),
         quote_id=quote_id,
         check_result=CHECK_PROGRAM_ONLY,
-        side=side,
+        side=SIDE_AUTHOR if is_author else SIDE_REVIEWER,
+        rule_gap=gap,
         marked_finding_ids=tuple(ids or ()),
         rejudge=rejudge,
     )

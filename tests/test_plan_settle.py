@@ -557,12 +557,12 @@ def test_reviewer_upheld_objection_requires_fix(flow: Flow) -> None:
     flow.object(
         finding["id"], status=prv.OBJECTION_STATUS_SETTLED, user_decision=pl.USER_DECISION_REVIEWER
     )
-    # 没改再送审，哪怕没人重报，也不算通过。
+    # 没改再送审，哪怕没人重报，也不算通过（按 BLOCK_CODE_MUST_FIX 计，不再标记 rejected）。
     second = flow.submit()
     assert second["status"] == "not_converged"
-    assert pl.BLOCK_REASON_REJECTED in second["reason"]
+    assert pl.BLOCK_REASON_MUST_FIX in second["reason"]
     item = flow.verdict(second, finding["id"])
-    assert item.row == pl.ROW_USER_REVIEWER and item.blocks and item.rejected
+    assert item.row == pl.ROW_USER_REVIEWER and item.blocks and not item.rejected
     assert item.status == ps.FINDING_STATUS_OPEN
     # 改掉它引的那一句再送审，才算通过。
     flow.write(_plan_text(purpose=(S_BAD_CHANGED, S_THIRD)))
@@ -581,7 +581,7 @@ def test_missing_finding_fixed_by_adding_content(flow: Flow) -> None:
     )
     result = flow.rejudge()
     assert result["passed"] is False
-    assert pl.BLOCK_REASON_REJECTED in flow.row(first)["reason"]
+    assert pl.BLOCK_REASON_MUST_FIX in flow.row(first)["reason"]
     # 作者把那部分内容补上就算改掉，再送审按新报的行算。
     flow.write(_plan_text(purpose=(S_BAD, S_THIRD, "做完以后由提需求的人照清单逐条验收。")))
     second = flow.submit()
@@ -677,7 +677,7 @@ def test_waive_not_confirmed_keeps_blocking(flow: Flow) -> None:
     expected = {
         plain["id"]: (pl.ROW_NEW_REPORT, pl.BLOCK_REASON_MUST_FIX),
         pending["id"]: (pl.ROW_OBJ_PENDING_USER, pl.BLOCK_REASON_OBJECTION),
-        rejected["id"]: (pl.ROW_USER_REVIEWER, pl.BLOCK_REASON_REJECTED),
+        rejected["id"]: (pl.ROW_USER_REVIEWER, pl.BLOCK_REASON_MUST_FIX),
     }
     for finding_id, (base_row, reason) in expected.items():
         item = flow.verdict(first, finding_id)
@@ -687,7 +687,7 @@ def test_waive_not_confirmed_keeps_blocking(flow: Flow) -> None:
     assert flow.finding(plain["id"])["status"] == ps.FINDING_STATUS_OPEN
     result = flow.rejudge()
     assert result["passed"] is False
-    for reason in (pl.BLOCK_REASON_MUST_FIX, pl.BLOCK_REASON_OBJECTION, pl.BLOCK_REASON_REJECTED):
+    for reason in (pl.BLOCK_REASON_MUST_FIX, pl.BLOCK_REASON_OBJECTION):
         assert reason in flow.row(first)["reason"]
 
 

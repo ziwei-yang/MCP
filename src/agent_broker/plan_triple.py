@@ -1826,12 +1826,6 @@ def run_triple_turn(
         judge_args = {"book": book, "lanes": lane_validity(done), "file_unchanged": file_unchanged}
         judgment = judge_review(service, ctx.review_id, **judge_args)
         apply_inherited_decisions(service, ctx.review_id, judgment)
-        # T13：没有编号的 P0、P1 换个说法再报，不是同一处的交复核判「是不是同一处」（4.10）；
-        # 沿用了原决定的行改过状态，照表重判一遍。放在这里才引，是因为那个模块引本模块。
-        from agent_broker import plan_objection
-
-        if plan_objection.carry_reworded_decisions(service, ctx.review_id, judgment, config=config):
-            judgment = judge_review(service, ctx.review_id, **judge_args)
         opened = open_findings(service, ctx.review_id, judgment)
     settlement = settle_round(
         ctx,

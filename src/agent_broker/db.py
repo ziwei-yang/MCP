@@ -2838,40 +2838,6 @@ class BrokerDB:
                 children.append((ctid, wid))
             return children
 
-    def create_recheck_task(
-        self,
-        *,
-        workdir: str,
-        prompt: str,
-        worker_id: str,
-        title: str | None = None,
-        now: float | None = None,
-    ) -> str:
-        """Create one read-only recheck task (plan 4.10) and its first queued turn.
-
-        A recheck looks at one objection batch only. It has no parent review turn,
-        so the rows are written directly. The task carries review_lane = recheck
-        and origin = plan_recheck.
-        """
-        ts = time.time() if now is None else now
-        task_id = f"t-{uuid.uuid4().hex[:10]}"
-        with self.immediate() as conn:
-            conn.execute(
-                "INSERT INTO tasks("
-                "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
-                "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
-                "title, caller, step, requested_worker, parent_task_id, review_lane, origin, "
-                "created_at, updated_at"
-                ") VALUES (?, 'review', 'read_only', ?, ?, '', '', 1, 'none', NULL, NULL, NULL, "
-                "?, 'plan-review', NULL, ?, NULL, 'recheck', 'plan_recheck', ?, ?)",
-                (task_id, str(workdir), str(workdir), title, str(worker_id), ts, ts),
-            )
-            conn.execute(
-                "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES (?, 1, ?, 'queued', ?)",
-                (task_id, str(prompt), ts),
-            )
-        return task_id
-
     # --- Notices for the user (plan 4.3; written here once, used by T13/T14/T16/T18) ---
 
     def add_plan_notice(self, kind: str, body: str, *, now: float | None = None) -> int:
@@ -3000,63 +2966,6 @@ class BrokerDB:
                     ts,
                     ts,
                 ),
-            )
-            return child_id
-
-    def add_check_child(
-        self,
-        parent_task_id: str,
-        *,
-        lane: str,
-        worker_id: str,
-        prompt: str,
-        workdir: str | None = None,
-        title: str | None = None,
-        origin: str | None = None,
-        now: float | None = None,
-    ) -> str:
-        """建一个只读的核对／复核子任务（quote_check 或 recheck），它不是三路里的一路。
-
-        子任务的 review_lane 填 quote_check 或 recheck，prompt 就是完整任务书，runner 原样发出。
-        和 add_lane_child 不同，这里不写 plan_lanes：它不进各路状态、不进三路统计，也不影响
-        「三路齐不齐」的判定。workdir / title / origin 不给就沿用父任务的值。
-        """
-        ts = time.time() if now is None else now
-        with self.immediate() as conn:
-            parent = conn.execute("SELECT * FROM tasks WHERE task_id=?", (parent_task_id,)).fetchone()
-            if parent is None:
-                raise BrokerDBError(ErrorCode.PERMISSION_ERROR, f"Unknown task_id {parent_task_id}")
-            child_id = f"t-{uuid.uuid4().hex[:10]}"
-            task_repo = str(workdir) if workdir is not None else parent["repo_root"]
-            task_workdir = str(workdir) if workdir is not None else parent["workdir"]
-            task_title = str(title) if title is not None else parent["title"]
-            conn.execute(
-                "INSERT INTO tasks("
-                "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
-                "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
-                "title, caller, step, requested_worker, parent_task_id, review_lane, origin, created_at, updated_at"
-                ") VALUES (?, ?, 'read_only', ?, ?, ?, ?, 1, 'none', NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    child_id,
-                    parent["role"],
-                    task_repo,
-                    task_workdir,
-                    parent["target_branch"],
-                    parent["base_oid"],
-                    task_title,
-                    parent["caller"],
-                    parent["step"],
-                    worker_id,
-                    parent_task_id,
-                    str(lane),
-                    origin,
-                    ts,
-                    ts,
-                ),
-            )
-            conn.execute(
-                "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES (?, 1, ?, 'queued', ?)",
-                (child_id, prompt, ts),
             )
             return child_id
 

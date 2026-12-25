@@ -185,23 +185,6 @@ class Script:
     on_legacy_reply: Callable[[], None] | None = None
     # 每次有一路要作答之前调一下（用来在三路跑到一半时做点什么）
     on_lane_reply: Callable[["Current"], None] | None = None
-    # 异议复核（recheck）怎么答：结论字符串、{finding_id: 结论} 或回调
-    recheck_verdict: Any = pl.RECHECK_DISAGREE
-    # 异议复核是否没跑成：bool、失败的 finding_id 集合或回调 (fids, worker_id) -> bool
-    recheck_fail: Any = False
-    # 异议复核是否标「像规则缺口」：bool 或 finding_id 集合
-    recheck_rule_gap: Any = False
-    # 异议复核是否故意引错规则原句（核对对不上按拿不准算）
-    recheck_bad_quote: bool = False
-    # 「是不是同一处」复核怎么答
-    same_place_verdict: Any = po.SAME_PLACE_YES
-    same_place_fail: bool = False
-    # 原话放行（waive）核对模型的回答
-    quote_reply: str = 'QUOTE_CHECK {"q1":"是","q2":"是","q3":"是","q4":"否","reason":"说的就是这一条"}'
-    quote_fail: bool = False
-    # 使用者决定（decide）核对模型的回答
-    decide_reply: str = 'DECIDE_CHECK {"own":"是","side":"author","reason":"读出来了"}'
-    decide_fail: bool = False
 
 
 @dataclass
@@ -411,24 +394,14 @@ class World:
         self,
         *finding_ids: int,
         reason: str = AUTHOR_REASON,
-        author_family: str | None = DEFAULT_AUTHOR_FAMILY,
-        rerun: bool = False,
-        plan: str | None = None,
         as_json: bool = False,
     ) -> tuple[int, str, str]:
         argv = ["plan-review", "object", "--state-dir", str(self.state_dir)]
-        if rerun:
-            argv.append("--rerun")
-            if plan is not None:
-                argv.extend(["--plan", plan])
-        else:
-            rfile = self.tmp / f"reason_{next(_MSG_SEQ)}.md"
-            rfile.write_text(reason, encoding="utf-8")
-            for fid in finding_ids:
-                argv.extend(["--finding", str(fid)])
-            argv.extend(["--reason-file", str(rfile)])
-        if author_family:
-            argv.extend(["--author-family", author_family])
+        rfile = self.tmp / f"reason_{next(_MSG_SEQ)}.md"
+        rfile.write_text(reason, encoding="utf-8")
+        for fid in finding_ids:
+            argv.extend(["--finding", str(fid)])
+        argv.extend(["--reason-file", str(rfile)])
         if as_json:
             argv.append("--json")
         return self.run_cli(*argv)
@@ -438,14 +411,20 @@ class World:
         finding_id: int,
         quote: str | None = None,
         *,
-        author_family: str | None = DEFAULT_AUTHOR_FAMILY,
+        decision: str | None = "author",
+        rule_gap: bool = False,
+        source: str | None = None,
         as_json: bool = False,
     ) -> tuple[int, str, str]:
         argv = ["plan-review", "decide", "--finding", str(finding_id), "--state-dir", str(self.state_dir)]
+        if decision is not None:
+            argv.extend(["--decision", decision])
+        if rule_gap:
+            argv.append("--rule-gap")
         if quote is not None:
             argv.extend(["--quote", quote])
-        if author_family is not None:
-            argv.extend(["--author-family", author_family])
+        if source is not None:
+            argv.extend(["--source", source])
         if as_json:
             argv.append("--json")
         return self.run_cli(*argv)
@@ -455,7 +434,7 @@ class World:
         finding_id: int,
         quote: str,
         *,
-        author_family: str | None = DEFAULT_AUTHOR_FAMILY,
+        source: str | None = None,
         as_json: bool = False,
     ) -> tuple[int, str, str]:
         argv = [
@@ -468,8 +447,8 @@ class World:
             "--state-dir",
             str(self.state_dir),
         ]
-        if author_family is not None:
-            argv.extend(["--author-family", author_family])
+        if source is not None:
+            argv.extend(["--source", source])
         if as_json:
             argv.append("--json")
         return self.run_cli(*argv)
@@ -542,10 +521,7 @@ class World:
                         "SELECT review_lane, origin FROM tasks WHERE task_id=?", (child_id,)
                     ).fetchone()
                 lane = str(row["review_lane"]) if row and row["review_lane"] else ""
-                if not lane and row and str(row["origin"] or "") == "plan_recheck":
-                    lane = "recheck"
-                if lane != "recheck":
-                    world.spawned.append((lane, worker_id, turn_no))
+                world.spawned.append((lane, worker_id, turn_no))
                 before = world.current
                 world.current = Current(child_id, lane, turn_no, worker_id)
                 try:
@@ -578,8 +554,6 @@ class World:
         cur = self.current
         lane = cur.lane if cur is not None else ""
         self.prompts.append((lane, worker_id, prompt))
-        if lane == "recheck":
-            return self._recheck_reply(worker_id, prompt)
         if worker_id in self.script.fail:
             return {"ok": False, "summary": "这一路没跑成", "error_code": self.script.fail[worker_id]}
         if cur is None or not lane:
@@ -598,102 +572,6 @@ class World:
         else:
             reply = self._forward_reply(cur, prompt, bodies)
         return {"ok": True, "reply": reply, "session_id": f"s-{cur.child_id}"}
-
-    def _recheck_reply(self, worker_id: str, prompt: str) -> dict[str, Any]:
-        """像真复核模型一样读任务书里的每一条，照 Script 回答。"""
-        cfg, _ = self.svc.load_config()
-        model = cfg.workers[worker_id].model if worker_id in cfg.workers else worker_id
-        family = canonical_model_family(model)
-        is_same_place = "# 复核的任务书（是不是同一处" in prompt
-        self.recheck_calls.append(
-            {
-                "worker_id": worker_id,
-                "model": model,
-                "family": family,
-                "prompt": prompt,
-                "is_same_place": is_same_place,
-            }
-        )
-        if is_same_place:
-            if self.script.same_place_fail:
-                return {"ok": False, "summary": "同一处复核没跑成", "error_code": "quota_exhausted"}
-            blocks = re.split(r"^## 第 \d+ 条：新报的问题 F(\d+)\s*$", prompt, flags=re.MULTILINE)
-            lines: list[str] = []
-            for idx in range(1, len(blocks), 2):
-                fid = int(blocks[idx])
-                body = blocks[idx + 1]
-                cids = [int(x) for x in re.findall(r"^- 问题 F(\d+)：", body, re.MULTILINE)]
-                verdict = (
-                    self.script.same_place_verdict(fid, cids)
-                    if callable(self.script.same_place_verdict)
-                    else str(self.script.same_place_verdict)
-                )
-                ans: dict[str, Any] = {"id": f"F{fid}", "verdict": verdict, "reason": "逐句对比过"}
-                if cids:
-                    ans["same_as"] = f"F{cids[0]}"
-                lines.append("RULE_ANSWER " + json.dumps(ans, ensure_ascii=False))
-            return {"ok": True, "reply": "\n".join(lines), "session_id": f"rc-{worker_id}"}
-
-        blocks = re.split(r"^## 第 \d+ 条：问题 F(\d+)\s*$", prompt, flags=re.MULTILINE)
-        fids = [int(blocks[idx]) for idx in range(1, len(blocks), 2)]
-        failed = (
-            bool(self.script.recheck_fail(fids, worker_id))
-            if callable(self.script.recheck_fail)
-            else (
-                any(fid in self.script.recheck_fail for fid in fids)
-                if isinstance(self.script.recheck_fail, (set, frozenset, list, tuple))
-                else bool(self.script.recheck_fail)
-            )
-        )
-        if failed:
-            return {"ok": False, "summary": "复核没跑成", "error_code": "quota_exhausted"}
-        lines = []
-        for idx in range(1, len(blocks), 2):
-            fid = int(blocks[idx])
-            body = blocks[idx + 1]
-            rv = self.script.recheck_verdict
-            if callable(rv):
-                verdict = str(rv(fid, worker_id))
-            elif isinstance(rv, dict):
-                verdict = str(rv.get(fid, pl.RECHECK_DISAGREE))
-            else:
-                verdict = str(rv)
-            ans = {"id": f"F{fid}", "verdict": verdict, "reason": "逐句核对过"}
-            m_rule = re.search(r"^- 规则正文：\n(.*?)\n- 计划相关段落：", body, re.MULTILINE | re.DOTALL)
-            if m_rule:
-                rule_body = m_rule.group(1).strip()
-                if rule_body and rule_body != "（没有规则正文）":
-                    ans["rule_quote"] = (
-                        "规则里根本没有出现过的一句话。" if self.script.recheck_bad_quote else rule_body
-                    )
-            rg = self.script.recheck_rule_gap
-            if (isinstance(rg, (set, frozenset, list, tuple)) and fid in rg) or (isinstance(rg, bool) and rg):
-                ans["rule_gap"] = True
-            lines.append("RULE_ANSWER " + json.dumps(ans, ensure_ascii=False))
-        return {"ok": True, "reply": "\n".join(lines), "session_id": f"rc-{worker_id}"}
-
-    def _quote_check_reply(self, worker_id: str, prompt: str) -> dict[str, Any]:
-        """原话核对（waive / decide）假模型。"""
-        cfg, _ = self.svc.load_config()
-        model = cfg.workers[worker_id].model if worker_id in cfg.workers else worker_id
-        family = canonical_model_family(model)
-        is_decide = "DECIDE_CHECK" in prompt
-        self.quote_check_calls.append(
-            {
-                "worker_id": worker_id,
-                "model": model,
-                "family": family,
-                "prompt": prompt,
-                "kind": "decide" if is_decide else "waive",
-            }
-        )
-        if is_decide:
-            if self.script.decide_fail:
-                return {"ok": False, "summary": "读回复没跑成", "error_code": "quota_exhausted"}
-            return {"ok": True, "reply": self.script.decide_reply, "session_id": f"qc-{worker_id}"}
-        if self.script.quote_fail:
-            return {"ok": False, "summary": "原话核对没跑成", "error_code": "quota_exhausted"}
-        return {"ok": True, "reply": self.script.quote_reply, "session_id": f"qc-{worker_id}"}
 
     @staticmethod
     def _rule_bodies(rules_dir: str | None) -> dict[str, str]:
@@ -928,25 +806,23 @@ def test_s1_new_plan_from_first_submission_to_apply(world: World) -> None:
     question = w.one(r1, kind=pl.KIND_IMPL_QUESTION)
     assert question["must_fix"] == 0
 
-    # 3. 真实命令：作者对第 57 条提异议，复核后交使用者定；这一轮的状态和轮次都不变。
-    w.script = Script(recheck_verdict=pl.RECHECK_AGREE)
+    # 3. 真实命令：作者对第 57 条提异议，直接交使用者定；这一轮的状态和轮次都不变。
+    w.script = Script()
     rc, out_txt, err_txt = w.cmd_object(violation["id"], as_json=True)
     assert rc == 0, (out_txt, err_txt)
     obj1 = w.latest_objection(violation["id"])
     assert obj1["status"] == prv.OBJECTION_STATUS_TO_USER
-    assert obj1["review_verdict"] == pl.RECHECK_AGREE
+    assert obj1["review_verdict"] is None
     assert w.finding(violation["id"])["status"] == ps.FINDING_STATUS_TO_USER
     row = w.reload(r1)
     assert (row["status"], row["round_no"]) == ("not_converged", 1)
     assert w.part_state(1) == prv.PART_STATE_NOT_PASSED
     assert w.apply(tid, sha) == "part1_not_converged"
 
-    # 4. 真实命令：使用者在主对话里判「作者对」→ decide 核对原话并重算同一轮，不重跑三路、不加轮次 → 通过。
+    # 4. 真实命令：使用者判「作者对」→ decide 直接登记并重算同一轮，不重跑三路、不加轮次 → 通过。
     user_ans = "第 57 条这一处我判作者对，理由成立。"
-    w.say_user(user_ans, ts=float(obj1["asked_at"]) + 10.0)
-    w.script = Script(decide_reply='DECIDE_CHECK {"own":"是","side":"author","reason":"使用者判作者对"}')
     ran = len(w.spawned)
-    rc, out_txt, err_txt = w.cmd_decide(violation["id"], user_ans, as_json=True)
+    rc, out_txt, err_txt = w.cmd_decide(violation["id"], user_ans, decision="author", as_json=True)
     assert rc == 0, (out_txt, err_txt)
     decided_out = json.loads(out_txt)
     assert decided_out["outcome"] == uq.OUTCOME_DECIDED
@@ -1101,8 +977,8 @@ def test_s9_part1_objection_waiting_for_user(world: World) -> None:
     assert (r1.row["status"], r1.row["round_no"]) == ("not_converged", 1)
     v1 = w.one(r1, kind=pl.KIND_VIOLATION)
 
-    # 真实命令：提异议、复核后交使用者定。
-    w.script = Script(adv_violations={"57": S_BAD}, recheck_verdict=pl.RECHECK_AGREE)
+    # 真实命令：提异议直接交使用者定。
+    w.script = Script(adv_violations={"57": S_BAD})
     rc, out_txt, err_txt = w.cmd_object(v1["id"])
     assert rc == 0, (out_txt, err_txt)
     obj1 = w.latest_objection(v1["id"])
@@ -1130,10 +1006,8 @@ def test_s9_part1_objection_waiting_for_user(world: World) -> None:
 
     # 真实命令：使用者判「作者对」。
     ans = "这一条我看了，作者说的有道理，判作者对。"
-    w.say_user(ans, ts=float(obj1["asked_at"]) + 10.0)
-    w.script = Script(decide_reply='DECIDE_CHECK {"own":"是","side":"author","reason":"判作者对"}')
     ran = len(w.spawned)
-    rc, out_txt, err_txt = w.cmd_decide(v1["id"], ans, as_json=True)
+    rc, out_txt, err_txt = w.cmd_decide(v1["id"], ans, decision="author", as_json=True)
     assert rc == 0, (out_txt, err_txt)
     rejudge = json.loads(out_txt)["rejudge"]
     out = rejudge["result"]
@@ -1157,23 +1031,18 @@ def test_s9_no_rejudge_when_file_changed_conclusion_applies_next_round(world: Wo
     """文件在那一轮之后改过：不重算，结论在下一轮生效。"""
     w = world
     w.enable_triple(with_checkers=True)
-    w.script = Script(adv_violations={"57": S_BAD}, recheck_verdict=pl.RECHECK_AGREE)
+    w.script = Script(adv_violations={"57": S_BAD})
     r1 = w.submit(1)
     v1 = w.one(r1, kind=pl.KIND_VIOLATION)
     rc, out_txt, err_txt = w.cmd_object(v1["id"])
     assert rc == 0, (out_txt, err_txt)
-    obj1 = w.latest_objection(v1["id"])
     # 等使用者期间，作者改了别的一句（有异议的那一句没动）。
     w.write_plan(plan_text(purpose=(S_BAD, S_THIRD_CHANGED)))
     assert w.part_state(1) == prv.PART_STATE_CHANGED
 
     ans = "这一条我判作者对，别处改的照下轮审。"
-    w.say_user(ans, ts=float(obj1["asked_at"]) + 10.0)
-    w.script = Script(
-        adv_violations={"57": S_BAD},
-        decide_reply='DECIDE_CHECK {"own":"是","side":"author","reason":"判作者对"}',
-    )
-    rc, out_txt, err_txt = w.cmd_decide(v1["id"], ans, as_json=True)
+    w.script = Script(adv_violations={"57": S_BAD})
+    rc, out_txt, err_txt = w.cmd_decide(v1["id"], ans, decision="author", as_json=True)
     assert rc == 0, (out_txt, err_txt)
     out = json.loads(out_txt)["rejudge"]
     assert out["called"] is False and "改过" in out["why"]
@@ -1193,7 +1062,7 @@ def test_s9_no_rejudge_when_file_changed_conclusion_applies_next_round(world: Wo
 def test_s10_objection_cannot_bypass_round_cap(world: World) -> None:
     w = world
     w.enable_triple(with_checkers=True)
-    w.script = Script(adv_violations={"57": S_BAD}, recheck_verdict=pl.RECHECK_AGREE)
+    w.script = Script(adv_violations={"57": S_BAD})
     r1 = w.submit(1)
     assert (r1.row["status"], r1.row["round_no"]) == ("not_converged", 1)
     v1 = w.one(r1, kind=pl.KIND_VIOLATION)
@@ -1215,12 +1084,8 @@ def test_s10_objection_cannot_bypass_round_cap(world: World) -> None:
 
     # 真实命令：使用者判「审核对」——这一轮本来就是没通过，什么都不用改（只刷新理由）。
     ans = "这一处审核判得对，按审核意见改掉。"
-    w.say_user(ans, ts=float(obj1["asked_at"]) + 10.0)
-    w.script = Script(
-        adv_violations={"57": S_BAD},
-        decide_reply='DECIDE_CHECK {"own":"是","side":"reviewer","reason":"判审核对"}',
-    )
-    rc, out_txt, err_txt = w.cmd_decide(v1["id"], ans, as_json=True)
+    w.script = Script(adv_violations={"57": S_BAD})
+    rc, out_txt, err_txt = w.cmd_decide(v1["id"], ans, decision="reviewer", as_json=True)
     assert rc == 0, (out_txt, err_txt)
     dec = json.loads(out_txt)
     assert dec["rejudge"]["called"] is True and dec["rejudge"]["result"]["passed"] is False
@@ -1234,10 +1099,10 @@ def test_s10_objection_cannot_bypass_round_cap(world: World) -> None:
     assert r4.spawned == [] and r4.row["status"] == "needs_user"
     assert "轮次已到上限" in r4.row["reason"]
 
-    # 真实命令：到了上限再对新报的同一处提异议，被驳回过直接拒绝，也换不来新的一轮。
+    # 真实命令：T32c 允许重提异议，但提异议照样换不来新的一轮。
     v3 = w.one(r3, kind=pl.KIND_VIOLATION)
     rc_again, out_again, _ = w.cmd_object(v3["id"])
-    assert rc_again == 1 and "驳回过" in out_again
+    assert rc_again == 0, out_again
     r5 = w.submit(1)
     assert r5.spawned == [] and r5.row["status"] == "needs_user"
     assert w.reload(r3)["round_no"] == 3
@@ -2454,8 +2319,7 @@ def test_real_rule_library_pasting_measurement(
 
 
 def test_s1_objection_steps_with_real_commands(world: World) -> None:
-    """场景 1 里异议三处走真实 CLI 入口（object / status / decide），并确认复核和原话核对
-    子任务不进 plan_lanes、不改轮次。"""
+    """场景 1 里异议三处走真实 CLI 入口（object / status / decide），不派复核或原话核对模型、不改轮次。"""
     w = world
     w.enable_triple(with_checkers=True)
 
@@ -2465,11 +2329,13 @@ def test_s1_objection_steps_with_real_commands(world: World) -> None:
     v57 = w.one(r1, kind=pl.KIND_VIOLATION)
     lanes_before = len(w.db.get_lane_rows(r1.review_id))
 
-    # 1. plan-review object：复核跑完，异议停在「待使用者定」，意见「交使用者」，状态和轮次不变。
-    w.script = Script(recheck_verdict=pl.RECHECK_AGREE)
+    # 1. plan-review object：直接停在「待使用者定」，意见「交使用者」，状态和轮次不变。
+    w.script = Script()
+    ran = len(w.spawned)
     rc, out_txt, err_txt = w.cmd_object(v57["id"])
     assert rc == 0, (out_txt, err_txt)
     assert f"F{v57['id']}" in out_txt and "待使用者定" in out_txt
+    assert len(w.spawned) == ran
     obj1 = w.latest_objection(v57["id"])
     assert obj1["status"] == prv.OBJECTION_STATUS_TO_USER
     assert w.finding(v57["id"])["status"] == ps.FINDING_STATUS_TO_USER
@@ -2477,32 +2343,24 @@ def test_s1_objection_steps_with_real_commands(world: World) -> None:
 
     # status 列出待使用者定的异议并给出提示。
     rc_st, st_txt, _ = w.cmd_status(plan=str(w.plan))
-    assert rc_st == 0 and "待使用者定" in st_txt and "等决定，或先改这一处" in st_txt
+    assert rc_st == 0 and "待使用者定" in st_txt and "plan-review decide" in st_txt
 
     # 2. plan-review decide：使用者判「作者对」→ 同一处标成已定，重算通过，不重跑三路。
     ans = "第 57 条我判作者对，这句话外行看得懂。"
-    w.say_user(ans, ts=float(obj1["asked_at"]) + 10.0)
-    w.script = Script(decide_reply='DECIDE_CHECK {"own":"是","side":"author","reason":"判作者对"}')
-    ran = len(w.spawned)
-    rc_dec, dec_txt, dec_err = w.cmd_decide(v57["id"], ans)
+    rc_dec, dec_txt, dec_err = w.cmd_decide(v57["id"], ans, decision="author")
     assert rc_dec == 0, (dec_txt, dec_err)
     assert "定了" in dec_txt and "重算最新一轮：调了" in dec_txt
     assert len(w.spawned) == ran
     assert (w.reload(r1)["status"], w.reload(r1)["converged"], w.reload(r1)["round_no"]) == ("converged", 1, 1)
     assert len(w.db.get_lane_rows(r1.review_id)) == lanes_before
 
-    # 复核与原话核对子任务各自跑过，且不进三路记录。
-    assert len(w.recheck_calls) == 1 and len(w.quote_check_calls) == 1
-
 
 def test_s7_part1_objection_always_goes_to_user(world: World) -> None:
-    """审第 1 部分的异议：复核同意原判、不同意原判、拿不准、排不出复核模型，四种都交使用者
-    （异议「待使用者定」，意见「交使用者」）。等使用者期间等待本身不另算一轮，也不改已有的轮次；
-    同一轮别的没有异议的问题作者照改、照常送审。"""
+    """审第 1 部分的异议：每条直接交使用者定（异议「待使用者定」，意见「交使用者」），不派复核模型。
+    等使用者期间等待本身不另算一轮，也不改已有的轮次；同一轮别的没有异议的问题作者照改、照常送审。"""
     w = world
     w.enable_triple(with_checkers=True)
 
-    # 一轮里报三条不同的必须改问题：57、68、以及正向的 P1，用来分别测复核三种结论。
     w.script = Script(
         adv_violations={"57": S_BAD, "68": S_OTHER},
         findings={"forward1": [p1_finding(S_THIRD)]},
@@ -2513,147 +2371,106 @@ def test_s7_part1_objection_always_goes_to_user(world: World) -> None:
     f68 = w.one(r1, rule_id=68)
     fp1 = w.one(r1, kind="P1")
 
-    for finding, verdict in (
-        (f57, pl.RECHECK_AGREE),
-        (f68, pl.RECHECK_DISAGREE),
-        (fp1, pl.RECHECK_UNSURE),
-    ):
-        w.script = Script(recheck_verdict=verdict)
+    ran = len(w.spawned)
+    for finding in (f57, f68, fp1):
         rc, out_txt, err_txt = w.cmd_object(finding["id"])
-        assert rc == 0, (verdict, out_txt, err_txt)
+        assert rc == 0, (out_txt, err_txt)
         obj = w.latest_objection(finding["id"])
         assert obj["status"] == prv.OBJECTION_STATUS_TO_USER
-        assert obj["review_verdict"] == verdict
+        assert obj["review_verdict"] is None and obj["recheck_state"] is None
         assert w.finding(finding["id"])["status"] == ps.FINDING_STATUS_TO_USER
-        # 审第 1 部分核对模型的结论不算驳回。
         judged = {it.finding_id: it for it in ptr.judge_review(w.svc, r1.review_id).items}
         assert judged[finding["id"]].rejected is False
+    assert len(w.spawned) == ran
 
     # 等待本身不另算一轮，也不改已有轮次。
     assert (w.reload(r1)["status"], w.reload(r1)["round_no"]) == ("not_converged", 1)
     with w.db.readonly() as conn:
         assert conn.execute("SELECT COUNT(*) FROM plan_reviews WHERE plan_part=1").fetchone()[0] == 1
 
-    # 同一轮还有别的没提异议的问题，作者照改、照常送审；之后清空能用名单测「排不出复核模型」也交使用者。
+    # 同一轮还有别的没提异议的问题，作者照改、照常送审。
     w.write_plan(plan_text(purpose=(S_BAD, S_THIRD_CHANGED)))
     w.script = Script(findings={"forward2": [p1_finding(S_THIRD_CHANGED)]})
     r2 = w.submit(1)
     assert (r2.row["status"], r2.row["round_no"]) == ("not_converged", 2)
     assert w.reload(r1)["round_no"] == 1
-    w.clear_approved()
-    f_no_checker = w.one(r2, kind="P1")
-    rc, out_txt, err_txt = w.cmd_object(f_no_checker["id"])
-    assert rc == 0, (out_txt, err_txt)
-    obj_nc = w.latest_objection(f_no_checker["id"])
-    assert obj_nc["status"] == prv.OBJECTION_STATUS_TO_USER
-    assert obj_nc["recheck_state"] == po.RECHECK_STATE_NO_CHECKER and not obj_nc["review_verdict"]
-    assert w.finding(f_no_checker["id"])["status"] == ps.FINDING_STATUS_TO_USER
-    assert "没有复核结论" in w.notices(po.NOTICE_ASK)[0]["body"]
 
 
 def test_s7_user_three_choices(world: World) -> None:
-    """使用者的三种决定各走一遍：
-    - 「审核对」：这条回到未处理，异议已定，算驳回过；这一轮理由变成「那条被驳回的还没改」。
-    - 「作者对」：异议成立，这条已定，同一处一并标。
-    - 「规则没管到或没写清」：记下规则库改动（保持原号还是拿新号）、这一条按哪边算、
-      规则改动从哪一轮送审起管；正在审的这一轮不重跑三路。按审核一边算时不算驳回过，还可以再提。"""
+    """T32c 使用者定案：只有必填的 author / reviewer，加可选 --rule-gap 标记；不禁止判审核对后重提。"""
     w = world
     w.enable_triple(with_checkers=True)
 
-    # 1. 「审核对」
+    # 1. 「审核对」：回到 open，按 BLOCK_REASON_MUST_FIX 挡通过，且允许重提异议。
     w.script = Script(adv_violations={"57": S_BAD})
     r1 = w.submit(1)
     f1 = w.one(r1, rule_id=57)
-    w.script = Script(recheck_verdict=pl.RECHECK_DISAGREE)
     assert w.cmd_object(f1["id"])[0] == 0
     obj1 = w.latest_objection(f1["id"])
     q_rev = "这一处我判审核对，老实改掉。"
-    w.say_user(q_rev, ts=float(obj1["asked_at"]) + 10.0)
-    w.script = Script(decide_reply='DECIDE_CHECK {"own":"是","side":"reviewer","reason":"审核对"}')
     ran = len(w.spawned)
-    rc, out_txt, err_txt = w.cmd_decide(f1["id"], q_rev, as_json=True)
+    rc, out_txt, err_txt = w.cmd_decide(f1["id"], q_rev, decision="reviewer", as_json=True)
     assert rc == 0, (out_txt, err_txt)
     assert len(w.spawned) == ran
     assert w.finding(f1["id"])["status"] == ps.FINDING_STATUS_OPEN
     assert w.objection(int(obj1["id"]))["status"] == prv.OBJECTION_STATUS_SETTLED
     assert w.objection(int(obj1["id"]))["user_decision"] == pl.USER_DECISION_REVIEWER
-    assert pl.BLOCK_REASON_REJECTED in str(w.reload(r1)["reason"] or "")
-    # 驳回过、内容没改不能再提。
+    assert pl.BLOCK_REASON_MUST_FIX in str(w.reload(r1)["reason"] or "")
+    # 撤掉驳回禁重提：允许再提。
     rc_re, re_txt, _ = w.cmd_object(f1["id"])
-    assert rc_re == 1 and "驳回过" in re_txt
+    assert rc_re == 0, re_txt
 
-    # 2. 「作者对」（用新计划走干净的一轮）
+    # 2. 「作者对」
     rel_author = "wip/s7_author/plan.md"
     w.write_plan(plan_text(), rel=rel_author)
     w.script = Script(adv_violations={"57": S_BAD})
     ra = w.submit(1, rel=rel_author)
     fa = w.one(ra, rule_id=57)
-    w.script = Script(recheck_verdict=pl.RECHECK_AGREE)
     assert w.cmd_object(fa["id"])[0] == 0
     obja = w.latest_objection(fa["id"])
     q_auth = "这一处不算违反第 57 条，我判作者对。"
-    w.say_user(q_auth, ts=float(obja["asked_at"]) + 10.0)
-    w.script = Script(decide_reply='DECIDE_CHECK {"own":"是","side":"author","reason":"作者对"}')
     ran = len(w.spawned)
-    rc, out_txt, err_txt = w.cmd_decide(fa["id"], q_auth, as_json=True)
+    rc, out_txt, err_txt = w.cmd_decide(fa["id"], q_auth, decision="author", as_json=True)
     assert rc == 0, (out_txt, err_txt)
     assert len(w.spawned) == ran
     assert w.finding(fa["id"])["status"] == ps.FINDING_STATUS_SETTLED
     assert w.objection(int(obja["id"]))["user_decision"] == pl.USER_DECISION_AUTHOR
     assert w.reload(ra)["status"] == "converged"
 
-    # 3. 「规则没管到或没写清」：先测算审核一边（不算驳回过，还可以再提），再测算作者一边（异议成立通过）。
+    # 3. 带可选 --rule-gap 标记：先测 reviewer + --rule-gap，再测 author + --rule-gap。
     rel_gap = "wip/s7_gap/plan.md"
     w.write_plan(plan_text(), rel=rel_gap)
     w.script = Script(adv_violations={"68": S_OTHER})
     rg = w.submit(1, rel=rel_gap)
     fg = w.one(rg, rule_id=68)
-    w.script = Script(recheck_verdict=pl.RECHECK_AGREE)
     assert w.cmd_object(fg["id"])[0] == 0
     objg = w.latest_objection(fg["id"])
-    q_gap_rev = "这是规则没写清，保持原号改写法，这一次先算审核一边，从下一轮送审起管。"
-    w.say_user(q_gap_rev, ts=float(objg["asked_at"]) + 10.0)
-    w.script = Script(
-        decide_reply=(
-            'DECIDE_CHECK {"own":"是","side":"rule_gap","this_time":"reviewer",'
-            '"rule_change":"保持原号改写法","effective_from":"下一轮送审","reason":"规则没写清"}'
-        )
-    )
+    q_gap_rev = "这条先按审核对改，另外规则没写清回头补。"
     ran = len(w.spawned)
-    rc, out_txt, err_txt = w.cmd_decide(fg["id"], q_gap_rev, as_json=True)
+    rc, out_txt, err_txt = w.cmd_decide(fg["id"], q_gap_rev, decision="reviewer", rule_gap=True, as_json=True)
     assert rc == 0, (out_txt, err_txt)
-    assert len(w.spawned) == ran  # 正在审的这一轮不重跑三路
+    assert len(w.spawned) == ran
     row_g = w.objection(int(objg["id"]))
     assert row_g["status"] == prv.OBJECTION_STATUS_SETTLED
     assert row_g["user_decision"] == pl.USER_DECISION_RULE_GAP
     assert row_g["counted_side"] == pl.COUNTED_SIDE_REVIEWER
-    assert row_g["rule_change"] == "保持原号改写法"
-    assert row_g["rule_effective_from"] == "第 2 轮送审"  # 上一轮是第 1 轮，记成具体的轮次号
+    assert row_g["rule_gap_flag"] == 1
     assert w.finding(fg["id"])["status"] == ps.FINDING_STATUS_OPEN
     assert w.reload(rg)["status"] == "not_converged"
     assert pl.BLOCK_REASON_MUST_FIX in str(w.reload(rg)["reason"] or "")
 
-    # 按审核一边算时不算驳回过，作者还可以再提；这次使用者定「规则没管到或没写清、拿新号、算作者一边」。
-    w.script = Script(recheck_verdict=pl.RECHECK_DISAGREE)
     rc2, out2, err2 = w.cmd_object(fg["id"])
     assert rc2 == 0, (out2, err2)
     objg2 = w.latest_objection(fg["id"])
     assert int(objg2["id"]) != int(objg["id"])
-    q_gap_auth = "再想了想这条规则确实没管到，拿新号补一条，这一条这次算作者一边，从下一轮送审起管。"
-    w.say_user(q_gap_auth, ts=float(objg2["asked_at"]) + 10.0)
-    w.script = Script(
-        decide_reply=(
-            'DECIDE_CHECK {"own":"是","side":"rule_gap","this_time":"author",'
-            '"rule_change":"新号","effective_from":"下一轮送审","reason":"算作者一边"}'
-        )
-    )
+    q_gap_auth = "再想了想这一条不用改，规则没管到。"
     ran = len(w.spawned)
-    rc3, out3, err3 = w.cmd_decide(fg["id"], q_gap_auth, as_json=True)
+    rc3, out3, err3 = w.cmd_decide(fg["id"], q_gap_auth, decision="author", rule_gap=True, as_json=True)
     assert rc3 == 0, (out3, err3)
     assert len(w.spawned) == ran
     row_g2 = w.objection(int(objg2["id"]))
     assert row_g2["counted_side"] == pl.COUNTED_SIDE_AUTHOR
-    assert row_g2["rule_change"] == "新号"
+    assert row_g2["rule_gap_flag"] == 1
     assert w.finding(fg["id"])["status"] == ps.FINDING_STATUS_SETTLED
     assert w.reload(rg)["status"] == "converged"
 
@@ -2680,7 +2497,7 @@ def test_s8_part2_has_no_objection_step(world: World) -> None:
     for run in (
         lambda: w.cmd_object(fid),
         lambda: w.cmd_waive(fid, quote),
-        lambda: w.cmd_decide(fid, quote),
+        lambda: w.cmd_decide(fid, quote, decision="author"),
     ):
         rc, txt, _err = run()
         assert rc == 1 and "第 2 部分走两路" in txt, txt
@@ -2729,15 +2546,12 @@ def test_s9_table_rows_with_real_commands(world: World) -> None:
     w.script = Script(adv_violations={"57": S_BAD})
     e1 = w.submit(1, rel=rel2)
     ef1 = w.one(e1, rule_id=57)
-    w.script = Script(adv_violations={"57": S_BAD, "68": S_OTHER}, recheck_verdict=pl.RECHECK_AGREE)
+    w.script = Script(adv_violations={"57": S_BAD, "68": S_OTHER})
     assert w.cmd_object(ef1["id"])[0] == 0
-    obj = w.latest_objection(ef1["id"])
     e2 = w.submit(1, rel=rel2)
     assert (e2.row["status"], e2.row["round_no"]) == ("not_converged", 2)
     ans = "第 57 条我判作者对，第 68 条你自己改。"
-    w.say_user(ans, ts=float(obj["asked_at"]) + 10.0)
-    w.script = Script(decide_reply='DECIDE_CHECK {"own":"是","side":"author","reason":"判作者对"}')
-    rc_d, d_txt, d_err = w.cmd_decide(ef1["id"], ans, as_json=True)
+    rc_d, d_txt, d_err = w.cmd_decide(ef1["id"], ans, decision="author", as_json=True)
     assert rc_d == 0, (d_txt, d_err)
     rejudge = json.loads(d_txt)["rejudge"]
     assert rejudge["called"] is True and rejudge["review_id"] == e2.review_id and rejudge["result"]["passed"] is False
@@ -2752,7 +2566,7 @@ def test_s10_objection_and_continue_with_real_commands(world: World) -> None:
     使用者说继续（plan-review continue）登记后才加一轮，加的这一轮照常计数。"""
     w = world
     w.enable_triple(with_checkers=True)
-    w.script = Script(adv_violations={"57": S_BAD}, recheck_verdict=pl.RECHECK_AGREE)
+    w.script = Script(adv_violations={"57": S_BAD})
 
     r1 = w.submit(1)
     assert (r1.row["status"], r1.row["round_no"]) == ("not_converged", 1)
@@ -2907,25 +2721,20 @@ def test_continue_rejects_old_quote_from_previous_round_cap(world: World) -> Non
 
 
 def test_s11_same_place_reuses_decision_without_recheck(world: World) -> None:
-    """已成立的 P0、P1 和驳回过的异议，换个说法再报、再提：同一处时程序直接沿用原决定
-    （已成立的不再计入；驳回过的不许再提），不问复核，并写一条通知。
+    """已成立的 P0、P1 同一处换个说法再报：程序直接沿用原决定并写通知；
     「一处」含所在小节：同一句在别的小节算另一处。"""
     w = world
     w.enable_triple(with_checkers=True)
 
-    # 1. 已成立的无编号 P1 换个说法再报（同一句、同一小节）：直接沿用，不问复核，写通知。
-    w.script = Script(findings={"forward1": [p1_finding(S_BAD)]}, recheck_verdict=pl.RECHECK_AGREE)
+    # 1. 已成立的无编号 P1 换个说法再报（同一句、同一小节）：直接沿用并写通知。
+    w.script = Script(findings={"forward1": [p1_finding(S_BAD)]})
     r1 = w.submit(1)
     p1 = w.one(r1, kind="P1")
     assert w.cmd_object(p1["id"])[0] == 0
-    obj_p1 = w.latest_objection(p1["id"])
     ans_ok = "这个 P1 我判作者对，逻辑没有漏洞。"
-    w.say_user(ans_ok, ts=float(obj_p1["asked_at"]) + 10.0)
-    w.script = Script(decide_reply='DECIDE_CHECK {"own":"是","side":"author","reason":"判作者对"}')
-    assert w.cmd_decide(p1["id"], ans_ok)[0] == 0
+    assert w.cmd_decide(p1["id"], ans_ok, decision="author")[0] == 0
     assert w.reload(r1)["status"] == "converged"
 
-    rechecks_before = len(w.recheck_calls)
     notices_before = len(w.notices(po.NOTICE_REUSED))
     reworded_p1 = {
         "level": "P1",
@@ -2938,134 +2747,60 @@ def test_s11_same_place_reuses_decision_without_recheck(world: World) -> None:
     r2 = w.submit(1)
     assert r2.row["status"] == "converged", r2.row["reason"]
     assert w.one(r2, kind="P1")["status"] == ps.FINDING_STATUS_SETTLED
-    assert len(w.recheck_calls) == rechecks_before  # 同一处不问复核
     assert len(w.notices(po.NOTICE_REUSED)) == notices_before + 1
 
-    # 2. 驳回过的异议同一处再提：不问复核直接拒绝；同一句挪到别的小节算另一处，不再被挡。
+    # 2. 同一句移到「方向」小节算另一处，按新问题计入。
     rel_sec = "wip/s11_section/plan.md"
     w.write_plan(plan_text(purpose=(S_BAD, S_THIRD), direction=(S_OTHER,)), rel=rel_sec)
-    w.script = Script(adv_violations={"57": S_BAD}, recheck_verdict=pl.RECHECK_AGREE)
+    w.script = Script(adv_violations={"57": S_BAD})
     rs1 = w.submit(1, rel=rel_sec)
     f57 = w.one(rs1, rule_id=57)
     assert w.cmd_object(f57["id"])[0] == 0
-    obj57 = w.latest_objection(f57["id"])
-    ans_no = "第 57 条判审核对，这句话要改。"
-    w.say_user(ans_no, ts=float(obj57["asked_at"]) + 10.0)
-    w.script = Script(decide_reply='DECIDE_CHECK {"own":"是","side":"reviewer","reason":"审核对"}')
-    assert w.cmd_decide(f57["id"], ans_no)[0] == 0
+    assert w.cmd_decide(f57["id"], "第 57 条判作者对。", decision="author")[0] == 0
 
-    rechecks_before = len(w.recheck_calls)
-    rc_dup, dup_txt, _ = w.cmd_object(f57["id"], reason=PLAIN_REASON + "\n只把理由换个说法。")
-    assert rc_dup == 1 and "驳回过" in dup_txt
-    assert len(w.recheck_calls) == rechecks_before
-
-    # 同一句移到「方向」小节（原「目的」小节不再有它）：另一处，按新问题计入且可以提异议。
     w.write_plan(plan_text(purpose=(S_BAD_CHANGED, S_THIRD), direction=(S_BAD,)), rel=rel_sec)
-    w.script = Script(adv_violations={"57": S_BAD}, recheck_verdict=pl.RECHECK_AGREE)
+    w.script = Script(adv_violations={"57": S_BAD})
     rs2 = w.submit(1, rel=rel_sec)
     f57_other_sec = w.one(rs2, rule_id=57)
     assert f57_other_sec["locator"] != f57["locator"]
+    assert rs2.row["status"] == "not_converged"
     assert w.cmd_object(f57_other_sec["id"])[0] == 0
 
 
-def test_s11_other_place_numbered_counts_as_new_unnumbered_asks_recheck(world: World) -> None:
-    """不是同一处时：
-    - 有规则编号的违反直接当新问题计入，不沿用、不问复核，排不出复核模型时也一样计入。
-    - 没有编号的 P0、P1 才问复核是不是同一处：复核明确说「是同一处」才沿用原决定并写通知；
-      排不出复核模型、复核没跑成、复核拿不准，一律按新问题计入（挡）并写一条通知。"""
+def test_s11_other_place_counts_as_new_without_same_place_recheck(world: World) -> None:
+    """T32c：不是同一处时，无论有规则编号还是无编号 P0/P1，一律直接按新问题计入，不再派 same_place 复核。"""
     w = world
     w.enable_triple(with_checkers=True)
 
     # 一、有规则编号的违反：先定下第 57 条在 S_BAD（目的），再报第 57 条在 S_OTHER（方向）。
     rel_num = "wip/s11_numbered/plan.md"
     w.write_plan(plan_text(), rel=rel_num)
-    w.script = Script(adv_violations={"57": S_BAD}, recheck_verdict=pl.RECHECK_AGREE)
+    w.script = Script(adv_violations={"57": S_BAD})
     rn1 = w.submit(1, rel=rel_num)
     fn1 = w.one(rn1, rule_id=57)
     assert w.cmd_object(fn1["id"])[0] == 0
-    obj_n = w.latest_objection(fn1["id"])
-    ans_n = "目的小节里第 57 条这一处判作者对。"
-    w.say_user(ans_n, ts=float(obj_n["asked_at"]) + 10.0)
-    w.script = Script(decide_reply='DECIDE_CHECK {"own":"是","side":"author","reason":"判作者对"}')
-    assert w.cmd_decide(fn1["id"], ans_n)[0] == 0
+    assert w.cmd_decide(fn1["id"], "目的小节里第 57 条这一处判作者对。", decision="author")[0] == 0
     assert w.reload(rn1)["status"] == "converged"
 
-    # 另一处（方向小节 S_OTHER）同号违反：直接计入，不问复核。
-    rechecks_before = len(w.recheck_calls)
     w.script = Script(adv_violations={"57": S_OTHER})
     rn2 = w.submit(1, rel=rel_num)
     assert rn2.row["status"] == "not_converged" and pl.BLOCK_REASON_MUST_FIX in rn2.row["reason"]
     assert w.one(rn2, rule_id=57)["status"] == ps.FINDING_STATUS_OPEN
-    assert len(w.recheck_calls) == rechecks_before
 
-    # 排不出复核模型时，有编号的别处违反照样直接计入、不问复核。
-    with w.monkeypatch.context() as mp:
-        mp.setattr(po, "pick_recheck_model", lambda *_a, **_kw: None)
-        w.script = Script(adv_violations={"57": S_THIRD})
-        rn3 = w.submit(1, rel=rel_num)
-    assert rn3.row["status"] == "not_converged" and pl.BLOCK_REASON_MUST_FIX in rn3.row["reason"]
-    assert len(w.recheck_calls) == rechecks_before
-
-    # 二、没有编号的 P1：恢复核对池，先定下 S_BAD 这一处。
-    w.seed_checkers()
+    # 二、无编号 P1：定下 S_BAD 后，换一句（S_OTHER）直接按新问题计入，不派模型猜。
     rel_p1 = "wip/s11_unnumbered/plan.md"
     w.write_plan(plan_text(), rel=rel_p1)
-    large = "请审这份计划。\n计划规模：大规模"
-    w.script = Script(findings={"forward1": [p1_finding(S_BAD)]}, recheck_verdict=pl.RECHECK_AGREE)
-    ru1 = w.submit(1, rel=rel_p1, prompt=large)
+    w.script = Script(findings={"forward1": [p1_finding(S_BAD)]})
+    ru1 = w.submit(1, rel=rel_p1)
     fp1 = w.one(ru1, kind="P1")
     assert w.cmd_object(fp1["id"])[0] == 0
-    obj_u = w.latest_objection(fp1["id"])
-    ans_u = "这个无编号 P1 我判作者对。"
-    w.say_user(ans_u, ts=float(obj_u["asked_at"]) + 10.0)
-    w.script = Script(decide_reply='DECIDE_CHECK {"own":"是","side":"author","reason":"判作者对"}')
-    assert w.cmd_decide(fp1["id"], ans_u)[0] == 0
+    assert w.cmd_decide(fp1["id"], "这个无编号 P1 我判作者对。", decision="author")[0] == 0
     assert w.reload(ru1)["status"] == "converged"
 
-    # (a) 复核明确说「是同一处」→ 沿用原决定、通过，并写 decision_reused 通知。
-    reused_before = len(w.notices(po.NOTICE_REUSED))
-    rc_before = len(w.recheck_calls)
-    w.script = Script(findings={"forward1": [p1_finding(S_OTHER)]}, same_place_verdict=po.SAME_PLACE_YES)
-    ra = w.submit(1, rel=rel_p1, prompt=large)
-    assert len(w.recheck_calls) == rc_before + 1 and w.recheck_calls[-1]["is_same_place"] is True
-    assert ra.row["status"] == "converged", ra.row["reason"]
-    assert w.one(ra, kind="P1")["status"] == ps.FINDING_STATUS_SETTLED
-    assert len(w.notices(po.NOTICE_REUSED)) == reused_before + 1
-
-    # (b) 复核明确说「不是同一处」→ 按新问题计入（挡），不写沿用/保守通知。
-    new_n_before = len(w.notices(po.NOTICE_SAME_PLACE_NEW))
-    reused_before = len(w.notices(po.NOTICE_REUSED))
-    w.script = Script(findings={"forward1": [p1_finding(S_THIRD)]}, same_place_verdict=po.SAME_PLACE_NO)
-    rb_ = w.submit(1, rel=rel_p1, prompt=large)
-    assert rb_.row["status"] == "not_converged" and pl.BLOCK_REASON_MUST_FIX in rb_.row["reason"]
-    assert w.one(rb_, kind="P1")["status"] == ps.FINDING_STATUS_OPEN
-    assert len(w.notices(po.NOTICE_REUSED)) == reused_before
-    assert len(w.notices(po.NOTICE_SAME_PLACE_NEW)) == new_n_before
-
-    # (c) 复核答「拿不准」→ 按新问题计入（挡）并写 same_place_counted_new 通知。
-    w.script = Script(findings={"forward1": [p1_finding(S_THIRD)]}, same_place_verdict=po.SAME_PLACE_UNSURE)
-    rc_ = w.submit(1, rel=rel_p1, prompt=large)
-    assert rc_.row["status"] == "not_converged" and pl.BLOCK_REASON_MUST_FIX in rc_.row["reason"]
-    assert w.one(rc_, kind="P1")["status"] == ps.FINDING_STATUS_OPEN
-    assert len(w.notices(po.NOTICE_SAME_PLACE_NEW)) == new_n_before + 1
-
-    # (d) 复核没跑成 → 按新问题计入（挡）并写 same_place_counted_new 通知。
-    w.script = Script(findings={"forward1": [p1_finding(S_THIRD)]}, same_place_fail=True)
-    rd_ = w.submit(1, rel=rel_p1, prompt=large)
-    assert rd_.row["status"] == "not_converged" and pl.BLOCK_REASON_MUST_FIX in rd_.row["reason"]
-    assert w.one(rd_, kind="P1")["status"] == ps.FINDING_STATUS_OPEN
-    assert len(w.notices(po.NOTICE_SAME_PLACE_NEW)) == new_n_before + 2
-
-    # (e) 排不出复核模型 → 按新问题计入（挡）并写 same_place_counted_new 通知。
-    rc_before = len(w.recheck_calls)
-    with w.monkeypatch.context() as mp:
-        mp.setattr(po, "pick_recheck_model", lambda *_a, **_kw: None)
-        w.script = Script(findings={"forward1": [p1_finding(S_THIRD)]})
-        re_ = w.submit(1, rel=rel_p1, prompt=large)
-    assert len(w.recheck_calls) == rc_before
-    assert re_.row["status"] == "not_converged" and pl.BLOCK_REASON_MUST_FIX in re_.row["reason"]
-    assert w.one(re_, kind="P1")["status"] == ps.FINDING_STATUS_OPEN
-    assert len(w.notices(po.NOTICE_SAME_PLACE_NEW)) == new_n_before + 3
+    w.script = Script(findings={"forward1": [p1_finding(S_OTHER)]})
+    ru2 = w.submit(1, rel=rel_p1)
+    assert ru2.row["status"] == "not_converged" and pl.BLOCK_REASON_MUST_FIX in ru2.row["reason"]
+    assert w.one(ru2, kind="P1")["status"] == ps.FINDING_STATUS_OPEN
 
 
 # ---------------------------------------------------------------------------
@@ -3092,7 +2827,7 @@ def test_guardrail_waive_refuses_author_claimed_consent_without_transcript_quote
 
 
 def test_guardrail_waive_and_decide_require_author_family(world: World) -> None:
-    """T32b：waive 不再要求 --author-family，不带也能放行。"""
+    """T32b/T32c：waive 不再要求 --author-family，不带也能放行。"""
     w = world
     w.enable_triple(with_checkers=True)
     w.script = Script(adv_violations={"57": S_BAD})
@@ -3100,7 +2835,7 @@ def test_guardrail_waive_and_decide_require_author_family(world: World) -> None:
     f1 = w.one(r1, rule_id=57)
     quote = "第 57 条这一处我确认放行。"
 
-    rc_w, out_w, err_w = w.cmd_waive(f1["id"], quote, author_family=None, as_json=True)
+    rc_w, out_w, err_w = w.cmd_waive(f1["id"], quote, as_json=True)
     assert rc_w == 0, (out_w, err_w)
     assert json.loads(out_w)["released"] is True
     assert w.finding(f1["id"])["status"] == ps.FINDING_STATUS_WAIVED

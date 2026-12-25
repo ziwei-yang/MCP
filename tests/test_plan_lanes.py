@@ -478,48 +478,10 @@ def test_batches_of_configured_size():
     assert pl.batch_total(ctx2) == 2
 
 
-# --------------------------------------------------------------------------
-# 复核和原话核对的任务书
-# --------------------------------------------------------------------------
-
-
-def test_recheck_brief_has_rule_body_and_finding():
-    ctx = _ctx()
-    brief = pl.build_recheck_brief(
-        ctx,
-        kind="violation",
-        rule_body=RULE_57,
-        plan_sections="给人审的部分一页内。",
-        original="第 57 条违反",
-        author_reason="作者说不算违反",
-        finding="57",
-    )
-    assert RULE_57 in brief
-    assert "第 57 条违反" in brief
-    assert "作者说不算违反" in brief
-    assert "同意原判" in brief
-
-
 def test_forward_brief_has_no_impl_check_line():
     """审第 1 部分的正向任务书里不再教审核方写没人认的回答。"""
     for lane in ("forward1", "forward2"):
         assert "IMPL_CHECK" not in pl.build_forward_brief(_ctx(lane=lane, part=1))
-
-
-def test_recheck_brief_has_two_templates():
-    ctx = _ctx()
-    violation = pl.build_recheck_brief(ctx, kind="violation", rule_body=RULE_57, finding="57")
-    logic = pl.build_recheck_brief(ctx, kind="logic", plan_sections="正文一段")
-    assert "违反类" in violation
-    assert "逻辑类" in logic
-    assert RULE_57 in violation
-    assert "正文一段" in logic
-    for brief in (violation, logic):
-        assert "实现问题核对结果" not in brief
-    assert pl.RECHECK_TEMPLATES == ("violation", "logic")
-    for kind in ("impl", "不知道"):
-        with pytest.raises(ValueError):
-            pl.build_recheck_brief(ctx, kind=kind)
 
 
 def test_runner_uses_the_lane_taskbook(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

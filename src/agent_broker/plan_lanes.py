@@ -1118,81 +1118,6 @@ def build_forward_brief(
     return "\n".join(lines)
 
 
-RECHECK_TEMPLATES = ("violation", "logic")
-
-RECHECK_KIND_ZH = {
-    "violation": "违反类",
-    "logic": "P0、P1 逻辑类",
-}
-
-
-def build_recheck_brief(
-    ctx: ReviewContext,
-    *,
-    kind: str = "violation",
-    rule_body: str = "",
-    plan_sections: str = "",
-    original: str = "",
-    author_reason: str = "",
-    finding: str = "",
-) -> str:
-    """复核的任务书（4.10 的两种模板，只管审第 1 部分的异议）。
-
-    违反类给规则正文、计划相关段落、原判、作者理由；P0、P1 逻辑类给计划相关段落、原判、
-    作者理由。两种都要一行结论加引用的原句。
-    """
-    if kind not in RECHECK_TEMPLATES:
-        raise ValueError("复核模板只能是 " + "／".join(RECHECK_TEMPLATES))
-    lines = [
-        f"# 复核的任务书（{RECHECK_KIND_ZH[kind]}）",
-        "",
-        "你只核这一条。看完回答一行结论，再引你依据的原句。",
-        "",
-        "## 这一条",
-    ]
-    if kind == "violation":
-        lines.extend(
-            [
-                f"- 规则编号：{finding or ''}",
-                "- 规则正文：",
-                rule_body.strip() or "（没有规则正文）",
-                "- 计划相关段落：",
-                plan_sections.strip() or "（没有计划段落）",
-                f"- 原判：{original.strip() or '（没有原判）'}",
-                f"- 作者的理由：{author_reason.strip() or '（作者没有写理由）'}",
-            ]
-        )
-    else:
-        lines.extend(
-            [
-                "- 计划相关段落：",
-                plan_sections.strip() or "（没有计划段落）",
-                f"- 原判：{original.strip() or '（没有原判）'}",
-                f"- 作者的理由：{author_reason.strip() or '（作者没有写理由）'}",
-            ]
-        )
-    lines.extend(
-        [
-            "",
-            "## 结论",
-            "三选一：同意原判／不同意原判／拿不准。",
-            "再引你依据的原句（规则原句或计划原句）；引的原句要在原文里找得到，对不上算「拿不准」。",
-            "",
-            "一行一条 JSON：",
-            'RULE_ANSWER {"id":"27","verdict":"同意原判|不同意原判|拿不准",'
-            '"rule_quote":"…","plan_quotes":["…"],"reason":"…"}',
-            "",
-            "违反类要引规则原句；逻辑类不要求规则原句。",
-        ]
-    )
-    return "\n".join(lines)
-
-
-# 不算多路正反审核里的一路、任务书在派子任务时已经整份生成好的路：子任务的 prompt 就是完整任务书，
-# runner 原样发出去，不从冻结清单重新生成；它们不写 plan_lanes，不进多路正反审核的统计。
-PROMPT_CARRIED_LANES = ("quote_check", "recheck")
-
-
 def build_brief(
     ctx: ReviewContext,
     lane: str,
@@ -1200,14 +1125,12 @@ def build_brief(
     batch_no: int = 1,
     batch_total: int = 1,
 ) -> str:
-    """按路发任务书：反方、正向、复核。"""
+    """按路发任务书：反方、正向。"""
     ctx = ReviewContext.from_dict({**ctx.to_dict(), "lane": lane})
     if lane == "adversary":
         return build_adversary_brief(ctx, batch_no=batch_no, batch_total=batch_total)
     if lane in ("forward1", "forward2"):
         return build_forward_brief(ctx, batch_no=batch_no, batch_total=batch_total)
-    if lane == "recheck":
-        return build_recheck_brief(ctx, kind="violation")
     raise ValueError("不认识的审核路：" + str(lane))
 
 
@@ -1418,22 +1341,17 @@ KIND_P1 = "P1"
 KIND_P2 = "P2"
 KIND_IMPL_QUESTION = "impl_question"
 
-# 使用者对异议的结论（4.3 / 4.10，三种）和「规则没管到或没写清」时这次按哪边算。
+# 使用者对异议的结论（4.3 / 4.10）和带「规则没管到或没写清」标记时按哪边算。
 USER_DECISION_REVIEWER = "审核对"
 USER_DECISION_AUTHOR = "作者对"
 USER_DECISION_RULE_GAP = "规则没管到或没写清"
 COUNTED_SIDE_AUTHOR = "作者"
 COUNTED_SIDE_REVIEWER = "审核"
 
-# 复核的结论（4.10，三种），只作参考；排不出复核模型时这一栏是空的。
-RECHECK_AGREE = "同意原判"
-RECHECK_DISAGREE = "不同意原判"
-RECHECK_UNSURE = "拿不准"
-
 BINDING_TEXT = plan_text.BINDING_TEXT
 BINDING_MEANING = plan_text.BINDING_MEANING
 
-# 记录里写的理由（4.9 的表第三列）。
+# 记录里写的理由（4.9 的表第三列；BLOCK_CODE_REJECTED 仅保留供读取升级前旧库 summary_json 兼容）。
 BLOCK_REASON_MUST_FIX = "还有必须改的问题没改"
 BLOCK_REASON_OBJECTION = "还有异议没定"
 BLOCK_REASON_REJECTED = "那条被驳回的还没改"
@@ -1771,12 +1689,15 @@ def _same_place_as_decision(new: FindingView, decided: FindingView) -> bool:
 
 
 def _objection_outcome(view: FindingView) -> tuple[str, str, bool] | None:
-    """异议「已定」以后照表里哪一行算：返回（行, 挡的种类, 算不算驳回过）；不挡的种类是空串。"""
+    """异议「已定」以后照表里哪一行算：返回（行, 挡的种类, 算不算驳回过）；不挡的种类是空串。
+
+    T32c：撤掉「驳回禁重提」；使用者判「审核对」后问题回到 open 并按 BLOCK_CODE_MUST_FIX 计。
+    """
     obj = view.objection
     assert obj is not None
     if obj.user_decision == USER_DECISION_REVIEWER:
         # 表：使用者判「审核对」。
-        return ROW_USER_REVIEWER, BLOCK_CODE_REJECTED, True
+        return ROW_USER_REVIEWER, BLOCK_CODE_MUST_FIX, False
     if obj.user_decision == USER_DECISION_AUTHOR:
         # 表：使用者判「作者对」。
         return ROW_USER_AUTHOR, "", False
@@ -1785,7 +1706,7 @@ def _objection_outcome(view: FindingView) -> tuple[str, str, bool] | None:
             # 表：使用者判「规则没管到」且这次算作者一边。
             return ROW_GAP_AUTHOR, "", False
         if obj.counted_side == COUNTED_SIDE_REVIEWER:
-            # 表：使用者判「规则没管到」且这次算审核一边（不算驳回过）。
+            # 表：使用者判「规则没管到」且这次算审核一边。
             return ROW_GAP_REVIEWER, BLOCK_CODE_MUST_FIX, False
     return None
 
