@@ -16,6 +16,7 @@ from agent_broker import plan_text
 from agent_broker.db import (
     BrokerDBError,
     PLAN_GATE_ENABLED_FLAG_KEY,
+    PLAN_GATE_FIRST_ENABLED_AT_FLAG_KEY,
     PLAN_GATE_REVIEW_SCHEME_FLAG_KEY,
     query_latest_plan_review_for_plan,
 )
@@ -2010,6 +2011,29 @@ def triple_enabled_at(conn: sqlite3.Connection) -> float | None:
         return None
 
 
+def triple_first_enabled_at(conn: sqlite3.Connection) -> float | None:
+    """Return the moment the new review scheme was switched on for the first time.
+
+    ``plan_gate.review_scheme`` is refreshed when the switch is turned off and on again; the
+    extra ``plan_gate.review_scheme.first_enabled_at`` row keeps the original switch point, so
+    "plans that were already in flight before the switch" stays anchored to it (plan T32g).
+    Databases that never recorded that row fall back to the scheme marker's own timestamp.
+    """
+    try:
+        row = conn.execute(
+            "SELECT updated_at FROM runtime_flags WHERE key=?",
+            (PLAN_GATE_FIRST_ENABLED_AT_FLAG_KEY,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    if row is not None and row[0] is not None:
+        try:
+            return float(row[0])
+        except (TypeError, ValueError):
+            pass
+    return triple_enabled_at(conn)
+
+
 def is_pre_enable_in_flight_plan(
     conn: sqlite3.Connection,
     plan_repo_root: str,
@@ -2027,7 +2051,14 @@ def is_pre_enable_in_flight_plan(
        ``status IN ('converged', 'not_converged', 'needs_user')`` (or, when no ``enabled_at``
        timestamp is recorded in an older DB, any ``scheme IS NULL`` row with that status filter); or
     2. ``apply_journals`` has any row with ``created_at < enabled_at`` whose ``plan_paths_json``
-       contains ``(plan_repo_root, plan_rel_path)``.
+       contains ``(plan_repo_root, plan_rel_path)``; or
+    3. a task was already bound to this plan before the switch point (the *first* switch
+       point, ``triple_first_enabled_at``): ``plan_reviews`` has any row with
+       ``created_at < first_enabled_at`` for this plan (whatever the row's status is — the
+       review task was dispatched even though it never produced a review outcome), or
+       ``plan_apply_rejections`` has any row with ``created_at < first_enabled_at`` whose
+       ``plans_json`` names this plan (a write task was bound to this plan and its apply was
+       rejected, so there is no apply journal). See ``_has_pre_enable_task_binding``.
     """
     if not plan_repo_root or not plan_rel_path:
         return False
@@ -2078,9 +2109,71 @@ def is_pre_enable_in_flight_plan(
             (enabled_at,),
         ).fetchall()
     except sqlite3.OperationalError:
-        return False
+        aj_rows = []
     for aj_row in aj_rows:
         raw_json = aj_row[0]
+        if not raw_json:
+            continue
+        try:
+            entries = json.loads(raw_json)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if (
+                isinstance(entry, dict)
+                and str(entry.get("plan_repo_root") or "") == plan_repo_root
+                and str(entry.get("plan_rel_path") or "") == plan_rel_path
+            ):
+                return True
+    # 3. 启用时间点之前就有绑定这份计划的任务记录（派过活、但没审过也没合过）。
+    #    这里用「首次启用时间点」：先退回 legacy 再打开，不会把老计划的在途起点往后挪。
+    first_enabled_at = triple_first_enabled_at(conn)
+    if first_enabled_at is None:
+        return False
+    return _has_pre_enable_task_binding(conn, plan_repo_root, plan_rel_path, first_enabled_at)
+
+
+def _has_pre_enable_task_binding(
+    conn: sqlite3.Connection,
+    plan_repo_root: str,
+    plan_rel_path: str,
+    enabled_at: float,
+) -> bool:
+    """Whether a task was already bound to this plan before ``enabled_at`` (plan T32g, 1A).
+
+    Two kinds of records count as "a task was already bound to this plan":
+    1. ``plan_reviews`` has any row with ``created_at < enabled_at`` for
+       ``(plan_repo_root, plan_rel_path)`` — the review task was dispatched, whatever the row's
+       status is (``pending`` / ``precheck_rejected`` / ``failed`` / ``cancelled`` / ...). A plan
+       that was dispatched but never produced a review outcome was still in flight before the
+       switch, so it stays released instead of having to go back for a Part 1 review.
+    2. ``plan_apply_rejections`` has any row with ``created_at < enabled_at`` whose
+       ``plans_json`` names ``(plan_repo_root, plan_rel_path)`` — a write task was bound to this
+       plan and its apply was rejected, so there is no apply journal row either.
+    """
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM plan_reviews "
+            "WHERE plan_repo_root=? AND plan_rel_path=? AND created_at < ? LIMIT 1",
+            (plan_repo_root, plan_rel_path, enabled_at),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    if row is not None:
+        return True
+
+    try:
+        rej_rows = conn.execute(
+            "SELECT plans_json FROM plan_apply_rejections "
+            "WHERE created_at < ? AND plans_json IS NOT NULL",
+            (enabled_at,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return False
+    for rej_row in rej_rows:
+        raw_json = rej_row[0]
         if not raw_json:
             continue
         try:

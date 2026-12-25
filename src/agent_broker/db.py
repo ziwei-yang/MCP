@@ -484,6 +484,10 @@ PLAN_GATE_ENABLED_FLAG_KEY = "plan_gate.enabled"
 PLAN_GATE_SHARED_DICT_FLAG_KEY = "plan_gate.shared_rule_dictionary_path"
 # The marker for the new review scheme. It only matters while the total switch is on.
 PLAN_GATE_REVIEW_SCHEME_FLAG_KEY = "plan_gate.review_scheme"
+# The first moment the new review scheme was switched on. Kept separately so that a later
+# "fall back to legacy and switch on again" does not move the point where old plans that were
+# already in flight stop being "pre-enable" (plan T32g). Same table, one more row.
+PLAN_GATE_FIRST_ENABLED_AT_FLAG_KEY = "plan_gate.review_scheme.first_enabled_at"
 PLAN_GATE_REVIEW_SCHEMES = ("legacy", "triple")
 PLAN_GATE_DEFAULT_REVIEW_SCHEME = "legacy"
 PLAN_GATE_REQUIRED_TABLES = (
@@ -3474,6 +3478,37 @@ class BrokerDB:
         with self.readonly() as conn:
             return _read_plan_gate_settings_from_conn(conn)
 
+    @staticmethod
+    def _record_first_triple_enabled_at(conn: sqlite3.Connection, new_scheme: str, ts: float) -> None:
+        """Remember the first moment the new review scheme was switched on.
+
+        The scheme marker itself is refreshed when the switch is turned off and on again; this
+        extra row keeps the original switch point, so plans that were already in flight before
+        the very first switch stay "pre-enable in flight" (plan T32g).
+        """
+        row = conn.execute(
+            "SELECT value, updated_at FROM runtime_flags WHERE key=?",
+            (PLAN_GATE_REVIEW_SCHEME_FLAG_KEY,),
+        ).fetchone()
+        current_scheme = str(row[0]) if row is not None else None
+        current_ts = float(row[1]) if row is not None and row[1] is not None else None
+        if conn.execute(
+            "SELECT 1 FROM runtime_flags WHERE key=?", (PLAN_GATE_FIRST_ENABLED_AT_FLAG_KEY,)
+        ).fetchone() is not None:
+            return
+        if current_scheme == "triple" and current_ts is not None:
+            # The switch is being turned off: keep the switch point we already had.
+            conn.execute(
+                "INSERT OR REPLACE INTO runtime_flags(key, value, updated_at) VALUES (?, ?, ?)",
+                (PLAN_GATE_FIRST_ENABLED_AT_FLAG_KEY, repr(current_ts), current_ts),
+            )
+            return
+        if new_scheme == "triple":
+            conn.execute(
+                "INSERT OR REPLACE INTO runtime_flags(key, value, updated_at) VALUES (?, ?, ?)",
+                (PLAN_GATE_FIRST_ENABLED_AT_FLAG_KEY, repr(ts), ts),
+            )
+
     def get_plan_gate_scheme(self) -> str:
         """Read the review scheme marker: ``legacy`` (old way) or ``triple`` (new way)."""
         with self.readonly() as conn:
@@ -3490,6 +3525,7 @@ class BrokerDB:
             raise ValueError(f"review scheme must be one of {PLAN_GATE_REVIEW_SCHEMES} (got {scheme!r})")
         ts = time.time() if now is None else now
         with self.immediate() as conn:
+            self._record_first_triple_enabled_at(conn, scheme, ts)
             conn.execute(
                 "INSERT INTO runtime_flags(key, value, updated_at) VALUES (?, ?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
@@ -3533,6 +3569,7 @@ class BrokerDB:
                     raise ValueError(
                         f"review scheme must be one of {PLAN_GATE_REVIEW_SCHEMES} (got {review_scheme!r})"
                     )
+                self._record_first_triple_enabled_at(conn, review_scheme, ts)
                 conn.execute(
                     "INSERT INTO runtime_flags(key, value, updated_at) VALUES (?, ?, ?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "

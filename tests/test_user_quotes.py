@@ -785,6 +785,27 @@ def test_status_plan_without_any_review(tmp_path: Path, monkeypatch: pytest.Monk
     assert payload["parts"] == [] and payload["reviews"] == []
 
 
+def test_status_marks_pre_enable_plan_with_only_dispatched_task_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """启用前派过活、但没审过也没合过的老计划：plan-review status 也写清「启用前已在做，照旧放行」。"""
+    sc = _dual_only_scene(tmp_path)
+    with sc.db.immediate() as conn:
+        conn.execute("DELETE FROM plan_reviews")
+        conn.execute(
+            "INSERT OR REPLACE INTO runtime_flags(key, value, updated_at) VALUES (?, ?, ?)",
+            (PLAN_GATE_REVIEW_SCHEME_FLAG_KEY, pr.REVIEW_SCHEME_TRIPLE, sc.t0 + 50.0),
+        )
+    # 启用前派过活：审核记录行建了，但这一轮没审出结果（被程序当场退回）。
+    _legacy_row(sc, part=1, status="precheck_rejected", created_at=sc.t0 + 10.0)
+
+    out = _cli_status(sc, monkeypatch, "--plan", str(sc.plan))
+    assert "启用前已在做，照旧放行" in out
+    payload = json.loads(_cli_status(sc, monkeypatch, "--plan", str(sc.plan), "--json"))
+    part1 = next(p for p in payload["parts"] if p["part"] == 1)
+    assert part1.get("pre_enable_in_flight") is True
+
+
 def test_status_marks_pre_enable_in_flight_plan_even_after_precheck_rejection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

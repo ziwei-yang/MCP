@@ -645,6 +645,47 @@ def test_part2_submission_allows_pre_enable_in_flight_plan_without_part1(tmp_pat
     assert (res_new.ok, res_new.status) == (False, "part1_not_passed")
 
 
+def test_part2_submission_allows_pre_enable_plan_with_only_dispatched_task(tmp_path: Path) -> None:
+    """T32g 补充认定：启用前派过活、但没审过也没合过的旧计划，送审第 2 部分照旧放行（1A）。
+
+    启用前为这份计划建过审核记录行（这一轮没审出结果，比如被程序当场退回），
+    就是"启用前已在途"；启用以后新建的计划没有这种记录，仍然退回 part1_not_passed。
+    """
+    db = BrokerDB(tmp_path / "state.db")
+    repo = _init_git_repo(tmp_path / "repo")
+    plan = _write_plan(repo, _plan_text())
+    repo_root = str(repo.resolve())
+
+    # 启用前派过活：审核记录行建了，但这一轮没审出结果。
+    _insert_review(
+        db,
+        repo_root=repo_root,
+        part=1,
+        status="precheck_rejected",
+        scheme="legacy",
+        created_at=time.time() - 60.0,
+        submitted_path=str(plan),
+    )
+    _enable_new_review(db)
+    pr = _insert_review(db, repo_root=repo_root, part=2, scheme="legacy", submitted_path=str(plan))
+    res = _gate(db, pr)
+    assert (res.ok, res.applied, res.status) == (True, True, "")
+
+    # 启用以后新建、没有任何启用前任务记录的计划（另一个仓，路径对不上）：仍然退回。
+    repo2 = _init_git_repo(tmp_path / "repo_after_enable")
+    new_plan = _write_plan(repo2, _plan_text())
+    pr_new = _insert_review(
+        db,
+        repo_root=str(repo2.resolve()),
+        part=2,
+        scheme="legacy",
+        created_at=time.time(),
+        submitted_path=str(new_plan),
+    )
+    res_new = _gate(db, pr_new)
+    assert (res_new.ok, res_new.status) == (False, "part1_not_passed")
+
+
 def test_part2_submission_still_blocks_new_plan_without_part1(tmp_path: Path) -> None:
     """T32g：启用后新建、没审第 1 部分的计划送第 2 部分被拦；重复启用或退回 legacy 再启用后仍被拦。"""
     db = BrokerDB(tmp_path / "state.db")

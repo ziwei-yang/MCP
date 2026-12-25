@@ -2318,6 +2318,104 @@ def test_apply_allows_pre_enable_in_flight_plan_without_part1_review_after_enabl
     assert _verdict(svc, plan_repo, plan_aj) is None
 
 
+def test_apply_allows_pre_enable_plan_with_only_dispatched_task_record(tmp_path: Path) -> None:
+    """T32g 补充认定：启用前派过活、但没审过也没合过的旧计划，启用后照旧放行（1A）。
+
+    两种"派过活"都算：启用前为这份计划建过审核记录行（这一轮没审出结果、比如被程序当场退回），
+    以及启用前有写码任务绑定过这份计划（合入被拒，库里没有 apply_journals 行）。
+    """
+    from agent_broker.plan_review import is_pre_enable_in_flight_plan
+
+    svc, repo, plan_repo = _dual_service(tmp_path)
+    root = str(plan_repo.resolve())
+
+    # 场景 A：启用前为这份计划派过活，但这一轮没审出结果、也没合过。
+    plan = _write_triple_plan(plan_repo / "wip/dispatched_only/plan.md")
+    _record_review_row(
+        svc, plan_path=plan, base_repo_root=plan_repo, plan_part=1, status="precheck_rejected"
+    )
+
+    # 场景 B：启用前有写码任务绑定过这份计划（合入被拒，没有 apply_journals 行）。
+    plan_rej = _write_triple_plan(plan_repo / "wip/write_task_only/plan.md")
+    early_ts = time.time() - 60.0
+    with svc.db.immediate() as conn:
+        conn.execute(
+            "INSERT INTO tasks(task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
+            "created_at, updated_at) VALUES ('t-pre-write-1', 'implement', 'write', ?, ?, 'main', "
+            "'abc', ?, ?)",
+            (root, root, early_ts, early_ts),
+        )
+        conn.execute(
+            "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) "
+            "VALUES ('t-pre-write-1', 1, 'p', 'failed', ?)",
+            (early_ts,),
+        )
+        conn.execute(
+            "INSERT INTO plan_apply_rejections(id, task_id, turn_id, repo_root, patch_sha256, "
+            "reason_code, reason, plans_json, code_files_json, created_at) "
+            "VALUES (1, 't-pre-write-1', 1, ?, 'sha', 'review_not_converged', "
+            "'第 1 部分没审过', ?, '[]', ?)",
+            (
+                root,
+                json.dumps([{"plan_repo_root": root, "plan_rel_path": "wip/write_task_only/plan.md"}]),
+                early_ts,
+            ),
+        )
+
+    svc.db.set_plan_gate_scheme("triple")
+    with svc.db.readonly() as conn:
+        assert is_pre_enable_in_flight_plan(conn, root, "wip/dispatched_only/plan.md") is True
+        assert is_pre_enable_in_flight_plan(conn, root, "wip/write_task_only/plan.md") is True
+        # 启用以后新建的计划没有任何启用前的任务记录，仍然被拦。
+        assert is_pre_enable_in_flight_plan(conn, root, "wip/brand_new/plan.md") is False
+
+    # 场景 A：启用后补完第 2 部分收敛，合入照旧放行（不倒追第 1 部分）。
+    _record_plan_review_round(svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2)
+    assert _verdict(svc, plan_repo, plan) is None
+    tid, sha, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('v2')\n"})
+    res = svc.worktree_action(
+        tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(plan)]
+    )
+    assert res["status"] == "applied"
+
+    # 场景 B：同样照旧放行。
+    _record_plan_review_round(svc, plan_path=plan_rej, base_repo_root=plan_repo, plan_part=2)
+    assert _verdict(svc, plan_repo, plan_rej) is None
+
+
+def test_pre_enable_task_binding_keeps_first_enable_point_after_fallback(tmp_path: Path) -> None:
+    """先退回 legacy 再打开 triple：老计划仍照旧放行，新计划仍被拦（在途起点不往后挪）。"""
+    from agent_broker.plan_review import is_pre_enable_in_flight_plan, triple_first_enabled_at
+
+    svc, _repo, plan_repo = _dual_service(tmp_path)
+    root = str(plan_repo.resolve())
+
+    # 启用前就在做的老计划：派过活，但没审出结果。
+    old_plan = _write_triple_plan(plan_repo / "wip/before_first_enable/plan.md")
+    _record_review_row(
+        svc, plan_path=old_plan, base_repo_root=plan_repo, plan_part=1, status="precheck_rejected"
+    )
+
+    svc.db.set_plan_gate_scheme("triple", now=time.time())
+    with svc.db.readonly() as conn:
+        first_enabled_at = triple_first_enabled_at(conn)
+        assert first_enabled_at is not None
+
+    # 启用以后新建的计划：派过活，但记录在首次启用时间点之后。
+    new_plan = _write_triple_plan(plan_repo / "wip/after_first_enable/plan.md")
+    _record_review_row(
+        svc, plan_path=new_plan, base_repo_root=plan_repo, plan_part=1, status="precheck_rejected"
+    )
+
+    # 退回 legacy 再打开 triple：启用时间点会刷新，老计划的在途起点不能跟着往后挪。
+    svc.db.set_plan_gate_scheme("legacy", now=time.time() + 10.0)
+    svc.db.set_plan_gate_scheme("triple", now=time.time() + 20.0)
+    with svc.db.readonly() as conn:
+        assert triple_first_enabled_at(conn) == first_enabled_at
+        assert is_pre_enable_in_flight_plan(conn, root, "wip/before_first_enable/plan.md") is True
+        assert is_pre_enable_in_flight_plan(conn, root, "wip/after_first_enable/plan.md") is False
+
+
 def test_apply_still_blocks_new_post_enable_plan_without_part1_review(tmp_path: Path) -> None:
     """启用之后新建、第 1 部分没审过的计划，即使第 2 部分收敛，合入仍必须拦在 part1_not_reviewed。"""
     from agent_broker.plan_review import is_pre_enable_in_flight_plan
