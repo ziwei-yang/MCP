@@ -262,10 +262,14 @@ ALLOWED_NAMES_AND_INLINE = [
     "`src/agent_broker/plan_text.py`",
     "SELECT",
     "UPDATE",
+    "INSERT",
+    "REPLACE",
+    "TRUNCATE",
     "DELETE",
     "WHERE",
     "JOIN",
     "`SELECT`",
+    "`UPDATE`",
     "-B",
     "--worker",
     "--worker=codex",
@@ -379,6 +383,73 @@ def test_mixed_chinese_english_and_fullwidth() -> None:
     # Full-width spelled file:line is still caught after width folding.
     assert "file_line" in kinds(make_plan("见 ｃｏｎｆｉｇ．ｙａｍｌ:12 的值"))
     assert "file_line" in kinds(make_plan("见 ｃｏｎｆｉｇ．ｙａｍｌ：１２ 的值"))
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "UPDATE users SET name='x' WHERE id=1",
+        "update t set a=1 where b=2",
+        "INSERT OR REPLACE INTO t VALUES(1)",
+        "执行 `INSERT OR REPLACE INTO t VALUES(1)` 写库",
+        "INSERT OR IGNORE INTO t VALUES(1)",
+        "insert or ignore into t values(1)",
+        "REPLACE INTO t VALUES(1)",
+        "replace into t values(1)",
+        "TRUNCATE TABLE users",
+        "truncate table users",
+        "ORDER BY created_at 排序",
+        "按 group by user_id 汇总",
+    ],
+)
+def test_multiword_sql_write_statements_flagged_as_inline_code(sentence: str) -> None:
+    hits = pt.check_part1(make_plan(sentence))
+    assert hits and all(h.kind == "inline_code" for h in hits), (sentence, hits)
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "耗时：3-5 分钟。",
+        "字数上限：3,000。",
+        "季度 [Q1-Q4] 都要跑。",
+        "配好 ssh key 就行。",
+        "时间：10-20分钟",
+        "步骤如下：12-20 天内完成",
+        "规则：1,2,3",
+        "计划范围：1-5 天内完成",
+        "在 claude code 里运行",
+        "在 claude desktop 里确认",
+        "用 gemini pro 审一下",
+        "在 agy app 里操作",
+        "在 docker desktop 运行",
+        "每个 node a 都独立",
+        "we select a model from the pool",
+        "按 order by 时间排",
+        "按 group by 账户算",
+    ],
+)
+def test_normal_chinese_and_product_phrases_not_false_positive(sentence: str) -> None:
+    assert pt.check_part1(make_plan(sentence)) == [], sentence
+
+
+@pytest.mark.parametrize(
+    ("expected_kind", "sentence"),
+    [
+        ("file_line", "见 :12-20 这一处"),
+        ("file_line", ":12-20 这一处"),
+        ("file_line", "见 `foo.py:12` 这一行"),
+        ("regex", "字母范围用 [A-Z0-9_-] 匹配"),
+        ("command", "运行 ssh -i ~/.ssh/id_rsa nuc 登录"),
+        ("command", "运行 ssh user@host 登录"),
+        ("command", "运行 docker run -it ubuntu 测试"),
+        ("command", "运行 claude -p 'hello' 检查"),
+        ("command", "运行 node app.js 启动"),
+    ],
+)
+def test_real_file_line_regex_and_commands_still_flagged(expected_kind: str, sentence: str) -> None:
+    hits = pt.check_part1(make_plan(sentence))
+    assert any(h.kind == expected_kind for h in hits), (expected_kind, sentence, hits)
 
 
 def test_hit_paragraph_hash_locates_paragraph() -> None:

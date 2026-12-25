@@ -122,19 +122,15 @@ def default_exam_dir() -> Path:
     return Path(__file__).resolve().parent / "exam_data"
 
 
-def _load_answer_file(path: Path, questions_dir: Path) -> Paper | None:
+def _load_answer_file(path: Path, questions_dir: Path) -> Paper:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ExamDataError(f"答案文件读不出来：{path}（{exc}）") from exc
     if not isinstance(data, dict):
         raise ExamDataError(f"答案文件顶层要是一个对象：{path}")
-    raw_lane = str(data.get("lane") or "").strip()
-    if raw_lane == "checker":
-        # 旧版核对题已随 T32e 撤掉，跳过遗留文件不报错。
-        return None
     paper_no = str(data.get("paper") or "").strip()
-    lane = _LANE_ALIASES.get(raw_lane)
+    lane = _LANE_ALIASES.get(str(data.get("lane") or "").strip())
     kind = str(data.get("kind") or "").strip()
     if not paper_no or lane is None:
         raise ExamDataError(f"答案文件缺题号或者考哪一路写得不对：{path}")
@@ -174,8 +170,6 @@ def load_papers(exam_dir: Path | str | None = None) -> list[Paper]:
         return papers
     for path in sorted(answers_dir.rglob("*.json")):
         paper = _load_answer_file(path, questions_dir)
-        if paper is None:
-            continue
         if paper.paper in seen:
             raise ExamDataError(f"题号重复：{paper.paper}")
         seen.add(paper.paper)

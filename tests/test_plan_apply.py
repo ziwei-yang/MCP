@@ -2520,3 +2520,53 @@ def test_fallback_to_legacy_and_reenable_still_blocks_rejected_new_plan(tmp_path
         assert pr_row is not None
         gate_res = ps.gate_submission(svc.db, task=task, turn=turn, pr=pr_row, settings=PlanReviewSettings())
         assert (gate_res.ok, gate_res.status) == (False, "part1_not_passed")
+
+
+@pytest.mark.parametrize(
+    "unrun_status",
+    ["pending", "cancelled", "failed", "plan_file_missing", "invalid_declaration"],
+)
+def test_fallback_to_legacy_and_reenable_still_blocks_new_plan_with_non_outcome_part2_row(
+    unrun_status: str, tmp_path: Path
+) -> None:
+    """退回 legacy 再重开 triple 后，启用后新建且仅留下未出结果的第 2 部分记录的新计划仍被拦。"""
+    from agent_broker import plan_submission as ps
+    from agent_broker.config import PlanReviewSettings
+    from agent_broker.plan_review import is_pre_enable_in_flight_plan, triple_enabled_at
+
+    svc, _repo, plan_repo = _dual_service(tmp_path)
+    root = str(plan_repo.resolve())
+    t1 = time.time() - 60.0
+    svc.db.set_plan_gate_settings(enabled=True, review_scheme="triple", now=t1)
+
+    rel = f"wip/unrun_{unrun_status}/plan.md"
+    plan = _write_triple_plan(plan_repo / rel)
+    rt_unrun, _ = _record_review_row(
+        svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2, status=unrun_status
+    )
+    t2 = t1 + 10.0
+    with svc.db.immediate() as conn:
+        conn.execute(
+            "UPDATE plan_reviews SET created_at=?, scheme='legacy' WHERE review_task_id=?",
+            (t2, rt_unrun),
+        )
+
+    # 先退回 legacy，再在更晚的 t4 重新启用 triple（t2 < t4）。
+    svc.db.set_plan_gate_scheme("legacy", now=t1 + 20.0)
+    t4 = t1 + 30.0
+    svc.db.set_plan_gate_settings(enabled=True, review_scheme="triple", now=t4)
+
+    with svc.db.readonly() as conn:
+        assert triple_enabled_at(conn) == t4
+        assert is_pre_enable_in_flight_plan(conn, root, rel) is False
+
+    # 合入与再次送审第 2 部分都仍被拦。
+    assert _verdict(svc, plan_repo, plan) == "part1_not_reviewed"
+    rt_p2, turn_p2 = _record_review_row(
+        svc, plan_path=plan, base_repo_root=plan_repo, plan_part=2, status="pending"
+    )
+    task, turn = svc.db.get_task_and_turn(rt_p2, turn_p2)
+    pr_row = svc.db.get_plan_review(rt_p2, turn_p2)
+    assert pr_row is not None
+    gate_res = ps.gate_submission(svc.db, task=task, turn=turn, pr=pr_row, settings=PlanReviewSettings())
+    assert (gate_res.ok, gate_res.status) == (False, "part1_not_passed")

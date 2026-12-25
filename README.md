@@ -290,7 +290,7 @@ agent-broker plan-exam status  [--state-dir <目录>]                           
 2. 规则库上线：条文带编号，检查表由使用者定稿（表的第一行是「状态：使用者已定」）。规则正文写的就是「第 1 部分多路正反审核，第 2 部分和代码评审两路」，所以开始这一步之前先拿到使用者对第 3 步的同意，第 2 到第 3 步连着做完，中间不留空档。
 3. 打开：敲 `agent-broker plan-gate enable --scheme triple`（目标仓自己没有规则字典时，加 `--shared-dict <共享字典路径>`）；总开关已经开着时，也可以敲 `agent-broker plan-gate set-scheme --scheme triple`。
    - **先检查两项**：只要一条命令执行完会变成「总开关开着且 `scheme` 是 `triple`」，程序就会查两项——**规则库完整可读**、**检查表已定稿**（不再卡考试成绩，也不再查模型名单；有没有模型可用由 `agent-broker` 照平常办法选路与报错）。包括关掉总开关后库里仍记着 `triple` 再敲 `plan-gate enable`，以及开着时敲 `plan-gate enable --shared-dict <共享字典路径>` 更换规则字典。条件不满足就报「还不能开」并列出缺哪一条，不会改动设置。总开关关着时敲 `agent-broker plan-gate set-scheme --scheme triple` 只记下来、不检查也不生效，以后敲 `plan-gate enable` 时再查。
-   - **不覆盖初次启用时间**：重复执行 `plan-gate enable --scheme triple` 时保留原先记下的启用时间点，确保启用前已在途的旧计划照旧放行、启用后新建的计划照常受门禁约束。
+   - **重复执行不覆盖初次启用时间**：在 `scheme` 已经是 `triple` 时重复执行 `plan-gate enable --scheme triple`（或 `set-scheme --scheme triple`），保留原先记下的启用时间点，确保启用前已在途的旧计划照旧放行、启用后新建的计划照常受门禁约束（若先切回 `legacy` 再重新打开 `triple`，启用时间会更新为再次打开的时刻）。
 4. 盯着第一份计划走完：第 1 部分多路正反审核、第 2 部分两路并且收到第 1 部分的实现问题清单、合入，都正常。
 
 **整套退回**：平时出问题就修，不靠来回拨开关。只有使用者定了「整个退回上线前的版本」，才按下面整套做完，不能只做第 1 步就停：那时规则正文写的是多路正反审核，程序跑的却是两路。

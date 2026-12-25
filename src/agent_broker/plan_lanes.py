@@ -1404,8 +1404,8 @@ TABLE_ROWS_ZH = {
     ROW_USER_AUTHOR: "必须改：使用者判「作者对」",
     ROW_GAP_AUTHOR: "必须改：使用者判「规则没管到或没写清」且这次算作者一边",
     ROW_GAP_REVIEWER: "必须改：使用者判「规则没管到或没写清」且这次算审核一边",
-    ROW_WAIVED: "必须改：原话放行，核对通过",
-    ROW_WAIVE_NOT_CONFIRMED: "必须改：原话放行，核对没通过",
+    ROW_WAIVED: "必须改：原话放行，已登记",
+    ROW_WAIVE_NOT_CONFIRMED: "必须改：原话放行，未通过",
     ROW_PLACE_CHANGED: "必须改：已定或已放行以后那一处的文字被改过，或者挪到了别的小节",
     ROW_REQUOTED: "必须改：已定或已放行以后那一处没改又被重报",
     ROW_RULE_TEXT_CHANGED: "必须改：已定或已放行以后规则正文改了、结论还没重新确认",
@@ -1493,7 +1493,7 @@ class FindingView:
     # 它那一轮送审的内容指纹：说「计划里没写」的那一类靠它看作者后来改没改内容。
     round_sha: str = ""
     objection: ObjectionView | None = None
-    # 有过原话放行的记录，但这条没有被放行（核对没通过）。
+    # 有过原话放行的记录，但这条没有被放行（旧记录未通过）。
     waive_attempted: bool = False
 
     @classmethod
@@ -1724,7 +1724,7 @@ def _judge_base(
     if view.status in DECIDED_STATUSES:
         void_row = decision_void_row(view, inp)
         if void_row is None:
-            # 表：使用者判作者一边／原话放行核对通过／没改又被重报 —— 不挡。
+            # 表：使用者判作者一边／原话放行已登记／没改又被重报 —— 不挡。
             return _free(view, _decided_row(view), view.status)
         # 表：已定或已放行以后那一处改过、规则正文改了、绑意思的结论要重新确认 ——
         # 原来的结论不再适用，按未处理记；重新报出来（它就是本轮的行）才挡。
@@ -1781,7 +1781,7 @@ def judge_finding(
     """
     base = _judge_base(view, inp, decided)
     if view.waive_attempted and view.status != FINDING_STATUS_WAIVED and view.must_fix:
-        # 表：原话放行，核对没通过 —— 不放行，意见保留原来那个状态，挡不挡照原来那一行算。
+        # 表：原话放行未通过 —— 不放行，意见保留原来那个状态，挡不挡照原来那一行算。
         return FindingJudgment(
             finding_id=base.finding_id,
             row=ROW_WAIVE_NOT_CONFIRMED,

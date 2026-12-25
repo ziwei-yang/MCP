@@ -548,6 +548,38 @@ def test_decide_direct_without_log_scan_or_checker(tmp_path: Path) -> None:
     assert q == {"purpose": uq.PURPOSE_DECIDE, "quote": "这一条我判作者对", "source": "提问框回答"}
 
 
+def test_decide_rollback_leaves_no_orphan_quote_when_already_decided(tmp_path: Path) -> None:
+    """写原话行和写决定在同一事务里：异议刚被别处定过时整笔回滚，不留孤立的 user_quotes 行。"""
+    sc = _scene(tmp_path)
+    oid = _insert_objection(sc.db, sc.finding_id, status=pr.OBJECTION_STATUS_TO_USER, created_at=sc.t0 + 5)
+
+    base_env = _env(sc)
+
+    # 模拟并发：readonly 预检通过后、写事务开始前，异议已被别处结案。
+    def _settle_concurrently(rule_id: int) -> Any:
+        with sc.db.immediate() as conn:
+            conn.execute(
+                "UPDATE plan_objections SET status=?, user_decision=? WHERE id=?",
+                (pr.OBJECTION_STATUS_SETTLED, uq.DECISION_REVIEWER, oid),
+            )
+        assert base_env.rule_lookup is not None
+        return base_env.rule_lookup(rule_id)
+
+    env = uq.QuoteEnv(
+        rule_lookup=_settle_concurrently,
+        rejudge=lambda _db, **_kw: {"passed": False, "reason": "r"},
+    )
+    out = uq.decide(
+        sc.db,
+        env,
+        finding_id=sc.finding_id,
+        quote="这一条我判作者对",
+        decision=uq.SIDE_AUTHOR,
+    )
+    assert out.outcome == uq.OUTCOME_REFUSED and "刚被别处定过" in out.reason
+    assert _rows(sc.db, "SELECT * FROM user_quotes") == []
+
+
 # ---------------------------------------------------------------------------
 # 命令行入口
 # ---------------------------------------------------------------------------

@@ -2018,9 +2018,10 @@ def is_pre_enable_in_flight_plan(
     """Whether a plan was already in-flight before ``triple`` was enabled (plan T32g, 1A).
 
     True iff the plan has never entered ``scheme='triple'`` for Part 1, AND either:
-    1. ``plan_reviews`` has any pre-enable non-rejected row for ``(plan_repo_root, plan_rel_path)``
-       with ``created_at < enabled_at``, ``(scheme IS NULL OR scheme='legacy')``, and
-       ``status NOT IN ('part1_not_passed', 'precheck_rejected')`` (or, when no ``enabled_at``
+    1. ``plan_reviews`` has any pre-enable row with a real review outcome for
+       ``(plan_repo_root, plan_rel_path)`` with ``created_at < enabled_at``,
+       ``(scheme IS NULL OR scheme='legacy')``, and
+       ``status IN ('converged', 'not_converged', 'needs_user')`` (or, when no ``enabled_at``
        timestamp is recorded in an older DB, any ``scheme IS NULL`` row with that status filter); or
     2. ``apply_journals`` has any row with ``created_at < enabled_at`` whose ``plan_paths_json``
        contains ``(plan_repo_root, plan_rel_path)``.
@@ -2046,7 +2047,7 @@ def is_pre_enable_in_flight_plan(
                 "SELECT 1 FROM plan_reviews "
                 "WHERE plan_repo_root=? AND plan_rel_path=? "
                 "AND created_at < ? AND (scheme IS NULL OR scheme=?) "
-                "AND status NOT IN ('part1_not_passed', 'precheck_rejected') LIMIT 1",
+                "AND status IN ('converged', 'not_converged', 'needs_user') LIMIT 1",
                 (plan_repo_root, plan_rel_path, enabled_at, REVIEW_SCHEME_LEGACY),
             ).fetchone()
             is not None
@@ -2056,7 +2057,7 @@ def is_pre_enable_in_flight_plan(
             conn.execute(
                 "SELECT 1 FROM plan_reviews "
                 "WHERE plan_repo_root=? AND plan_rel_path=? AND scheme IS NULL "
-                "AND status NOT IN ('part1_not_passed', 'precheck_rejected') LIMIT 1",
+                "AND status IN ('converged', 'not_converged', 'needs_user') LIMIT 1",
                 (plan_repo_root, plan_rel_path),
             ).fetchone()
             is not None

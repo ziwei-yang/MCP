@@ -332,16 +332,27 @@ _CONTENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         "file_line",
         re.compile(
             rf"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.~/-]*\.(?:{_EXT})(?::\d+(?:[-,]\d+)*|#L\d+(?:-L?\d+)?)(?![A-Za-z0-9_])"
-            r"|(?<![A-Za-z0-9_])(?<!\d):\d+(?:[-,]\d+)+(?![A-Za-z0-9_])",
+            r"|(?:^|(?<=\s)):\d+(?:[-,]\d+)+(?![A-Za-z0-9_])",
             _A | re.IGNORECASE,
         ),
     ),
     (
         "_sql_stmt",
         re.compile(
-            r"(?i:(?<![A-Za-z0-9_])(?:select\s+[A-Za-z0-9_*,.\s]+?\s+from|insert\s+into|delete\s+from|"
-            r"create\s+(?:unique\s+)?(?:table|index)|alter\s+table|drop\s+(?:table|index)|"
-            r"begin\s+(?:immediate|exclusive|transaction)|order\s+by|group\s+by)(?![A-Za-z0-9_]))",
+            r"(?i:(?<![A-Za-z0-9_])(?:"
+            r"select\s+(?:distinct\s+)?(?:[A-Za-z0-9_*.,()]+(?:\s*,\s*[A-Za-z0-9_*.,()]+)*)\s+from|"
+            r"insert\s+(?:or\s+(?:abort|fail|ignore|replace|rollback)\s+)?into|"
+            r"replace\s+into|"
+            r"update\s+(?:or\s+(?:abort|fail|ignore|replace|rollback)\s+)?[A-Za-z_][A-Za-z0-9_.]*\s+set|"
+            r"delete\s+from|"
+            r"truncate\s+table|"
+            r"create\s+(?:unique\s+)?(?:table|index)|"
+            r"alter\s+table|"
+            r"drop\s+(?:table|index)|"
+            r"begin\s+(?:immediate|exclusive|transaction)|"
+            r"order\s+by\s+[A-Za-z0-9_.]+|"
+            r"group\s+by\s+[A-Za-z0-9_.]+"
+            r")(?![A-Za-z0-9_]))",
             _A,
         ),
     ),
@@ -359,7 +370,7 @@ _CONTENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"\\[dDsSwWbB]"
             r"|\(\?[:=!<P]"
             r"|\[\^[^\]\s]+\]"
-            r"|\[[A-Za-z0-9_]*[A-Za-z0-9]-[A-Za-z0-9][A-Za-z0-9_-]*\]"
+            r"|\[[A-Za-z0-9_-]*(?:[a-z]-[a-z]|[A-Z]-[A-Z]|[0-9]-[0-9])[A-Za-z0-9_-]*\]"
             r"|(?<![A-Za-z0-9.])\.[*+]\??"
             r"|\{\d+,\d*\}",
             _A,
@@ -386,6 +397,58 @@ _INLINE_COMMAND_RE = re.compile(
     rf"(?<![A-Za-z0-9_./-])(?:{_INLINE_EXTRA_PROGRAMS})[ \t]+[A-Za-z\-./~$<\"'][^\s，。；、）)`]*",
     _A,
 )
+# 平时中文说明里常配英文词当名词用的工具／产品名：只在跟命令行参数、路径或常见子命令时按命令拦。
+_CLI_TOOL_SUBCOMMANDS: dict[str, frozenset[str]] = {
+    "docker": frozenset(
+        {
+            "run", "build", "compose", "exec", "ps", "pull", "push", "stop", "start", "restart",
+            "rm", "rmi", "logs", "inspect", "login", "logout", "tag", "images", "volume", "network",
+            "system", "cp", "kill", "stats", "top", "info", "version", "create", "commit", "save",
+            "load", "prune",
+        }
+    ),
+    "claude": frozenset({"mcp", "auth", "login", "logout", "update", "doctor", "config", "resume", "setup-token"}),
+    "codex": frozenset({"exec", "resume", "login", "logout", "mcp", "apply", "sandbox", "completion"}),
+    "gemini": frozenset({"mcp", "extensions", "auth", "login", "logout", "config", "update"}),
+    "agy": frozenset({"run", "chat", "mcp", "auth", "login", "logout", "status", "config", "update"}),
+}
+
+
+def _valid_char_class_range(token: str) -> bool:
+    """方括号字符范围只认同类且递增的区间（如 [a-z]、[A-Z0-9_-]），排除 [Q1-Q4]、[dry-run]。"""
+    if not (token.startswith("[") and token.endswith("]") and not token.startswith("[^")):
+        return True
+    inner = token[1:-1]
+    has_range = False
+    i = 0
+    while i < len(inner):
+        if i + 2 < len(inner) and inner[i + 1] == "-":
+            lo, hi = inner[i], inner[i + 2]
+            if not (("a" <= lo < hi <= "z") or ("A" <= lo < hi <= "Z") or ("0" <= lo < hi <= "9")):
+                return False
+            has_range = True
+            i += 3
+        else:
+            i += 1
+    return has_range
+
+
+def _command_accepted(token: str) -> bool:
+    """收窄常见英文名词短语误伤（如 ssh key、claude code、docker desktop、node a）。"""
+    if token.startswith("$"):
+        return True
+    parts = token.split(None, 1)
+    if len(parts) != 2:
+        return True
+    prog, arg = parts
+    if prog == "ssh":
+        return arg.startswith("-") or any(c in arg for c in ".@/~\"'")
+    if prog == "node":
+        return arg.startswith("-") or any(c in arg for c in "./~\"'")
+    subcommands = _CLI_TOOL_SUBCOMMANDS.get(prog)
+    if subcommands is not None:
+        return arg.startswith("-") or arg in subcommands
+    return True
 
 
 def _unwrap_inline_code(token: str) -> str:
@@ -414,6 +477,10 @@ def _inline_code_has_detail(inner: str) -> bool:
 def _accept(kind: str, token: str, line: str) -> bool:
     if kind == "inline_code":
         return _inline_code_has_detail(_unwrap_inline_code(token))
+    if kind == "regex":
+        return _valid_char_class_range(token)
+    if kind == "command":
+        return _command_accepted(token)
     return True
 
 

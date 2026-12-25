@@ -584,6 +584,7 @@ def record_user_decision(
     service: Any = None,
     settings: Any = None,
     require_to_user: bool = False,
+    insert_quote: Callable[[Any], int] | None = None,
 ) -> list[int]:
     """全仓唯一一处把使用者对异议的决定写进库（一个事务）：更新异议、结算意见、标同一处。
 
@@ -591,7 +592,8 @@ def record_user_decision(
     取值只收 plan_lanes 的常量：user_decision 是 USER_DECISION_*；counted_side 只在
     「规则没管到或没写清」时填 COUNTED_SIDE_*；binding 是 BINDING_*。rule_note 是这一号规则
     已作废时要写进记录的那句话。require_to_user=True 时兼容接收「待使用者定」与升级前遗留
-    的「待核对」行。
+    的「待核对」行。提供 ``insert_quote`` 时，在同一个写事务里写入 ``user_quotes`` 原话行；
+    若决定没写成（如异议已被别处定过），整笔事务一起回滚，不留下孤立原话行。
     """
     if user_decision not in USER_DECISIONS:
         raise ValueError(f"认不出的使用者决定：{user_decision}")
@@ -607,6 +609,8 @@ def record_user_decision(
     obj_notice_id: int | None = None
     obj_asked_at: float | None = None
     with db.immediate() as conn:
+        if insert_quote is not None and quote_id is None:
+            quote_id = int(insert_quote(conn))
         found = conn.execute(_FINDING_SQL + "WHERE f.id=?", (int(finding_id),)).fetchone()
         if found is not None:
             finding_row = dict(found)

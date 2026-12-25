@@ -85,7 +85,11 @@ class Clock:
 
 
 def test_packaged_program_paper_count_and_five_kinds_covered() -> None:
-    """随包带的 20 份程序题完整，且精确覆盖 T32a 全部 5 个内部键。"""
+    """随包带的 20 份程序题完整，且精确覆盖 T32a 全部 5 个内部键；旧核对题已删除。"""
+    exam_dir = px.default_exam_dir()
+    assert not (exam_dir / "answers" / "checker").exists()
+    assert not (exam_dir / "questions" / "checker").exists()
+    assert all(p.lane != "checker" for p in px.load_papers())
     assert len(_PACKAGED_PROGRAM_PAPERS) == 20
     violation_kinds = [
         paper.program["kinds"][0]
@@ -93,6 +97,38 @@ def test_packaged_program_paper_count_and_five_kinds_covered() -> None:
         if _category(paper) == "violation_kind"
     ]
     assert sorted(violation_kinds) == sorted(ptext.HIT_KINDS)
+
+
+def test_historical_checker_exam_rows_still_readable_in_status(tmp_path: Path) -> None:
+    """删掉旧核对题文件后，旧库里已有的 lane='checker' 历史成绩行仍能只读展示不报错。"""
+    db = _db(tmp_path, "legacy_checker")
+    state_dir = tmp_path / "legacy_checker"
+    period = 1_700_000_000.0
+    key = px.ExamKey("checker", "glm", "glm-legacy", px.taskbook_version())
+    px.write_result(
+        db,
+        key,
+        period,
+        "chk-01",
+        1,
+        passed=True,
+        expected={"answers": 1, "period_answers": 1, "period_repeats": 1},
+        actual={"false_positives": 0},
+        now=period,
+    )
+    with db.immediate() as conn:
+        conn.execute(
+            "INSERT INTO plan_exam_due(lane, model_family, model, taskbook_version, period_start, last_done_start, "
+            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (*key.as_tuple(), period, period, period, period),
+        )
+    status = px.exam_status(db, state_dir=state_dir, settings=SETTINGS, papers=px.load_papers())
+    assert len(status["models"]) == 1
+    assert status["models"][0]["lane"] == "checker" and status["models"][0]["passed"] is True
+    rendered = px.format_status(status)
+    assert "checker／glm／glm-legacy：考过" in rendered
+    assert "核对通过" not in pl.TABLE_ROWS_ZH[pl.ROW_WAIVED]
+    assert "核对没通过" not in pl.TABLE_ROWS_ZH[pl.ROW_WAIVE_NOT_CONFIRMED]
 
 
 @pytest.mark.parametrize("paper", _PACKAGED_PROGRAM_PAPERS, ids=lambda p: p.paper)

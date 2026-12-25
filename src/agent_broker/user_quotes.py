@@ -361,6 +361,7 @@ def record_user_decision(
     now: float | None = None,
     settings: Any = None,
     require_to_user: bool = False,
+    insert_quote: Callable[[Any], int] | None = None,
 ) -> list[int]:
     """把使用者对一条异议的决定写进库：统一走 plan_objection.record_user_decision，不另写一份。"""
     return po.record_user_decision(
@@ -382,6 +383,7 @@ def record_user_decision(
         now=now,
         settings=settings,
         require_to_user=require_to_user,
+        insert_quote=insert_quote,
     )
 
 
@@ -599,8 +601,11 @@ def decide(
     clean_quote = clean_text(str(quote or "")).strip()
     clean_source = _normalize_source(source)
 
-    with db.immediate() as conn:
-        quote_id = _insert_quote(
+    record = env.record_decision or record_user_decision
+    inserted_quote_id: list[int] = []
+
+    def _write_quote(conn: Any) -> int:
+        qid = _insert_quote(
             conn,
             purpose=PURPOSE_DECIDE,
             root=root,
@@ -613,8 +618,10 @@ def decide(
             rule_body_hash=rule_hash,
             now=now,
         )
+        inserted_quote_id.append(qid)
+        return qid
 
-    record = env.record_decision or record_user_decision
+    quote_id: int | None = None
     record_kwargs: dict[str, Any] = {
         "objection_id": int(objection["id"]),
         "finding_id": int(finding_id),
@@ -624,7 +631,7 @@ def decide(
         "rule_effective_from": None,
         "binding": binding,
         "rule_body_hash": rule_hash,
-        "quote_id": quote_id,
+        "quote_id": None,
         "check_model": None,
         "now": now,
     }
@@ -634,10 +641,17 @@ def decide(
         record_kwargs["settings"] = env.settings
         record_kwargs["rule_note"] = void
         record_kwargs["require_to_user"] = True
+        record_kwargs["insert_quote"] = _write_quote
+    else:
+        with db.immediate() as conn:
+            quote_id = _write_quote(conn)
+        record_kwargs["quote_id"] = quote_id
     try:
         ids = record(db, **record_kwargs)
     except po._AlreadyDecidedError as exc:
         return _refused(action, str(exc), finding_id)
+    if quote_id is None and inserted_quote_id:
+        quote_id = inserted_quote_id[0]
 
     rejudge = request_rejudge(
         db, env, root=root, rel=rel, part=part, trigger=PURPOSE_DECIDE, finding_id=int(finding_id), now=now
