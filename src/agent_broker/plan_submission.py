@@ -636,8 +636,8 @@ def gate_submission(
         conclusion = _reject_conclusion(
             f"退回：{reason}。这一轮没有派任何模型。",
             (),
-            f"两条出路：一是请使用者说一声继续（plan-review continue --plan <计划路径> --part "
-            f"{part}）；二是这一轮先停下，等使用者定。",
+            f"两条出路：一是请使用者说一声继续，再附上原话登记（plan-review continue --plan <计划路径> --part "
+            f"{part} --quote \"<使用者原话>\"）；二是这一轮先停下，等使用者定。",
         )
         if record:
             _record_rejection(

@@ -792,42 +792,6 @@ def run_program_exam(
 
 
 # --------------------------------------------------------------------------
-# 原话核对的样题（留待 T32b 随 user_quotes 一并清理）
-# --------------------------------------------------------------------------
-
-
-def load_quote_samples(exam_dir: Path | str | None = None) -> list[dict[str, Any]]:
-    root = (Path(exam_dir) if exam_dir is not None else default_exam_dir()) / "quote_samples"
-    samples: list[dict[str, Any]] = []
-    if not root.is_dir():
-        return samples
-    for path in sorted(root.glob("*.json")):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(data, dict):
-            name = str(data.get("sample") or data.get("id") or path.stem)
-            samples.append({**data, "sample": name})
-    return samples
-
-
-def quote_sample_brief(sample: Mapping[str, Any], *, inputs_dir: str = "") -> str:
-    brief = pl.build_quote_check_brief(
-        pl.ReviewContext(
-            lane="quote_check", inputs_dir=inputs_dir, plan_title=str(sample.get("plan_title") or "")
-        ),
-        quote=str(sample.get("quote") or ""),
-        context_text=str(sample.get("context") or ""),
-        rule_body=str(sample.get("rule_body") or ""),
-        plan_title=str(sample.get("plan_title") or ""),
-        plan_sections=str(sample.get("plan_sections") or ""),
-    )
-    return pl.redact_credentials(brief)
-
-
-# --------------------------------------------------------------------------
-# 只读状态汇总
 # --------------------------------------------------------------------------
 
 

@@ -789,10 +789,9 @@ def _plan_review_overview(conn: Any, plan: str | None) -> dict[str, Any]:
 
 
 def _cmd_plan_review_write(ns: argparse.Namespace) -> int:
-    """`agent-broker plan-review waive|continue|decide`：使用者原话放行、加一轮、定异议（T14 + T13 统一入口）。
+    """`agent-broker plan-review waive|continue|decide`：记录使用者原话以放行、加一轮或定异议（计划 4.10）。
 
-    命令里只给原话，不写「使用者已同意」这类结论：原话要在对话记录里对得上，
-    放行和定异议还要由作者以外的一方核对（--author-family 必填）。没成的返回码是 1。
+    附上使用者本人原话与可选出处即可，不再扫描对话记录或派核对模型；AI 转述短句会被拒收（退出码 1）。
     """
     from agent_broker import plan_review as pr
     from agent_broker import user_quotes as uq
@@ -805,7 +804,7 @@ def _cmd_plan_review_write(ns: argparse.Namespace) -> int:
     if isinstance(finding, (list, tuple)):
         finding = finding[0] if finding else None
     quote = getattr(ns, "quote", None)
-    author_family = (getattr(ns, "author_family", None) or "").strip()
+    source = getattr(ns, "source", None)
     finding_num: int | None = None
     if action in ("waive", "decide"):
         if finding is None:
@@ -814,8 +813,6 @@ def _cmd_plan_review_write(ns: argparse.Namespace) -> int:
         if not raw_num.isdigit():
             return _err(f"问题 ID 认不出来：{finding}")
         finding_num = int(raw_num)
-        if not author_family:
-            return _err(f"plan-review {action} 必须带 --author-family <作者模型家族>，守住作者以外的一方核对")
     if action in ("waive", "continue") and not (quote or "").strip():
         return _err(f"plan-review {action} 要带 --quote \"<使用者原话>\"")
     if action == "continue" and (not getattr(ns, "plan", None) or getattr(ns, "part", None) is None):
@@ -831,42 +828,43 @@ def _cmd_plan_review_write(ns: argparse.Namespace) -> int:
         settings = PlanReviewSettings()
     _enabled, shared_dict = db.get_plan_gate_settings()
 
-    def _service() -> BrokerService:
-        svc = BrokerService()
-        if Path(svc.state_dir).resolve() != state_dir.resolve():
-            raise RuntimeError("--state-dir 和调度用的状态目录不是同一个，不派核对子任务")
-        return svc
-
     env = uq.build_env(
         db,
         state_dir=state_dir,
-        config=_load_config_readonly(),
-        service_factory=_service,
-        author_family=author_family or None,
-        lookback_days=settings.quote_lookback_days,
         rules_repo=rules_repo_from_dictionary_path(Path(shared_dict)) if shared_dict else None,
         settings=settings,
     )
     if action == "waive":
         assert finding_num is not None
-        out = uq.waive(db, env, finding_id=finding_num, quote=str(quote))
+        out = uq.waive(db, env, finding_id=finding_num, quote=str(quote), source=source)
     elif action == "decide":
         assert finding_num is not None
-        out = uq.decide(db, env, finding_id=finding_num, quote=quote if (quote or "").strip() else None)
+        out = uq.decide(
+            db,
+            env,
+            finding_id=finding_num,
+            quote=quote if (quote or "").strip() else None,
+            source=source,
+        )
     else:
         try:
             ident = pr.resolve_plan_identity(str(ns.plan), base_repo_root=Path.cwd())
         except Exception as exc:
             return _err(f"计划路径认不出来：{exc}")
         out = uq.continue_round(
-            db, env, plan_repo_root=ident.plan_repo_root, plan_rel_path=ident.plan_rel_path,
-            plan_part=int(ns.part), quote=str(quote),
+            db,
+            env,
+            plan_repo_root=ident.plan_repo_root,
+            plan_rel_path=ident.plan_rel_path,
+            plan_part=int(ns.part),
+            quote=str(quote),
+            source=source,
         )
     if getattr(ns, "as_json", False):
         print(json.dumps(out.to_dict(), ensure_ascii=False, indent=2))
     else:
         print("\n".join(uq.outcome_lines(out)))
-    done = (uq.OUTCOME_RELEASED, uq.OUTCOME_REGISTERED, uq.OUTCOME_DECIDED, uq.OUTCOME_SAVED)
+    done = (uq.OUTCOME_RELEASED, uq.OUTCOME_REGISTERED, uq.OUTCOME_DECIDED)
     return 0 if out.outcome in done else 1
 
 
@@ -1318,7 +1316,7 @@ def main(argv: list[str] | None = None) -> int:
             "Multi-lane forward/adversary plan review (Part 1): status shows the state of each lane (read-only); "
             "notice prints one notice in full (read-only); "
             "object, waive, continue and decide write the DB "
-            "(object starts a re-check; waive and decide start a model check of the user's own words)"
+            "(waive and continue record the user's own words with an optional source)"
         ),
     )
     p_prv.add_argument("action", choices=("status", "notice", "object", "decide", "waive", "continue"))
@@ -1332,13 +1330,19 @@ def main(argv: list[str] | None = None) -> int:
         help="object: the author's reason; line 1 is one plain sentence",
     )
     p_prv.add_argument("--rerun", dest="rerun", action="store_true", help="object: run the pending rechecks again")
-    p_prv.add_argument("--quote", dest="quote", default=None, help="The user's own words, exactly as typed")
+    p_prv.add_argument("--quote", dest="quote", default=None, help="The user's own words (not an AI paraphrase)")
+    p_prv.add_argument(
+        "--source",
+        dest="source",
+        default=None,
+        help="Where the user said it (optional, default: user_reply)",
+    )
     p_prv.add_argument("--part", dest="part", type=int, choices=(1,), default=None, help="Plan part (continue): only Part 1 has a round cap")
     p_prv.add_argument(
         "--author-family",
         dest="author_family",
         default=None,
-        help="Model family of the plan's author; the quote checker is never picked from it",
+        help="Model family of the plan's author (object)",
     )
     p_prv.add_argument(
         "--json",

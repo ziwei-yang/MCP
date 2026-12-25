@@ -628,6 +628,7 @@ def test_plan_command_help_says_what_the_commands_do() -> None:
     exam_choices = set(_subparsers(top.choices["plan-exam"]).choices)
     assert exam_choices == {"program", "status"}
     assert "program" in listed["plan-exam"] and "status" in listed["plan-exam"]
+    assert "user_reply" in _option_help(top.choices["plan-review"], "--source")
 
 
 # ------------------------------------------------------------------ state query

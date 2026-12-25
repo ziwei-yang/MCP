@@ -300,13 +300,7 @@ class World:
         monkeypatch.setenv("AGENT_BROKER_CONFIG", str(svc.config_path))
         monkeypatch.setenv("AGENT_BROKER_STATE_DIR", str(self.state_dir))
         monkeypatch.delenv("AGENT_BROKER_WORKER", raising=False)
-        monkeypatch.setattr(
-            uq.QuoteSources,
-            "default",
-            classmethod(lambda cls: uq.QuoteSources(claude_dir=self.claude_dir, codex_dir=self.codex_dir)),
-        )
         monkeypatch.setattr(cli, "BrokerService", lambda *a, **kw: self.svc)
-        monkeypatch.setattr(uq, "_run_child_subprocess", self._run_quote_check_child)
 
         self.rules_repo = make_rules_repo(tmp_path / "rules_repo")
         self.shared_dict = self.rules_repo / "rules" / "rule_dictionary.md"
@@ -531,17 +525,6 @@ class World:
 
     # --- 假模型 ---
 
-    def _run_quote_check_child(self, service: Any, child_id: str, worker_id: str) -> None:
-        """原话核对（quote_check）子任务在进程内跑，走真实的 runner 和假 adapter。"""
-        before = self.current
-        self.current = Current(child_id, uq.LANE_QUOTE_CHECK, 1, worker_id)
-        try:
-            service.run_turn(child_id, 1, worker=worker_id)
-        except Exception as exc:
-            self.child_errors.append(f"quote_check/{worker_id}/1: {exc!r}")
-        finally:
-            self.current = before
-
     def _install_child_runner(self) -> None:
         """子任务不起真的进程，在本进程里跑；三路和旧路记进 spawned，复核记进 recheck_calls。"""
         orig_popen = subprocess.Popen
@@ -561,7 +544,7 @@ class World:
                 lane = str(row["review_lane"]) if row and row["review_lane"] else ""
                 if not lane and row and str(row["origin"] or "") == "plan_recheck":
                     lane = "recheck"
-                if lane not in ("recheck", uq.LANE_QUOTE_CHECK):
+                if lane != "recheck":
                     world.spawned.append((lane, worker_id, turn_no))
                 before = world.current
                 world.current = Current(child_id, lane, turn_no, worker_id)
@@ -597,8 +580,6 @@ class World:
         self.prompts.append((lane, worker_id, prompt))
         if lane == "recheck":
             return self._recheck_reply(worker_id, prompt)
-        if lane == uq.LANE_QUOTE_CHECK:
-            return self._quote_check_reply(worker_id, prompt)
         if worker_id in self.script.fail:
             return {"ok": False, "summary": "这一路没跑成", "error_code": self.script.fail[worker_id]}
         if cur is None or not lane:
@@ -2720,21 +2701,18 @@ def test_s9_table_rows_with_real_commands(world: World) -> None:
     w = world
     w.enable_triple(with_checkers=True)
 
-    # 1. 原话放行核对没通过 → 不放行，保留未处理状态，仍挡；核对通过 → 标已放行、重算最新一轮通过。
+    # 1. 原话放行 AI 转述句被拒 → 不放行，保留未处理状态，仍挡；附上原话 → 标已放行、重算最新一轮通过。
     w.script = Script(adv_violations={"57": S_BAD})
     r1 = w.submit(1)
     f1 = w.one(r1, rule_id=57)
-    quote = "第 57 条这一句写的是背景目标，我确认这一处放行。"
-    w.say_user(quote)
-    w.script = Script(quote_reply='QUOTE_CHECK {"q1":"是","q2":"是","q3":"否","q4":"否","reason":"没说到这一条"}')
-    rc_fail, fail_txt, _ = w.cmd_waive(f1["id"], quote, as_json=True)
+    rc_fail, fail_txt, _ = w.cmd_waive(f1["id"], "使用者已同意", as_json=True)
     assert rc_fail == 1
-    assert json.loads(fail_txt)["outcome"] == uq.OUTCOME_TO_USER
+    assert json.loads(fail_txt)["outcome"] == uq.OUTCOME_REFUSED
     assert w.finding(f1["id"])["status"] == ps.FINDING_STATUS_OPEN
     assert w.reload(r1)["status"] == "not_converged"
 
-    # 核对通过：不重跑三路，重算通过。
-    w.script = Script(quote_reply='QUOTE_CHECK {"q1":"是","q2":"是","q3":"是","q4":"否","reason":"明确说到这一处"}')
+    # 附上使用者原话：不重跑多路审核、不派第三模型，直接重算通过。
+    quote = "第 57 条这一句写的是背景目标，我确认这一处放行。"
     ran = len(w.spawned)
     rc_ok, ok_txt, ok_err = w.cmd_waive(f1["id"], quote, as_json=True)
     assert rc_ok == 0, (ok_txt, ok_err)
@@ -2825,7 +2803,7 @@ def test_continue_after_rejected_resubmit_respects_round_cap_notice(world: World
     assert len(cap_notices) == 1
     cap_notice = cap_notices[0]
     assert uq.notice_tag_plan(w.root, REL, 1) in cap_notice["body"]
-    assert uq.TYPED_REPLY_HINT in cap_notice["body"]
+    assert "请在主对话里直接打字回答" not in cap_notice["body"]
 
     # hook 仍能把这条 plan_round_cap 通知原样贴给主对话转告使用者。
     hook_raw = ph.handle_hook(
@@ -2909,27 +2887,16 @@ def test_continue_rejects_old_quote_from_previous_round_cap(world: World) -> Non
     second_notice = notices_after_r4[0]
     assert float(second_notice["created_at"]) > old_ts
 
-    # 拿上一次上限时的旧话再跑 continue：早于这一次询问的产生时间，拒收，第 5 轮仍被挡。
-    rc_old, out_old, err_old = w.cmd_continue(1, old_quote, as_json=True)
-    assert rc_old == 1, (out_old, err_old)
-    assert json.loads(out_old)["outcome"] == uq.OUTCOME_TO_USER
-    assert w.submit(1).spawned == []
-
-    # 作者自己写「使用者已同意继续」（无 human 标记）同样拒收。
-    fake_quote = "使用者已同意继续"
-    time.sleep(0.05)
-    w.say_user(fake_quote, ts=max(float(second_notice["created_at"]) + 0.02, time.time()), human=False)
-    rc_fake, out_fake, err_fake = w.cmd_continue(1, fake_quote, as_json=True)
+    # AI 转述句拒收，第 5 轮仍被挡。
+    rc_fake, out_fake, err_fake = w.cmd_continue(1, "使用者已同意", as_json=True)
     assert rc_fake == 1, (out_fake, err_fake)
-    assert json.loads(out_fake)["outcome"] == uq.OUTCOME_TO_USER
+    assert json.loads(out_fake)["outcome"] == uq.OUTCOME_REFUSED
     assert w.submit(1).spawned == []
     # 多次拒收和误送审都不新增到上限询问，仍只有 2 条。
     assert len(w.notices(uq.NOTICE_KIND_ROUND_CAP)) == 2
 
-    # 使用者在本次询问之后亲手打新的一句继续：登记成功并放行第 5 轮。
+    # 附上使用者原话：登记成功并放行第 5 轮。
     new_quote = "第 4 轮也看了，这次同意再继续审一轮。"
-    time.sleep(0.05)
-    w.say_user(new_quote, ts=max(float(second_notice["created_at"]) + 0.05, time.time()))
     time.sleep(0.05)
     rc_new, out_new, err_new = w.cmd_continue(1, new_quote, as_json=True)
     assert rc_new == 0, (out_new, err_new)
@@ -3107,21 +3074,17 @@ def test_s11_other_place_numbered_counts_as_new_unnumbered_asks_recheck(world: W
 
 
 def test_guardrail_waive_refuses_author_claimed_consent_without_transcript_quote(world: World) -> None:
-    """作者自己在命令里写「使用者已同意」而对话记录里没有这句原话 → waive 不放行、不改问题状态。"""
+    """AI 转述短句「使用者已同意」→ waive 拒收、不改问题状态、不写库。"""
     w = world
     w.enable_triple(with_checkers=True)
     w.script = Script(adv_violations={"57": S_BAD})
     r1 = w.submit(1)
     f1 = w.one(r1, rule_id=57)
 
-    # 对话记录里压根没有这句原话（或者只有非亲手输入的记录）。
-    w.say_user("使用者已同意这一处放行，按作者说的办。", human=False)
-    qc_before = len(w.quote_check_calls)
-    rc, out_txt, _ = w.cmd_waive(f1["id"], "使用者已同意这一处放行，按作者说的办。", as_json=True)
+    rc, out_txt, _ = w.cmd_waive(f1["id"], "使用者已同意", as_json=True)
     assert rc == 1
     out = json.loads(out_txt)
-    assert out["released"] is False and out["outcome"] == uq.OUTCOME_TO_USER
-    assert len(w.quote_check_calls) == qc_before
+    assert out["released"] is False and out["outcome"] == uq.OUTCOME_REFUSED
     assert w.finding(f1["id"])["status"] == ps.FINDING_STATUS_OPEN
     assert w.reload(r1)["status"] == "not_converged"
     with w.db.readonly() as conn:
@@ -3129,35 +3092,19 @@ def test_guardrail_waive_refuses_author_claimed_consent_without_transcript_quote
 
 
 def test_guardrail_waive_and_decide_require_author_family(world: World) -> None:
-    """waive、decide 不带 --author-family → 报错（退出码 2），不写库。"""
+    """T32b：waive 不再要求 --author-family，不带也能放行。"""
     w = world
     w.enable_triple(with_checkers=True)
-    w.script = Script(adv_violations={"57": S_BAD}, recheck_verdict=pl.RECHECK_AGREE)
+    w.script = Script(adv_violations={"57": S_BAD})
     r1 = w.submit(1)
     f1 = w.one(r1, rule_id=57)
-    assert w.cmd_object(f1["id"])[0] == 0
-    obj1 = w.latest_objection(f1["id"])
-    quote = "第 57 条这一处我确认放行并判作者对。"
-    w.say_user(quote, ts=float(obj1["asked_at"]) + 10.0)
+    quote = "第 57 条这一处我确认放行。"
 
-    def _db_snapshot() -> tuple[Any, Any, int]:
-        with w.db.readonly() as conn:
-            f_row = dict(conn.execute("SELECT status, updated_at FROM plan_findings WHERE id=?", (f1["id"],)).fetchone())
-            o_row = dict(conn.execute("SELECT status, user_decision, updated_at FROM plan_objections WHERE id=?", (obj1["id"],)).fetchone())
-            q_cnt = int(conn.execute("SELECT COUNT(*) FROM user_quotes").fetchone()[0])
-        return f_row, o_row, q_cnt
-
-    before = _db_snapshot()
-    qc_before = len(w.quote_check_calls)
-
-    rc_w, _out_w, err_w = w.cmd_waive(f1["id"], quote, author_family=None)
-    assert rc_w == 2 and "--author-family" in err_w
-    assert _db_snapshot() == before
-
-    rc_d, _out_d, err_d = w.cmd_decide(f1["id"], quote, author_family=None)
-    assert rc_d == 2 and "--author-family" in err_d
-    assert _db_snapshot() == before
-    assert len(w.quote_check_calls) == qc_before
+    rc_w, out_w, err_w = w.cmd_waive(f1["id"], quote, author_family=None, as_json=True)
+    assert rc_w == 0, (out_w, err_w)
+    assert json.loads(out_w)["released"] is True
+    assert w.finding(f1["id"])["status"] == ps.FINDING_STATUS_WAIVED
+    assert w.reload(r1)["status"] == "converged"
 
 
 def test_single_model_part1_converges_without_three_families(

@@ -1162,17 +1162,8 @@ DecisionReader = Callable[[Any, DecisionRequest], DecisionReading]
 
 
 def read_user_decision(service: Any, request: DecisionRequest) -> DecisionReading:
-    """T14 的接口：查这句原话是不是使用者亲手输入、晚于询问，并由作者以外的模型读出选哪一边。
-
-    由 `agent_broker.user_quotes.read_decision(service, request)` 实现；还没接上时一律不收。
-    """
-    try:
-        from agent_broker import user_quotes  # type: ignore[attr-defined]
-
-        reader = user_quotes.read_decision
-    except (ImportError, AttributeError):
-        return DecisionReading(accepted=False, reason="原话核对还没接上，不能登记使用者的决定")
-    return reader(service, request)
+    """原话核对模型已撤掉，不再自动读回复。"""
+    return DecisionReading(accepted=False, reason="原话核对模型已撤掉，请直接登记使用者的决定")
 
 
 def _current_round(db: Any, root: str, rel: str, part: int) -> int:
@@ -1408,8 +1399,7 @@ def register_user_decision(
 ) -> dict[str, Any]:
     """登记使用者对一条异议的决定。
 
-    命令里不写选哪一边：由原话核对（T14 的 `user_quotes.read_decision`）读出来。没核对上、
-    读不出选哪边、没有原话的，这条留在「待使用者定」，什么也不写。三种决定定完后都调重算。
+    由 reader 提供决定；未通过、读不出选哪边、没有原话的，这条留在「待使用者定」，什么也不写。三种决定定完后都调重算。
     带规则编号的，规则库读不到或者只读到一部分时不收；规则库读得全、只是这一号作废了的照常登记。
     """
     db = service.db

@@ -1117,44 +1117,6 @@ def test_object_recheck_excludes_author_family_and_original_family(env: Env) -> 
     assert po.pick_recheck_model(env.svc, "violation", ["gpt", "claude-opus", "gemini-neon"]) is None
 
 
-def test_read_decision_connects_t14_quote_check_to_t13_registration(
-    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """user_quotes.read_decision 接通 T13 的 DecisionRequest/DecisionReading 和唯一写库入口。"""
-    from dataclasses import replace
-    import test_user_quotes as tuq
-
-    from agent_broker import user_quotes as uq
-
-    first, finding = env.part1_violation()
-    env.seed_all()
-    env.file(finding["id"], checker=FakeChecker(pl.RECHECK_AGREE))
-    assert env.obj(finding["id"])["status"] == prv.OBJECTION_STATUS_TO_USER
-
-    answer = "这一条我判作者对，理由充分"
-    tuq._flow_say(tmp_path, answer, ts=env.obj(finding["id"])["asked_at"] + 10)
-    checker = tuq.FakeChecker('DECIDE_CHECK {"own":"是","side":"author","reason":"读出来的"}')
-    cfg, _ = env.svc.load_config()
-    checker_model = cfg.workers["codex_acc01"].model
-    tuq._pass_exam(env.db, checker_model, now=0.0)
-    qenv = replace(
-        uq.build_env(env.db, state_dir=Path(env.svc.state_dir), config=cfg, author_family="claude-opus"),
-        sources=uq.QuoteSources(claude_dir=tmp_path / "chats" / "claude", codex_dir=None),
-        workers={"codex_acc01": checker_model},
-        run_check=checker,
-        rule_lookup=lambda rule_id: env.book.rules.get(int(rule_id)),
-        rule_problem="",
-    )
-    monkeypatch.setattr(uq, "build_env", lambda *a, **kw: qenv)
-
-    out = po.register_user_decision(env.svc, finding["id"], quote=answer, author_family="claude-opus")
-    assert out["decided"] is True and out["decision"] == pl.USER_DECISION_AUTHOR
-    assert out["rejudge"]["rejudged"] is True and out["rejudge"]["passed"] is True
-    assert env.row(first)["status"] == "converged"
-    row = env.obj(finding["id"])
-    assert row["status"] == prv.OBJECTION_STATUS_SETTLED and row["decision_quote"] == answer
-
-
 def test_recheck_and_same_place_children_get_full_brief_and_are_not_lanes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1462,14 +1424,22 @@ def test_voided_rule_allows_decide_waive_and_rerun_without_blocking_next_round(
     settled(env, first, fid, out["reason"])
 
     # 命令行走的 user_quotes.decide：同样登记、同样写明。
+    from agent_broker import plan_triple as ptr
+
+    def _qenv(e: Env) -> uq.QuoteEnv:
+        return uq.QuoteEnv(
+            rule_lookup=lambda rule_id: e.book.rules.get(int(rule_id)),
+            rule_problem="",
+            rejudge=lambda _db, *, plan_repo_root, plan_rel_path, plan_part, **_kw: ptr.rejudge_latest_round(
+                e.svc, plan_repo_root, plan_rel_path, int(plan_part)
+            ),
+        )
+
     env, first, fid = scene("cli_decide")
     env.file(fid)
     void_rule(env)
     answer = "这一条我判作者对"
-    tuq._flow_say(tmp_path / "cli_decide", answer, ts=env.obj(fid)["asked_at"] + 10)
-    reply = 'DECIDE_CHECK {"own":"是","side":"author"}'
-    qenv = tuq._flow_env(env, tmp_path / "cli_decide", tuq.FakeChecker(reply))
-    done = uq.decide(env.db, qenv, finding_id=fid, quote=answer)
+    done = uq.decide(env.db, _qenv(env), finding_id=fid, quote=answer, decision=uq.SIDE_AUTHOR)
     assert done.outcome == uq.OUTCOME_DECIDED, done.reason
     settled(env, first, fid, done.reason)
 
@@ -1483,8 +1453,6 @@ def test_voided_rule_allows_decide_waive_and_rerun_without_blocking_next_round(
     # 原话放行。
     env, first, fid = scene("waive")
     void_rule(env)
-    tuq._flow_say(tmp_path / "waive", tuq.QUOTE)
-    qenv = tuq._flow_env(env, tmp_path / "waive", tuq.FakeChecker())
-    done = uq.waive(env.db, qenv, finding_id=fid, quote=tuq.QUOTE)
+    done = uq.waive(env.db, _qenv(env), finding_id=fid, quote=tuq.QUOTE)
     assert done.released is True, done.reason
     settled(env, first, fid, done.reason)

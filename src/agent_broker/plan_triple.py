@@ -1203,7 +1203,7 @@ def user_notice_for(
     if status == "needs_user":
         return (
             f"第 {part} 部分已经审了 {round_no} 轮还没通过，到了上限（{cap} 轮）{note}。{reason}。"
-            "请使用者定：说继续就再审一轮，不说就先停在这里。请在主对话里直接打字回答。"
+            "请使用者定：说继续就再审一轮，不说就先停在这里。"
         )
     if status == "not_converged":
         return (

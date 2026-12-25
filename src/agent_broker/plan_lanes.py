@@ -1188,78 +1188,9 @@ def build_recheck_brief(
     return "\n".join(lines)
 
 
-# 原话核对四问各自要答什么才放行（4.10）：前三问答「是」，第 4 问「是不是笼统的同意」答「否」。
-QUOTE_CHECK_EXPECTED = (
-    ("q1", "是", "是不是使用者本人写的"),
-    ("q2", "是", "说的是不是这份计划"),
-    ("q3", "是", "说的是不是这一条"),
-    ("q4", "否", "是不是笼统的同意"),
-)
-
-# 不算三路里的一路、任务书在派子任务时已经整份生成好的路：子任务的 prompt 就是完整任务书，
-# runner 原样发出去，不从冻结清单重新生成；它们不写 plan_lanes，不进三路的统计。
+# 不算多路正反审核里的一路、任务书在派子任务时已经整份生成好的路：子任务的 prompt 就是完整任务书，
+# runner 原样发出去，不从冻结清单重新生成；它们不写 plan_lanes，不进多路正反审核的统计。
 PROMPT_CARRIED_LANES = ("quote_check", "recheck")
-
-
-def quote_check_passed(parsed: Mapping[str, Any] | None) -> tuple[bool, str]:
-    """原话核对的回答放不放行：四问都照 QUOTE_CHECK_EXPECTED 答了才放行。
-
-    没答、答拿不准、答得不一样，都不放行；第二个值写明卡在哪一问。
-    """
-    if not parsed:
-        return False, "核对模型没有给出能读的回答"
-    for key, want, label in QUOTE_CHECK_EXPECTED:
-        answer = str(parsed.get(key) or "").strip()
-        if answer != want:
-            return False, f"核对模型对「{label}」答的是「{answer or '没答'}」"
-    return True, "四个问题都明确"
-
-
-def build_quote_check_brief(
-    ctx: ReviewContext,
-    *,
-    quote: str = "",
-    context_text: str = "",
-    rule_body: str = "",
-    plan_title: str = "",
-    plan_sections: str = "",
-) -> str:
-    """原话核对的任务书（4.10 的 waive）。
-
-    给原话、前后文（已滤凭证）、这一条规则正文、计划标题和相关段落，回答四个问题。
-    哪种回答才放行只有一份写法：QUOTE_CHECK_EXPECTED，任务书里那句话和 quote_check_passed
-    都照它，不会一边写「都答是」、另一边第 4 问要答「否」。
-    """
-    lines = [
-        "# 原话核对的任务书",
-        "",
-        "有人给一条问题申请放行，理由是使用者当面说过一句话。你核这句话是不是真的、说的是不是这一条。",
-        "",
-        "## 你的资料",
-        f"- 使用者的原话：{quote.strip()}",
-        "- 前后文（凭证样式的内容已经略去）：",
-        context_text.strip() or "（没有前后文）",
-        "- 这一条的规则正文：",
-        rule_body.strip() or "（没有规则正文）",
-        f"- 计划标题：{plan_title.strip() or ctx.plan_title}",
-        "- 计划相关段落：",
-        plan_sections.strip() or "（没有计划段落）",
-        "",
-        "## 回答四个问题",
-        "1. 这段话是不是使用者本人写的，不是贴进来的 AI 文字、任务书或者交接稿？",
-        "2. 说的是不是这份计划？",
-        "3. 说的是不是这一条？",
-        "4. 是不是笼统的同意（「同意」「可以」「就这样」这类）？",
-        "",
-        "四个问题各答各的，照实答「是」「否」或者「拿不准」，不用管放不放行。",
-        "放行由程序判：第 1、2、3 问都答「是」，并且第 4 问答「否」（不是笼统的同意），才放行；",
-        "有一问答得不一样、答拿不准或者没答，就不放行，转交使用者。拿不准就照实答「拿不准」，不要猜。",
-        "",
-        "一行一条 JSON：",
-        'QUOTE_CHECK {"q1":"是|否|拿不准","q2":"是|否|拿不准","q3":"是|否|拿不准",'
-        '"q4":"是|否|拿不准","reason":"…"}',
-    ]
-    return "\n".join(lines)
 
 
 def build_brief(
@@ -1269,7 +1200,7 @@ def build_brief(
     batch_no: int = 1,
     batch_total: int = 1,
 ) -> str:
-    """按路发任务书：反方、正向、复核、原话核对。"""
+    """按路发任务书：反方、正向、复核。"""
     ctx = ReviewContext.from_dict({**ctx.to_dict(), "lane": lane})
     if lane == "adversary":
         return build_adversary_brief(ctx, batch_no=batch_no, batch_total=batch_total)
@@ -1277,8 +1208,6 @@ def build_brief(
         return build_forward_brief(ctx, batch_no=batch_no, batch_total=batch_total)
     if lane == "recheck":
         return build_recheck_brief(ctx, kind="violation")
-    if lane == "quote_check":
-        return build_quote_check_brief(ctx)
     raise ValueError("不认识的审核路：" + str(lane))
 
 

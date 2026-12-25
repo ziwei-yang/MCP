@@ -522,24 +522,6 @@ def test_recheck_brief_has_two_templates():
             pl.build_recheck_brief(ctx, kind=kind)
 
 
-def test_quote_check_brief_has_quote_and_rule_body():
-    ctx = _ctx()
-    brief = pl.build_quote_check_brief(
-        ctx,
-        quote="这条我同意",
-        context_text="前后文",
-        rule_body=RULE_57,
-        plan_title="计划标题",
-        plan_sections="给人审的部分一页内。",
-    )
-    assert "这条我同意" in brief
-    assert RULE_57 in brief
-    assert "计划标题" in brief
-    assert "本人写的" in brief
-    assert "笼统的同意" in brief
-
-
-
 def test_runner_uses_the_lane_taskbook(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The runner sends the taskbook of plan_lanes to a lane child (plan 4.8)."""
     import yaml
@@ -705,28 +687,6 @@ def test_redact_credentials_covers_underscore_tokens_bearer_and_key_blocks() -> 
         "跑 plan-review waive --finding 12 再看 tests/test_user_quotes.py",
     ):
         assert pl.redact_credentials(plain) == plain
-
-
-def test_quote_check_brief_wording_and_pass_rule_agree() -> None:
-    """任务书里写的放行条件和程序判的是同一份：前三问答「是」、第 4 问（是不是笼统的同意）答「否」。"""
-    brief = pl.build_quote_check_brief(pl.ReviewContext(lane="quote_check"), quote="这一处放行")
-    assert "四个都要明确回答「是」" not in brief
-    assert "第 1、2、3 问都答「是」" in brief and "第 4 问答「否」" in brief
-    assert "4. 是不是笼统的同意" in brief
-    assert [(key, want) for key, want, _label in pl.QUOTE_CHECK_EXPECTED] == [
-        ("q1", "是"), ("q2", "是"), ("q3", "是"), ("q4", "否"),
-    ]
-    good = {"q1": "是", "q2": "是", "q3": "是", "q4": "否"}
-    assert pl.quote_check_passed(good) == (True, "四个问题都明确")
-    # 四个都答「是」等于说「这是笼统的同意」：不放行。
-    assert pl.quote_check_passed({**good, "q4": "是"})[0] is False
-    for key in good:
-        assert pl.quote_check_passed({**good, key: "拿不准"})[0] is False
-        assert pl.quote_check_passed({k: v for k, v in good.items() if k != key})[0] is False
-    assert pl.quote_check_passed({**good, "q1": "否"})[0] is False
-    assert pl.quote_check_passed(None)[0] is False and pl.quote_check_passed({})[0] is False
-    # 原话核对和异议复核都不是三路里的一路：子任务的 prompt 就是完整任务书。
-    assert pl.PROMPT_CARRIED_LANES == ("quote_check", "recheck")
 
 
 def test_judge_round_reason_notes_single_forward_lane() -> None:
