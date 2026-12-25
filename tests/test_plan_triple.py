@@ -22,7 +22,7 @@ from agent_broker.adapters.base import LaunchPlan, ParsedTurnResult
 from agent_broker.config import DEFAULT_CONFIG_YAML
 from agent_broker.models import ErrorCode, QuotaSnapshot, ReviewVerdict, WindowUsage
 from agent_broker.proc import compute_cred_fingerprint
-from agent_broker.router import compute_subject_hash, make_quota_scope_id
+from agent_broker.router import canonical_model_family, compute_subject_hash, make_quota_scope_id
 from agent_broker.runner import BrokerService
 
 # The one rule of the temporary rule repo (see make_rules_repo below).
@@ -292,7 +292,7 @@ def _setup(
     *,
     behavior: dict[str, dict[str, Any]],
     triple: bool = True,
-    exam_lanes: dict[str, list[str]] | None = None,
+    enabled_families: set[str] | None = None,
 ) -> tuple[BrokerService, Path, Path, dict[str, list[str]]]:
     repo = tmp_path / "repo"
     _init_git_repo(repo)
@@ -302,8 +302,20 @@ def _setup(
     subprocess.run(["git", "add", "wip/plan.md"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "plan"], cwd=repo, check=True)
 
+    cfg_dict = _build_cfg(tmp_path)
+    if enabled_families is not None:
+        tiers = []
+        for tier in cfg_dict["pools"]["review"]["tiers"]:
+            kept = [
+                wid
+                for wid in tier["workers"]
+                if canonical_model_family(cfg_dict["workers"][wid]["model"]) in enabled_families
+            ]
+            if kept:
+                tiers.append({**tier, "workers": kept})
+        cfg_dict["pools"]["review"]["tiers"] = tiers
     cfg_path = tmp_path / "config.yaml"
-    cfg_path.write_text(yaml.safe_dump(_build_cfg(tmp_path)), encoding="utf-8")
+    cfg_path.write_text(yaml.safe_dump(cfg_dict), encoding="utf-8")
     os.chmod(cfg_path, 0o600)
     (tmp_path / "review_policy.yaml").write_text("fanout: 2\n", encoding="utf-8")
     monkeypatch.delenv("AGENT_BROKER_REVIEW_POLICY", raising=False)
@@ -347,44 +359,7 @@ def _setup(
             review_scheme="triple",
             shared_rule_dictionary_path=str(rules_repo / "rules" / "rule_dictionary.md"),
         )
-        _insert_exam_results(svc, exam_lanes)
     return svc, repo, plan, {}
-
-
-def _insert_exam_results(
-    svc: BrokerService,
-    exam_lanes: dict[str, list[str]] | None = None,
-) -> None:
-    """Approve every configured model of the listed families as usable (P27).
-
-    A finished exam period per lane and model id is written as well. Those results
-    are for display only; the approved list decides who may enter a lane.
-    """
-    from agent_broker import plan_exam
-    from agent_broker.router import canonical_model_family
-
-    period = 1_700_000_000.0
-    lanes = exam_lanes or {
-        "forward1": ["claude-opus"],
-        "forward2": ["gemini-neon"],
-        "adversary": ["minimax", "glm", "deepseek", "gpt"],
-    }
-    cfg, _ = svc.load_config()
-    models: dict[str, set[str]] = {}
-    for worker in cfg.workers.values():
-        models.setdefault(canonical_model_family(worker.model), set()).add(worker.model)
-    approved_targets: list[str] = []
-    for lane, families in lanes.items():
-        for family in families:
-            for model in sorted(models.get(family) or {f"{family}-model"}):
-                if model not in approved_targets:
-                    approved_targets.append(model)
-                key = plan_exam.ExamKey(lane, family, model, plan_exam.taskbook_version())
-                plan_exam.ensure_due_row(svc.db, key, now=period)
-                plan_exam.write_result(svc.db, key, period, "q1", 1, passed=True, now=period)
-                plan_exam.advance_period(svc.db, key, period, now=period, interval_s=14 * 86400.0)
-    if approved_targets:
-        plan_exam.approve_models(svc.state_dir, approved_targets, quote="测试批准模型", now=period)
 
 
 def _fake_child_runner(
@@ -440,11 +415,6 @@ def test_failed_lane_replaced_others_kept(tmp_path: Path, monkeypatch: pytest.Mo
         tmp_path,
         monkeypatch,
         behavior=behavior,
-        exam_lanes={
-            "forward1": ["claude-opus"],
-            "forward2": ["gemini-neon"],
-            "adversary": ["minimax", "glm", "deepseek", "gpt"],
-        },
     )
     spawned: list[tuple[str, str]] = []
     _fake_child_runner(svc, monkeypatch, spawned)
@@ -498,11 +468,6 @@ def test_quota_error_tries_other_account_first(
         tmp_path,
         monkeypatch,
         behavior=behavior,
-        exam_lanes={
-            "forward1": ["gemini-neon"],
-            "forward2": ["glm"],
-            "adversary": ["claude-opus"],
-        },
     )
     spawned: list[tuple[str, str]] = []
     _fake_child_runner(svc, monkeypatch, spawned)
@@ -1419,7 +1384,7 @@ def test_single_model_part1_runs_one_forward_and_adversary_and_converges(
         tmp_path,
         monkeypatch,
         behavior=behavior,
-        exam_lanes={"forward1": ["claude-opus"], "forward2": ["claude-opus"], "adversary": ["claude-opus"]},
+        enabled_families={"claude-opus"},
     )
     spawned: list[tuple[str, str]] = []
     _fake_child_runner(svc, monkeypatch, spawned)
@@ -1457,11 +1422,7 @@ def test_two_models_part1_runs_two_forwards_and_adversary(
         tmp_path,
         monkeypatch,
         behavior=behavior,
-        exam_lanes={
-            "forward1": ["claude-opus", "gemini-neon"],
-            "forward2": ["claude-opus", "gemini-neon"],
-            "adversary": ["claude-opus", "gemini-neon"],
-        },
+        enabled_families={"claude-opus", "gemini-neon"},
     )
     spawned: list[tuple[str, str]] = []
     _fake_child_runner(svc, monkeypatch, spawned)
@@ -1499,11 +1460,7 @@ def test_forward2_retry_exhausted_still_judges_with_forward1_and_adversary(
         tmp_path,
         monkeypatch,
         behavior=behavior,
-        exam_lanes={
-            "forward1": ["claude-opus", "gemini-neon"],
-            "forward2": ["claude-opus", "gemini-neon"],
-            "adversary": ["claude-opus", "gemini-neon"],
-        },
+        enabled_families={"claude-opus", "gemini-neon"},
     )
     spawned: list[tuple[str, str]] = []
     _fake_child_runner(svc, monkeypatch, spawned)
@@ -1534,7 +1491,7 @@ def test_missing_adversary_stops_as_lanes_incomplete_even_with_two_forwards(
         tmp_path,
         monkeypatch,
         behavior=behavior,
-        exam_lanes={"forward1": ["claude-opus"], "forward2": ["gemini-neon"], "adversary": ["minimax"]},
+        enabled_families={"claude-opus", "gemini-neon", "minimax"},
     )
     spawned: list[tuple[str, str]] = []
 
@@ -1570,7 +1527,7 @@ def test_no_forward_succeeded_stops_as_lanes_incomplete_even_with_adversary(
         tmp_path,
         monkeypatch,
         behavior=behavior,
-        exam_lanes={"forward1": ["claude-opus"], "forward2": ["claude-opus"], "adversary": ["minimax"]},
+        enabled_families={"claude-opus", "minimax"},
     )
     spawned: list[tuple[str, str]] = []
 
@@ -1596,16 +1553,16 @@ def test_no_forward_succeeded_stops_as_lanes_incomplete_even_with_adversary(
     assert "正向一路都没有" in str(row["reason"])
 
 
-def test_no_approved_or_available_model_stops_with_broker_reason(
+def test_no_available_model_stops_with_broker_reason(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """能用名单内所有模型都因额度不可用时，停在 lanes_incomplete，结果和通知带出 broker 选路错误码与原因。"""
+    """审核池所有模型都因额度不可用时，停在 lanes_incomplete，结果和通知带出 broker 选路错误码与原因。"""
     behavior = {"minimax_acc01": {"ok": True, "reply": OK_REPLY}}
     svc, repo, _plan, _ = _setup(
         tmp_path,
         monkeypatch,
         behavior=behavior,
-        exam_lanes={"forward1": ["minimax"], "forward2": ["minimax"], "adversary": ["minimax"]},
+        enabled_families={"minimax"},
     )
     cfg, _ = svc.load_config()
     now = time.time()
@@ -1665,7 +1622,7 @@ def test_resubmit_after_single_model_incomplete_reuses_valid_lane_with_same_fing
         tmp_path,
         monkeypatch,
         behavior=behavior,
-        exam_lanes={"forward1": ["claude-opus"], "forward2": ["claude-opus"], "adversary": ["claude-opus"]},
+        enabled_families={"claude-opus"},
     )
     # 屏蔽 agy_opus_acc01 使只有 opus_acc01/opus_acc02
     spawned: list[tuple[str, str]] = []
@@ -1735,7 +1692,7 @@ def test_single_forward_failure_does_not_retry_same_model_on_other_forward_lane(
         tmp_path,
         monkeypatch,
         behavior=behavior,
-        exam_lanes={"forward1": ["claude-opus"], "forward2": ["claude-opus"], "adversary": ["claude-opus"]},
+        enabled_families={"claude-opus"},
     )
     orig_load = svc.load_config
 
@@ -1769,3 +1726,49 @@ def test_single_forward_failure_does_not_retry_same_model_on_other_forward_lane(
     # P2-4：通知和原因里不谎报 forward2 试过模型。
     assert "forward2 试过" not in str(row["reason"])
     assert "forward2 试过" not in str(row["user_notice"])
+
+
+def test_run_triple_turn_passes_subs_to_route_lanes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_triple_turn 调用 route_lanes 时补传 load_subscriptions_best_effort() 返回的 subs，不再传 passed（T32f）。"""
+    from agent_broker import plan_triple as ptr
+    from agent_broker.subscriptions import Subscriptions
+
+    subs_file = tmp_path / "subscriptions.yaml"
+    subs_file.write_text("accounts:\n  codex_acc01:\n    monthly_cost_usd: 200.0\n", encoding="utf-8")
+    monkeypatch.setenv("AGENT_BROKER_SUBSCRIPTIONS_PATH", str(subs_file))
+
+    behavior = {
+        "opus_acc01": {"ok": True, "reply": OK_REPLY},
+        "neo_acc01": {"ok": True, "reply": OK_REPLY},
+        "minimax_acc01": {"ok": True, "reply": OK_REPLY},
+    }
+    svc, repo, _plan, _ = _setup(tmp_path, monkeypatch, behavior=behavior)
+    spawned: list[tuple[str, str]] = []
+    _fake_child_runner(svc, monkeypatch, spawned)
+
+    seen_kwargs: list[dict[str, Any]] = []
+    orig_route_lanes = ptr.route_lanes
+
+    def _spy_route_lanes(*args: Any, **kwargs: Any) -> Any:
+        seen_kwargs.append(dict(kwargs))
+        return orig_route_lanes(*args, **kwargs)
+
+    monkeypatch.setattr(ptr, "route_lanes", _spy_route_lanes)
+
+    task = svc.create_task(
+        role="plan_review",
+        prompt="审第 1 部分",
+        workdir=str(repo),
+        plan_path="wip/plan.md",
+        plan_part=1,
+    )
+    res = svc.run_turn(task["task_id"], 1)
+    assert res["status"] == "completed"
+    assert seen_kwargs, "route_lanes was not called"
+    for kw in seen_kwargs:
+        assert "passed" not in kw
+        assert isinstance(kw.get("subs"), Subscriptions)
+        assert kw["subs"].loaded is True
+        assert "codex_acc01" in kw["subs"].accounts

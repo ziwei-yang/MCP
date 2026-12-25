@@ -40,6 +40,7 @@ from agent_broker import plan_text as pt
 from agent_broker import rule_book as rb
 from agent_broker.models import AttemptStatus, BrokerConfig, ErrorCode
 from agent_broker.router import canonical_model_family, route_lanes
+from agent_broker.subscriptions import load_subscriptions_best_effort
 
 # The lanes of the multi-lane forward/adversary review (plan 4.7, T31).
 LANES: tuple[str, ...] = pr.REVIEW_LANES
@@ -172,18 +173,6 @@ class TripleSettlement:
             "missing_lanes": list(self.missing_lanes),
             "notice": self.notice,
         }
-
-
-def exam_passed_families(conn: Any, settings: Any = None) -> dict[str, list[str]]:
-    """The usable models of each lane: the list the user approved, without Fable (P27).
-
-    The name is historical: exam results are not looked at. An entry is a model id
-    or a whole family. When only a model id was approved, a new model id of the same
-    family has to be approved itself before it may enter a lane.
-    """
-    from agent_broker import plan_exam
-
-    return plan_exam.passed_models_by_lane(conn, settings)
 
 
 def plan_inputs_dir(state_dir: Path | str) -> Path:
@@ -1767,12 +1756,7 @@ def run_triple_turn(
     last_route_reason: str | None = None
     last_route_error: str | None = None
 
-    try:
-        exam_settings = service.plan_review_settings()
-    except Exception:
-        exam_settings = None
-    with service.db.readonly() as conn:
-        passed = exam_passed_families(conn, settings=exam_settings)
+    subs = load_subscriptions_best_effort()
 
     attempts: list[dict[str, Any]] = []
     while not stopped:
@@ -1791,7 +1775,7 @@ def run_triple_turn(
             used_forward_families=used_fwd_fams,
             tried=tried_families,
             tried_workers=tried_workers,
-            passed=passed,
+            subs=subs,
         )
         picks = decision.picked_workers
         if not picks:

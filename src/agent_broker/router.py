@@ -1331,18 +1331,17 @@ def route_lanes(
     used_forward_families: Sequence[str] = (),
     tried: Mapping[str, Sequence[str]] | None = None,
     tried_workers: Mapping[str, Sequence[str]] | None = None,
-    passed: Mapping[str, Sequence[str]] | None = None,
     subs: Subscriptions | None = None,
 ) -> LaneRouteDecision:
-    """Pick workers for missing lanes of the multi-lane forward/adversary review (plan 4.7, T31).
+    """Pick workers for missing lanes of the multi-lane forward/adversary review (plan 4.7, T31, T32f).
 
     Forward lanes (``forward1``, ``forward2``) are strictly mutually exclusive by
     ``canonical_model_family`` and skip ``used_forward_families`` so one model family
     never runs two forward lanes. ``adversary`` is not family-excluded and may share a
     family (or even a worker, subject to ``_simulate_claim`` concurrency/quota checks)
     with a forward lane; ``used_families`` acts as a soft preference so a third unused
-    family is always picked first when available. Fable never enters, and only models
-    listed in ``passed`` (when provided) may enter.
+    family is always picked first when available. All non-Fable workers in the review
+    pool enter automatically; Fable never enters.
     """
     lanes = [lane for lane in missing if lane]
     if not lanes:
@@ -1388,31 +1387,12 @@ def route_lanes(
         if ev.reason in (ErrorCode.CONFIG_ERROR, ErrorCode.SAFETY_VIOLATION):
             return LaneRouteDecision((), ev.reason, ev.detail, all_evals)
 
-    def _allowed_for_lane(lane: str, model: str, family: str) -> bool:
-        if passed is None:
-            return True
-        allowed = passed.get(lane)
-        if allowed is None:
-            return False
-        allowed_set = {str(x) for x in allowed}
-        return model in allowed_set or family in allowed_set
-
-    # Workers in the pool (excluding Fable) that match the approved list for at least one missing lane.
-    in_passed: list[tuple[int, str, CandidateEvaluation]] = []
-    for tier_idx, wid, ev in ordered:
-        worker = config.workers[wid]
-        family = canonical_model_family(worker.model)
-        if any(_allowed_for_lane(lane, worker.model, family) for lane in lanes):
-            in_passed.append((tier_idx, wid, ev))
-
     # One candidate list per lane (note: used_families is a soft preference, not a hard skip).
     candidates: dict[str, list[tuple[str, str, int, CandidateEvaluation]]] = {lane: [] for lane in lanes}
     for tier_idx, wid, ev in ordered:
         if not ev.eligible or ev.quota_scope_id is None:
             continue
         worker = config.workers[wid]
-        if is_fable_worker(worker):
-            continue
         family = canonical_model_family(worker.model)
         for lane in lanes:
             if lane in _FORWARD_LANES and family in used_fwd:
@@ -1420,8 +1400,6 @@ def route_lanes(
             if family in tried_map.get(lane, set()):
                 continue
             if wid in tried_worker_map.get(lane, set()):
-                continue
-            if not _allowed_for_lane(lane, worker.model, family):
                 continue
             candidates[lane].append((wid, family, tier_idx, ev))
 
@@ -1514,37 +1492,37 @@ def route_lanes(
     if best_picks:
         return LaneRouteDecision(best_picks, None, None, all_evals)
 
-    # Three distinct failure branches when no lane can be picked (T31, P2-1, P2-3):
-    # (a) Approved list (excluding Fable) has no matching worker in the review pool.
-    if not in_passed:
+    # Three distinct failure branches when no lane can be picked (T31, T32f):
+    # (a) Review pool has no non-Fable worker in active tiers.
+    if not ordered:
         return LaneRouteDecision(
             (),
             None,
-            "能用名单（不含 Fable）在审核池里没有匹配的模型",
+            "审核池（不含 Fable）里没有可选的模型",
             all_evals,
         )
 
-    eligible_in_passed = [
-        (tier_idx, wid, ev) for tier_idx, wid, ev in in_passed if ev.eligible and ev.quota_scope_id is not None
+    eligible_pool = [
+        (tier_idx, wid, ev) for tier_idx, wid, ev in ordered if ev.eligible and ev.quota_scope_id is not None
     ]
-    ineligible_in_passed = [
-        (tier_idx, wid, ev) for tier_idx, wid, ev in in_passed if not (ev.eligible and ev.quota_scope_id is not None)
+    ineligible_pool = [
+        (tier_idx, wid, ev) for tier_idx, wid, ev in ordered if not (ev.eligible and ev.quota_scope_id is not None)
     ]
 
-    # (b) Approved workers exist in the pool, but all are currently ineligible due to broker checks.
-    if not eligible_in_passed:
-        reasons = [ev.reason for _, _, ev in ineligible_in_passed if ev.reason is not None]
+    # (b) Non-Fable workers exist in the pool, but all are currently ineligible due to broker checks.
+    if not eligible_pool:
+        reasons = [ev.reason for _, _, ev in ineligible_pool if ev.reason is not None]
         err_code = pick_highest_priority_error(reasons)
-        details = "; ".join(f"{wid}: {ev.detail}" for _, wid, ev in ineligible_in_passed if ev.detail)
-        reason_text = f"能用名单里没有当前可用的模型（{details}）" if details else "能用名单里没有当前可用的模型"
+        details = "; ".join(f"{wid}: {ev.detail}" for _, wid, ev in ineligible_pool if ev.detail)
+        reason_text = f"审核池里没有当前可用的模型（{details}）" if details else "审核池里没有当前可用的模型"
         return LaneRouteDecision((), err_code, reason_text, all_evals)
 
-    # (c) Approved workers are eligible, but all were excluded by used_forward_families / tried / tried_workers.
-    reason_text = "名单内当前可用的模型均已在本轮试过或已占满正向路，无法再排"
-    if ineligible_in_passed:
-        details = "; ".join(f"{wid}: {ev.detail}" for _, wid, ev in ineligible_in_passed if ev.detail)
+    # (c) Eligible workers exist, but all were excluded by used_forward_families / tried / tried_workers.
+    reason_text = "当前可用的模型均已在本轮试过或已占满正向路，无法再排"
+    if ineligible_pool:
+        details = "; ".join(f"{wid}: {ev.detail}" for _, wid, ev in ineligible_pool if ev.detail)
         if details:
-            reason_text += f"；名单内其余模型不可用：{details}"
+            reason_text += f"；其余模型不可用：{details}"
     return LaneRouteDecision((), None, reason_text, all_evals)
 
 def route_turn_fanout(
