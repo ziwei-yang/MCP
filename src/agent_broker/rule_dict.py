@@ -35,7 +35,8 @@ import os
 from pathlib import Path
 import re
 import shlex
-from typing import Any
+import time
+from typing import Any, Collection
 
 from agent_broker.principles import (
     MAX_SCAN_FILE_BYTES,
@@ -50,10 +51,17 @@ from agent_broker.principles import (
 BLOCKABLE_TRIGGERS = frozenset({"edit_code", "dispatch_subagent", "git_commit_push", "ask_user"})
 BUILTIN_TRIGGERS = frozenset({"edit_code", "dispatch_subagent", "stop_after_edit", "compact_resume", "ask_user"})
 MAX_DICT_BYTES = MAX_SCAN_FILE_BYTES
-MAX_REMINDER_BYTES = 4096
+MAX_REGISTRY_BYTES = 1024 * 1024  # 1 MiB safety limit for rule_registry.json
+# Hook reminder caps: bytes and characters are both enforced (the host truncates
+# each of them). MAX_INDEX_BYTES is the separate cap of the action index.
+MAX_REMINDER_BYTES = 20480
+MAX_REMINDER_CHARS = 9500
+MAX_INDEX_BYTES = 4096
 MAX_ENTRY_BYTES = 2048
 MAX_TLDR_BYTES = 1600
 MAX_NOTE_BYTES = 512
+# Room each entry must keep in the reminder so the TL;DR does not crowd the bodies out.
+TLDR_MIN_ROOM_PER_ENTRY = 128
 MAX_SHOWN_KEYS = 64
 DEFAULT_FRESH_CALLS = 50
 
@@ -63,6 +71,18 @@ _MARKER_RE = re.compile(r"<!--\s*rule-dict:([a-z_]+(?::[a-z_]+)*)(.*?)-->", re.S
 _ATTR_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"([^"]*)"')
 _CONFIG_FENCE_RE = re.compile(r"(?s)(```|~~~)[^\n]*\n(.*?)\n[ \t]*\1")
 _ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+_RULE_LINE_RE = re.compile(r"^- 第 ([1-9][0-9]*) 条：(.*)$")
+_RULE_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_REF_NUMS = r"[0-9]+(?:\s*(?:(?:条\s*)?(?:[至到]|[-–—~～])|[、,，和与及])\s*(?:第\s*)?[0-9]+)*"
+_RULE_REF_RE = re.compile(rf"第\s*({_REF_NUMS})\s*条")
+_REF_SPLIT_LIST_RE = re.compile(r"[、,，和与及]")
+_REF_SPLIT_RANGE_RE = re.compile(r"[-–—~～至到]")
+_REF_STRIP_RE = re.compile(r"[\s第条]")
+_POS_INT_STR_RE = re.compile(r"^[1-9][0-9]*$")
+_MAX_RANGE_SPAN = 1000
+_SKIP_RULE_MD_FILES = frozenset({"rule_dictionary.md", "rule_checks.md"})
+_REGISTRY_FILENAME = "rule_registry.json"
 
 # Sentinels used while splitting commands to remember which characters were unquoted.
 _HD = "\x01"  # heredoc placeholder delimiter
@@ -103,6 +123,7 @@ class CommandRule:
     long_flags: frozenset[str]
     operands_must_match: re.Pattern[str] | None
     arg_line_regex: re.Pattern[str] | None
+    rule: int | None = None  # rule number this command violates (deny rules only)
 
 
 @dataclass(frozen=True, eq=False)
@@ -250,6 +271,10 @@ def _parse_rule(obj: Any, *, kind: str) -> CommandRule:
     short_flag = obj.get("short_flag", "")
     if not isinstance(short_flag, str) or len(short_flag) > 1:
         raise ValueError("short_flag must be one character")
+    # The violated rule number is optional; a malformed value is ignored instead of
+    # invalidating the whole config (that would silently disable the deny rules).
+    violated = obj.get("rule")
+    rule_no = violated if (type(violated) is int and violated > 0) else None
     omm = obj.get("operands_must_match")
     alr = obj.get("arg_line_regex")
     if omm is not None and not isinstance(omm, str):
@@ -267,6 +292,7 @@ def _parse_rule(obj: Any, *, kind: str) -> CommandRule:
         long_flags=frozenset(_str_list(obj.get("long_flags"))),
         operands_must_match=re.compile(omm) if omm is not None else None,
         arg_line_regex=re.compile(alr, re.M) if alr is not None else None,
+        rule=rule_no,
     )
 
 
@@ -934,6 +960,537 @@ def mark_shown(sess: dict[str, Any], d: RuleDict, entries: list[Entry], count: i
 
 
 # ---------------------------------------------------------------------------
+# Rule ID expansion (numbered rules -> full body, byte- and time-bounded)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _RuleCatalog:
+    bodies: dict[int, tuple[str, str]]  # rule_id -> (filename, body)
+    registry_valid: bool
+    void_ids: frozenset[int]
+    registry_files: dict[int, str]  # active rule_id -> filename
+    is_numbered: bool
+    timed_out: bool = False
+
+
+def _past_deadline(deadline: float | None) -> bool:
+    return deadline is not None and time.monotonic() >= deadline
+
+
+def _extract_rule_ids_ordered(text: str) -> list[int]:
+    """Extract unique rule IDs from unfenced ``第 ... 条`` references in first-appearance order."""
+    if "第" not in text or "条" not in text:
+        return []
+    spans = _fence_spans(text)
+    out: list[int] = []
+    seen: set[int] = set()
+    for m in _RULE_REF_RE.finditer(text):
+        if spans and _in_spans(m.start(), spans):
+            continue
+        cleaned = _REF_STRIP_RE.sub("", m.group(1))
+        for part in _REF_SPLIT_LIST_RE.split(cleaned):
+            if not part:
+                continue
+            ends = [int(x) for x in _REF_SPLIT_RANGE_RE.split(part) if x]
+            if not ends:
+                continue
+            if len(ends) == 2 and ends[0] < ends[1] <= ends[0] + _MAX_RANGE_SPAN:
+                nums: Any = range(ends[0], ends[1] + 1)
+            else:
+                nums = ends
+            for n in nums:
+                if n not in seen:
+                    seen.add(n)
+                    out.append(n)
+    return out
+
+
+def _parse_numbered_rule_file(text: str) -> dict[int, str]:
+    """Parse ``- 第 N 条：body`` entries (with 2-space continuations and fenced blocks)."""
+    out: dict[int, str] = {}
+    cur_id: int | None = None
+    cur_lines: list[str] = []
+    fence: str | None = None
+
+    def _flush() -> None:
+        nonlocal cur_id, cur_lines
+        if cur_id is not None:
+            body = "\n".join(cur_lines).strip()
+            if body and cur_id not in out:
+                out[cur_id] = body
+        cur_id = None
+        cur_lines = []
+
+    for line in text.splitlines():
+        if fence is None:
+            m = _RULE_LINE_RE.match(line)
+            if m:
+                _flush()
+                cur_id = int(m.group(1))
+                cur_lines = [m.group(2)]
+                continue
+        fm = _RULE_FENCE_RE.match(line)
+        if cur_id is not None:
+            if fence is not None:
+                cur_lines.append(line[2:] if line.startswith("  ") else line)
+            elif not line.strip():
+                cur_lines.append("")
+            elif line.startswith("  "):
+                cur_lines.append(line[2:])
+            else:
+                _flush()
+        if fm:
+            marker = fm.group(1)
+            rest = fm.group(2).strip()
+            if fence is None:
+                fence = marker[0] * len(marker)
+            elif marker[0] == fence[0] and len(marker) >= len(fence) and not rest:
+                fence = None
+    _flush()
+    return out
+
+
+def _parse_registry(rules_dir: Path) -> tuple[bool, frozenset[int], dict[int, str]]:
+    """Read optional ``rule_registry.json``; corrupt or empty-shell registry yields ``(False, ..., {})``."""
+    reg_path = rules_dir / _REGISTRY_FILENAME
+    if not reg_path.is_file():
+        return False, frozenset(), {}
+    raw = _read_text_bounded(reg_path, MAX_REGISTRY_BYTES)
+    if raw is None:
+        return False, frozenset(), {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return False, frozenset(), {}
+    if not isinstance(data, dict):
+        return False, frozenset(), {}
+    rules_obj = data.get("rules")
+    if not isinstance(rules_obj, dict) or not rules_obj:
+        return False, frozenset(), {}
+
+    void_ids: set[int] = set()
+    reg_files: dict[int, str] = {}
+    all_valid = True
+    for key, rec in rules_obj.items():
+        if not isinstance(key, str) or not _POS_INT_STR_RE.match(key) or not isinstance(rec, dict):
+            all_valid = False
+            continue
+        status = rec.get("status")
+        if status not in ("active", "void"):
+            all_valid = False
+            continue
+        n = int(key)
+        if status == "void":
+            void_ids.add(n)
+        else:
+            fname = rec.get("file")
+            if isinstance(fname, str) and fname.strip():
+                reg_files[n] = fname.strip()
+    valid = all_valid and bool(void_ids or reg_files)
+    return valid, frozenset(void_ids), reg_files
+
+
+def _load_rule_catalog(
+    rules_dir: Path,
+    *,
+    deadline: float | None = None,
+    exclude_files: Collection[str] = (),
+) -> _RuleCatalog | None:
+    if _past_deadline(deadline):
+        return _RuleCatalog({}, False, frozenset(), {}, False, timed_out=True)
+    if not rules_dir.is_dir():
+        return None
+    reg_valid, void_ids, reg_files = _parse_registry(rules_dir)
+    if _past_deadline(deadline):
+        return _RuleCatalog({}, reg_valid, void_ids, reg_files, reg_valid, timed_out=True)
+
+    skip = _SKIP_RULE_MD_FILES | set(exclude_files)
+    bodies: dict[int, tuple[str, str]] = {}
+    timed_out = False
+    try:
+        candidates = sorted(
+            (p for p in rules_dir.iterdir() if p.is_file() and p.suffix.lower() == ".md" and p.name not in skip),
+            key=lambda p: p.name,
+        )
+    except OSError:
+        candidates = []
+
+    for p in candidates:
+        if _past_deadline(deadline):
+            timed_out = True
+            break
+        raw = _read_text_bounded(p, MAX_SCAN_FILE_BYTES)
+        if raw is None:
+            continue
+        parsed = _parse_numbered_rule_file(raw)
+        for rid, body in parsed.items():
+            if rid not in bodies or reg_files.get(rid) == p.name:
+                bodies[rid] = (p.name, body)
+
+    is_numbered = bool(bodies) or reg_valid
+    return _RuleCatalog(
+        bodies=bodies,
+        registry_valid=reg_valid,
+        void_ids=void_ids,
+        registry_files=reg_files,
+        is_numbered=is_numbered,
+        timed_out=timed_out,
+    )
+
+
+def _format_rule_full(rid: int, body: str) -> str:
+    lines = body.splitlines()
+    if len(lines) <= 1:
+        return f"- 第 {rid} 条：{body}"
+    rest = "\n".join(f"  {ln}" if ln else "" for ln in lines[1:])
+    return f"- 第 {rid} 条：{lines[0]}\n{rest}"
+
+
+@dataclass(frozen=True)
+class _RuleItem:
+    """One referenced rule number and what can be shown for it.
+
+    "kind" is one of:
+
+    "body"     the full body is available and may be pasted
+    "nopaste"  the rule number is recorded but its body was not read
+    "void"     the rule number was retired
+    "missing"  the registry knows the numbering but not this number
+    "notfound" no usable numbering record at all
+    "timeout"  the read ran out of time before the number was resolved
+    """
+
+    rid: int
+    kind: str
+    fname: str | None = None
+    body: str = ""
+
+
+def _classify_rule_items(ids: list[int], catalog: _RuleCatalog) -> list[_RuleItem]:
+    items: list[_RuleItem] = []
+    for rid in ids:
+        if rid in catalog.void_ids:
+            items.append(_RuleItem(rid, "void"))
+        elif rid in catalog.bodies:
+            fname, body = catalog.bodies[rid]
+            items.append(_RuleItem(rid, "body", fname, _format_rule_full(rid, body)))
+        elif rid in catalog.registry_files:
+            items.append(_RuleItem(rid, "nopaste", catalog.registry_files[rid]))
+        elif catalog.timed_out:
+            items.append(_RuleItem(rid, "timeout"))
+        elif catalog.registry_valid:
+            items.append(_RuleItem(rid, "missing"))
+        else:
+            items.append(_RuleItem(rid, "notfound"))
+    return items
+
+
+def _promote_rule_item(items: list[_RuleItem], rid: int | None) -> list[_RuleItem]:
+    """Move the violated rule to the front; the order of the other rules is kept."""
+    if rid is None:
+        return items
+    for i, it in enumerate(items):
+        if it.rid == rid:
+            return [it] + items[:i] + items[i + 1:]
+    return items
+
+
+def _rule_id_text(ids: list[int]) -> str:
+    return "第 " + "、".join(str(i) for i in ids) + " 条"
+
+
+_MERGED_LINE_PREFIX = "- 下面这些没贴出正文，动手前先到文件里按编号读："
+
+
+def _summary_lines(items: list[_RuleItem]) -> list[str]:
+    """One line per situation: what could not be shown, and where to read it."""
+    by_file: dict[str, list[int]] = {}
+    void: list[int] = []
+    missing: list[int] = []
+    notfound: list[int] = []
+    timeout: list[int] = []
+    for it in items:
+        if it.kind in ("body", "nopaste"):
+            by_file.setdefault(it.fname or "", []).append(it.rid)
+        elif it.kind == "void":
+            void.append(it.rid)
+        elif it.kind == "missing":
+            missing.append(it.rid)
+        elif it.kind == "notfound":
+            notfound.append(it.rid)
+        elif it.kind == "timeout":
+            timeout.append(it.rid)
+    lines: list[str] = []
+    if by_file:
+        chunks = [f"{fname} {_rule_id_text(ids)}" for fname, ids in by_file.items()]
+        lines.append(_MERGED_LINE_PREFIX + "；".join(chunks))
+    if void:
+        lines.append("- 已作废：" + _rule_id_text(void))
+    if missing:
+        lines.append("- 编号不存在：" + _rule_id_text(missing))
+    if notfound:
+        lines.append("- 未找到：" + _rule_id_text(notfound))
+    if timeout:
+        lines.append("- 时间用完没读到正文，动手前先到规则文件里按编号读：" + _rule_id_text(timeout))
+    return lines
+
+
+def _bound_text(text: str, max_bytes: int | None, max_chars: int | None = None) -> str:
+    """Cut "text" to fit both caps (bytes first, then characters)."""
+    out = text
+    if max_bytes is not None and max_bytes > 0:
+        out = truncate_utf8(out, max_bytes)
+    if max_chars is not None and max_chars > 0 and len(out) > max_chars:
+        out = out[:max_chars]
+    return out
+
+
+def _compose_expansion(base: str, body_lines: list[str], summary: list[str]) -> str:
+    lines = body_lines + summary
+    if not lines:
+        return base
+    return base + "\n\n" + "\n".join(lines)
+
+
+def _expansion_size(base: str, lines: list[str]) -> tuple[int, int]:
+    """Byte and character size of "base" + "lines" joined the way we join them."""
+    sep = max(0, len(lines) - 1)
+    return (
+        _blen(base) + 2 + sum(_blen(ln) for ln in lines) + sep,
+        len(base) + 2 + sum(len(ln) for ln in lines) + sep,
+    )
+
+
+def _within(nbytes: int, nchars: int, max_bytes: int | None, max_chars: int | None) -> bool:
+    """True when a size of "nbytes" bytes and "nchars" characters stays inside both caps."""
+    return (max_bytes is None or nbytes <= max_bytes) and (max_chars is None or nchars <= max_chars)
+
+
+class _MergedTracker:
+    """Size of the merged line while rule numbers are added to it.
+
+    The line reads "<file> 第 1、2 条"; the Chinese characters take three bytes
+    each, so the byte size and the character size are counted apart.
+    """
+
+    def __init__(self) -> None:
+        self._files: dict[str, list[int]] = {}
+        self._chunks = 0
+        self._chunk_bytes = 0
+        self._chunk_chars = 0
+
+    def add(self, fname: str, rid: int) -> None:
+        ids = self._files.setdefault(fname, [])
+        digits = len(str(rid))
+        if ids:
+            self._chunk_bytes += digits + 3
+            self._chunk_chars += digits + 1
+        else:
+            self._chunk_bytes += len(fname.encode("utf-8")) + 9 + digits
+            self._chunk_chars += len(fname) + 5 + digits
+            self._chunks += 1
+        ids.append(rid)
+
+    def sizes(self) -> tuple[int, int]:
+        if not self._files:
+            return 0, 0
+        sep = self._chunks - 1
+        return (
+            _blen(_MERGED_LINE_PREFIX) + self._chunk_bytes + sep * 3,
+            len(_MERGED_LINE_PREFIX) + self._chunk_chars + sep,
+        )
+
+
+def _expand_with_catalog(
+    text: str,
+    catalog: _RuleCatalog,
+    max_bytes: int | None,
+    *,
+    max_chars: int | None = None,
+    first_rule_id: int | None = None,
+) -> str:
+    """Paste the full body of every referenced rule, in reference order.
+
+    A body that does not fit into the caps is never cut in half: that rule
+    number goes into the merged line naming the file to read, and the rules
+    after it are still pasted when they fit.  The merged line lists every
+    number whose body was not pasted; when the merged line itself does not fit
+    it is dropped and the bodies are kept.
+    """
+    ids = _extract_rule_ids_ordered(text)
+    if not ids or not catalog.is_numbered:
+        return _bound_text(text, max_bytes, max_chars)
+
+    base = text.rstrip()
+    items = _promote_rule_item(_classify_rule_items(ids, catalog), first_rule_id)
+    body_items = [it for it in items if it.kind == "body"]
+    other_items = [it for it in items if it.kind != "body"]
+    nopaste_items = [it for it in other_items if it.kind == "nopaste"]
+    other_lines = _summary_lines([it for it in other_items if it.kind != "nopaste"])
+    n_other = len(other_lines)
+    other_b = sum(_blen(ln) for ln in other_lines)
+    other_c = sum(len(ln) for ln in other_lines)
+    base_b = _blen(base) + 2
+    base_c = len(base) + 2
+
+    # Everything fits: paste every body and keep no other line.
+    body_lines = [it.body for it in body_items]
+    summary = _summary_lines(other_items)
+    nb, nc = _expansion_size(base, body_lines + summary)
+    if _within(nb, nc, max_bytes, max_chars):
+        return _compose_expansion(base, body_lines, summary)
+
+    def _walk(reserved: set[int]) -> tuple[list[int], list[int], set[int]]:
+        """Walk the bodies in reference order.
+
+        A body that does not fit goes into the merged line; the bodies behind
+        it are tried as well.  Room for the merged line is reserved, so the
+        line naming the numbers without a body still fits next to the bodies.
+        """
+        tracker = _MergedTracker()
+        for it in nopaste_items:
+            tracker.add(it.fname or "", it.rid)
+        for i in sorted(reserved):
+            tracker.add(body_items[i].fname or "", body_items[i].rid)
+        pasted: list[int] = []
+        merged: list[int] = []
+        merged_set: set[int] = set()
+        body_b = 0
+        body_c = 0
+        for i, it in enumerate(body_items):
+            if i in reserved:
+                merged.append(i)
+                merged_set.add(i)
+                continue
+            b = _blen(it.body)
+            c = len(it.body)
+            mb, mc = tracker.sizes()
+            sep = len(pasted) + (1 if mb else 0) + n_other
+            tb = base_b + other_b + body_b + b + mb + sep
+            tc = base_c + other_c + body_c + c + mc + sep
+            if _within(tb, tc, max_bytes, max_chars):
+                pasted.append(i)
+                body_b += b
+                body_c += c
+            else:
+                merged.append(i)
+                merged_set.add(i)
+                tracker.add(it.fname or "", it.rid)
+        return pasted, merged, merged_set
+
+    # The merged line grows while the bodies are walked; reserve room for it
+    # until the set of merged numbers stops growing.
+    reserved: set[int] = set()
+    pasted: list[int] = []
+    merged: list[int] = []
+    plain_pasted: list[int] = []
+    for _ in range(len(body_items) + 2):
+        pasted, merged, merged_set = _walk(reserved)
+        if not plain_pasted and pasted:
+            plain_pasted = list(pasted)
+        if merged_set == reserved:
+            break
+        reserved = merged_set
+
+    body_lines = [body_items[i].body for i in pasted]
+    summary = _summary_lines(other_items + [body_items[i] for i in merged])
+    nb, nc = _expansion_size(base, body_lines + summary)
+    if not _within(nb, nc, max_bytes, max_chars):
+        # The merged line does not fit: drop it and keep the bodies that fit.
+        body_lines = [body_items[i].body for i in plain_pasted]
+        summary = _summary_lines(other_items)
+        nb, nc = _expansion_size(base, body_lines + summary)
+        if not _within(nb, nc, max_bytes, max_chars):
+            reduced = [ln for ln in summary if not ln.startswith(_MERGED_LINE_PREFIX)]
+            nb, nc = _expansion_size(base, body_lines + reduced)
+            if not _within(nb, nc, max_bytes, max_chars):
+                return _bound_text(text, max_bytes, max_chars)
+            summary = reduced
+    if not body_lines and not summary:
+        return _bound_text(text, max_bytes, max_chars)
+    return _compose_expansion(base, body_lines, summary)
+
+
+def _desired_expanded_sizes(text: str, catalog: _RuleCatalog) -> tuple[int, int]:
+    """Byte and character size of "text" with every referenced body pasted."""
+    ids = _extract_rule_ids_ordered(text)
+    if not ids or not catalog.is_numbered:
+        return _blen(text), len(text)
+    items = _classify_rule_items(ids, catalog)
+    lines = [it.body for it in items if it.kind == "body"] + _summary_lines(
+        [it for it in items if it.kind != "body"]
+    )
+    return _expansion_size(text.rstrip(), lines)
+
+
+def expand_rule_ids(
+    text: str,
+    rules_dir: Path | str,
+    budget: int = MAX_ENTRY_BYTES,
+    *,
+    deadline: float | None = None,
+    exclude_files: Collection[str] = (),
+    max_chars: int | None = None,
+    first_rule_id: int | None = None,
+) -> str:
+    """Expand "第 N 条" references in "text" using numbered rule files in "rules_dir".
+
+    Returns "text" unchanged (bounded to "budget") when no references appear,
+    when the rule library is not yet numbered, when "rules_dir" is missing, or
+    when "deadline" is already exhausted. Never adds titles or summaries: every
+    referenced rule renders as "- 第 N 条：<full body>", and whatever does not
+    fit is merged into one line naming the file to read.
+    """
+    try:
+        if not text or budget <= 0:
+            return ""
+        if not _extract_rule_ids_ordered(text):
+            return _bound_text(text, budget, max_chars)
+        catalog = _load_rule_catalog(Path(rules_dir), deadline=deadline, exclude_files=exclude_files)
+        if catalog is None or not catalog.is_numbered:
+            return _bound_text(text, budget, max_chars)
+        return _expand_with_catalog(
+            text, catalog, budget, max_chars=max_chars, first_rule_id=first_rule_id
+        )
+    except Exception:
+        return _bound_text(text, budget, max_chars)
+
+
+def expand_role_entries(
+    raw_contents: list[str],
+    rules_dir: Path | str,
+    *,
+    per_entry_max_bytes: int,
+    total_max_bytes: int,
+    exclude_files: Collection[str] = (),
+) -> list[str]:
+    """Expand rule IDs across a role's preamble entries within per-entry and total byte caps."""
+    if not raw_contents:
+        return []
+    has_refs = [bool(_extract_rule_ids_ordered(c)) for c in raw_contents]
+    if not any(has_refs):
+        return list(raw_contents)
+    catalog = _load_rule_catalog(Path(rules_dir), exclude_files=exclude_files)
+    if catalog is None or not catalog.is_numbered:
+        return list(raw_contents)
+    sep_bytes = 2 * max(0, len(raw_contents) - 1)
+    total_budget = max(0, total_max_bytes - sep_bytes)
+    desired = [
+        min(per_entry_max_bytes, _desired_expanded_sizes(c, catalog)[0] if hr else _blen(c))
+        for c, hr in zip(raw_contents, has_refs)
+    ]
+    budgets = _allocate_fair_budgets(desired, total_budget)
+    out: list[str] = []
+    for c, hr, bud in zip(raw_contents, has_refs, budgets):
+        if hr:
+            out.append(_expand_with_catalog(c, catalog, min(per_entry_max_bytes, bud)))
+        else:
+            out.append(c)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
 
@@ -955,36 +1512,98 @@ def _tldr_text(d: RuleDict) -> str:
     return truncate_utf8("Principles summary (TL;DR):\n" + body, MAX_TLDR_BYTES)
 
 
-def render_reminder(d: RuleDict, note: str, entries: list[Entry], max_bytes: int = MAX_REMINDER_BYTES) -> str:
-    """Render ``note`` + entries (each with its source anchor) + optional TL;DR, ``<= max_bytes``."""
+def render_reminder(
+    d: RuleDict,
+    note: str,
+    entries: list[Entry],
+    max_bytes: int = MAX_REMINDER_BYTES,
+    *,
+    deadline: float | None = None,
+    first_rule_id: int | None = None,
+    max_chars: int | None = MAX_REMINDER_CHARS,
+) -> str:
+    """Render "note" + entries (each with its source anchor) + optional TL;DR.
+
+    The result stays inside "max_bytes" bytes and "max_chars" characters; both
+    caps are allocated fairly across the entries, and the first entry may be
+    asked to lead with the rule a rejected command violated.
+    """
     note_s = truncate_utf8(note.strip(), MAX_NOTE_BYTES) if note else ""
     label = d.source_label()
     srcs = [f"(source: `{label}#{e.id}`)" for e in entries]
-    bodies = [truncate_utf8(e.body.strip(), MAX_ENTRY_BYTES) for e in entries]
+    raw_bodies = [truncate_utf8(e.body.strip(), MAX_ENTRY_BYTES) for e in entries]
     tldr = _tldr_text(d) if any(e.attach_tldr for e in entries) else ""
 
-    def _fixed(t: str) -> int:
-        parts = ([note_s] if note_s else []) + ([t] if t else [])
-        cost = sum(_blen(p) for p in parts) + sum(_blen(s) + 1 for s in srcs)
-        return cost + 2 * (len(parts) + len(entries)) + 8
+    has_refs = [bool(_extract_rule_ids_ordered(b)) for b in raw_bodies]
+    catalog = (
+        _load_rule_catalog(d.path.parent, deadline=deadline, exclude_files=(d.path.name,))
+        if any(has_refs)
+        else None
+    )
+    numbered = catalog is not None and catalog.is_numbered
 
-    body_budget = max_bytes - _fixed(tldr)
-    if tldr and body_budget < 128 * max(1, len(entries)):
+    sizes: list[tuple[int, int]] = []
+    for body, hr in zip(raw_bodies, has_refs):
+        if hr and numbered:
+            sizes.append(_desired_expanded_sizes(body, catalog))
+        else:
+            sizes.append((_blen(body), len(body)))
+    overhead_b = [1 + _blen(s) for s in srcs]
+    overhead_c = [1 + len(s) for s in srcs]
+    want_b = [sizes[i][0] + overhead_b[i] for i in range(len(entries))]
+    want_c = [sizes[i][1] + overhead_c[i] for i in range(len(entries))]
+
+    def _fixed(note_t: str, tldr_t: str) -> tuple[int, int]:
+        n_parts = (1 if note_t else 0) + len(entries) + (1 if tldr_t else 0)
+        sep = 2 * max(0, n_parts - 1)
+        return (
+            (_blen(note_t) if note_t else 0) + (_blen(tldr_t) if tldr_t else 0) + sep,
+            (len(note_t) if note_t else 0) + (len(tldr_t) if tldr_t else 0) + sep,
+        )
+
+    fb, fc = _fixed(note_s, tldr)
+    need = TLDR_MIN_ROOM_PER_ENTRY * max(1, len(entries))
+    if tldr and (
+        (max_bytes is not None and max_bytes - fb < need)
+        or (max_chars is not None and max_chars - fc < need)
+    ):
         tldr = truncate_utf8(tldr, max(0, MAX_TLDR_BYTES // 2))
-        body_budget = max_bytes - _fixed(tldr)
-        if body_budget < 128 * max(1, len(entries)):
+        fb, fc = _fixed(note_s, tldr)
+        if (max_bytes is not None and max_bytes - fb < need) or (
+            max_chars is not None and max_chars - fc < need
+        ):
             tldr = ""
-            body_budget = max_bytes - _fixed(tldr)
-    budgets = _allocate_fair_budgets([_blen(b) for b in bodies], max(0, body_budget))
+            fb, fc = _fixed(note_s, tldr)
+
+    body_budget = max(0, max_bytes - fb) if max_bytes is not None else None
+    body_budget_c = max(0, max_chars - fc) if max_chars is not None else None
+    byte_budgets = (
+        _allocate_fair_budgets(want_b, body_budget) if body_budget is not None else list(want_b)
+    )
+    char_budgets = (
+        _allocate_fair_budgets(want_c, body_budget_c) if body_budget_c is not None else list(want_c)
+    )
+
     blocks: list[str] = []
-    for body, bud, src in zip(bodies, budgets, srcs):
-        b = truncate_utf8(body, bud) if bud > 0 else ""
-        blocks.append(f"{b}\n{src}" if b else src)
+    for i, body in enumerate(raw_bodies):
+        src = srcs[i]
+        content_b = byte_budgets[i] - overhead_b[i]
+        content_c = char_budgets[i] - overhead_c[i]
+        if content_b <= 0 or content_c <= 0:
+            blocks.append(src)
+            continue
+        if has_refs[i] and numbered:
+            content = _expand_with_catalog(
+                body, catalog, content_b, max_chars=content_c, first_rule_id=first_rule_id
+            )
+        else:
+            content = _bound_text(body, content_b, content_c)
+        blocks.append(f"{content}\n{src}" if content else src)
     parts = ([note_s] if note_s else []) + blocks + ([tldr] if tldr else [])
-    return truncate_utf8("\n\n".join(parts), max_bytes)
+    return _bound_text("\n\n".join(parts), max_bytes, max_chars)
 
 
-def render_index(d: RuleDict, max_bytes: int = MAX_REMINDER_BYTES) -> str | None:
+def render_index(d: RuleDict, max_bytes: int = MAX_INDEX_BYTES) -> str | None:
     if not d.index:
         return None
     header = (

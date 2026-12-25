@@ -442,6 +442,20 @@ class FanoutRouteDecision:
 
 
 @dataclass(frozen=True)
+class LaneRouteDecision:
+    """The workers picked for the lanes that are still missing (plan 4.7)."""
+
+    picks: tuple[tuple[str, str], ...] = ()
+    error_code: ErrorCode | None = None
+    reason: str | None = None
+    evaluations: tuple[CandidateEvaluation, ...] = ()
+
+    @property
+    def picked_workers(self) -> dict[str, str]:
+        return {lane: worker_id for lane, worker_id in self.picks}
+
+
+@dataclass(frozen=True)
 class ProbeResult:
     account_id: str
     driver: str

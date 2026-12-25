@@ -12,13 +12,14 @@ from agent_broker.principles import (
     discover_referenced_principle_cards,
     truncate_utf8,
 )
-from agent_broker.rule_dict import load_dictionary_for
+from agent_broker.rule_dict import expand_role_entries, load_dictionary_for
 
 
 INLINE_MAX_BYTES = 16384
 PREAMBLE_TLDR_MAX_BYTES = 1600
-ROLE_ENTRY_MAX_BYTES = 2048
-ROLE_ENTRIES_TOTAL_MAX_BYTES = 8192
+# Per-entry and total caps of the role preamble's dictionary entries (T5 rework).
+ROLE_ENTRY_MAX_BYTES = 24576
+ROLE_ENTRIES_TOTAL_MAX_BYTES = 49152
 
 COMPACT_SAFETY_REDLINES = """\
 Fixed Repository Redlines (enforced for every subagent):
@@ -142,18 +143,27 @@ def discover_repo_rules(workdir: Path, repo_root: Path, role: str | None = None)
     if role:
         rdict = load_dictionary_for(workdir, repo_root)
         if rdict is not None:
-            for entry in rdict.entries_for_role(role):
-                content = f"[{entry.id}]\n{entry.body}"
-                found.append(
-                    DiscoveredRuleFile(
-                        path=rdict.path,
-                        kind="rule_dict_entry",
-                        size_bytes=len(content.encode("utf-8")),
-                        inline_content=content,
-                        headings=(),
-                        skipped_native=False,
-                    )
+            role_entries = rdict.entries_for_role(role)
+            if role_entries:
+                raw_contents = [f"[{entry.id}]\n{entry.body}" for entry in role_entries]
+                expanded_contents = expand_role_entries(
+                    raw_contents,
+                    rdict.path.parent,
+                    per_entry_max_bytes=ROLE_ENTRY_MAX_BYTES,
+                    total_max_bytes=ROLE_ENTRIES_TOTAL_MAX_BYTES,
+                    exclude_files=(rdict.path.name,),
                 )
+                for content in expanded_contents:
+                    found.append(
+                        DiscoveredRuleFile(
+                            path=rdict.path,
+                            kind="rule_dict_entry",
+                            size_bytes=len(content.encode("utf-8")),
+                            inline_content=content,
+                            headings=(),
+                            skipped_native=False,
+                        )
+                    )
 
     return found
 

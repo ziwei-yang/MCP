@@ -312,6 +312,183 @@ def test_extract_dual_review_pairs_is_pure_read(env: Env) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 三路审核（T19）：轮次单独计数；两路正向当一对；反方和被换下的不进配对
+# ---------------------------------------------------------------------------
+
+LANES = ("forward1", "forward2", "adversary")
+_OLD_PLAN_REVIEW_COLS = (
+    "review_task_id, review_turn_id, plan_repo_root, plan_rel_path, plan_part, submitted_path, "
+    "submitted_body_sha256, submitted_has_marker, review_mode, single_lane_reason, status, converged, "
+    "created_at, completed_at"
+)
+
+
+def _plan_review_row(env: Env, pid: str, turn: int, mode: str | None, *, status: str = "converged",
+                     reason: str | None = None, started: float = T0, rel: str = "wip/a/plan.md",
+                     scheme: str | None = None) -> int:
+    """一行顶层计划审核记录；scheme 不给就不碰新列（旧办法的记录就是这样）。"""
+    cur = env.conn.execute(
+        f"INSERT INTO plan_reviews({_OLD_PLAN_REVIEW_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (pid, turn, "/r", rel, 2, f"/r/{rel}", "sha", 1, mode, reason, status,
+         1 if status == "converged" else 0, started, started + 300),
+    )
+    rid = int(cur.lastrowid or 0)
+    if scheme is not None:
+        env.conn.execute("UPDATE plan_reviews SET scheme=? WHERE id=?", (scheme, rid))
+    return rid
+
+
+def _triple_round(env: Env, pid: str, turn: int = 1, *, models: tuple[str, str, str] = ("model-a", "model-b", "model-c"),
+                  outs: tuple[int, int, int] = (2000, 1000, 7000), replaced: tuple[tuple[str, str], ...] = (),
+                  missing: tuple[str, ...] = (), started: float = T0) -> dict[str, str]:
+    """一轮三路审核：父任务、plan_reviews、各路子任务、plan_lanes。
+
+    replaced 里每项是 (哪一路, 模型)：先跑、没跑成、被换下的那一次，建得比最终那一路早 30 秒。
+    missing 里的路最后没有有效的回答（三路凑不齐）。返回各路最终有效的子任务 ID。
+    """
+    if turn == 1:
+        env.task(pid, "plan_review", created=started)
+    env.turn(pid, turn, created=started, ended=started + 300,
+             summary={"triple_review": {"mode": "triple"}, "plan_review": {"review_mode": "triple"}})
+    rid = _plan_review_row(env, pid, turn, "triple", status="lanes_incomplete" if missing else "converged",
+                           started=started, scheme="triple")
+    index: dict[str, int] = {}
+
+    def lane_child(lane: str, model: str, out: int, ok: bool, at: float) -> str:
+        index[lane] = index.get(lane, 0) + 1
+        cid = f"{pid}-t{turn}-{lane}-{index[lane]}"
+        env.task(cid, "plan_review", created=at, parent=pid)
+        env.conn.execute("UPDATE tasks SET review_lane=? WHERE task_id=?", (lane, cid))
+        st = "completed" if ok else "failed"
+        aid = env.attempt(cid, status=st, model=model, started=at, ended=at + 100, out=out)
+        env.turn(cid, 1, status=st, created=at, ended=at + 100, active_attempt=aid)
+        env.conn.execute(
+            "INSERT INTO plan_lanes(review_id, lane, model_index, model_family, model, reask_count, status, "
+            "result_json, created_at, updated_at) VALUES (?,?,?,?,?,0,?,?,?,?)",
+            (rid, lane, index[lane], model, model, "valid" if ok else "failed",
+             json.dumps({"child_task_id": cid}), at, at + 100),
+        )
+        return cid
+
+    for lane, model in replaced:
+        lane_child(lane, model, 999_999, False, started)
+    final: dict[str, str] = {}
+    for lane, model, out in zip(LANES, models, outs):
+        if lane in missing:
+            lane_child(lane, model, out, False, started)
+            continue
+        final[lane] = lane_child(lane, model, out, True, started + (30 if lane in dict(replaced) else 0))
+    lanes = [{"lane": lane, "child_task_id": cid, "valid": True, "status": "completed",
+              "model_id": models[LANES.index(lane)]} for lane, cid in final.items()]
+    env.conn.execute("UPDATE plan_reviews SET lanes_json=? WHERE id=?", (json.dumps(lanes), rid))
+    return final
+
+
+def _pairs(env: Env) -> dict[str, Any]:
+    env.conn.commit()
+    conn = analytics.open_ro(env.path)
+    try:
+        return extract_dual_review_pairs(conn, analytics.SchemaInfo(conn), since=SINCE, until=UNTIL)
+    finally:
+        conn.close()
+
+
+def test_triple_rounds_counted_separately(env: Env) -> None:
+    for pid, mode, reason in (("d1", "dual", None), ("s1", "single", "pool_degraded")):
+        env.task(pid, "plan_review", created=T0)
+        env.turn(pid, 1, created=T0, ended=T0 + 300)
+        _plan_review_row(env, pid, 1, mode, reason=reason)
+    _triple_round(env, "t1")
+    _triple_round(env, "t2", replaced=(("forward2", "model-z"),), started=T0 + H)
+    pr = env.report(_subs())["plan_gates"]["plan_reviews"]
+    assert pr["total_rounds"] == 4
+    assert pr["dual_rounds"] == 1  # 三路的轮次不算进两路
+    assert pr["single_lane_rounds"] == 1  # 也不算进单路
+    assert pr["single_lane_by_reason"] == {"pool_degraded": 1}
+    assert pr["triple_rounds"] == 2
+    assert pr["triple_replaced_lanes"] == 1  # 被换下的单独计数
+
+
+def test_forward_pair_from_triple_used_for_dual_stats(env: Env) -> None:
+    # forward1 先用 model-z 没跑成、被换下，换 model-a 才有效：只有最终有效的那一路进配对
+    final = _triple_round(env, "t1", replaced=(("forward1", "model-z"),))
+    res = _pairs(env)
+    assert [(p["a"]["task_id"], p["b"]["task_id"]) for p in res["pairs"]] == [(final["forward1"], final["forward2"])]
+    assert (res["triple_rounds"], res["triple_replaced_lanes"], res["triple_unpaired_rounds"]) == (1, 1, 0)
+    assert res["degraded_single_count"] == 0  # 晚建的那个子任务不能被当成「单路降级」
+
+    rep = env.report(_subs())
+    r = one(rep, 2, kind="dual_pair", model_a="model-a", model_b="model-b")
+    assert r["n_rounds_total"] == 1 and r["n_pairs_token"] == 1
+    assert r["avg_tokens_a"] == pytest.approx(2000) and r["avg_tokens_b"] == pytest.approx(1000)
+    assert not [x for x in sec(rep, 2)["rows"] if "model-z" in (x.get("model_a"), x.get("model_b"))]
+    assert metric(rep, 2, "dual_rounds_total")["value"] == 1
+    assert metric(rep, 2, "degraded_single_count")["value"] == 0
+    assert metric(rep, 2, "triple_rounds_total")["value"] == 1
+    assert metric(rep, 2, "triple_replaced_lanes")["value"] == 1
+
+
+def test_adversary_not_mixed_into_pair_stats(env: Env) -> None:
+    _triple_round(env, "t1")
+    # 第二轮正向第二路没跑成：只剩正向第一路和反方，这两路任务书不同，不能凑成一对
+    _triple_round(env, "t2", missing=("forward2",), started=T0 + H)
+    res = _pairs(env)
+    assert len(res["pairs"]) == 1
+    assert {res["pairs"][0]["a"]["model"], res["pairs"][0]["b"]["model"]} == {"model-a", "model-b"}
+    assert (res["triple_rounds"], res["triple_unpaired_rounds"]) == (2, 1)
+    assert res["degraded_single_count"] == 0
+
+    rep = env.report(_subs())
+    q2 = [x for x in sec(rep, 2)["rows"] if x["kind"] in ("dual_pair", "same_model_pair")]
+    assert [(x["model_a"], x["model_b"], x["n_rounds_total"]) for x in q2] == [("model-a", "model-b", 1)]
+    for q in (2, 3, 6):  # 反方的模型不出现在任何一张配对表里
+        assert not [x for x in sec(rep, q)["rows"]
+                    if x.get("kind") in ("dual_pair", "same_model_pair", "dual_speed", "same_task_sub_cost")
+                    and "model-c" in (x.get("model_a"), x.get("model_b"))]
+
+    # 旧版那处配对（只认恰好两个子任务）同样只取两路正向：t2 剩下的正向第一路加反方正好两个，也不能配
+    conn = analytics.open_ro(env.path)
+    try:
+        ctx = analytics._Ctx(conn, analytics.SchemaInfo(conn), SINCE, UNTIL, _subs(),
+                             analytics.load_peak_window(Path("/nonexistent/tier_schedule.yaml")),
+                             analytics.resolve_thresholds(_subs()))
+        v1 = analytics._dual_pairs(ctx)
+    finally:
+        conn.close()
+    assert [(p["parent"], p["a"]["model"], p["b"]["model"]) for p in v1] == [("t1", "model-a", "model-b")]
+
+
+def test_old_db_without_new_columns(env: Env) -> None:
+    _round(env, "p1", 1)
+    env.task("s1", "plan_review", created=T0)
+    env.turn("s1", 1, created=T0, ended=T0 + 300)
+    _plan_review_row(env, "s1", 1, "single", reason="pool_degraded")
+    before = env.report(_subs())
+
+    # 把库退回到没有三路那些表和列的样子
+    env.conn.execute("ALTER TABLE tasks DROP COLUMN review_lane")
+    for col in ("scheme", "part1_sha256", "body_norm_sha256", "plan_copy_path", "rules_commit", "table_sha256",
+                "round_no", "counts_round", "plan_scale", "user_notice"):
+        if col in {r[1] for r in env.conn.execute("PRAGMA table_info(plan_reviews)")}:
+            env.conn.execute(f"ALTER TABLE plan_reviews DROP COLUMN {col}")
+    for table in ("plan_lanes", "plan_lane_turns"):
+        env.conn.execute(f"DROP TABLE {table}")
+    after = env.report(_subs())
+
+    assert after["sections"] == before["sections"]
+    assert after["plan_gates"] == before["plan_gates"]
+    assert "triple_rounds" not in after["plan_gates"]["plan_reviews"]
+    assert one(after, 2, kind="dual_pair", model_a="model-a", model_b="model-b")["n_rounds_total"] == 1
+    conn = analytics.open_ro(env.path)
+    try:
+        schema = analytics.SchemaInfo(conn)
+        assert analytics.extract_triple_rounds(conn, schema) == {}
+        assert analytics.plan_lane_status(conn, schema) == []
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
 # Q2
 # ---------------------------------------------------------------------------
 
@@ -879,6 +1056,39 @@ def test_q6_keeps_waste_structure_and_drops_api_roi(env: Env) -> None:
     assert metric(rep, 6, "failed_token_share")["value"] == pytest.approx(500_000 / 900_000)
 
 
+def _plain_tasks(env: Env) -> None:
+    env.simple("review", status="failed", error_code="timeout", out=500_000)
+    env.task("i1", "implement")
+    env.turn("i1", summary={"changed_files": []})
+    env.attempt("i1", out=200_000)
+    env.task("i2", "implement")
+    env.turn("i2", summary={"changed_files": ["a.py"]}, patch="sha")
+    env.attempt("i2", out=200_000)
+
+
+def test_exam_tasks_left_out_like_benchmark_tasks(env: Env, tmp_path: Path) -> None:
+    """考试任务（origin 是 plan_exam）和 benchmark 任务用同一个排除集合：Q2 到 Q7 的输出不因为它变。"""
+    _plain_tasks(env)
+    before = env.report(_subs())
+
+    other = Env(tmp_path / "with_exam")
+    try:
+        _plain_tasks(other)
+        other.simple("explore", out=1_000_000, origin="plan_exam")
+        other.simple("review", out=3_000_000, origin="plan_exam")
+        other.simple("review", status="failed", error_code="timeout", out=2_000_000, origin="plan_exam")
+        after = other.report(_subs())
+    finally:
+        other.conn.close()
+
+    assert metric(after, 6, "failed_token_share")["value"] == pytest.approx(500_000 / 900_000)
+    for q in (2, 3, 4, 5, 6, 7):
+        assert sec(after, q)["rows"] == sec(before, q)["rows"], q
+        assert [(m["key"], m["value"]) for m in sec(after, q)["metrics"]] == [
+            (m["key"], m["value"]) for m in sec(before, q)["metrics"]
+        ], q
+
+
 # ---------------------------------------------------------------------------
 # Q7
 # ---------------------------------------------------------------------------
@@ -940,3 +1150,42 @@ def test_q7_adoption_row_is_kept(env: Env) -> None:
     rep = env.report(_subs())
     a = one(rep, 7, kind="adoption")
     assert a["suggested"] == 1 and a["adopted"] == 1
+
+
+def test_triple_round_with_single_forward_counts_unpaired_without_error(env: Env) -> None:
+    """T31 回归固定：多路正反审核单正向（forward1 + adversary）轮次照常计入 triple_rounds 和 triple_unpaired_rounds，不混入反方配对。"""
+    env.task("p1", "plan_review", created=T0)
+    env.turn(
+        "p1",
+        1,
+        created=T0,
+        ended=T0 + 120,
+        summary={"plan_review": {"review_scheme": "triple", "status": "converged"}},
+    )
+    env.conn.execute(
+        "INSERT INTO plan_reviews(id, review_task_id, review_turn_id, plan_repo_root, plan_rel_path, "
+        "plan_part, submitted_path, submitted_body_sha256, submitted_has_marker, review_mode, scheme, "
+        "status, converged, created_at, completed_at) VALUES (1,'p1',1,'/r','wip/p.md',1,'/r/wip/p.md',"
+        "'sha',1,'triple','triple','converged',1,?,?)",
+        (T0, T0 + 120),
+    )
+    # 只有 forward1 和 adversary 两路（没有 forward2）。
+    lanes_payload = []
+    for lane, cid, model in (("forward1", "c_f1", "model-a"), ("adversary", "c_adv", "model-a")):
+        env.task(cid, "plan_review", created=T0 + 5, parent="p1")
+        env.conn.execute("UPDATE tasks SET review_lane=? WHERE task_id=?", (lane, cid))
+        aid = env.attempt(cid, 1, model=model, started=T0 + 5, ended=T0 + 60, out=1500)
+        env.turn(cid, 1, created=T0 + 5, ended=T0 + 60, active_attempt=aid)
+        env.conn.execute(
+            "INSERT INTO plan_lanes(review_id, lane, model_index, model_family, model, reask_count, "
+            "status, result_json, created_at, updated_at) VALUES (1,?,1,'claude-opus',?,0,'valid',?,?,?)",
+            (lane, model, json.dumps({"child_task_id": cid}), T0 + 5, T0 + 60),
+        )
+        lanes_payload.append({"lane": lane, "child_task_id": cid, "valid": True})
+    env.conn.execute("UPDATE plan_reviews SET lanes_json=? WHERE id=1", (json.dumps(lanes_payload),))
+    env.conn.commit()
+    rep = env.report(_subs())
+    assert metric(rep, 2, "triple_rounds_total")["value"] == 1
+    assert metric(rep, 2, "triple_unpaired_rounds")["value"] == 1
+    assert metric(rep, 2, "triple_replaced_lanes")["value"] == 0
+    assert rows(rep, 2, kind="pair_main") == []

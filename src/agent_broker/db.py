@@ -314,10 +314,178 @@ CREATE TABLE IF NOT EXISTS plan_apply_hook_checks (
 
 CREATE INDEX IF NOT EXISTS idx_plan_apply_hook_checks_lookup
     ON plan_apply_hook_checks(task_id, turn_id, patch_sha256, id DESC);
+
+CREATE TABLE IF NOT EXISTS plan_lane_turns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    review_id INTEGER NOT NULL,
+    task_id TEXT NOT NULL,
+    turn_id INTEGER NOT NULL,
+    lane TEXT NOT NULL,
+    batch_no INTEGER NOT NULL DEFAULT 1,
+    is_reask INTEGER NOT NULL DEFAULT 0 CHECK (is_reask IN (0, 1)),
+    reply_text TEXT,
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_lane_turns_review
+    ON plan_lane_turns(review_id, lane, id);
+
+CREATE TABLE IF NOT EXISTS plan_lanes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    review_id INTEGER NOT NULL,
+    lane TEXT NOT NULL,
+    model_index INTEGER NOT NULL DEFAULT 1,
+    model_family TEXT,
+    model TEXT,
+    reask_count INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    result_json TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL,
+    UNIQUE (review_id, lane, model_index)
+);
+
+CREATE TABLE IF NOT EXISTS plan_findings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    review_id INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    rule_id INTEGER,
+    rule_quote TEXT,
+    plan_quote TEXT,
+    checked_places TEXT,
+    missing_content TEXT,
+    reason TEXT,
+    must_fix INTEGER NOT NULL DEFAULT 0 CHECK (must_fix IN (0, 1)),
+    locator TEXT,
+    status TEXT NOT NULL DEFAULT 'open',
+    created_at REAL NOT NULL,
+    updated_at REAL,
+    detail_json TEXT,
+    binding TEXT,
+    rule_body_hash TEXT,
+    needs_reconfirm INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_findings_review
+    ON plan_findings(review_id, status, id);
+
+CREATE TABLE IF NOT EXISTS plan_objections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    finding_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT '待核对',
+    author_reason TEXT,
+    review_model TEXT,
+    review_verdict TEXT,
+    user_decision TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL,
+    counted_side TEXT,
+    rule_change TEXT,
+    rule_effective_from TEXT,
+    decision_binding TEXT,
+    plan_part INTEGER,
+    recheck_kind TEXT,
+    recheck_state TEXT,
+    recheck_task_id TEXT,
+    recheck_family TEXT,
+    recheck_reason TEXT,
+    recheck_error TEXT,
+    rule_gap_flag INTEGER NOT NULL DEFAULT 0,
+    rule_change_text TEXT,
+    reported_at REAL,
+    notice_id INTEGER,
+    asked_at REAL,
+    author_plain TEXT,
+    user_quote_id INTEGER,
+    decision_quote TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_objections_finding
+    ON plan_objections(finding_id, id);
+
+CREATE TABLE IF NOT EXISTS user_quotes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    purpose TEXT NOT NULL,
+    plan_repo_root TEXT,
+    plan_rel_path TEXT,
+    plan_part INTEGER,
+    finding_id INTEGER,
+    quote TEXT NOT NULL,
+    source_file TEXT,
+    session_id TEXT,
+    message_id TEXT,
+    quoted_at REAL,
+    context TEXT,
+    check_model TEXT,
+    check_result TEXT,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS quote_plan_links (
+    source TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    plan_repo_root TEXT,
+    plan_rel_path TEXT,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (source, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS plan_exam_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lane TEXT NOT NULL,
+    model_family TEXT NOT NULL,
+    model TEXT NOT NULL,
+    taskbook_version TEXT NOT NULL,
+    period_start REAL NOT NULL,
+    question_no TEXT NOT NULL,
+    repeat_no INTEGER NOT NULL DEFAULT 1,
+    rules_commit TEXT,
+    expected TEXT,
+    actual TEXT,
+    passed INTEGER NOT NULL CHECK (passed IN (0, 1)),
+    reason TEXT,
+    created_at REAL NOT NULL,
+    UNIQUE (lane, model_family, model, taskbook_version, period_start, question_no, repeat_no)
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_exam_results_period
+    ON plan_exam_results(lane, period_start);
+
+CREATE TABLE IF NOT EXISTS plan_exam_due (
+    lane TEXT NOT NULL,
+    model_family TEXT NOT NULL,
+    model TEXT NOT NULL,
+    taskbook_version TEXT NOT NULL,
+    period_start REAL NOT NULL,
+    last_done_start REAL,
+    next_due_at REAL,
+    last_started_at REAL,
+    failed_starts INTEGER NOT NULL DEFAULT 0,
+    failed_paper TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL,
+    PRIMARY KEY (lane, model_family, model, taskbook_version)
+);
+
+CREATE TABLE IF NOT EXISTS plan_notices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    delivered_at REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_notices_created
+    ON plan_notices(created_at);
 """
 
 PLAN_GATE_ENABLED_FLAG_KEY = "plan_gate.enabled"
 PLAN_GATE_SHARED_DICT_FLAG_KEY = "plan_gate.shared_rule_dictionary_path"
+# The marker for the new review scheme. It only matters while the total switch is on.
+PLAN_GATE_REVIEW_SCHEME_FLAG_KEY = "plan_gate.review_scheme"
+PLAN_GATE_REVIEW_SCHEMES = ("legacy", "triple")
+PLAN_GATE_DEFAULT_REVIEW_SCHEME = "legacy"
 PLAN_GATE_REQUIRED_TABLES = (
     "plan_reviews",
     "plan_apply_rejections",
@@ -332,6 +500,21 @@ PLAN_GATE_REQUIRED_APPLY_JOURNAL_COLUMNS = (
 _UNSET = object()
 
 
+def _plan_review_scheme(
+    conn: sqlite3.Connection,
+    plan_repo_root: str,
+    plan_rel_path: str,
+    plan_part: int,
+) -> str:
+    """The way this part of this plan is reviewed right now (plan 4.2).
+
+    Legacy unless the new review is switched on and this is Part 1.
+    """
+    from agent_broker.plan_review import scheme_for_plan
+
+    return scheme_for_plan(conn, plan_repo_root, plan_rel_path, int(plan_part))
+
+
 def _read_plan_gate_settings_from_conn(conn: sqlite3.Connection) -> tuple[bool, str | None]:
     rows = conn.execute(
         "SELECT key, value FROM runtime_flags WHERE key IN (?, ?)",
@@ -343,6 +526,50 @@ def _read_plan_gate_settings_from_conn(conn: sqlite3.Connection) -> tuple[bool, 
     dict_raw = by_key.get(PLAN_GATE_SHARED_DICT_FLAG_KEY)
     shared_dict = str(dict_raw).strip() if dict_raw is not None and str(dict_raw).strip() else None
     return enabled, shared_dict
+
+
+def _read_plan_gate_scheme_from_conn(conn: sqlite3.Connection) -> str:
+    """The review scheme marker; a missing or unknown value means the old way."""
+    try:
+        row = conn.execute(
+            "SELECT value FROM runtime_flags WHERE key=?",
+            (PLAN_GATE_REVIEW_SCHEME_FLAG_KEY,),
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return PLAN_GATE_DEFAULT_REVIEW_SCHEME
+        raise
+    if row is None:
+        return PLAN_GATE_DEFAULT_REVIEW_SCHEME
+    value = str(row[0]).strip()
+    return value if value in PLAN_GATE_REVIEW_SCHEMES else PLAN_GATE_DEFAULT_REVIEW_SCHEME
+
+
+def read_plan_gate_scheme_readonly(
+    db_path: Path | str,
+    busy_timeout_ms: int = 800,
+) -> str:
+    """Strictly read-only read of the review scheme marker (never creates anything)."""
+    p = Path(db_path)
+    if not p.is_file():
+        return PLAN_GATE_DEFAULT_REVIEW_SCHEME
+    timeout_s = max(0.05, float(busy_timeout_ms) / 1000.0)
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(
+            f"{p.resolve().as_uri()}?mode=ro",
+            uri=True,
+            timeout=timeout_s,
+        )
+        conn.execute(f"PRAGMA busy_timeout={int(max(0, busy_timeout_ms))};")
+        return _read_plan_gate_scheme_from_conn(conn)
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return PLAN_GATE_DEFAULT_REVIEW_SCHEME
+        raise
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def read_plan_gate_settings_readonly(
@@ -386,7 +613,9 @@ def query_latest_plan_review_for_plan(
 ) -> dict[str, Any] | None:
     """Return the latest review round for ``(plan_repo_root, plan_rel_path, plan_part)`` by actual turns.
 
-    First fetches the newest ``plan_reviews`` row (``latest_pr``, ordered by ``id DESC``).
+    First fetches the newest ``plan_reviews`` row (``latest_pr``, ordered by ``id DESC``), skipping
+    ``part1_not_passed`` rows: that submission was returned before any model ran, so it says nothing
+    about Part 2 and must not hide the review before it.
     Then checks whether ANY task previously bound to that ``(plan_repo_root, plan_rel_path, plan_part)``
     has a newer ``turns`` row (``turn_id > max_bound_turn_id``) with no corresponding ``plan_reviews``
     row and ``turns.created_at >= latest_pr.created_at`` (e.g. queued, cancelled before run, failed,
@@ -395,7 +624,7 @@ def query_latest_plan_review_for_plan(
     part = int(plan_part)
     latest_pr_row = conn.execute(
         "SELECT * FROM plan_reviews "
-        "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
+        "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? AND status<>'part1_not_passed' "
         "ORDER BY id DESC LIMIT 1",
         (plan_repo_root, plan_rel_path, part),
     ).fetchone()
@@ -570,6 +799,33 @@ def _balance_api_source() -> str:
     return BALANCE_API_SOURCE
 
 
+# 计划 4.3 / 4.10：旧库升级时 plan_objections 补齐的全部列（合并 T12 / T13 / T14，每列只加一次，
+# 和上面 SCHEMA_SQL 一一对应）。列名和取值以 T14 接合表为准，T13 多出来的列一并保留。
+PLAN_OBJECTION_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("counted_side", "TEXT"),  # 规则没管到或没写清时这次按哪边算：作者 / 审核
+    ("rule_change", "TEXT"),  # 规则库改动：新号 / 保持原号改写法
+    ("rule_effective_from", "TEXT"),  # 规则改动从哪一轮送审起管
+    ("decision_binding", "TEXT"),  # 结论绑定方式：text / meaning
+    ("plan_part", "INTEGER"),  # 审的是第几部分：现在只记 1（第 2 部分没有异议这一步）
+    ("recheck_kind", "TEXT"),  # 复核用哪种模板：violation / logic
+    ("recheck_state", "TEXT"),  # 复核有没有跑成：跑成 / 没跑成 / 排不出复核模型
+    ("recheck_task_id", "TEXT"),
+    ("recheck_family", "TEXT"),
+    ("recheck_reason", "TEXT"),
+    ("recheck_error", "TEXT"),
+    ("rule_gap_flag", "INTEGER NOT NULL DEFAULT 0"),  # 复核模型标的「像规则缺口」
+    ("rule_change_text", "TEXT"),  # 规则改动说明原文
+    ("reported_at", "REAL"),  # 不再写（以前记第 2 部分异议汇报的时间），列留着不删
+    ("notice_id", "INTEGER"),  # 交使用者那一次询问（plan_notices 的行）
+    ("asked_at", "REAL"),
+    ("author_plain", "TEXT"),  # 作者那一句大白话
+    ("user_quote_id", "INTEGER"),
+    ("decision_quote", "TEXT"),
+)
+# 保留旧常量名，避免现有引用断掉。
+PLAN_OBJECTION_T13_COLUMNS = PLAN_OBJECTION_EXTRA_COLUMNS
+
+
 class BrokerDBError(RuntimeError):
     def __init__(self, code: ErrorCode, message: str):
         super().__init__(message)
@@ -648,6 +904,8 @@ class BrokerDB:
                     conn.execute("ALTER TABLE tasks ADD COLUMN parent_task_id TEXT")
                 if "plan_stage" not in task_cols:
                     conn.execute("ALTER TABLE tasks ADD COLUMN plan_stage TEXT")
+                if "review_lane" not in task_cols:
+                    conn.execute("ALTER TABLE tasks ADD COLUMN review_lane TEXT")
                 att_cols = {row["name"] for row in conn.execute("PRAGMA table_info(attempts)").fetchall()}
                 if "effort" not in att_cols:
                     conn.execute("ALTER TABLE attempts ADD COLUMN effort TEXT")
@@ -671,9 +929,54 @@ class BrokerDB:
                     ("reason", "TEXT"),
                     ("lanes_json", "TEXT"),
                     ("completed_at", "REAL"),
+                    # T8: the new (three-lane) review writes its own columns; all additive.
+                    ("scheme", "TEXT"),
+                    ("part1_sha256", "TEXT"),
+                    ("body_norm_sha256", "TEXT"),
+                    ("plan_copy_path", "TEXT"),
+                    ("rules_commit", "TEXT"),
+                    ("table_sha256", "TEXT"),
+                    ("round_no", "INTEGER"),
+                    ("counts_round", "INTEGER"),
+                    ("plan_scale", "TEXT"),
+                    ("user_notice", "TEXT"),
                 ):
                     if pr_col not in pr_cols:
                         conn.execute(f"ALTER TABLE plan_reviews ADD COLUMN {pr_col} {pr_type}")
+                # T8 + T12 + T13 + T14：plan_objections 全部升级列合在一处，每列只加一次。
+                obj_cols = {row["name"] for row in conn.execute("PRAGMA table_info(plan_objections)").fetchall()}
+                if "status" not in obj_cols:
+                    conn.execute(
+                        "ALTER TABLE plan_objections ADD COLUMN status TEXT NOT NULL DEFAULT '待核对'"
+                    )
+                    obj_cols.add("status")
+                for obj_col, obj_type in PLAN_OBJECTION_EXTRA_COLUMNS:
+                    if obj_col not in obj_cols:
+                        conn.execute(f"ALTER TABLE plan_objections ADD COLUMN {obj_col} {obj_type}")
+                        obj_cols.add(obj_col)
+                # T14: a user quote records how it binds (rule text fingerprint or the rule's
+                # meaning) and where it came from. All additive.
+                uq_cols = {row["name"] for row in conn.execute("PRAGMA table_info(user_quotes)").fetchall()}
+                for uq_col, uq_type in (
+                    ("binding", "TEXT NOT NULL DEFAULT 'text'"),
+                    ("rule_body_hash", "TEXT"),
+                    ("source", "TEXT"),
+                ):
+                    if uq_col not in uq_cols:
+                        conn.execute(f"ALTER TABLE user_quotes ADD COLUMN {uq_col} {uq_type}")
+                pf_cols = {row["name"] for row in conn.execute("PRAGMA table_info(plan_findings)").fetchall()}
+                for pf_col, pf_type in (
+                    ("detail_json", "TEXT"),
+                    ("binding", "TEXT"),
+                    ("rule_body_hash", "TEXT"),
+                    ("needs_reconfirm", "INTEGER NOT NULL DEFAULT 0"),
+                ):
+                    if pf_col not in pf_cols:
+                        conn.execute(f"ALTER TABLE plan_findings ADD COLUMN {pf_col} {pf_type}")
+                # T16: which paper the failed-start counter of an exam belongs to.
+                due_cols = {row["name"] for row in conn.execute("PRAGMA table_info(plan_exam_due)").fetchall()}
+                if "failed_paper" not in due_cols:
+                    conn.execute("ALTER TABLE plan_exam_due ADD COLUMN failed_paper TEXT")
                 aj_cols = {row["name"] for row in conn.execute("PRAGMA table_info(apply_journals)").fetchall()}
                 for aj_col, aj_type in (
                     ("apply_category", "TEXT"),
@@ -1295,11 +1598,15 @@ class BrokerDB:
             # Persist pending plan review row in the same transaction for top-level plan-bound reviews.
             # Child fanout sub-tasks (parent_task_id IS NOT NULL) NEVER create rows in plan_reviews.
             if parent_val is None and plan_review is not None:
+                scheme = _plan_review_scheme(
+                    conn, plan_review.plan_repo_root, plan_review.plan_rel_path, plan_review.plan_part
+                )
                 conn.execute(
                     "INSERT INTO plan_reviews("
                     "review_task_id, review_turn_id, plan_repo_root, plan_rel_path, plan_part, "
-                    "submitted_path, submitted_body_sha256, submitted_has_marker, status, converged, created_at"
-                    ") VALUES (?, 1, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)",
+                    "submitted_path, submitted_body_sha256, submitted_has_marker, scheme, "
+                    "part1_sha256, body_norm_sha256, status, converged, created_at"
+                    ") VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)",
                     (
                         tid,
                         plan_review.plan_repo_root,
@@ -1308,6 +1615,9 @@ class BrokerDB:
                         plan_review.submitted_path,
                         plan_review.body_sha256,
                         1 if plan_review.has_marker else 0,
+                        scheme,
+                        plan_review.part1_sha256,
+                        plan_review.body_norm_sha256,
                         ts,
                     ),
                 )
@@ -1420,6 +1730,9 @@ class BrokerDB:
         submitted_path: str,
         submitted_body_sha256: str,
         submitted_has_marker: bool,
+        part1_sha256: str | None = None,
+        body_norm_sha256: str | None = None,
+        scheme: str | None = None,
         status: str = "pending",
         converged: bool = False,
         reason: str | None = None,
@@ -1429,12 +1742,14 @@ class BrokerDB:
         """Idempotently insert a ``plan_reviews`` row for ``(task_id, turn_id)`` if absent and return it."""
         ts = time.time() if now is None else now
         with self.immediate() as conn:
+            row_scheme = scheme or _plan_review_scheme(conn, plan_repo_root, plan_rel_path, plan_part)
             conn.execute(
                 "INSERT OR IGNORE INTO plan_reviews("
                 "review_task_id, review_turn_id, plan_repo_root, plan_rel_path, plan_part, "
-                "submitted_path, submitted_body_sha256, submitted_has_marker, "
+                "submitted_path, submitted_body_sha256, submitted_has_marker, scheme, "
+                "part1_sha256, body_norm_sha256, "
                 "status, converged, reason, created_at, completed_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     task_id,
                     int(turn_id),
@@ -1444,6 +1759,9 @@ class BrokerDB:
                     submitted_path,
                     submitted_body_sha256,
                     1 if submitted_has_marker else 0,
+                    row_scheme,
+                    part1_sha256,
+                    body_norm_sha256,
                     status,
                     1 if converged else 0,
                     reason,
@@ -2520,6 +2838,717 @@ class BrokerDB:
                 children.append((ctid, wid))
             return children
 
+    # --- Exam tasks (plan 4.11, T16) ---
+
+    def create_exam_task(
+        self,
+        *,
+        workdir: str,
+        prompt: str,
+        worker_id: str,
+        role: str = "review",
+        title: str | None = None,
+        now: float | None = None,
+    ) -> str:
+        """Create one exam task and its first queued turn in one transaction.
+
+        An exam task lives in a frozen directory outside any git repo, so it cannot
+        go through create_task (that one checks the git baseline first). The rows are
+        written directly, the way claim_dual_review_turn writes its child tasks. The
+        task is marked with origin = plan_exam so the usage statistics leave it out.
+        """
+        ts = time.time() if now is None else now
+        task_id = f"t-{uuid.uuid4().hex[:10]}"
+        with self.immediate() as conn:
+            conn.execute(
+                "INSERT INTO tasks("
+                "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
+                "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
+                "title, caller, step, requested_worker, parent_task_id, origin, created_at, updated_at"
+                ") VALUES (?, ?, 'read_only', ?, ?, '', '', 1, 'none', NULL, NULL, NULL, "
+                "?, 'plan-exam', NULL, ?, NULL, 'plan_exam', ?, ?)",
+                (task_id, str(role), str(workdir), str(workdir), title, str(worker_id), ts, ts),
+            )
+            conn.execute(
+                "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES (?, 1, ?, 'queued', ?)",
+                (task_id, str(prompt), ts),
+            )
+        return task_id
+
+    def create_recheck_task(
+        self,
+        *,
+        workdir: str,
+        prompt: str,
+        worker_id: str,
+        title: str | None = None,
+        now: float | None = None,
+    ) -> str:
+        """Create one read-only recheck task (plan 4.10) and its first queued turn.
+
+        A recheck looks at one objection batch only. It has no parent review turn,
+        so the rows are written directly, the way create_exam_task does it. The
+        task carries review_lane = recheck and origin = plan_recheck.
+        """
+        ts = time.time() if now is None else now
+        task_id = f"t-{uuid.uuid4().hex[:10]}"
+        with self.immediate() as conn:
+            conn.execute(
+                "INSERT INTO tasks("
+                "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
+                "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
+                "title, caller, step, requested_worker, parent_task_id, review_lane, origin, "
+                "created_at, updated_at"
+                ") VALUES (?, 'review', 'read_only', ?, ?, '', '', 1, 'none', NULL, NULL, NULL, "
+                "?, 'plan-review', NULL, ?, NULL, 'recheck', 'plan_recheck', ?, ?)",
+                (task_id, str(workdir), str(workdir), title, str(worker_id), ts, ts),
+            )
+            conn.execute(
+                "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES (?, 1, ?, 'queued', ?)",
+                (task_id, str(prompt), ts),
+            )
+        return task_id
+
+    # --- Notices for the user (plan 4.3; written here once, used by T13/T14/T16/T18) ---
+
+    def add_plan_notice(self, kind: str, body: str, *, now: float | None = None) -> int:
+        """Write one thing the user has to know about into the plan_notices table."""
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            cur = conn.execute(
+                "INSERT INTO plan_notices(kind, body, created_at) VALUES (?, ?, ?)",
+                (str(kind), str(body), ts),
+            )
+            return int(cur.lastrowid or 0)
+
+    def mark_plan_notice_delivered(self, notice_id: int, *, now: float | None = None) -> bool:
+        """Record that a notice has been shown to the user."""
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            cur = conn.execute(
+                "UPDATE plan_notices SET delivered_at=? WHERE id=? AND delivered_at IS NULL",
+                (ts, int(notice_id)),
+            )
+            return cur.rowcount == 1
+
+    def list_plan_notices(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """The newest notices first."""
+        with self.readonly() as conn:
+            rows = conn.execute(
+                "SELECT * FROM plan_notices ORDER BY id DESC LIMIT ?", (int(limit),)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # --- Three-lane review helpers (plan T10) ---
+
+    def claim_lane_review_turn(
+        self,
+        task_id: str,
+        turn_id: int,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Move a queued plan-review turn to running for the three-lane review.
+
+        Only one row is touched, so a plain conditional UPDATE keeps two runners
+        from taking the same turn.
+        """
+        _ = now
+        with self.immediate() as conn:
+            turn = conn.execute(
+                "SELECT status FROM turns WHERE task_id=? AND turn_id=?", (task_id, turn_id)
+            ).fetchone()
+            if turn is None:
+                raise BrokerDBError(ErrorCode.PERMISSION_ERROR, f"Unknown turn ({task_id}, {turn_id})")
+            if str(turn["status"]) != AttemptStatus.QUEUED.value:
+                return False
+            cur = conn.execute(
+                "UPDATE turns SET status='running' WHERE task_id=? AND turn_id=? AND status='queued'",
+                (task_id, turn_id),
+            )
+            return cur.rowcount == 1
+
+    def add_lane_child(
+        self,
+        parent_task_id: str,
+        parent_turn_id: int,
+        *,
+        lane: str,
+        worker_id: str,
+        prompt: str,
+        review_id: int,
+        model_family: str | None = None,
+        model: str | None = None,
+        now: float | None = None,
+    ) -> str:
+        """Create one child task for one lane and its plan_lanes row.
+
+        The child task carries review_lane, so the runner knows which lane it
+        belongs to and stores the full final reply in plan_lane_turns.
+        """
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            parent = conn.execute("SELECT * FROM tasks WHERE task_id=?", (parent_task_id,)).fetchone()
+            if parent is None:
+                raise BrokerDBError(ErrorCode.PERMISSION_ERROR, f"Unknown task_id {parent_task_id}")
+            child_id = f"t-{uuid.uuid4().hex[:10]}"
+            conn.execute(
+                "INSERT INTO tasks("
+                "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
+                "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
+                "title, caller, step, requested_worker, parent_task_id, review_lane, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'none', NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    child_id,
+                    parent["role"],
+                    parent["mode"],
+                    parent["repo_root"],
+                    parent["workdir"],
+                    parent["target_branch"],
+                    parent["base_oid"],
+                    parent["title"],
+                    parent["caller"],
+                    parent["step"],
+                    worker_id,
+                    parent_task_id,
+                    str(lane),
+                    ts,
+                    ts,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES (?, 1, ?, 'queued', ?)",
+                (child_id, prompt, ts),
+            )
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM plan_lanes WHERE review_id=? AND lane=?",
+                (int(review_id), str(lane)),
+            ).fetchone()
+            model_index = int(row["n"]) + 1
+            conn.execute(
+                "INSERT INTO plan_lanes(review_id, lane, model_index, model_family, model, reask_count, "
+                "status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 'running', ?, ?)",
+                (
+                    int(review_id),
+                    str(lane),
+                    model_index,
+                    model_family,
+                    model,
+                    ts,
+                    ts,
+                ),
+            )
+            return child_id
+
+    def add_check_child(
+        self,
+        parent_task_id: str,
+        *,
+        lane: str,
+        worker_id: str,
+        prompt: str,
+        workdir: str | None = None,
+        title: str | None = None,
+        origin: str | None = None,
+        now: float | None = None,
+    ) -> str:
+        """建一个只读的核对／复核子任务（quote_check 或 recheck），它不是三路里的一路。
+
+        子任务的 review_lane 填 quote_check 或 recheck，prompt 就是完整任务书，runner 原样发出。
+        和 add_lane_child 不同，这里不写 plan_lanes：它不进各路状态、不进三路统计，也不影响
+        「三路齐不齐」的判定。workdir / title / origin 不给就沿用父任务的值。
+        """
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            parent = conn.execute("SELECT * FROM tasks WHERE task_id=?", (parent_task_id,)).fetchone()
+            if parent is None:
+                raise BrokerDBError(ErrorCode.PERMISSION_ERROR, f"Unknown task_id {parent_task_id}")
+            child_id = f"t-{uuid.uuid4().hex[:10]}"
+            task_repo = str(workdir) if workdir is not None else parent["repo_root"]
+            task_workdir = str(workdir) if workdir is not None else parent["workdir"]
+            task_title = str(title) if title is not None else parent["title"]
+            conn.execute(
+                "INSERT INTO tasks("
+                "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
+                "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
+                "title, caller, step, requested_worker, parent_task_id, review_lane, origin, created_at, updated_at"
+                ") VALUES (?, ?, 'read_only', ?, ?, ?, ?, 1, 'none', NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    child_id,
+                    parent["role"],
+                    task_repo,
+                    task_workdir,
+                    parent["target_branch"],
+                    parent["base_oid"],
+                    task_title,
+                    parent["caller"],
+                    parent["step"],
+                    worker_id,
+                    parent_task_id,
+                    str(lane),
+                    origin,
+                    ts,
+                    ts,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES (?, 1, ?, 'queued', ?)",
+                (child_id, prompt, ts),
+            )
+            return child_id
+
+    def save_lane_turn(
+        self,
+        *,
+        review_id: int,
+        task_id: str,
+        turn_id: int,
+        lane: str,
+        reply_text: str | None,
+        batch_no: int = 1,
+        is_reask: int = 0,
+        now: float | None = None,
+    ) -> int:
+        """Store the full final reply of one lane turn (plan 4.3 plan_lane_turns)."""
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            existing = conn.execute(
+                "SELECT id FROM plan_lane_turns WHERE task_id=? AND turn_id=? AND lane=? "
+                "ORDER BY id DESC LIMIT 1",
+                (str(task_id), int(turn_id), str(lane)),
+            ).fetchone()
+            if existing is not None:
+                conn.execute(
+                    "UPDATE plan_lane_turns SET review_id=?, batch_no=?, is_reask=?, reply_text=? WHERE id=?",
+                    (int(review_id), int(batch_no), int(is_reask), reply_text, int(existing["id"])),
+                )
+                return int(existing["id"])
+            cur = conn.execute(
+                "INSERT INTO plan_lane_turns(review_id, task_id, turn_id, lane, batch_no, is_reask, "
+                "reply_text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    int(review_id),
+                    str(task_id),
+                    int(turn_id),
+                    str(lane),
+                    int(batch_no),
+                    int(is_reask),
+                    reply_text,
+                    ts,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def set_plan_review_inputs(
+        self,
+        review_task_id: str,
+        review_turn_id: int,
+        *,
+        part1_sha256: str | None = None,
+        body_norm_sha256: str | None = None,
+        plan_copy_path: str | None = None,
+        rules_commit: str | None = None,
+        table_sha256: str | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Store what the new review needs about the content it reviews (plan 4.3)."""
+        _ = now
+        columns = {
+            "part1_sha256": part1_sha256,
+            "body_norm_sha256": body_norm_sha256,
+            "plan_copy_path": plan_copy_path,
+            "rules_commit": rules_commit,
+            "table_sha256": table_sha256,
+        }
+        sets = [f"{col}=?" for col, val in columns.items() if val is not None]
+        if not sets:
+            return False
+        params = [val for val in columns.values() if val is not None]
+        params.extend([str(review_task_id), int(review_turn_id)])
+        with self.immediate() as conn:
+            cur = conn.execute(
+                f"UPDATE plan_reviews SET {', '.join(sets)} WHERE review_task_id=? AND review_turn_id=?",
+                params,
+            )
+            return cur.rowcount > 0
+
+    def get_lane_turns(self, review_id: int, lane: str | None = None) -> list[dict[str, Any]]:
+        """The stored lane turns of one review, oldest first."""
+        with self.readonly() as conn:
+            if lane is None:
+                rows = conn.execute(
+                    "SELECT * FROM plan_lane_turns WHERE review_id=? ORDER BY id ASC",
+                    (int(review_id),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM plan_lane_turns WHERE review_id=? AND lane=? ORDER BY id ASC",
+                    (int(review_id), str(lane)),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_lane_rows(self, review_id: int) -> list[dict[str, Any]]:
+        """The plan_lanes rows of one review."""
+        with self.readonly() as conn:
+            rows = conn.execute(
+                "SELECT * FROM plan_lanes WHERE review_id=? ORDER BY lane ASC, model_index ASC",
+                (int(review_id),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_lane_status(
+        self,
+        review_id: int,
+        lane: str,
+        status: str,
+        *,
+        model_index: int | None = None,
+        result: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> int:
+        """Record how one lane ended (valid / failed / invalid ...)."""
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            if model_index is None:
+                row = conn.execute(
+                    "SELECT id FROM plan_lanes WHERE review_id=? AND lane=? ORDER BY model_index DESC LIMIT 1",
+                    (int(review_id), str(lane)),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT id FROM plan_lanes WHERE review_id=? AND lane=? AND model_index=?",
+                    (int(review_id), str(lane), int(model_index)),
+                ).fetchone()
+            if row is None:
+                return 0
+            payload = json.dumps(result, ensure_ascii=False) if result is not None else None
+            cur = conn.execute(
+                "UPDATE plan_lanes SET status=?, result_json=?, updated_at=? WHERE id=?",
+                (str(status), payload, ts, int(row["id"])),
+            )
+            return cur.rowcount
+
+    def list_plan_reviews_for_plan(
+        self,
+        plan_repo_root: str,
+        plan_rel_path: str,
+        plan_part: int,
+    ) -> list[dict[str, Any]]:
+        """The review records of one plan part, newest first.
+
+        Used to pick the base of the "difference since the last version" (plan 4.8).
+        """
+        with self.readonly() as conn:
+            rows = conn.execute(
+                "SELECT id, status, scheme, submitted_body_sha256, body_norm_sha256, "
+                "created_at, completed_at FROM plan_reviews "
+                "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? ORDER BY id DESC",
+                (str(plan_repo_root), str(plan_rel_path), int(plan_part)),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def find_reusable_lanes(
+        self,
+        *,
+        plan_repo_root: str,
+        plan_rel_path: str,
+        plan_part: int,
+        content_sha256: str | None,
+        rules_commit: str | None,
+        taskbook_version: str | None,
+    ) -> list[dict[str, Any]]:
+        """The lanes of the newest incomplete round that may be reused (plan 4.7).
+
+        Only a lanes_incomplete record of the same content, the same rules commit
+        and the same taskbook version may be reused; a round that was judged
+        "not passed" is never reused. A value that is missing, now or in the stored
+        record, cannot be compared, so nothing is reused then.
+        """
+        if not content_sha256 or not rules_commit or not taskbook_version:
+            return []
+        with self.readonly() as conn:
+            # An incomplete round that was followed by a judged multi-lane round
+            # is over: resubmitting the same content after a "not passed" means
+            # the required lanes look again (plan 4.9).
+            rows = conn.execute(
+                "SELECT * FROM plan_reviews r WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
+                "AND status='lanes_incomplete' AND NOT EXISTS ("
+                "SELECT 1 FROM plan_reviews n WHERE n.plan_repo_root=r.plan_repo_root "
+                "AND n.plan_rel_path=r.plan_rel_path AND n.plan_part=r.plan_part AND n.id>r.id "
+                "AND n.review_mode='triple' AND n.status IN ('converged','not_converged','needs_user')"
+                ") ORDER BY id DESC",
+                (str(plan_repo_root), str(plan_rel_path), int(plan_part)),
+            ).fetchall()
+        for row in rows:
+            record = dict(row)
+            if record.get("submitted_body_sha256") != content_sha256:
+                continue
+            if record.get("rules_commit") != rules_commit:
+                continue
+            lanes = self.get_lane_rows(int(record["id"]))
+            reusable: list[dict[str, Any]] = []
+            for lane_row in lanes:
+                if str(lane_row.get("status") or "") != "valid":
+                    continue
+                try:
+                    stored_result = json.loads(lane_row.get("result_json") or "{}")
+                except (TypeError, ValueError):
+                    stored_result = {}
+                if not isinstance(stored_result, dict) or stored_result.get("taskbook_version") != taskbook_version:
+                    continue
+                reusable.append(lane_row)
+            if reusable:
+                return reusable
+        return []
+
+    # --- Judgment, rounds, implementation questions (plan T12) ---
+
+    def get_lane_turns_for_task(self, task_id: str) -> list[dict[str, Any]]:
+        """The stored answers of one lane child, oldest first, whichever round stored them.
+
+        A lane reused from an unfinished round keeps its answers under that round.
+        """
+        with self.readonly() as conn:
+            rows = conn.execute(
+                "SELECT * FROM plan_lane_turns WHERE task_id=? ORDER BY id ASC", (str(task_id),)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def insert_plan_findings(
+        self,
+        review_id: int,
+        source: str,
+        rows: list[dict[str, Any]],
+        *,
+        now: float | None = None,
+    ) -> int:
+        """Write what one lane reported in one round into plan_findings.
+
+        One lane is written once per round: when rows of this lane already exist
+        for this round nothing is written again.
+        """
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            existing = conn.execute(
+                "SELECT 1 FROM plan_findings WHERE review_id=? AND source=? LIMIT 1",
+                (int(review_id), str(source)),
+            ).fetchone()
+            if existing is not None:
+                return 0
+            for row in rows:
+                conn.execute(
+                    "INSERT INTO plan_findings("
+                    "review_id, source, kind, rule_id, rule_quote, plan_quote, checked_places, "
+                    "missing_content, reason, must_fix, locator, status, created_at, "
+                    "detail_json, rule_body_hash"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        int(review_id),
+                        str(source),
+                        str(row.get("kind") or ""),
+                        row.get("rule_id"),
+                        row.get("rule_quote"),
+                        row.get("plan_quote"),
+                        row.get("checked_places"),
+                        row.get("missing_content"),
+                        row.get("reason"),
+                        1 if row.get("must_fix") else 0,
+                        row.get("locator"),
+                        str(row.get("status") or "open"),
+                        ts,
+                        row.get("detail_json"),
+                        row.get("rule_body_hash"),
+                    ),
+                )
+            return len(rows)
+
+    def list_plan_findings_for_plan(
+        self,
+        plan_repo_root: str,
+        plan_rel_path: str,
+        plan_part: int,
+    ) -> list[dict[str, Any]]:
+        """Every finding of one plan part, all rounds, with what the judgment needs.
+
+        Each row carries the part and the content fingerprint of its round, the
+        newest objection on it and how many waive records point at it.
+        """
+        with self.readonly() as conn:
+            rows = conn.execute(
+                "SELECT f.*, r.plan_part AS plan_part, "
+                "CASE WHEN r.plan_part=1 THEN r.part1_sha256 ELSE r.body_norm_sha256 END AS round_sha, "
+                "o.id AS objection_id, o.status AS objection_status, "
+                "o.user_decision AS objection_user_decision, "
+                "o.counted_side AS objection_counted_side, "
+                "o.review_verdict AS objection_review_verdict, "
+                "(SELECT COUNT(*) FROM user_quotes q WHERE q.purpose='waive' AND q.finding_id=f.id) "
+                "AS waive_attempts "
+                "FROM plan_findings f JOIN plan_reviews r ON r.id=f.review_id "
+                "LEFT JOIN plan_objections o ON o.id="
+                "(SELECT MAX(o2.id) FROM plan_objections o2 WHERE o2.finding_id=f.id) "
+                "WHERE r.plan_repo_root=? AND r.plan_rel_path=? AND r.plan_part=? ORDER BY f.id ASC",
+                (str(plan_repo_root), str(plan_rel_path), int(plan_part)),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_plan_review_scale(
+        self,
+        review_id: int,
+        *,
+        wrote_large: bool,
+    ) -> str:
+        """Decide and store the plan scale of one round: 'large' or 'normal' (plan 4.9).
+
+        Once a round wrote "large" before the cap was reached, later rounds keep
+        it. Writing it only after the cap was reached does not count.
+        """
+        with self.immediate() as conn:
+            row = conn.execute("SELECT * FROM plan_reviews WHERE id=?", (int(review_id),)).fetchone()
+            if row is None:
+                return "normal"
+            plan = (row["plan_repo_root"], row["plan_rel_path"])
+            remembered = conn.execute(
+                "SELECT 1 FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? "
+                "AND scheme='triple' AND plan_scale='large' AND id<? LIMIT 1",
+                (*plan, int(review_id)),
+            ).fetchone()
+            scale = "normal"
+            if remembered is not None:
+                scale = "large"
+            elif wrote_large:
+                last_passed = self._last_passed_review_id(conn, row)
+                cap_hit = conn.execute(
+                    "SELECT 1 FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
+                    "AND scheme='triple' AND status='needs_user' AND id<? AND id>? LIMIT 1",
+                    (*plan, int(row["plan_part"]), int(review_id), last_passed),
+                ).fetchone()
+                scale = "normal" if cap_hit is not None else "large"
+            conn.execute("UPDATE plan_reviews SET plan_scale=? WHERE id=?", (scale, int(review_id)))
+            return scale
+
+    @staticmethod
+    def _last_passed_review_id(conn: sqlite3.Connection, row: Any) -> int:
+        """The newest earlier round of this plan part that passed (0 when there is none)."""
+        found = conn.execute(
+            "SELECT MAX(id) AS id FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? "
+            "AND plan_part=? AND scheme='triple' AND status='converged' AND id<?",
+            (row["plan_repo_root"], row["plan_rel_path"], int(row["plan_part"]), int(row["id"])),
+        ).fetchone()
+        return int(found["id"]) if found is not None and found["id"] is not None else 0
+
+    def current_cycle_round(self, plan_repo_root: str, plan_rel_path: str, plan_part: int) -> int:
+        """The newest counted round of this plan part since it last passed; 0 before the first one ends.
+
+        Same counting as finalize_triple_round: three-lane rounds only, and a pass
+        starts the count again (plan 4.9).
+        """
+        plan = (str(plan_repo_root), str(plan_rel_path), int(plan_part))
+        with self.readonly() as conn:
+            row = conn.execute(
+                "SELECT MAX(round_no) AS n FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? "
+                "AND plan_part=? AND scheme='triple' AND id>COALESCE(("
+                "SELECT MAX(id) FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
+                "AND scheme='triple' AND status='converged'), 0)",
+                (*plan, *plan),
+            ).fetchone()
+        return int(row["n"] or 0)
+
+    def finalize_triple_round(
+        self,
+        task_id: str,
+        turn_id: int,
+        *,
+        complete: bool,
+        passed: bool,
+        cap_normal: int,
+        cap_large: int,
+        build: Any,
+        primary_worker_info: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Close one round of the multi-lane review in one transaction (plan 4.9).
+
+        The round number is counted here, inside the transaction that writes it:
+        only a complete round (required lanes valid) that did not pass adds one;
+        a missing required lane, an advisory review and a program rejection never
+        do; a pass resets the count. At the cap the round ends as needs_user.
+
+        build(status, round_no, counts_round, cap, plan_scale) returns
+        (PlanReviewSettlement, summary dict, user notice).
+        """
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            row = conn.execute(
+                "SELECT * FROM plan_reviews WHERE review_task_id=? AND review_turn_id=?",
+                (task_id, int(turn_id)),
+            ).fetchone()
+            if row is None:
+                return None
+            scale = str(row["plan_scale"] or "normal")
+            cap = int(cap_large) if scale == "large" else int(cap_normal)
+            round_no: int | None = None
+            counts = 0
+            if not complete:
+                status = "lanes_incomplete"
+            else:
+                last_passed = self._last_passed_review_id(conn, row)
+                counted = conn.execute(
+                    "SELECT COUNT(*) AS n FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? "
+                    "AND plan_part=? AND scheme='triple' AND counts_round=1 AND id<? AND id>?",
+                    (
+                        row["plan_repo_root"],
+                        row["plan_rel_path"],
+                        int(row["plan_part"]),
+                        int(row["id"]),
+                        last_passed,
+                    ),
+                ).fetchone()
+                round_no = int(counted["n"]) + 1
+                if passed:
+                    status = "converged"
+                else:
+                    counts = 1
+                    status = "needs_user" if round_no >= cap else "not_converged"
+            settlement, summary, user_notice = build(status, round_no, counts, cap, scale)
+            cur = conn.execute(
+                "UPDATE turns SET status=?, summary_json=?, error_code=NULL, ended_at=? "
+                "WHERE task_id=? AND turn_id=? AND status IN ('starting','running','cancelling')",
+                (
+                    AttemptStatus.COMPLETED.value,
+                    json.dumps(summary, ensure_ascii=False),
+                    ts,
+                    task_id,
+                    int(turn_id),
+                ),
+            )
+            if cur.rowcount != 1:
+                return None
+            if primary_worker_info:
+                conn.execute(
+                    "UPDATE tasks SET worker_id=?, account_id=?, driver=?, model_id=?, updated_at=? WHERE task_id=?",
+                    (
+                        primary_worker_info.get("worker_id"),
+                        primary_worker_info.get("account_id"),
+                        primary_worker_info.get("driver"),
+                        primary_worker_info.get("model_id"),
+                        ts,
+                        task_id,
+                    ),
+                )
+            self._settle_pending_plan_review(conn, task_id, int(turn_id), now=ts, settlement=settlement)
+            conn.execute(
+                "UPDATE plan_reviews SET round_no=?, counts_round=?, plan_scale=?, user_notice=? WHERE id=?",
+                (round_no, counts, scale, user_notice, int(row["id"])),
+            )
+            return {
+                "status": status,
+                "round_no": round_no,
+                "counts_round": counts,
+                "cap": cap,
+                "plan_scale": scale,
+                "summary": summary,
+            }
+
     def finalize_dual_review_turn(
         self,
         task_id: str,
@@ -2621,11 +3650,30 @@ class BrokerDB:
         with self.readonly() as conn:
             return _read_plan_gate_settings_from_conn(conn)
 
+    def get_plan_gate_scheme(self) -> str:
+        """Read the review scheme marker: ``legacy`` (old way) or ``triple`` (new way)."""
+        with self.readonly() as conn:
+            return _read_plan_gate_scheme_from_conn(conn)
+
+    def set_plan_gate_scheme(self, scheme: str, *, now: float | None = None) -> str:
+        """Write the review scheme marker; it only matters while the total switch is on."""
+        if scheme not in PLAN_GATE_REVIEW_SCHEMES:
+            raise ValueError(f"review scheme must be one of {PLAN_GATE_REVIEW_SCHEMES} (got {scheme!r})")
+        ts = time.time() if now is None else now
+        with self.immediate() as conn:
+            conn.execute(
+                "INSERT INTO runtime_flags(key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (PLAN_GATE_REVIEW_SCHEME_FLAG_KEY, scheme, ts),
+            )
+        return scheme
+
     def set_plan_gate_settings(
         self,
         *,
         enabled: bool | None = None,
         shared_rule_dictionary_path: str | None | object = _UNSET,
+        review_scheme: str | None = None,
         now: float | None = None,
     ) -> tuple[bool, str | None]:
         """Atomically update plan-gate ``runtime_flags`` entries and return the resulting settings."""
@@ -2648,5 +3696,15 @@ class BrokerDB:
                     "INSERT INTO runtime_flags(key, value, updated_at) VALUES (?, ?, ?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
                     (PLAN_GATE_SHARED_DICT_FLAG_KEY, val, ts),
+                )
+            if review_scheme is not None:
+                if review_scheme not in PLAN_GATE_REVIEW_SCHEMES:
+                    raise ValueError(
+                        f"review scheme must be one of {PLAN_GATE_REVIEW_SCHEMES} (got {review_scheme!r})"
+                    )
+                conn.execute(
+                    "INSERT INTO runtime_flags(key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    (PLAN_GATE_REVIEW_SCHEME_FLAG_KEY, review_scheme, ts),
                 )
             return _read_plan_gate_settings_from_conn(conn)

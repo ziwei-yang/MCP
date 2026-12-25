@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -13,8 +14,15 @@ import time
 
 import pytest
 
-from _rule_dict_fixture import FIXTURE_CONFIG, build_dict_text, make_dict_repo
+from _rule_dict_fixture import (
+    FIXTURE_CONFIG,
+    build_dict_text,
+    make_dict_repo,
+    make_numbered_dict_repo,
+    make_realistic_dict_repo,
+)
 from agent_broker import principle_hook as ph
+from agent_broker import rule_dict as rdm
 from agent_broker.principle_hook import handle_hook
 from agent_broker.principles import NEUTRAL_HEADER
 
@@ -210,7 +218,7 @@ def test_agy_edit_code_block_first_retry_fresh_and_expiry(repo: Path, cache: str
     assert "EDIT_ENTRY_SENTINEL" in reason
     assert "TLDR_SENTINEL" in reason
     assert "rules/rule_dictionary.md#edit_code" in reason
-    assert len(reason.encode("utf-8")) <= 4096
+    assert len(reason.encode("utf-8")) <= rdm.MAX_REMINDER_BYTES
     assert "allow" not in first
 
     # Retry passes and records `edited`
@@ -349,7 +357,7 @@ def test_danger_commands_deny_every_time(repo: Path, cache: str, monkeypatch: py
     ok_rm = agy_pre("run_command", {"CommandLine": "rm -f /abs/x.log 2>/dev/null"}, cwd=repo)
     assert handle_hook("agy-pre-tool", ok_rm, cache_dir=cache) == AGY_PRE_ALLOW
     # Danger reason stays bounded
-    assert len(reason.encode("utf-8")) <= 4096
+    assert len(reason.encode("utf-8")) <= rdm.MAX_REMINDER_BYTES
 
 
 # ---------------------------------------------------------------------------
@@ -418,7 +426,7 @@ def test_agy_stop_fires_at_most_once_per_turn(repo: Path, cache: str, monkeypatc
     assert first.endswith("\n")
     obj = json.loads(first)
     assert set(obj) == {"decision", "reason"} and obj["decision"] == "continue"
-    assert len(obj["reason"].encode("utf-8")) <= 4096
+    assert len(obj["reason"].encode("utf-8")) <= rdm.MAX_REMINDER_BYTES
     # Continuation stop -> allow; next normal stop -> allow (edited already cleared)
     assert handle_hook("agy-stop", agy_stop(cont=True, cwd=repo), cache_dir=cache) == AGY_STOP_ALLOW
     assert handle_hook("agy-stop", agy_stop(cwd=repo), cache_dir=cache) == AGY_STOP_ALLOW
@@ -909,7 +917,7 @@ def test_ask_user_block_first_retry_pass_and_50_call_refire(
     assert reason_agy.startswith("NOTE_BLOCK_SENTINEL")
     assert "ASK_USER_ENTRY_SENTINEL" in reason_agy
     assert "rules/rule_dictionary.md#ask_user" in reason_agy
-    assert len(reason_agy.encode("utf-8")) <= 4096
+    assert len(reason_agy.encode("utf-8")) <= rdm.MAX_REMINDER_BYTES
 
     # 2nd call in the same session passes immediately
     assert handle_hook("agy-pre-tool", agy_call, cache_dir=cache) == AGY_PRE_ALLOW
@@ -938,7 +946,7 @@ def test_ask_user_block_first_retry_pass_and_50_call_refire(
     assert reason_cl.startswith("NOTE_BLOCK_SENTINEL")
     assert "ASK_USER_ENTRY_SENTINEL" in reason_cl
     assert "rules/rule_dictionary.md#ask_user" in reason_cl
-    assert len(reason_cl.encode("utf-8")) <= 4096
+    assert len(reason_cl.encode("utf-8")) <= rdm.MAX_REMINDER_BYTES
 
     # 2nd call in the same session passes immediately
     assert handle_hook("claude-pre-tool", cl_call, cache_dir=cache) == ""
@@ -1107,3 +1115,209 @@ def test_ask_user_ordinary_tools_stop_behavior_and_payload_variants(
     assert handle_hook("agy-pre-tool", ws_only, cache_dir=cache) == AGY_PRE_ALLOW
 
 
+# ---------------------------------------------------------------------------
+# T5: Hook rule ID expansion, time budget degradation, and latency budget
+# ---------------------------------------------------------------------------
+
+
+def test_hook_reminder_expands_rule_ids_across_events(
+    tmp_path: Path, cache: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enforce(monkeypatch)
+    nrepo = make_numbered_dict_repo(tmp_path / "nrepo")
+
+    # 1. PreToolUse (AGY + Claude) expands rule IDs into full rule bodies
+    agy_out = handle_hook("agy-pre-tool", agy_pre("edit_file", _edit(nrepo), conv="num-1", cwd=nrepo), cache_dir=cache)
+    agy_reason = _agy_deny_reason(agy_out)
+    assert "- 第 12 条：出现计划没预料到的问题先回原计划，改计划重新过审核后才合入。" in agy_reason
+    assert "- 第 57 条：任何行为改动先写计划，失败测试先于修复落地。" in agy_reason
+    assert "- 第 58 条：禁止筛选或躲避合法输入让测试变绿。" in agy_reason
+    assert len(agy_reason.encode("utf-8")) <= rdm.MAX_REMINDER_BYTES
+    assert len(agy_reason) <= rdm.MAX_REMINDER_CHARS
+
+    cl_out = handle_hook(
+        "claude-pre-tool",
+        cl_pre("Write", {"file_path": str(nrepo / "src/a.py")}, sid="num-cl-1", cwd=nrepo),
+        cache_dir=cache,
+    )
+    cl_reason = _cl_deny_reason(cl_out)
+    assert "- 第 57 条：任何行为改动先写计划，失败测试先于修复落地。" in cl_reason
+    assert len(cl_reason.encode("utf-8")) <= rdm.MAX_REMINDER_BYTES
+    assert len(cl_reason) <= rdm.MAX_REMINDER_CHARS
+
+    # 2. Retry passes and marks edited -> Stop expands deliver rule IDs (1, 2)
+    assert handle_hook("agy-pre-tool", agy_pre("edit_file", _edit(nrepo), conv="num-1", cwd=nrepo), cache_dir=cache) == AGY_PRE_ALLOW
+    stop_obj = json.loads(handle_hook("agy-stop", agy_stop(conv="num-1", cwd=nrepo), cache_dir=cache))
+    assert stop_obj["decision"] == "continue"
+    assert "- 第 1 条：动手前先读项目的总设计原则和目标模块的设计文档，全程照做。" in stop_obj["reason"]
+    assert "- 第 2 条：目的、方向、逻辑步骤由使用者定。" in stop_obj["reason"]
+
+    # 3. Claude compact expands compact_resume rule IDs (12, 13)
+    comp = json.loads(handle_hook("claude-compact", cl_compact(sid="num-cl-1", cwd=nrepo), cache_dir=cache))
+    ctx = comp["hookSpecificOutput"]["additionalContext"]
+    assert "- 第 12 条：出现计划没预料到的问题先回原计划，改计划重新过审核后才合入。" in ctx
+    assert "- 第 13 条：没有特别原因绝不引入任何锁结构。" in ctx
+
+
+def test_hook_expansion_time_budget_degrades_to_ids(
+    tmp_path: Path, cache: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enforce(monkeypatch)
+    nrepo = make_numbered_dict_repo(tmp_path / "nrepo_dl")
+    real_mono = time.monotonic
+    calls = 0
+
+    def _expired_mono() -> float:
+        nonlocal calls
+        calls += 1
+        base = real_mono()
+        # First call sets deadline = base + 3.5; subsequent calls jump past deadline
+        return base if calls == 1 else base + 10.0
+
+    monkeypatch.setattr(ph.time, "monotonic", _expired_mono)
+    from agent_broker import rule_dict as rdm
+    monkeypatch.setattr(rdm.time, "monotonic", _expired_mono)
+
+    out = handle_hook("agy-pre-tool", agy_pre("edit_file", _edit(nrepo), conv="dl-1", cwd=nrepo), cache_dir=cache)
+    reason = _agy_deny_reason(out)
+    # Still denies safely, keeps the original rule IDs, and skips reading rule bodies when time budget is gone
+    assert "第 12、57、58 条" in reason
+    assert "失败测试先于修复落地" not in reason
+
+
+def test_hook_expansion_latency_under_20ms(
+    tmp_path: Path, cache: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Acceptance criterion: reading 5 realistic rule files adds <= 20ms on the hook path."""
+    _enforce(monkeypatch)
+    # Mirror real 5-file ~60KB / 460-rule library
+    files = {
+        "backbone.md": "# backbone.md\n主线。\n\n" + "\n".join(f"- 第 {i} 条：主线规则{i}，保持简洁清楚。" for i in range(1, 58)) + "\n",
+        "01_collaboration_and_plan.md": "# 01\n协作。\n\n" + "\n".join(f"- 第 {i} 条：协作规则{i}，" + ("说明内容" * 8) for i in range(58, 263)) + "\n",
+        "02_execution_and_git.md": "# 02\n执行。\n\n" + "\n".join(f"- 第 {i} 条：执行规则{i}，" + ("执行细节" * 6) for i in range(263, 375)) + "\n",
+        "03_safety_principles.md": "# 03\n安全。\n\n" + "\n".join(f"- 第 {i} 条：安全规则{i}，" + ("安全要点" * 6) for i in range(375, 426)) + "\n",
+        "writing_and_glossary.md": "# 04\n写作。\n\n" + "\n".join(f"- 第 {i} 条：写作规则{i}，" + ("表达规范" * 6) for i in range(426, 462)) + "\n",
+    }
+    specs = [
+        ("edit_code", "edit_code", "implement,test", True, True,
+         "### 准备改代码\n第 1、58、263、264、375、426 条"),
+    ]
+    nrepo = make_numbered_dict_repo(tmp_path / "lat_num", rule_files=files, include_registry=False, specs=specs)
+    orepo = make_dict_repo(tmp_path / "lat_old")
+
+    # Warm up imports/FS cache
+    handle_hook("agy-pre-tool", agy_pre("edit_file", _edit(orepo), conv="w-old", cwd=orepo), cache_dir=cache)
+    handle_hook("agy-pre-tool", agy_pre("edit_file", _edit(nrepo), conv="w-num", cwd=nrepo), cache_dir=cache)
+
+    old_ms: list[float] = []
+    num_ms: list[float] = []
+    for i in range(9):
+        t0 = time.perf_counter()
+        handle_hook("agy-pre-tool", agy_pre("edit_file", _edit(orepo), conv=f"old-{i}", cwd=orepo), cache_dir=cache)
+        old_ms.append((time.perf_counter() - t0) * 1000.0)
+
+        t1 = time.perf_counter()
+        out = handle_hook("agy-pre-tool", agy_pre("edit_file", _edit(nrepo), conv=f"num-{i}", cwd=nrepo), cache_dir=cache)
+        num_ms.append((time.perf_counter() - t1) * 1000.0)
+        assert "- 第 263 条：执行规则263" in _agy_deny_reason(out)
+
+    delta_median = sorted(num_ms)[4] - sorted(old_ms)[4]
+    assert delta_median < 20.0, f"expansion added {delta_median:.2f}ms (old={sorted(old_ms)[4]:.2f}ms, num={sorted(num_ms)[4]:.2f}ms)"
+
+
+
+
+# ---------------------------------------------------------------------------
+# T5 rework: realistic-scale library, every trigger point pastes every body
+# ---------------------------------------------------------------------------
+
+
+def _pasted_rule_ids(text: str) -> list[int]:
+    return [int(m.group(1)) for m in re.finditer(r"(?m)^- 第 ([0-9]+) 条：", text)]
+
+
+def test_realistic_library_hook_pastes_every_body(
+    tmp_path: Path, cache: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enforce(monkeypatch)
+    repo = make_realistic_dict_repo(tmp_path / "real_repo")
+
+    # 1. edit_code -> 34 bodies
+    edit = agy_pre("edit_file", _edit(repo), conv="r-edit", cwd=repo)
+    reason = _agy_deny_reason(handle_hook("agy-pre-tool", edit, cache_dir=cache))
+    assert len(_pasted_rule_ids(reason)) == 34
+    assert "（见" not in reason
+
+    # 2. dispatch -> 46 bodies
+    create = {"ServerName": "agent-broker", "ToolName": "create_task",
+              "Arguments": json.dumps({"role": "implement", "workdir": str(repo / "src"), "prompt": "x"})}
+    reason = _agy_deny_reason(handle_hook("agy-pre-tool", agy_pre("call_mcp_tool", create, conv="r-disp", cwd=repo), cache_dir=cache))
+    assert len(_pasted_rule_ids(reason)) == 46
+
+    # 3. ask_user -> 44 bodies
+    reason = _agy_deny_reason(handle_hook("agy-pre-tool", agy_pre("ask_question", _agy_ask_args(), conv="r-ask", cwd=repo), cache_dir=cache))
+    assert len(_pasted_rule_ids(reason)) == 44
+
+    # 4. stop_after_edit (deliver + writing) -> 33 + 49 = 82 bodies
+    handle_hook("agy-pre-tool", edit, cache_dir=cache)
+    assert handle_hook("agy-pre-tool", edit, cache_dir=cache) == AGY_PRE_ALLOW
+    stop_obj = json.loads(handle_hook("agy-stop", agy_stop(conv="r-edit", cwd=repo), cache_dir=cache))
+    assert len(_pasted_rule_ids(stop_obj["reason"])) == 82
+
+    # 5. git_commit_push -> 17 bodies
+    commit = agy_pre("run_command", {"CommandLine": 'git commit -m "fix"', "Cwd": str(repo)}, conv="r-commit", cwd=repo)
+    reason = _agy_deny_reason(handle_hook("agy-pre-tool", commit, cache_dir=cache))
+    assert len(_pasted_rule_ids(reason)) == 17
+
+    # 6. compact_resume -> 19 bodies
+    comp = json.loads(handle_hook("claude-compact", cl_compact(sid="r-cl-1", cwd=repo), cache_dir=cache))
+    ctx = comp["hookSpecificOutput"]["additionalContext"]
+    assert len(_pasted_rule_ids(ctx)) == 19
+
+    # 7. rejected commands: the violated rule's body comes first
+    stash = agy_pre("run_command", {"CommandLine": "git stash"}, conv="r-stash", cwd=repo)
+    reason = _agy_deny_reason(handle_hook("agy-pre-tool", stash, cache_dir=cache))
+    assert len(_pasted_rule_ids(reason)) == 43
+    assert _pasted_rule_ids(reason)[0] == 170
+
+    kill = cl_pre("Bash", {"command": "pkill -f mkt_archiverd"}, sid="r-kill", cwd=repo)
+    reason = _cl_deny_reason(handle_hook("claude-pre-tool", kill, cache_dir=cache))
+    assert len(_pasted_rule_ids(reason)) == 63
+    assert _pasted_rule_ids(reason)[0] == 200
+
+    rm = agy_pre("run_command", {"CommandLine": 'rm -rf "$DIR"/x'}, conv="r-rm", cwd=repo)
+    reason = _agy_deny_reason(handle_hook("agy-pre-tool", rm, cache_dir=cache))
+    assert len(_pasted_rule_ids(reason)) == 13
+    assert _pasted_rule_ids(reason)[0] == 5
+
+    co = cl_pre("Bash", {"command": 'git commit -m "Co-Authored-By: X <x@y>"'}, sid="r-co", cwd=repo)
+    reason = _cl_deny_reason(handle_hook("claude-pre-tool", co, cache_dir=cache))
+    assert len(_pasted_rule_ids(reason)) == 17
+    assert _pasted_rule_ids(reason)[0] == 480
+
+
+def test_denied_command_pastes_violated_rule_first(
+    tmp_path: Path, cache: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enforce(monkeypatch)
+    repo = make_realistic_dict_repo(tmp_path / "deny_repo")
+    stash = agy_pre("run_command", {"CommandLine": "git stash"}, conv="d-1", cwd=repo)
+    reason = _agy_deny_reason(handle_hook("agy-pre-tool", stash, cache_dir=cache))
+    ids = _pasted_rule_ids(reason)
+    assert ids[0] == 170, "the violated rule must come first"
+    # the rest keeps the entry's own order
+    assert ids[1:] == sorted(ids[1:])
+
+
+
+def test_deny_without_rule_field_keeps_entry_order(
+    tmp_path: Path, cache: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enforce(monkeypatch)
+    repo = make_realistic_dict_repo(tmp_path / "norule_repo", with_rule_field=False)
+    stash = agy_pre("run_command", {"CommandLine": "git stash"}, conv="n-1", cwd=repo)
+    reason = _agy_deny_reason(handle_hook("agy-pre-tool", stash, cache_dir=cache))
+    ids = _pasted_rule_ids(reason)
+    assert len(ids) == 43
+    # No violated-rule field -> the entry's own order is kept, nothing raises
+    assert ids == sorted(ids)

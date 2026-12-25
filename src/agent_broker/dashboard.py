@@ -649,6 +649,15 @@ def _terminal_block(sec: Mapping[str, Any], explain: bool = False) -> list[str]:
     return lines
 
 
+def _triple_rounds_text(pr: Mapping[str, Any]) -> str:
+    """多路正反审核的轮次单独报，不算进双路和单路；没有多路正反审核数据时是空串，页面和以前一样。"""
+    triple_r = int(_num(pr.get("triple_rounds")) or 0)
+    if triple_r <= 0:
+        return ""
+    replaced = int(_num(pr.get("triple_replaced_lanes")) or 0)
+    return f"，多路正反审核 {triple_r} 轮" + (f"（其中被换下 {replaced} 路）" if replaced > 0 else "")
+
+
 def _terminal_plan_gates(pg: Mapping[str, Any]) -> list[str]:
     lines = ["Plan Gates | 计划审核与合入治理"]
     pr = pg.get("plan_reviews") if isinstance(pg.get("plan_reviews"), Mapping) else {}
@@ -670,7 +679,9 @@ def _terminal_plan_gates(pg: Mapping[str, Any]) -> list[str]:
             reason_txt = " — " + "、".join(parts)
         else:
             reason_txt = ""
-        lines.append(f"  单路计划审核：{single_r} 轮（总计划审核 {total_r} 轮，双路 {dual_r} 轮）{reason_txt}")
+        lines.append(
+            f"  单路计划审核：{single_r} 轮（总计划审核 {total_r} 轮，双路 {dual_r} 轮{_triple_rounds_text(pr)}）{reason_txt}"
+        )
         for row in (pr.get("single_lane_rows") or [])[:20]:
             if not isinstance(row, Mapping):
                 continue
@@ -1356,7 +1367,7 @@ def _plan_gates_html(pg: Mapping[str, Any] | None) -> str:
             reason_tail = "（窗口内无单路记录）"
         items.append(
             f"<li><strong>单路计划审核：{single_r} 轮</strong>"
-            f"（共 {total_r} 轮，双路 {dual_r} 轮，按顶层审核轮次计一次）{reason_tail}</li>"
+            f"（共 {total_r} 轮，双路 {dual_r} 轮{_triple_rounds_text(pr)}，按顶层审核轮次计一次）{reason_tail}</li>"
         )
 
     if not pg.get("apply_exemptions_available"):

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 import time
 from typing import Any
@@ -364,20 +365,97 @@ def _cmd_mainchat_scan(ns: argparse.Namespace) -> int:
     return 0
 
 
+def _cli_plan_review_settings_path() -> Path:
+    """和 runner.plan_review_settings() 走同一个取法：环境变量 → config.yaml 旁边 → 默认目录。"""
+    from agent_broker.config import plan_review_settings_path
+    from agent_broker.runner import default_config_path
+
+    return plan_review_settings_path(default_config_path())
+
+
+def _triple_enable_blockers(db: BrokerDB, shared_dict_path: str | None) -> list[str]:
+    """What is still missing before the new (three-lane) review may be switched on."""
+    from agent_broker import plan_review as pr
+    from agent_broker.config import load_plan_review_settings
+    from agent_broker.rule_book import rules_repo_from_dictionary_path
+
+    settings, _warnings = load_plan_review_settings(_cli_plan_review_settings_path())
+    rules_repo = None
+    if shared_dict_path:
+        rules_repo = rules_repo_from_dictionary_path(Path(shared_dict_path))
+    with db.readonly() as conn:
+        check = pr.check_triple_enable_preconditions(conn, rules_repo=rules_repo, settings=settings)
+    return list(check.blockers)
+
+
+def _triple_on_after(db: BrokerDB, *, enabled: bool | None = None, scheme: str | None = None) -> bool:
+    """Whether the DB will say "scheme triple and the total switch on" after this write (None: left as it is)."""
+    enabled_after = db.get_plan_gate_settings()[0] if enabled is None else bool(enabled)
+    scheme_after = scheme if scheme is not None else db.get_plan_gate_scheme()
+    return enabled_after and scheme_after == "triple"
+
+
+def _triple_on_blockers_after(
+    db: BrokerDB,
+    *,
+    enabled: bool | None = None,
+    scheme: str | None = None,
+    shared_dict: str | None = None,
+) -> list[str]:
+    """What forbids a plan-gate write that would leave "scheme triple and the total switch on".
+
+    Every command that writes the total switch, the scheme or the shared dictionary calls
+    this first, with the values it is about to write (None: left as it is in the DB). The
+    question is what the DB will say afterwards, not which option was typed: a scheme
+    written down while the switch was off counts when the switch is turned on later.
+    Empty when the write does not end in that state (the old way is never checked) or
+    when the enable check passes.
+    """
+    if not _triple_on_after(db, enabled=enabled, scheme=scheme):
+        return []
+    return _triple_enable_blockers(db, shared_dict if shared_dict is not None else db.get_plan_gate_settings()[1])
+
+
+def _part1_baseline_payload(
+    db: BrokerDB, *, enabled: bool | None = None, scheme: str | None = None
+) -> dict[str, Any]:
+    """The Part 1 baseline of plans that passed before the three lanes were on (plan T28).
+
+    Called after the enable check passed and before the flags are written. Only a write
+    that ends with the three lanes on records it; any other write adds nothing to the output.
+    """
+    if not _triple_on_after(db, enabled=enabled, scheme=scheme):
+        return {}
+    from agent_broker.plan_review import backfill_part1_baseline
+
+    return {"part1_baseline": backfill_part1_baseline(db)}
+
+
 def _cmd_plan_gate(ns: argparse.Namespace) -> int:
-    """`agent-broker plan-gate {status,enable,disable}`: manage DB-backed apply plan gate without load_config()."""
-    from agent_broker.db import BrokerDB, read_plan_gate_settings_readonly
+    """`agent-broker plan-gate {status,enable,disable,set-scheme}`: manage DB-backed apply plan gate without load_config()."""
+    from agent_broker.db import (
+        BrokerDB,
+        read_plan_gate_scheme_readonly,
+        read_plan_gate_settings_readonly,
+    )
     from agent_broker.rule_dict import has_usable_code_classifier, load_dictionary_file
 
     action = getattr(ns, "action", None)
     shared_dict_arg = getattr(ns, "shared_dict", None)
+    scheme_arg = getattr(ns, "scheme", None)
     sdir = _state_dir_arg(ns)
     db_path = sdir / "state.db"
 
-    if action not in ("status", "enable", "disable"):
-        return _err(f"unknown plan-gate action {action!r}; expected status, enable, or disable")
+    if action not in ("status", "enable", "disable", "set-scheme"):
+        return _err(
+            f"unknown plan-gate action {action!r}; expected status, enable, disable, or set-scheme"
+        )
     if action != "enable" and shared_dict_arg is not None:
         return _err("--shared-dict is only valid with 'plan-gate enable'")
+    if action == "set-scheme" and scheme_arg not in ("legacy", "triple"):
+        return _err("plan-gate set-scheme needs --scheme legacy or --scheme triple")
+    if action == "enable" and scheme_arg not in (None, "legacy", "triple"):
+        return _err("plan-gate enable needs --scheme legacy or --scheme triple")
 
     if action == "status":
         enabled, shared_dict = read_plan_gate_settings_readonly(db_path)
@@ -386,6 +464,7 @@ def _cmd_plan_gate(ns: argparse.Namespace) -> int:
                 {
                     "action": "status",
                     "enabled": enabled,
+                    "scheme": read_plan_gate_scheme_readonly(db_path),
                     "shared_rule_dictionary_path": shared_dict,
                     "db_path": str(db_path),
                     "db_exists": db_path.is_file(),
@@ -418,13 +497,22 @@ def _cmd_plan_gate(ns: argparse.Namespace) -> int:
                     f"--shared-dict at {sp} is unreadable or has no usable edit_code classification config"
                 )
             resolved_shared_dict = str(sp)
-        if resolved_shared_dict is not None:
-            enabled, shared_dict = db.set_plan_gate_settings(
-                enabled=True,
-                shared_rule_dictionary_path=resolved_shared_dict,
+        blockers = _triple_on_blockers_after(
+            db, enabled=True, scheme=scheme_arg, shared_dict=resolved_shared_dict
+        )
+        if blockers:
+            if scheme_arg == "triple":
+                return _err("plan-gate enable --scheme triple 还不能开：" + "；".join(blockers))
+            return _err(
+                "plan-gate enable 还不能开（库里记的方案是 triple，开了就是新审核）：" + "；".join(blockers)
             )
-        else:
-            enabled, shared_dict = db.set_plan_gate_settings(enabled=True)
+        settings: dict[str, object] = {"enabled": True}
+        if resolved_shared_dict is not None:
+            settings["shared_rule_dictionary_path"] = resolved_shared_dict
+        if scheme_arg is not None:
+            settings["review_scheme"] = scheme_arg
+        baseline = _part1_baseline_payload(db, enabled=True, scheme=scheme_arg)
+        enabled, shared_dict = db.set_plan_gate_settings(**settings)
         print(
             json.dumps(
                 {
@@ -432,6 +520,31 @@ def _cmd_plan_gate(ns: argparse.Namespace) -> int:
                     "enabled": enabled,
                     "shared_rule_dictionary_path": shared_dict,
                     "db_path": str(db_path),
+                    **baseline,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if action == "set-scheme":
+        db = BrokerDB(db_path)
+        enabled_now, shared_dict_now = db.get_plan_gate_settings()
+        blockers = _triple_on_blockers_after(db, scheme=str(scheme_arg))
+        if blockers:
+            return _err("plan-gate set-scheme triple 还不能开：" + "；".join(blockers))
+        baseline = _part1_baseline_payload(db, scheme=str(scheme_arg))
+        db.set_plan_gate_scheme(str(scheme_arg))
+        print(
+            json.dumps(
+                {
+                    "action": "set-scheme",
+                    "scheme": scheme_arg,
+                    "enabled": enabled_now,
+                    "shared_rule_dictionary_path": shared_dict_now,
+                    "db_path": str(db_path),
+                    **baseline,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -454,6 +567,326 @@ def _cmd_plan_gate(ns: argparse.Namespace) -> int:
         )
     )
     return 0
+
+
+_LANE_LABELS_ZH = {"forward1": "正向第一路", "forward2": "正向第二路", "adversary": "反方"}
+_LANE_STATE_ZH = {"final": "最终有效", "replaced": "被换下", "failed": "没跑成", "running": "在跑"}
+
+
+def _cmd_plan_review(ns: argparse.Namespace) -> int:
+    """`agent-broker plan-review status [--plan <路径>]`：计划审核的情况（T19、T28）。只读打开库，不升级、不改库。
+
+    带 --plan：这份计划第 1 部分最近一轮三路审核，和两个部分各自的状态；只跑过两路、一条三路
+    记录都没有的计划也一样显示。不带：全部正在跑的第 1 部分三路审核。
+    """
+    from agent_broker.analytics import SchemaInfo, open_ro, plan_lane_status
+
+    action = getattr(ns, "action", "status")
+    if action in _PLAN_REVIEW_WRITE_ACTIONS:
+        # T13：提异议要写库、要派复核，走完整的服务。
+        svc = BrokerService(state_dir=_state_dir_arg(ns)) if getattr(ns, "state_dir", None) else BrokerService()
+        return _PLAN_REVIEW_WRITE_ACTIONS[action](ns, svc)
+    if action == "notice":
+        return _plan_review_notice(ns)
+    if action != "status":
+        # T14：waive / continue / decide 先在对话记录里核对使用者原话。
+        return _cmd_plan_review_write(ns)
+    db_path = _state_dir_arg(ns) / "state.db"
+    plan = getattr(ns, "plan", None)
+    reviews: list[dict[str, Any]] = []
+    pending: list[dict[str, Any]] = []
+    overview: dict[str, Any] | None = None
+    has_triple = False
+    conn = open_ro(db_path)
+    if conn is not None:
+        try:
+            schema = SchemaInfo(conn)
+            reviews = plan_lane_status(conn, schema, plan=plan)
+            has_triple = bool(reviews)
+            pending = _pending_objections_for_status(conn, plan)
+            if has_triple or (plan and schema.has("plan_reviews", "scheme")):
+                # T14：各部分的状态、未处理的问题、父进程已不在的父轮。带 --plan 时没有三路记录也走
+                # 这里；旧版本的库没有 scheme 这一列，照旧走后面那一支，免得查没有的列报错。
+                overview = _plan_review_overview(conn, plan)
+                reviews = overview["reviews"] if plan else overview["running"]
+        finally:
+            conn.close()
+    if overview is not None:
+        if getattr(ns, "as_json", False):
+            extra = {k: overview[k] for k in ("stale", "parts", "lines")}
+            if not has_triple and pending:
+                extra["pending_objections"] = pending
+            print(json.dumps({"action": "status", "plan": plan, "reviews": reviews, **extra}, ensure_ascii=False, indent=2))
+            return 0
+        if not has_triple:
+            # 只跑过两路，或者一条审核记录都没有。
+            print("\n".join(overview["lines"]) if overview["parts"] else "这份计划没有审核记录。")
+            _print_pending_objections(pending)
+            return 0
+        if not reviews:
+            print("没有正在跑的多路正反审核。")
+            print("\n".join(overview["lines"]))
+            return 0
+    if getattr(ns, "as_json", False):
+        payload: dict[str, Any] = {"action": "status", "plan": plan, "reviews": reviews}
+        if pending:
+            payload["pending_objections"] = pending
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    if not reviews:
+        print("这份计划没有多路正反审核记录。" if plan else "没有正在跑的多路正反审核。")
+        _print_pending_objections(pending)
+        return 0
+    for rv in reviews:
+        print(
+            f"{rv.get('plan_rel_path') or '?'} 第 {rv.get('plan_part') or '?'} 部分 | "
+            f"审核 #{rv['review_id']}（{rv['review_task_id']} 第 {rv['review_turn_id']} 轮）| "
+            f"状态 {rv.get('status') or '?'}"
+        )
+        for ln in rv["lanes"]:
+            lane = str(ln["lane"])
+            state = str(ln["state"])
+            tail = "，沿用上一次没跑完的那一轮" if ln.get("reused") else f"，补答 {int(ln.get('reask_count') or 0)} 次"
+            print(
+                f"  {lane} {_LANE_LABELS_ZH.get(lane, lane)}：{_LANE_STATE_ZH.get(state, state)}，"
+                f"第 {ln.get('model_index') or '?'} 个模型 {ln.get('model') or '?'}"
+                f"（{ln.get('model_family') or '?'}），子任务 {ln.get('child_task_id') or '-'}{tail}"
+            )
+        seen = {str(ln["lane"]) for ln in rv["lanes"]}
+        settled = str(rv.get("status") or "") in ("converged", "not_converged", "needs_user")
+        for lane in ("forward1", "forward2", "adversary"):
+            if lane not in seen:
+                if settled and lane in ("forward1", "forward2"):
+                    print(f"  {lane} {_LANE_LABELS_ZH[lane]}：未派（本轮正向只跑了一路）")
+                else:
+                    print(f"  {lane} {_LANE_LABELS_ZH[lane]}：还没有记录")
+        print(f"  被换下 {int(rv.get('replaced_lanes') or 0)} 路")
+    _print_pending_objections(pending)
+    if overview is not None and overview["lines"]:
+        print("\n".join(overview["lines"]))
+    return 0
+
+
+def _plan_review_notice(ns: argparse.Namespace) -> int:
+    """`plan-review notice --id <通知 ID>`：看一条通知的全文。只读打开库，不改「转告过没有」。
+
+    hook 一次贴不下的单条通知会截断，并写明用这条命令看全文。
+    """
+    from agent_broker.analytics import SchemaInfo, open_ro
+
+    notice_id = getattr(ns, "notice_id", None)
+    if notice_id is None:
+        return _err("plan-review notice 要带 --id <通知 ID>")
+    db_path = _state_dir_arg(ns) / "state.db"
+    conn = open_ro(db_path)
+    if conn is None:
+        return _err(f"找不到库：{db_path}")
+    try:
+        row = None
+        if SchemaInfo(conn).has("plan_notices", "body"):
+            row = conn.execute(
+                "SELECT id, kind, body, created_at, delivered_at FROM plan_notices WHERE id=?", (int(notice_id),)
+            ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return _err(f"库里没有通知 #{int(notice_id)}")
+    if getattr(ns, "as_json", False):
+        print(json.dumps({"action": "notice", **dict(row)}, ensure_ascii=False, indent=2))
+    else:
+        print(f"通知 #{row['id']}（{row['kind']}，{'转告过' if row['delivered_at'] is not None else '还没转告'}）")
+        print(row["body"])
+    return 0
+
+
+def _pending_objections_for_status(conn: Any, plan: str | None) -> list[dict[str, Any]]:
+    """`plan-review status` 顺带列出还没定的异议（T13）。只读；没有异议时什么都不多显示。"""
+    try:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='plan_objections'"
+        ).fetchone()
+        if has_table is None:
+            return []
+        from agent_broker import plan_objection as po
+
+        rows = po.pending_objections_conn(conn)
+    except sqlite3.Error:
+        return []
+    if plan:
+        wanted = {str(plan)}
+        try:
+            wanted.add(str(Path(plan).expanduser().resolve()))
+        except OSError:
+            pass
+        rows = [
+            r
+            for r in rows
+            if r["plan_rel_path"] in wanted or f"{r['plan_repo_root']}/{r['plan_rel_path']}" in wanted
+        ]
+    return rows
+
+
+def _print_pending_objections(pending: list[dict[str, Any]]) -> None:
+    if not pending:
+        return
+    from agent_broker import plan_objection as po
+
+    print(po.format_pending(pending))
+
+
+def _plan_review_object(ns: argparse.Namespace, svc: BrokerService, *, rechecker: Any = None) -> int:
+    """`plan-review object --finding <问题 ID> --reason-file <文件>`：提异议并派复核（T13）。
+
+    --finding 和 --reason-file 可以各给几次，一一对应（只给一个理由文件就几条共用），同一次
+    提的几条合成一次复核。`--rerun` 把停在「待核对」的异议照同一条再派一次。
+    退出码：0 都登记了，1 有没登记的，2 参数不对。
+    """
+    from agent_broker import plan_objection as po
+
+    author_family = getattr(ns, "author_family", None)
+    if getattr(ns, "rerun", False):
+        identity = _plan_identity(getattr(ns, "plan", None))
+        result = po.rerun_rechecks(
+            svc,
+            plan_repo_root=identity.plan_repo_root if identity else None,
+            plan_rel_path=identity.plan_rel_path if identity else None,
+            rechecker=rechecker,
+            author_family=author_family,
+        )
+    else:
+        findings = [str(f) for f in (getattr(ns, "finding", None) or [])]
+        files = [str(f) for f in (getattr(ns, "reason_file", None) or [])]
+        if not findings or not files or len(files) not in (1, len(findings)):
+            return _err("plan-review object 要给 --finding 和 --reason-file（一一对应，或者几条共用一个理由文件）")
+        items: list[tuple[int, str]] = []
+        for index, raw in enumerate(findings):
+            number = raw.strip().lstrip("Ff")
+            if not number.isdigit():
+                return _err(f"问题 ID 认不出来：{raw}")
+            try:
+                reason = Path(files[index if len(files) > 1 else 0]).expanduser().read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                return _err(f"理由文件读不出来：{exc}")
+            items.append((int(number), reason))
+        result = po.file_objections(svc, items, rechecker=rechecker, author_family=author_family)
+    if getattr(ns, "as_json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        for row in result["filed"]:
+            verdict = row.get("review_verdict") or row.get("recheck_state") or ""
+            print(f"问题 F{row['finding_id']}：异议已登记，现在是「{row['status']}」（复核：{verdict}）")
+        for row in result["refused"]:
+            print(f"问题 F{row['finding_id']}：没有登记。{row['reason']}")
+        if result.get("notice"):
+            print(result["notice"])
+    return 1 if result["refused"] else 0
+
+
+def _plan_identity(plan: str | None) -> Any:
+    if not plan:
+        return None
+    from agent_broker.plan_review import resolve_plan_identity
+
+    return resolve_plan_identity(str(plan), base_repo_root=Path.cwd())
+
+
+_PLAN_REVIEW_WRITE_ACTIONS: dict[str, Any] = {
+    "object": _plan_review_object,
+}
+
+
+def _plan_review_overview(conn: Any, plan: str | None) -> dict[str, Any]:
+    """`plan-review status` 在各路情况之外多显示的部分（T14）。只读。"""
+    from agent_broker import user_quotes as uq
+    from agent_broker.config import PlanReviewSettings, load_plan_review_settings
+
+    try:
+        settings, _warnings = load_plan_review_settings(_cli_plan_review_settings_path())
+    except Exception:
+        settings = PlanReviewSettings()
+    return uq.status_overview(conn, plan=plan, parent_gone_minutes=settings.parent_gone_minutes)
+
+
+def _cmd_plan_review_write(ns: argparse.Namespace) -> int:
+    """`agent-broker plan-review waive|continue|decide`：使用者原话放行、加一轮、定异议（T14 + T13 统一入口）。
+
+    命令里只给原话，不写「使用者已同意」这类结论：原话要在对话记录里对得上，
+    放行和定异议还要由作者以外的一方核对（--author-family 必填）。没成的返回码是 1。
+    """
+    from agent_broker import plan_review as pr
+    from agent_broker import user_quotes as uq
+    from agent_broker.config import PlanReviewSettings, load_plan_review_settings
+    from agent_broker.db import BrokerDB
+    from agent_broker.rule_book import rules_repo_from_dictionary_path
+
+    action = str(ns.action)
+    finding = getattr(ns, "finding", None)
+    if isinstance(finding, (list, tuple)):
+        finding = finding[0] if finding else None
+    quote = getattr(ns, "quote", None)
+    author_family = (getattr(ns, "author_family", None) or "").strip()
+    finding_num: int | None = None
+    if action in ("waive", "decide"):
+        if finding is None:
+            return _err(f"plan-review {action} 要带 --finding <问题 ID>")
+        raw_num = str(finding).strip().lstrip("Ff")
+        if not raw_num.isdigit():
+            return _err(f"问题 ID 认不出来：{finding}")
+        finding_num = int(raw_num)
+        if not author_family:
+            return _err(f"plan-review {action} 必须带 --author-family <作者模型家族>，守住作者以外的一方核对")
+    if action in ("waive", "continue") and not (quote or "").strip():
+        return _err(f"plan-review {action} 要带 --quote \"<使用者原话>\"")
+    if action == "continue" and (not getattr(ns, "plan", None) or getattr(ns, "part", None) is None):
+        return _err("plan-review continue 要带 --plan <路径> --part 1")
+    state_dir = _state_dir_arg(ns)
+    db_path = state_dir / "state.db"
+    if not db_path.is_file():
+        return _err(f"找不到库：{db_path}")
+    db = BrokerDB(db_path)
+    try:
+        settings, _warnings = load_plan_review_settings(_cli_plan_review_settings_path())
+    except Exception:
+        settings = PlanReviewSettings()
+    _enabled, shared_dict = db.get_plan_gate_settings()
+
+    def _service() -> BrokerService:
+        svc = BrokerService()
+        if Path(svc.state_dir).resolve() != state_dir.resolve():
+            raise RuntimeError("--state-dir 和调度用的状态目录不是同一个，不派核对子任务")
+        return svc
+
+    env = uq.build_env(
+        db,
+        state_dir=state_dir,
+        config=_load_config_readonly(),
+        service_factory=_service,
+        author_family=author_family or None,
+        lookback_days=settings.quote_lookback_days,
+        rules_repo=rules_repo_from_dictionary_path(Path(shared_dict)) if shared_dict else None,
+        settings=settings,
+    )
+    if action == "waive":
+        assert finding_num is not None
+        out = uq.waive(db, env, finding_id=finding_num, quote=str(quote))
+    elif action == "decide":
+        assert finding_num is not None
+        out = uq.decide(db, env, finding_id=finding_num, quote=quote if (quote or "").strip() else None)
+    else:
+        try:
+            ident = pr.resolve_plan_identity(str(ns.plan), base_repo_root=Path.cwd())
+        except Exception as exc:
+            return _err(f"计划路径认不出来：{exc}")
+        out = uq.continue_round(
+            db, env, plan_repo_root=ident.plan_repo_root, plan_rel_path=ident.plan_rel_path,
+            plan_part=int(ns.part), quote=str(quote),
+        )
+    if getattr(ns, "as_json", False):
+        print(json.dumps(out.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print("\n".join(uq.outcome_lines(out)))
+    done = (uq.OUTCOME_RELEASED, uq.OUTCOME_REGISTERED, uq.OUTCOME_DECIDED, uq.OUTCOME_SAVED)
+    return 0 if out.outcome in done else 1
 
 
 def _cmd_benchmark_list(ns: argparse.Namespace) -> int:
@@ -491,8 +924,323 @@ def _cmd_benchmark_run(ns: argparse.Namespace, svc: BrokerService) -> int:
     return 0
 
 
+def _add_plan_exam_parser(sub: Any) -> None:
+    """`plan-exam {program,run,status,import,approve,revoke}`: the exam and usable-model list (plan 4.11, P27)."""
+    p_exam = sub.add_parser("plan-exam", help="Plan-review exam: program, run, status, import, approve, revoke")
+    exam_sub = p_exam.add_subparsers(dest="exam_cmd", required=True)
+
+    def _common(p: Any, *, rules: bool) -> None:
+        p.add_argument("--state-dir", dest="state_dir", default=None, help="Broker state dir (isolated dir for an exam)")
+        p.add_argument("--exam-dir", dest="exam_dir", default=None, help="Exam data dir (default: packaged exam_data)")
+        if rules:
+            p.add_argument("--rules-ref", dest="rules_ref", required=True, help="Git ref of the rule repo to read")
+            p.add_argument("--rules-repo", dest="rules_repo", default=None, help="Rule repo path (default: from plan gate)")
+
+    _common(exam_sub.add_parser("program", help="Run the program papers (no model)"), rules=True)
+    p_run = exam_sub.add_parser("run", help="Run the model papers (starts real model tasks)")
+    _common(p_run, rules=True)
+    p_run.add_argument("--papers", default=None, help="Comma-separated paper numbers: only these, one pass")
+    p_run.add_argument(
+        "--with-quote-samples",
+        dest="with_quote_samples",
+        action="store_true",
+        default=False,
+        help="Also ask each model the user-quote check samples; replies are kept as they are, not scored",
+    )
+    p_run.add_argument("--worker", default=None, help="Examine only this worker (default: one process per model; explicit Fable allowed)")
+    p_run.add_argument("--lanes", default=None, help="Comma-separated: adversary,forward,checker (default: all)")
+    p_run.add_argument("--periodic", action="store_true", default=False, help="Periodic re-exam (one pass)")
+    p_run.add_argument(
+        "--restart-period",
+        dest="restart_period",
+        action="store_true",
+        default=False,
+        help="Start a new exam period now and examine it again (after answers were re-checked)",
+    )
+    p_status = exam_sub.add_parser("status", help="Show usable models, program exam results and what is missing")
+    _common(p_status, rules=False)
+    p_import = exam_sub.add_parser("import", help="Import a result file of an isolated state dir")
+    p_import.add_argument("--from", dest="source", required=True, help="Isolated state dir or its result file")
+    p_import.add_argument("--state-dir", dest="state_dir", default=None, help="Target state dir (default: the live one)")
+    p_approve = exam_sub.add_parser("approve", help="Approve model(s) or family(s) as usable with the user's quote")
+    p_approve.add_argument(
+        "--worker",
+        dest="workers",
+        action="append",
+        required=True,
+        help="Worker id, model id, or family name (repeatable or comma-separated)",
+    )
+    p_approve.add_argument("--quote", dest="quote", required=True, help="Verbatim user quote approving these models (non-empty)")
+    p_approve.add_argument("--state-dir", dest="state_dir", default=None, help="Target state dir (default: the live one)")
+    p_revoke = exam_sub.add_parser("revoke", help="Revoke model(s) or family(s) from the usable list")
+    p_revoke.add_argument(
+        "--worker",
+        dest="workers",
+        action="append",
+        required=True,
+        help="Worker id, model id, or family name to revoke (repeatable or comma-separated)",
+    )
+    p_revoke.add_argument("--state-dir", dest="state_dir", default=None, help="Target state dir (default: the live one)")
+
+
+def _try_load_config_for_exam() -> Any:
+    """能读到配置文件就读，用来把 worker_id 解析成家族和型号；没有或读不了时返回 None。"""
+    cfg = _load_config_readonly()
+    if cfg is None:
+        return None
+    try:
+        from agent_broker.config import apply_planner_policy
+        from agent_broker.runner import default_config_path
+
+        cfg = apply_planner_policy(cfg, default_config_path())
+    except Exception:
+        pass
+    return cfg
+
+
+def _plan_exam_rules_repo(ns: argparse.Namespace, sdir: Path) -> Path | None:
+    """The rule repo of an exam: --rules-repo, else the plan gate setting of this or the live state dir."""
+    from agent_broker.db import read_plan_gate_settings_readonly
+    from agent_broker.rule_book import rules_repo_from_dictionary_path
+
+    if getattr(ns, "rules_repo", None):
+        return Path(ns.rules_repo).expanduser()
+    for candidate in (sdir, default_state_dir()):
+        try:
+            _enabled, shared = read_plan_gate_settings_readonly(candidate / "state.db")
+        except Exception:
+            continue
+        if shared:
+            repo = rules_repo_from_dictionary_path(Path(shared))
+            if repo is not None:
+                return repo
+    return None
+
+
+def _cmd_plan_exam(ns: argparse.Namespace) -> int:
+    """plan-exam: line 1 is JSON, the following lines a short Chinese summary. Exit 0 ok, 1 not ok, 2 unusable."""
+    from agent_broker import plan_exam as px
+    from agent_broker.config import load_plan_review_settings
+    from agent_broker.db import BrokerDB
+
+    sdir = _state_dir_arg(ns)
+    settings, _warnings = load_plan_review_settings(_cli_plan_review_settings_path())
+    action = ns.exam_cmd
+
+    if action == "approve":
+        cfg = _try_load_config_for_exam()
+        try:
+            out = px.approve_models(sdir, ns.workers, quote=ns.quote, config=cfg)
+        except ValueError as exc:
+            return _err(str(exc))
+        print(json.dumps(out, ensure_ascii=False))
+        labels = [
+            f"{m['family']}" + (f"（{m['status_zh']}）" if m.get("formal_review_excluded") else "")
+            for m in out["approved"]
+        ]
+        print(f"已登记能用名单（{len(out['approved'])} 项）：" + "、".join(labels) + f"。文件：{out['path']}")
+        return 0
+
+    if action == "revoke":
+        cfg = _try_load_config_for_exam()
+        try:
+            out = px.revoke_models(sdir, ns.workers, config=cfg)
+        except ValueError as exc:
+            return _err(str(exc))
+        print(json.dumps(out, ensure_ascii=False))
+        removed_labels = [str(m.get("key") or m.get("family")) for m in out["removed"]]
+        if removed_labels:
+            print("已移出能用名单：" + "、".join(removed_labels) + "。")
+        else:
+            print("能用名单里没有匹配的模型：" + "、".join(out["not_found"]) + "。")
+        return 0
+
+    if action == "import":
+        sdir.mkdir(parents=True, exist_ok=True)
+        try:
+            out = px.import_results(BrokerDB(sdir / "state.db"), ns.source, settings=settings)
+        except px.ExamDataError as exc:
+            return _err(str(exc))
+        print(json.dumps(out, ensure_ascii=False))
+        print(f"导入完成：结果文件里 {out['results_in_file']} 行成绩，新增 {out['results_added']} 行。")
+        return 0
+
+    try:
+        papers = px.load_papers(getattr(ns, "exam_dir", None))
+    except px.ExamDataError as exc:
+        return _err(str(exc))
+
+    if action == "status":
+        if not (sdir / "state.db").is_file() and not px.approved_models_path(sdir).is_file():
+            return _err(f"这个状态目录里没有库：{sdir}")
+        status = px.exam_status(BrokerDB(sdir / "state.db"), state_dir=sdir, settings=settings, papers=papers)
+        print(json.dumps(status, ensure_ascii=False))
+        print(px.format_status(status))
+        return 0
+
+    rules_repo = _plan_exam_rules_repo(ns, sdir)
+    if rules_repo is None:
+        return _err("规则仓位置定不出来：加 --rules-repo，或者先设好 plan-gate 的共享字典位置")
+    try:
+        book = px.load_exam_book(rules_repo, ns.rules_ref)
+    except (FileNotFoundError, RuntimeError, OSError) as exc:
+        return _err(f"规则仓读不出来：{exc}")
+    sdir.mkdir(parents=True, exist_ok=True)
+
+    if action == "program":
+        out = px.run_program_exam(BrokerDB(sdir / "state.db"), papers, state_dir=sdir, book=book, settings=settings)
+        out["rules_commit"] = book.commit
+        out["result_file"] = str(px.result_file_path(sdir))
+        print(json.dumps(out, ensure_ascii=False))
+        failed = [p["paper"] for p in out["papers"] if not p["passed"]]
+        words = "全过" if out["all_passed"] else ("没过：" + "、".join(failed) if failed else "没考全")
+        print(f"程序题 {len(out['papers'])} 份，{words}。")
+        if out["pending_recheck"]:
+            print("待重新核对的题：" + "、".join(sorted(out["pending_recheck"])))
+        return 0 if out["all_passed"] else 1
+
+    # run: starts real model tasks, so it needs the scheduler service of this state dir.
+    from agent_broker.runner import BrokerService
+
+    svc = BrokerService(state_dir=sdir)
+    config, _config_warnings = svc.load_config()
+    only_papers = [p.strip() for p in ns.papers.split(",") if p.strip()] if ns.papers else None
+    lanes = [s.strip() for s in ns.lanes.split(",") if s.strip()] if ns.lanes else list(px.MODEL_LANES)
+    if ns.restart_period and only_papers:
+        return _err("--restart-period 是把整个考期重考一次，不能和 --papers（小样）一起用")
+    candidates = px.exam_candidates(config)
+    if ns.worker:
+        resolved = px.resolve_exam_worker(config, ns.worker)
+        if resolved is None:
+            return _err(f"审核池里没有这个 worker，或者它不参加考试：{ns.worker}")
+        worker_id, family, model = resolved
+        if ns.restart_period:
+            # Re-examine the period (plan 4.11, after answers were re-checked): a new period, due at once.
+            px.restart_periods_for_model(svc.db, family, model, lanes)
+        out = px.run_exam_for_model(
+            svc.db,
+            family=family,
+            model=model,
+            papers=papers,
+            ask=px.BrokerAsker(svc, config, worker_id),
+            state_dir=sdir,
+            book=book,
+            settings=settings,
+            lanes=lanes,
+            trigger=px.TRIGGER_PERIODIC if ns.periodic else px.TRIGGER_ENABLE,
+            only_papers=only_papers,
+            with_quote_samples=bool(ns.with_quote_samples),
+            quote_samples=px.load_quote_samples(getattr(ns, "exam_dir", None)),
+            blackout_until=px.blackout_until_for(config, worker_id) if ns.periodic else None,
+        )
+        out["result_file"] = str(px.result_file_path(sdir))
+        print(json.dumps(out, ensure_ascii=False))
+        for lane_report in out["lanes"]:
+            verdict = lane_report.get("verdict") or {}
+            print(
+                f"{lane_report['key']}：写了 {len(lane_report['written'])} 份成绩，"
+                + ("考过" if verdict.get("passed") else "没考过")
+                + (f"；停在：{lane_report['stopped']}" if lane_report.get("stopped") else "")
+            )
+        return 0
+
+    # No worker named: one process per model, all at once. Each process writes its own results by key.
+    import subprocess
+
+    procs: list[tuple[str, Any]] = []
+    for worker_id, _family, _model in candidates:
+        cmd = [sys.executable, "-B", "-m", "agent_broker.cli", "plan-exam", "run", "--worker", worker_id,
+               "--rules-ref", ns.rules_ref, "--rules-repo", str(rules_repo), "--state-dir", str(sdir),
+               "--lanes", ",".join(lanes)]
+        if ns.exam_dir:
+            cmd += ["--exam-dir", str(ns.exam_dir)]
+        if only_papers:
+            cmd += ["--papers", ",".join(only_papers)]
+        if ns.with_quote_samples:
+            cmd.append("--with-quote-samples")
+        if ns.periodic:
+            cmd.append("--periodic")
+        if ns.restart_period:
+            cmd.append("--restart-period")
+        procs.append((worker_id, subprocess.Popen(cmd, stdin=subprocess.DEVNULL)))
+    codes = {worker_id: proc.wait() for worker_id, proc in procs}
+    status = px.exam_status(svc.db, state_dir=sdir, settings=settings, papers=papers)
+    print(json.dumps({"workers": codes, "result_file": str(px.result_file_path(sdir))}, ensure_ascii=False))
+    print(px.format_status(status))
+    return 0 if all(code == 0 for code in codes.values()) else 1
+
+
+_PLAN_TEXT_CMDS = ("plan-count", "plan-check")
+
+
+def _add_plan_text_parsers(sub: Any) -> None:
+    p_count = sub.add_parser(
+        "plan-count",
+        help="Count plan Part 1 words before the principle snapshot (Han + letters + digits; limit 3000)",
+    )
+    p_count.add_argument("path", help="Plan markdown file")
+    p_check = sub.add_parser(
+        "plan-check",
+        help="Check plan Part 1: word limit, snapshot/marker structure, file names / paths / commands / code (bare names and plain backtick phrases allowed)",
+        description=(
+            "Check plan Part 1 before submission: word limit (<= 3000 before principle snapshot), "
+            "snapshot/marker structure, and technical details (file names, paths, file:line, commands, "
+            "CLI flags, function calls, operators/assignments, regex, SQL, code blocks, and inline code "
+            "containing those). Bare names/identifiers and plain backtick phrases are allowed."
+        ),
+    )
+    p_check.add_argument("path", help="Plan markdown file")
+
+
+def _cmd_plan_text(ns: argparse.Namespace) -> int:
+    """plan-count / plan-check: line 1 is JSON, line 2 a one-line Chinese verdict. Exit 0 pass, 1 reject, 2 unreadable."""
+    from agent_broker import plan_text
+
+    path = Path(ns.path).expanduser()
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(json.dumps({"ok": False, "path": str(path), "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False))
+        print(f"读不了文件：{path}（{type(exc).__name__}）")
+        return 2
+    report = plan_text.evaluate_part1(text)
+    if ns.cmd == "plan-check":
+        payload = {"path": str(path), **report.to_dict()}
+        ok, line = report.ok, report.conclusion_zh()
+    else:
+        scope_problems = [p for p in report.problems if p.startswith("snapshot_heading")]
+        ok = not report.over_limit and not scope_problems
+        payload = {
+            "ok": ok,
+            "path": str(path),
+            "count": report.count,
+            "limit": report.limit,
+            "over_limit": report.over_limit,
+            "problems": list(report.problems),
+            "problem_messages": [plan_text.PROBLEM_MESSAGES_ZH[p] for p in report.problems],
+        }
+        if scope_problems:
+            msgs = "；".join(plan_text.PROBLEM_MESSAGES_ZH[p] for p in scope_problems)
+            line = f"退回：{msgs}（没有唯一的原则快照标题，按第 1 部分结束标记之前的全文数得 {report.count} 字）。"
+        elif report.over_limit:
+            line = f"退回：原则快照之前 {report.count} 字，超过上限 {report.limit}。"
+        else:
+            line = f"原则快照之前 {report.count} 字（上限 {report.limit}），没有超过一页。"
+        payload["conclusion"] = line
+    print(json.dumps(payload, ensure_ascii=False))
+    print(line)
+    return 0 if ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     args_list = sys.argv[1:] if argv is None else argv
+
+    # Read-only plan text tools (pure functions, no DB/scheduler) are allowed inside workers:
+    # reviewers run as workers and must use the same counter as authors and the program.
+    if args_list and args_list[0] in _PLAN_TEXT_CMDS:
+        pt_parser = argparse.ArgumentParser(prog="agent-broker")
+        _add_plan_text_parsers(pt_parser.add_subparsers(dest="cmd", required=True))
+        return _cmd_plan_text(pt_parser.parse_args(args_list))
 
     # Internal gate helper is allowed inside worker subprocess (it is the gate itself!).
     if len(args_list) >= 2 and args_list[0] == "_exec-gate":
@@ -725,9 +1473,22 @@ def main(argv: list[str] | None = None) -> int:
 
     p_pg = sub.add_parser(
         "plan-gate",
-        help="Inspect, enable, or disable the DB-backed apply plan-review gate",
+        help=(
+            "Inspect, enable, or disable the DB-backed apply plan-review gate; "
+            "set-scheme picks the review scheme (legacy or triple)"
+        ),
     )
-    p_pg.add_argument("action", choices=("status", "enable", "disable"))
+    p_pg.add_argument("action", choices=("status", "enable", "disable", "set-scheme"))
+    p_pg.add_argument(
+        "--scheme",
+        dest="scheme",
+        choices=("legacy", "triple"),
+        default=None,
+        help=(
+            "How Part 1 of every plan is reviewed: legacy (two lanes) or triple "
+            "(multi-lane forward/adversary review); Part 2 and code reviews always run two lanes"
+        ),
+    )
     p_pg.add_argument(
         "--shared-dict",
         dest="shared_dict",
@@ -736,13 +1497,57 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_pg.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
 
+    p_prv = sub.add_parser(
+        "plan-review",
+        help=(
+            "Multi-lane forward/adversary plan review (Part 1): status shows the state of each lane (read-only); "
+            "notice prints one notice in full (read-only); "
+            "object, waive, continue and decide write the DB "
+            "(object starts a re-check; waive and decide start a model check of the user's own words)"
+        ),
+    )
+    p_prv.add_argument("action", choices=("status", "notice", "object", "decide", "waive", "continue"))
+    p_prv.add_argument("--id", dest="notice_id", type=int, default=None, help="Notice ID (notice)")
+    p_prv.add_argument(
+        "--plan", dest="plan", default=None, help="Plan path; without it, list the Part 1 multi-lane reviews still running"
+    )
+    p_prv.add_argument("--finding", dest="finding", action="append", default=None, help="Finding ID (object / decide / waive)")
+    p_prv.add_argument(
+        "--reason-file", dest="reason_file", action="append", default=None,
+        help="object: the author's reason; line 1 is one plain sentence",
+    )
+    p_prv.add_argument("--rerun", dest="rerun", action="store_true", help="object: run the pending rechecks again")
+    p_prv.add_argument("--quote", dest="quote", default=None, help="The user's own words, exactly as typed")
+    p_prv.add_argument("--part", dest="part", type=int, choices=(1,), default=None, help="Plan part (continue): only Part 1 has a round cap")
+    p_prv.add_argument(
+        "--author-family",
+        dest="author_family",
+        default=None,
+        help="Model family of the plan's author; the quote checker is never picked from it",
+    )
+    p_prv.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Print JSON instead of text lines (status and the outcome of waive, continue, decide)",
+    )
+    p_prv.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
+
+    _add_plan_text_parsers(sub)  # listed in --help; dispatched before the worker guard above
+    _add_plan_exam_parser(sub)
+
     ns = parser.parse_args(args_list)
+
+    if ns.cmd == "plan-exam":
+        return _cmd_plan_exam(ns)
 
     # Read-only analytics: no BrokerService, no BrokerDB (no locks, no publish, no migration).
     if ns.cmd == "dashboard":
         return _cmd_dashboard(ns)
     if ns.cmd == "plan-gate":
         return _cmd_plan_gate(ns)
+    if ns.cmd == "plan-review":
+        return _cmd_plan_review(ns)
     if ns.cmd == "benchmark" and ns.bm_cmd == "list":
         return _cmd_benchmark_list(ns)
     # Write commands that only need the DB (BrokerDB.immediate()), not the scheduler service.

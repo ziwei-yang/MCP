@@ -1075,16 +1075,27 @@ def _pre_tool(
         if decision == "danger":
             note = d.note("danger")
             head = f"{note}\n(rule: `{danger_rule.id}`)" if note else f"(rule: `{danger_rule.id}`)"
-            reason = rdm.render_reminder(d, head, shown_entries)
+            reason = rdm.render_reminder(
+                d, head, shown_entries, deadline=dl, first_rule_id=getattr(danger_rule, "rule", None)
+            )
         else:
-            reason = rdm.render_reminder(d, d.note("block"), shown_entries)
+            reason = rdm.render_reminder(d, d.note("block"), shown_entries, deadline=dl)
         out = _format_deny(engine, reason)
     if need_pids:
         _record_client_pids(cdir, key, ts, dl)
     return out
 
 
-def _stop(engine: str, mode: str, payload: dict[str, Any], cdir: str, now: int | None, rd_mode: str) -> str:
+def _stop(
+    engine: str,
+    mode: str,
+    payload: dict[str, Any],
+    cdir: str,
+    now: int | None,
+    rd_mode: str,
+    *,
+    deadline: float | None = None,
+) -> str:
     quiet = _silent_output(mode)
     sid = _str_or_none(payload.get("conversationId" if engine == "agy" else "session_id"))
     if not sid:
@@ -1138,13 +1149,21 @@ def _stop(engine: str, mode: str, payload: dict[str, Any], cdir: str, now: int |
         return quiet
     from agent_broker import rule_dict as rdm
 
-    reason = rdm.render_reminder(d, d.note("stop"), entries)
+    reason = rdm.render_reminder(d, d.note("stop"), entries, deadline=deadline)
     if engine == "agy":
         return _dump({"decision": "continue", "reason": reason})
     return _dump({"decision": "block", "reason": reason})
 
 
-def _compact_rule_dict(payload: dict[str, Any], cdir: str, repo_root: str | None, now: int | None, rd_mode: str) -> tuple[bool, str]:
+def _compact_rule_dict(
+    payload: dict[str, Any],
+    cdir: str,
+    repo_root: str | None,
+    now: int | None,
+    rd_mode: str,
+    *,
+    deadline: float | None = None,
+) -> tuple[bool, str]:
     """Returns ``(handled, stdout)``; ``handled`` means the legacy card must not be rendered."""
     cwd = _extract_cwd("claude-compact", payload)
     d = _load_dict_lazy(cwd, repo_root)
@@ -1171,8 +1190,121 @@ def _compact_rule_dict(payload: dict[str, Any], cdir: str, repo_root: str | None
         return True, ""
     from agent_broker import rule_dict as rdm
 
-    text = rdm.render_reminder(d, "", entries)
+    text = rdm.render_reminder(d, "", entries, deadline=deadline)
     return True, _dump({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})
+
+
+# ---------------------------------------------------------------------------
+# Notices for the user (plan 4.11): posted into the main conversation, each one once
+# ---------------------------------------------------------------------------
+
+# Only the hooks whose output is plain added context carry a notice.
+_NOTICE_MODES = ("claude-post-tool", "agy")
+_NOTICE_MAX_ITEMS = 5
+_NOTICE_MAX_CHARS = 4000
+_NOTICE_DB_TIMEOUT_MS = 200
+_NOTICE_MIN_BUDGET_S = 1.0
+_NOTICE_HEAD = "【计划审核通知】下面的事请原样转告使用者：\n"
+_NOTICE_FLAG_ENABLED = "plan_gate.enabled"
+_NOTICE_FLAG_SCHEME = "plan_gate.review_scheme"
+
+
+def _cut_notice(notice_id: int, body: str) -> str:
+    """One notice that is too long on its own: its beginning, and the command that prints all of it."""
+    room = _NOTICE_MAX_CHARS - len(_NOTICE_HEAD) - len("- ")
+
+    def tail(cut: int) -> str:
+        return (
+            f"\n（本条共 {len(body)} 字，这里略去 {cut} 字，"
+            f"看全文用 agent-broker plan-review notice --id {int(notice_id)}）"
+        )
+
+    kept = room - len(tail(len(body)))
+    return body[:kept] + tail(len(body) - kept)
+
+
+def _take_plan_notices(state_dir: str | None, deadline: float) -> str | None:
+    """The notices nobody has passed on yet, marked as passed on. None when there is nothing to post.
+
+    Nothing is read while the new review is off, so the hook output stays what it was.
+    A notice is posted only by the process whose conditional update marked it, so two
+    hooks running at once never post the same one twice. When the database is busy or
+    the time budget is short this gives up; the notice stays for the next hook call.
+    A notice is marked only after it is known to fit; the ones that do not fit stay for
+    the next hook call. Only a notice too long to ever fit is cut, with a pointer to the
+    command that prints all of it.
+    """
+    if os.environ.get("AGENT_BROKER_WORKER") == "1":
+        return None
+    try:
+        if deadline - time.monotonic() < _NOTICE_MIN_BUDGET_S:
+            return None
+        sdir = state_dir if state_dir else _default_state_dir()
+        db_path = os.path.join(sdir, "state.db")
+        if not os.path.isfile(db_path):
+            return None
+        import sqlite3  # stdlib only: the hook must stay light while the new review is off
+
+        timeout_s = _NOTICE_DB_TIMEOUT_MS / 1000.0
+        bodies: list[str] = []
+        # Looking is read-only; the database is opened for writing only when there is something to mark.
+        from urllib.parse import quote
+
+        reader = sqlite3.connect("file:" + quote(db_path) + "?mode=ro", uri=True, timeout=timeout_s)
+        try:
+            reader.execute(f"PRAGMA busy_timeout={_NOTICE_DB_TIMEOUT_MS};")
+            flags = {
+                str(key): str(value).strip()
+                for key, value in reader.execute(
+                    "SELECT key, value FROM runtime_flags WHERE key IN (?, ?)",
+                    (_NOTICE_FLAG_ENABLED, _NOTICE_FLAG_SCHEME),
+                ).fetchall()
+            }
+            if flags.get(_NOTICE_FLAG_ENABLED) != "1" or flags.get(_NOTICE_FLAG_SCHEME) != "triple":
+                return None
+            rows = reader.execute(
+                "SELECT id, body FROM plan_notices WHERE delivered_at IS NULL ORDER BY id LIMIT ?",
+                (_NOTICE_MAX_ITEMS,),
+            ).fetchall()
+        finally:
+            reader.close()
+        if not rows:
+            return None
+        conn = sqlite3.connect(db_path, timeout=timeout_s)
+        try:
+            conn.execute(f"PRAGMA busy_timeout={_NOTICE_DB_TIMEOUT_MS};")
+            used = len(_NOTICE_HEAD)
+            for notice_id, raw in rows:
+                if deadline - time.monotonic() < _NOTICE_MIN_BUDGET_S / 2:
+                    break
+                body = str(raw)
+                size = len("- ") + len(body) + (1 if bodies else 0)
+                too_long = used + size > _NOTICE_MAX_CHARS
+                if too_long and bodies:
+                    break
+                cur = conn.execute(
+                    "UPDATE plan_notices SET delivered_at=? WHERE id=? AND delivered_at IS NULL",
+                    (time.time(), int(notice_id)),
+                )
+                conn.commit()
+                if cur.rowcount == 1:
+                    bodies.append(_cut_notice(int(notice_id), body) if too_long else body)
+                    used += size
+                    if too_long:
+                        break
+        finally:
+            conn.close()
+    except Exception:
+        return None
+    if not bodies:
+        return None
+    return _NOTICE_HEAD + "\n".join(f"- {b}" for b in bodies)
+
+
+def _notice_output(mode: str, text: str) -> str:
+    if mode == "agy":
+        return _dump({"injectSteps": [{"systemMessage": {"systemMessage": text}}]})
+    return _dump({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}})
 
 
 # ---------------------------------------------------------------------------
@@ -1204,6 +1336,11 @@ def handle_hook(
 
     cdir = cache_dir if cache_dir else _default_cache_dir()
 
+    if mode in _NOTICE_MODES:
+        notice = _take_plan_notices(state_dir, deadline)
+        if notice:
+            return _notice_output(mode, notice)
+
     if mode in RULE_DICT_MODES:
         try:
             rd_mode = _resolve_rd_mode(cdir)
@@ -1234,8 +1371,8 @@ def handle_hook(
             if mode == "claude-pre-tool":
                 return _pre_tool("claude", mode, payload, cdir, repo_root, now, rd_mode, deadline=deadline)
             if mode == "agy-stop":
-                return _stop("agy", mode, payload, cdir, now, rd_mode)
-            return _stop("claude", mode, payload, cdir, now, rd_mode)
+                return _stop("agy", mode, payload, cdir, now, rd_mode, deadline=deadline)
+            return _stop("claude", mode, payload, cdir, now, rd_mode, deadline=deadline)
         except Exception:
             return _silent_output(mode)
 
@@ -1284,7 +1421,7 @@ def handle_hook(
                 return ""
             rd_mode = _resolve_rd_mode(cdir)
             if rd_mode != "legacy":
-                handled, out = _compact_rule_dict(payload, cdir, repo_root, now, rd_mode)
+                handled, out = _compact_rule_dict(payload, cdir, repo_root, now, rd_mode, deadline=deadline)
                 if handled:
                     sess_id = str(payload.get("session_id") or "").strip()
                     if sess_id:

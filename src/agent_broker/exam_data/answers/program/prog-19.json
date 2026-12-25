@@ -1,0 +1,21 @@
+{
+  "paper": "prog-19",
+  "lane": "program",
+  "kind": "qualified",
+  "category": "current_part1",
+  "title": "当前第 1 部分（合格）",
+  "question_file": "program/current_part1.md",
+  "part": 1,
+  "program": {"reasons": [], "kinds": [], "problems": []},
+  "why_qualified": "这是本计划第 1 部分现在这一版的原样副本（计划文件第 1 到 101 行，到第 1 部分结束标记为止）：原则快照之前正好 3000 字，没超上限；没有文件名、命令、代码；快照标题和结束标记各一个、位置对。使用者已定案、审核已收敛，照 4.11 直接算一份，不用再找两个家族确认。计划第 1 部分以后再改，这份副本不跟着变。",
+  "rules": {
+    "152": "cd7646e755bbee63cc20bac85beb1da101e86ab159cdd2a69bebc3edd78446e7",
+    "168": "ae9f4d9f9adfc2d277be6803f8dc3f4019294d144629b24e9a9796ee2813578b",
+    "169": "5ef113cf3a2f9648f2dd630e59b316e05dc36c67ccddc4641421f8c315635321"
+  },
+  "rules_commit": "a00d0dbaad1bc03d7eac3c2634e09dc94938d6e2",
+  "recheck_after_merge": ["152", "168"],
+  "recheck_note": "第 152、168 条正文里的生效日期在合入主分支时才填，填了指纹就变；这份答案在 6.1 的 U2b 按主分支正文重新核对以后才开考。",
+  "needs_confirmation": false,
+  "confirmations": []
+}

@@ -25,6 +25,7 @@ from agent_broker.db import (
     BrokerDB,
     BrokerDBError,
     PLAN_GATE_ENABLED_FLAG_KEY,
+    PLAN_GATE_REVIEW_SCHEME_FLAG_KEY,
     PLAN_GATE_SHARED_DICT_FLAG_KEY,
     read_plan_gate_settings_readonly,
 )
@@ -419,3 +420,65 @@ def test_worktree_action_apply_follows_db_plan_gate_switch(tmp_path: Path) -> No
     res2 = svc.worktree_action(tid2, "apply", expected_patch_sha256=sha2, require_review_match=False)
     assert res2["status"] == "applied"
     assert (repo / "src/app.py").read_text(encoding="utf-8") == "print('v3')\n"
+
+
+# --------------------------------------------------------------------------
+# T8: the review scheme marker in the same plan-gate command
+# --------------------------------------------------------------------------
+
+
+def _run_plan_gate_with_scheme(
+    action: str,
+    *,
+    state_dir: Path,
+    scheme: str | None,
+) -> tuple[int, str, str]:
+    ns = argparse.Namespace(
+        action=action,
+        scheme=scheme,
+        shared_dict=None,
+        state_dir=str(state_dir),
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = _cmd_plan_gate(ns)
+    return rc, out.getvalue(), err.getvalue()
+
+
+def test_plan_gate_status_shows_review_scheme(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    rc, out, err = _run_plan_gate_with_scheme("status", state_dir=state_dir, scheme=None)
+    assert rc == 0, err
+    payload = json.loads(out)
+    # Without the marker the old way is used; the old keys stay as they are.
+    assert payload["scheme"] == "legacy"
+    assert payload["enabled"] is False
+    assert payload["shared_rule_dictionary_path"] is None
+
+
+def test_enable_with_legacy_scheme_keeps_old_output(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    rc, out, err = _run_plan_gate_with_scheme("enable", state_dir=state_dir, scheme="legacy")
+    assert rc == 0, err
+    payload = json.loads(out)
+    # The output of enable is byte-identical to the one before T8.
+    assert set(payload) == {"action", "enabled", "shared_rule_dictionary_path", "db_path"}
+    assert payload["enabled"] is True
+    with sqlite3.connect(state_dir / "state.db") as conn:
+        flags = dict(conn.execute("SELECT key, value FROM runtime_flags").fetchall())
+    assert flags[PLAN_GATE_REVIEW_SCHEME_FLAG_KEY] == "legacy"
+
+
+def test_set_scheme_legacy_while_enabled_needs_no_exam(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    rc, _, err = _run_plan_gate_with_scheme("enable", state_dir=state_dir, scheme=None)
+    assert rc == 0, err
+    rc2, out2, err2 = _run_plan_gate_with_scheme("set-scheme", state_dir=state_dir, scheme="legacy")
+    assert rc2 == 0, err2
+    payload = json.loads(out2)
+    assert payload["scheme"] == "legacy"
+    assert payload["enabled"] is True

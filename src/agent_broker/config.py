@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import hashlib
 import os
 from pathlib import Path
@@ -1578,3 +1578,172 @@ pools:
         workers: ["agy_opus_acc01", "neo_acc01", "opus_acc01"]
         announce_fallback: true
 """
+
+
+# ---------------------------------------------------------------------------
+# plan_review.yaml: the optional companion file for the new plan review
+# ---------------------------------------------------------------------------
+
+PLAN_REVIEW_YAML_NAME = "plan_review.yaml"
+PLAN_REVIEW_SETTINGS_ENV = "AGENT_BROKER_PLAN_REVIEW"
+
+# Settings the user decides (values fixed by the plan; changing them needs the user's word).
+_PLAN_REVIEW_USER_KEYS = ("part1_char_limit", "exam_max_false_positives")
+# Settings the implementation decides (documented defaults; changing them needs no one).
+_PLAN_REVIEW_IMPL_KEYS = (
+    "periodic_exam_enabled",
+    "exam_repeats_enable",
+    "exam_repeats_periodic",
+    "exam_interval_days",
+    "exam_recent_start_minutes",
+    "exam_max_failed_starts",
+    "parent_gone_minutes",
+    "max_reasks",
+    "adversary_batch_size",
+    "min_quote_chars",
+    "quote_lookback_days",
+)
+PLAN_REVIEW_KEYS = _PLAN_REVIEW_USER_KEYS + _PLAN_REVIEW_IMPL_KEYS
+
+
+@dataclass(frozen=True)
+class PlanReviewSettings:
+    """Values the new (three-lane) plan review reads; the old way needs none of them."""
+
+    part1_char_limit: int = 3000
+    # Adversary: wrong answers allowed per hundred answers. None counts as 0. Only the score shown by
+    # `plan-exam status` depends on it; it never keeps the new review from being switched on.
+    exam_max_false_positives: float | None = None
+    # Forward and checker: wrong items allowed per pass (plan §10 starts both at 1). Set them
+    # with the mapping form of exam_max_false_positives; a plain number sets the adversary only.
+    exam_max_false_positives_forward: int = 1
+    exam_max_false_positives_checker: int = 1
+    # 定期自动再考默认关闭（P27：考试由使用者决定，不再定期自动重考）。
+    periodic_exam_enabled: bool = False
+    exam_repeats_enable: int = 2
+    exam_repeats_periodic: int = 1
+    exam_interval_days: int = 14
+    exam_recent_start_minutes: int = 60
+    exam_max_failed_starts: int = 3
+    parent_gone_minutes: int = 10
+    max_reasks: int = 2
+    adversary_batch_size: int = 40
+    min_quote_chars: int = 6
+    quote_lookback_days: int = 30
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "part1_char_limit": self.part1_char_limit,
+            "exam_max_false_positives": self.exam_max_false_positives,
+            "periodic_exam_enabled": self.periodic_exam_enabled,
+            "exam_repeats_enable": self.exam_repeats_enable,
+            "exam_repeats_periodic": self.exam_repeats_periodic,
+            "exam_interval_days": self.exam_interval_days,
+            "exam_recent_start_minutes": self.exam_recent_start_minutes,
+            "exam_max_failed_starts": self.exam_max_failed_starts,
+            "parent_gone_minutes": self.parent_gone_minutes,
+            "max_reasks": self.max_reasks,
+            "adversary_batch_size": self.adversary_batch_size,
+            "min_quote_chars": self.min_quote_chars,
+            "quote_lookback_days": self.quote_lookback_days,
+        }
+
+
+def plan_review_settings_path(config_path: Path | str | None = None) -> Path:
+    """Where plan_review.yaml lives: the env var wins, then next to config.yaml, then the default dir."""
+    env_path = os.environ.get(PLAN_REVIEW_SETTINGS_ENV, "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    if config_path is not None:
+        return Path(config_path).expanduser().parent / PLAN_REVIEW_YAML_NAME
+    return Path.home() / ".config" / "agent-broker" / PLAN_REVIEW_YAML_NAME
+
+
+def _plan_review_int(raw: Any, key: str, warnings: list[str], *, min_value: int = 1) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < min_value:
+        warnings.append(f"plan_review.yaml：{key} 的值 {raw!r} 不对，要 >= {min_value} 的整数，用默认值")
+        return getattr(PlanReviewSettings(), key)
+    return raw
+
+
+def load_plan_review_settings(
+    path: Path | str | None,
+) -> tuple[PlanReviewSettings, list[str]]:
+    """Read the optional plan_review.yaml. Missing file -> defaults; bad values -> defaults + warnings.
+
+    The file is optional on purpose: without it the new review keeps its documented
+    default values, and nothing in it is needed to switch the new review on.
+    """
+    defaults = PlanReviewSettings()
+    if path is None:
+        return defaults, []
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return defaults, []
+    try:
+        raw_text = p.read_text(encoding="utf-8")
+    except OSError as exc:
+        return defaults, [f"plan_review.yaml：读不出来（{exc}），用默认值"]
+    try:
+        data = yaml.load(raw_text, Loader=_UniqueKeySafeLoader)
+    except Exception as exc:
+        return defaults, [f"plan_review.yaml：不是合法的 YAML（{exc}），用默认值"]
+    if data is None:
+        return defaults, []
+    if not isinstance(data, dict):
+        return defaults, ["plan_review.yaml：顶层要是一个映射，用默认值"]
+    root = data.get("plan_review") if isinstance(data.get("plan_review"), dict) else data
+
+    warnings: list[str] = []
+    values: dict[str, Any] = {}
+    for key in PLAN_REVIEW_KEYS:
+        if key not in root:
+            continue
+        raw = root[key]
+        if key == "exam_max_false_positives":
+            if isinstance(raw, dict):
+                # Mapping form: one limit per kind of exam (plan §10).
+                rate = raw.get("adversary_per_hundred")
+                if rate is None:
+                    values[key] = None
+                elif isinstance(rate, bool) or not isinstance(rate, (int, float)) or rate < 0:
+                    warnings.append(
+                        f"plan_review.yaml：{key}.adversary_per_hundred 的值 {rate!r} 不对，要是不小于 0 的数，用默认值"
+                    )
+                else:
+                    values[key] = float(rate)
+                for sub, field_name in (
+                    ("forward_per_pass", "exam_max_false_positives_forward"),
+                    ("checker_per_pass", "exam_max_false_positives_checker"),
+                ):
+                    if sub not in raw:
+                        continue
+                    count = raw[sub]
+                    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                        warnings.append(
+                            f"plan_review.yaml：{key}.{sub} 的值 {count!r} 不对，要是不小于 0 的整数，用默认值"
+                        )
+                    else:
+                        values[field_name] = count
+                for sub in sorted(set(raw) - {"adversary_per_hundred", "forward_per_pass", "checker_per_pass"}):
+                    warnings.append(f"plan_review.yaml：{key}.{sub} 不认识，忽略")
+                continue
+            if raw is None:
+                values[key] = None
+            elif isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0:
+                warnings.append(f"plan_review.yaml：{key} 的值 {raw!r} 不对，要是不小于 0 的数，用默认值")
+            else:
+                values[key] = float(raw)
+            continue
+        if key == "periodic_exam_enabled":
+            if not isinstance(raw, bool):
+                warnings.append(f"plan_review.yaml：{key} 的值 {raw!r} 不对，要是 true 或 false，用默认值")
+            else:
+                values[key] = raw
+            continue
+        values[key] = _plan_review_int(raw, key, warnings, min_value=1)
+
+    unknown = sorted(set(root) - set(PLAN_REVIEW_KEYS))
+    for key in unknown:
+        warnings.append(f"plan_review.yaml：{key} 不认识，忽略")
+    return PlanReviewSettings(**values), warnings
