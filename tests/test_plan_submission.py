@@ -369,10 +369,10 @@ def test_part1_over_limit_returned_without_running_reviewers(
 def test_part1_with_filename_returned(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """第 1 部分里有文件名就退回，程序查到的问题写进 plan_findings。"""
+    """第 1 部分里有带行号的文件位置就退回，程序查到的问题写进 plan_findings；单独文件名不退回。"""
     svc, repo, captured_prompts, _spec = _setup_runner(tmp_path, monkeypatch)
     _enable_new_review(svc.db)
-    plan = _write_plan(repo, _plan_text(front="这里提到了 plan.md 这个文件。\n\n"))
+    plan = _write_plan(repo, _plan_text(front="这里提到了 plan.md:12 这个位置。\n\n"))
 
     created = svc.create_task(
         role="plan_review",
@@ -388,15 +388,29 @@ def test_part1_with_filename_returned(
     row = svc.db.get_plan_review(created["task_id"], 1)
     assert row is not None
     assert row["status"] == "precheck_rejected"
-    assert "plan.md" in str(row["reason"])
+    assert "plan.md:12" in str(row["reason"])
+    assert "文件名、路径" not in str(res["summary"]["plan_review_notice"])
+    assert "带行号的文件位置" in str(res["summary"]["plan_review_notice"])
 
     findings = _findings(svc.db, int(row["id"]))
     assert len(findings) == 1
     assert findings[0]["source"] == "program"
-    assert "plan.md" in str(findings[0]["locator"])
+    assert "plan.md:12" in str(findings[0]["locator"])
     assert str(findings[0]["plan_quote"]).startswith("这里提到了")
     assert findings[0]["status"] == "open"
     assert res["summary"]["plan_review"]["status"] == "precheck_rejected"
+
+    # 单独文件名和不带行号路径不再退回。
+    plan.write_text(_plan_text(front="这里提到了 plan.md 和 doc/05_design_principles.md。\n\n"), encoding="utf-8")
+    created_ok = svc.create_task(
+        role="plan_review",
+        prompt="审第 1 部分",
+        workdir=str(repo),
+        worker="codex_acc01",
+        plan_path=str(plan),
+        plan_part=1,
+    )
+    assert created_ok["plan_precheck"]["ok"] is True
 
 
 def test_precheck_runs_every_round(
@@ -420,7 +434,7 @@ def test_precheck_runs_every_round(
     assert r1["summary"]["plan_review"]["status"] == "precheck_rejected"
 
     # 作者把字数压回去，但又写进了文件名：第 2 轮照样要退回。
-    plan.write_text(_plan_text(front="这里提到了 plan.md 这个文件。\n\n"), encoding="utf-8")
+    plan.write_text(_plan_text(front="这里提到了 plan.md:12 这个位置。\n\n"), encoding="utf-8")
     svc.reply_task(tid, expected_turn_id=1, prompt="改好了，再看一遍")
     r2 = svc.run_turn(tid, 2)
     assert captured_prompts == []
@@ -484,7 +498,7 @@ def test_precheck_uses_same_counter_as_cli(
 def test_legacy_plan_not_checked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """总开关关着不跑程序检查；开着以后，启用前送审过的计划下一次送审第 1 部分照样检查。"""
     svc, repo, captured_prompts, _spec = _setup_runner(tmp_path, monkeypatch)
-    plan = _write_plan(repo, _plan_text(front="这里提到了 plan.md 这个文件。\n\n"))
+    plan = _write_plan(repo, _plan_text(front="这里提到了 plan.md:12 这个位置。\n\n"))
 
     # 总开关关着（默认）。
     created = svc.create_task(
@@ -599,7 +613,7 @@ def test_old_mcp_session_fixed_lines_also_checked(
     """旧 MCP 会话用固定行（计划路径：/审核部分：）送审的，一样要过入口检查。"""
     svc, repo, captured_prompts, _spec = _setup_runner(tmp_path, monkeypatch)
     _enable_new_review(svc.db)
-    _write_plan(repo, _plan_text(front="这里提到了 plan.md 这个文件。\n\n"))
+    _write_plan(repo, _plan_text(front="这里提到了 plan.md:12 这个位置。\n\n"))
 
     created = svc.create_task(
         role="plan_review",
@@ -613,7 +627,7 @@ def test_old_mcp_session_fixed_lines_also_checked(
     row = svc.db.get_plan_review(created["task_id"], 1)
     assert row is not None
     assert row["status"] == "precheck_rejected"
-    assert "plan.md" in str(row["reason"])
+    assert "plan.md:12" in str(row["reason"])
 
 
 # ---------------------------------------------------------------------------
@@ -719,7 +733,7 @@ def test_precheck_hit_waived_is_not_returned_again(tmp_path: Path) -> None:
     db = BrokerDB(tmp_path / "state.db")
     _enable_new_review(db)
     repo = _init_git_repo(tmp_path / "repo")
-    plan = _write_plan(repo, _plan_text(front="这里提到了 plan.md 这个文件。\n\n"))
+    plan = _write_plan(repo, _plan_text(front="这里提到了 plan.md:12 这个位置。\n\n"))
     repo_root = str(repo.resolve())
 
     _reject_once_then_settle(db, repo_root, plan, ps.FINDING_STATUS_WAIVED)
@@ -736,7 +750,7 @@ def test_precheck_hit_settled_is_not_returned_again(tmp_path: Path) -> None:
     db = BrokerDB(tmp_path / "state.db")
     _enable_new_review(db)
     repo = _init_git_repo(tmp_path / "repo")
-    plan = _write_plan(repo, _plan_text(front="这里提到了 plan.md 这个文件。\n\n"))
+    plan = _write_plan(repo, _plan_text(front="这里提到了 plan.md:12 这个位置。\n\n"))
     repo_root = str(repo.resolve())
 
     _reject_once_then_settle(db, repo_root, plan, ps.FINDING_STATUS_SETTLED)
@@ -757,7 +771,7 @@ def test_resubmit_while_objection_pending_is_normal_round(tmp_path: Path) -> Non
     db = BrokerDB(tmp_path / "state.db")
     _enable_new_review(db)
     repo = _init_git_repo(tmp_path / "repo")
-    plan = _write_plan(repo, _plan_text(front="这里提到了 plan.md 这个文件。\n\n"))
+    plan = _write_plan(repo, _plan_text(front="这里提到了 plan.md:12 这个位置。\n\n"))
     repo_root = str(repo.resolve())
 
     pr1 = _insert_review(db, repo_root=repo_root, part=1, submitted_path=str(plan))
@@ -831,7 +845,7 @@ def test_implement_and_test_tasks_never_blocked(tmp_path: Path) -> None:
     db = BrokerDB(tmp_path / "state.db")
     _enable_new_review(db)
     repo = _init_git_repo(tmp_path / "repo")
-    plan = _write_plan(repo, _plan_text(front="这里提到了 plan.md 这个文件。\n\n"))
+    plan = _write_plan(repo, _plan_text(front="这里提到了 plan.md:12 这个位置。\n\n"))
     repo_root = str(repo.resolve())
 
     for role in ("implement", "test"):
@@ -925,7 +939,7 @@ def test_program_findings_register_rule_ids_from_table(tmp_path: Path) -> None:
     _enable_new_review(db)
     repo = _init_git_repo(tmp_path / "repo")
     rules_repo = _write_rules_repo(tmp_path)
-    plan = _write_plan(repo, _plan_text(front="这里提到了 plan.md 这个文件。\n\n"))
+    plan = _write_plan(repo, _plan_text(front="这里提到了 plan.md:12 这个位置。\n\n"))
     repo_root = str(repo.resolve())
 
     pr = _insert_review(db, repo_root=repo_root, part=1, submitted_path=str(plan))
@@ -1020,7 +1034,7 @@ def test_submission_gate_does_not_skip_hit_when_rule_book_unreadable(tmp_path: P
     _enable_new_review(db)
     repo = _init_git_repo(tmp_path / "repo")
     rules_repo = _write_rules_repo(tmp_path)
-    plan = _write_plan(repo, _plan_text(front="这里提到了 plan.md 这个文件。\n\n"))
+    plan = _write_plan(repo, _plan_text(front="这里提到了 plan.md:12 这个位置。\n\n"))
     repo_root = str(repo.resolve())
 
     def gate(rules: Path | None) -> ps.SubmissionGateResult:
@@ -1060,5 +1074,5 @@ def test_submission_gate_does_not_skip_hit_when_rule_book_unreadable(tmp_path: P
         assert "02_more.md" in text and "原来的放行没法确认" in text and "规则库读不到" not in text
 
     # 没放行过的命中照常退回，不带这一句。
-    plan.write_text(_plan_text(front="这里提到了 other.md 这个文件。\n\n"), encoding="utf-8")
+    plan.write_text(_plan_text(front="这里提到了 other.md:9 这个位置。\n\n"), encoding="utf-8")
     assert "没法确认" not in gate(None).reason

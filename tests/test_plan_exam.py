@@ -1405,10 +1405,10 @@ MERGE_DAY_PLACEHOLDER = "<合入主分支那天>"
 # 4.11「考什么」那张表：每一路考几道、每道是哪一种（路、题目种类、该抓还是合格）。
 BANK_TABLE = {
     ("program", "previous_draft", "must_catch"): 2,
-    ("program", "violation_kind", "must_catch"): 11,
+    ("program", "violation_kind", "must_catch"): 5,
     ("program", "snapshot_structure", "must_catch"): 3,
     ("program", "current_part1", "qualified"): 1,
-    ("program", "allowed_words", "qualified"): 3,
+    ("program", "allowed_words", "qualified"): 9,
     ("adversary", "previous_draft", "must_catch"): 1,
     ("adversary", "detail_in_chinese", "must_catch"): 3,
     ("adversary", "other_rules", "must_catch"): 4,
@@ -1650,7 +1650,7 @@ def test_hit_positions_match_answers(tmp_path: Path) -> None:
             score = px.score_checker_paper(paper, reply, question)
             assert score.false_positives == (0 if verdict == paper.standard else 1), (paper.paper, verdict)
 
-    # 程序题：在测试进程里直接跑，全过；11 类违规写法各一份，每份只命中它那一类。
+    # 程序题：在测试进程里直接跑，全过；5 类程序检查各一份，每份只命中它那一类。
     out = px.run_program_exam(_db(tmp_path, "bank"), bank, state_dir=tmp_path / "bank", now_fn=Clock())
     assert out["all_passed"] is True and len(out["papers"]) == 20 and out["pending_recheck"] == {}
     kinds_seen: list[str] = []

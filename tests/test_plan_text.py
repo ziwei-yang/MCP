@@ -116,7 +116,7 @@ def test_previous_draft_rejected() -> None:
     assert report.over_limit is True
     assert report.count > pt.PART1_CHAR_LIMIT
     assert len(report.hits) > 100
-    assert {"file_line", "path", "function_call", "command", "cli_flag", "sql", "code_block"} <= {
+    assert {"file_line", "command", "inline_code", "code_block"} <= {
         h.kind for h in report.hits
     }
     assert report.ok is False
@@ -209,24 +209,11 @@ def test_allowed_words_not_flagged(word: str) -> None:
 
 
 VIOLATIONS = [
-    ("filename", "改 README.md 的说明", "README.md"),
-    ("filename", "配置写在config.yaml里", "config.yaml"),
-    ("filename", "忽略 .gitignore 里的条目", ".gitignore"),
     ("file_line", "见 runner.py:718 这一行", "runner.py:718"),
     ("file_line", "见db.py:227-249", "db.py:227-249"),
     ("file_line", "见 plan_review.py:32,261", "plan_review.py:32,261"),
     ("file_line", "见 cli.py#L947", "cli.py#L947"),
-    ("path", "放在 /Users/hft/Proj/mcp 下面", "/Users/hft/Proj/mcp"),
-    ("path", "改 ~/.claude/settings 文件", "~/.claude/settings"),
-    ("path", "跑 ./scripts/run 脚本", "./scripts/run"),
-    ("path", "上一级 ../shared 目录", "../shared"),
-    ("path", "在 src/agent_broker/adapters 里", "src/agent_broker/adapters"),
-    ("path", "在 docs/a/b 里", "docs/a/b"),
-    ("function_call", "调用 foo() 之后", "foo()"),
-    ("function_call", "用 os.path.join(a, b) 拼", "os.path.join(a, b)"),
-    ("function_call", "调用count_chars(text)计数", "count_chars(text)"),
-    ("cli_flag", "加上 --skip-git-repo-check 参数", "--skip-git-repo-check"),
-    ("cli_flag", "带 -B 运行", "-B"),
+    ("file_line", "见独立行号范围 :12-20 这一处", ":12-20"),
     ("command", "运行 git commit 提交", "git commit"),
     ("command", "用 agent-broker run 跑一轮", "agent-broker run"),
     ("command", "$ make build", "$ make build"),
@@ -234,16 +221,12 @@ VIOLATIONS = [
     ("regex", r"数字用 \d+ 表示", r"\d"),
     ("regex", "字母用 [a-z] 表示", "[a-z]"),
     ("regex", "排除用 [^abc] 表示", "[^abc]"),
-    ("code_operator", "当 a == b 时", "=="),
-    ("code_operator", "要求 count >= 3000", ">="),
-    ("code_operator", "两者 x != y", "!="),
-    ("code_operator", "把 fanout=2 写进去", "fanout=2"),
-    ("code_operator", "条件 a && b", "&&"),
-    ("sql", "SELECT id FROM plan_reviews 取最新", "SELECT"),
-    ("sql", "用 BEGIN IMMEDIATE 事务", "BEGIN IMMEDIATE"),
-    ("sql", "执行 insert into t 一行", "insert into"),
+    ("inline_code", "SELECT id FROM plan_reviews 取最新", "SELECT id FROM"),
+    ("inline_code", "用 BEGIN IMMEDIATE 事务", "BEGIN IMMEDIATE"),
+    ("inline_code", "执行 insert into t 一行", "insert into"),
     ("inline_code", "在终端里跑 `$ make build` 看结果", "`$ make build`"),
     ("inline_code", "把配置写成 `notify_enabled = true` 即可", "`notify_enabled = true`"),
+    ("inline_code", "判断条件 `a == b` 成立时触发", "`a == b`"),
 ]
 
 
@@ -267,6 +250,42 @@ ALLOWED_NAMES_AND_INLINE = [
     "`docker`",
     "make sure",
     "go live",
+    # T32a: 单独文件名、不带行号路径、单大写词、独立参数、比较符号/等号、普通 word(x) 不再硬退回。
+    "plan.md",
+    "plan_text.py",
+    "Makefile",
+    ".gitignore",
+    "`config.yaml`",
+    "doc/05_design_principles.md",
+    "wip/xxx/",
+    "/Users/hft/Proj/mcp",
+    "`src/agent_broker/plan_text.py`",
+    "SELECT",
+    "UPDATE",
+    "DELETE",
+    "WHERE",
+    "JOIN",
+    "`SELECT`",
+    "-B",
+    "--worker",
+    "--worker=codex",
+    "`-B`",
+    "`--worker`",
+    "`--worker=codex`",
+    "a <= b",
+    "count >= 3000",
+    "a == b",
+    "x != y",
+    "a::b",
+    "key=val",
+    "`<=`",
+    "`>=`",
+    "`count >= 3000`",
+    "plan(v2)",
+    "notify(text)",
+    "foo()",
+    "`foo()`",
+    "`os.path.join(a, b)`",
 ]
 
 
@@ -275,22 +294,25 @@ def test_names_and_plain_inline_code_allowed(token: str) -> None:
     report = pt.evaluate_part1(make_plan(f"告警和字段 {token} 只是名字，不算技术细节。"))
     assert report.ok is True, (token, report.hits)
     assert report.hits == []
-    assert "underscore_identifier" not in pt.HIT_KINDS
-    assert "camel_identifier" not in pt.HIT_KINDS
+    assert pt.HIT_KINDS == ("code_block", "file_line", "command", "regex", "inline_code")
+    assert set(pt.KIND_LABELS_ZH) == set(pt.HIT_KINDS)
+    assert not hasattr(pt, "strip_code_tokens")
 
 
 @pytest.mark.parametrize(
     "sentence",
     [
-        "调用 `foo()` 之后继续",
-        "调用 `os.path.join(a, b)` 拼接",
-        "改 `src/agent_broker/plan_text.py` 的规则",
-        "改 `config.yaml` 里的配置",
+        "见 `foo.py:12` 的位置",
         "运行 `git status` 查看改动",
         "在终端跑 `$ make build` 构建",
         "把参数设成 `fanout=2`",
         "把开关写成 `notify_enabled = true`",
         "判断条件 `a == b` 成立时触发",
+        "判断条件 `a != b` 成立时触发",
+        "条件 `a && b` 或 `a || b`",
+        "引用 `std::move` 写法",
+        "执行 `SELECT id FROM t` 取数",
+        r"匹配 `\d+` 数字",
         "跑 `make test` 看结果",
         "跑 `cmake .` 生成构建目录",
         "跑 `ninja all` 编译",
@@ -338,11 +360,11 @@ def test_unclosed_code_block_still_flagged() -> None:
 
 
 def test_table_cells_checked_with_line_numbers() -> None:
-    table = "| 做法 | 结论 |\n|---|---|\n| 写清目的 | 采用 |\n| 改 a.py 的逻辑 | 不采用 |\n|  | 空格子 |"
+    table = "| 做法 | 结论 |\n|---|---|\n| 写清目的 | 采用 |\n| 改 a.py:12 的逻辑 | 不采用 |\n|  | 空格子 |"
     text = make_plan(table)
     hits = pt.check_part1(text)
-    assert [(h.kind, h.token) for h in hits] == [("filename", "a.py")]
-    assert hits[0].line_no == text.split("\n").index("| 改 a.py 的逻辑 | 不采用 |") + 1
+    assert [(h.kind, h.token) for h in hits] == [("file_line", "a.py:12")]
+    assert hits[0].line_no == text.split("\n").index("| 改 a.py:12 的逻辑 | 不采用 |") + 1
 
 
 def test_chinese_only_technical_detail_not_detectable() -> None:
@@ -354,17 +376,18 @@ def test_chinese_only_technical_detail_not_detectable() -> None:
 def test_mixed_chinese_english_and_fullwidth() -> None:
     text = make_plan("用Opus和GLM两路审核，ＡＢ测试也行，第１步先做。")
     assert pt.check_part1(text) == []
-    # Full-width spelled file name is still a file name after width folding.
-    assert "filename" in kinds(make_plan("改 ｃｏｎｆｉｇ．ｙａｍｌ 的值"))
+    # Full-width spelled file:line is still caught after width folding.
+    assert "file_line" in kinds(make_plan("见 ｃｏｎｆｉｇ．ｙａｍｌ:12 的值"))
+    assert "file_line" in kinds(make_plan("见 ｃｏｎｆｉｇ．ｙａｍｌ：１２ 的值"))
 
 
 def test_hit_paragraph_hash_locates_paragraph() -> None:
-    text = make_plan("第一段没有问题。\n\n第二段改 a.py 的逻辑，\n还有第二行。\n\n- 列表项提到 b.py\n- 另一项")
+    text = make_plan("第一段没有问题。\n\n第二段改 a.py:10 的逻辑，\n还有第二行。\n\n- 列表项提到 b.py:20\n- 另一项")
     hits = {h.token: h for h in pt.check_part1(text)}
-    para = "第二段改 a.py 的逻辑，\n还有第二行。"
-    item = "- 列表项提到 b.py"
-    assert hits["a.py"].paragraph_hash == hashlib.sha256(para.encode("utf-8")).hexdigest()
-    assert hits["b.py"].paragraph_hash == hashlib.sha256(item.encode("utf-8")).hexdigest()
+    para = "第二段改 a.py:10 的逻辑，\n还有第二行。"
+    item = "- 列表项提到 b.py:20"
+    assert hits["a.py:10"].paragraph_hash == hashlib.sha256(para.encode("utf-8")).hexdigest()
+    assert hits["b.py:20"].paragraph_hash == hashlib.sha256(item.encode("utf-8")).hexdigest()
     # Same word in an unchanged paragraph keeps its hash after unrelated edits elsewhere.
     edited = text.replace("第一段没有问题。", "第一段改过了。")
     assert {h.paragraph_hash for h in pt.check_part1(edited)} == {h.paragraph_hash for h in hits.values()}
@@ -536,14 +559,14 @@ def test_cli_plan_count_current_plan_fixture(capsys: pytest.CaptureFixture[str])
 def test_cli_plan_check_pass_and_reject(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     code, payload, line = _run_cli(capsys, "plan-check", str(FIXTURE))
     assert code == 0 and payload["ok"] is True and payload["hits"] == []
-    assert line.startswith("通过")
+    assert line.startswith("通过") and "没有带行号的文件位置、代码、命令或正则" in line
 
     bad = tmp_path / "bad.md"
     bad.write_text(make_plan("改 runner.py:718 的逻辑。"), encoding="utf-8")
     code, payload, line = _run_cli(capsys, "plan-check", str(bad))
     assert code == 1 and payload["ok"] is False
     assert payload["hits"][0]["kind"] == "file_line" and payload["hits"][0]["line_no"] == 7
-    assert line.startswith("退回")
+    assert line.startswith("退回") and "带行号的文件位置、代码、命令或正则" in line
 
     long = tmp_path / "long.md"
     long.write_text(make_plan("字" * 3100), encoding="utf-8")

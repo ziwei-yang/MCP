@@ -58,7 +58,6 @@ ASK_MAX_CHARS = 3800
 OVER_LIMIT_PREFIX = "字数超限｜"
 _LOGIC_KINDS = (pl.KIND_P0, pl.KIND_P1)
 _PENDING = (pr.OBJECTION_STATUS_PENDING, pr.OBJECTION_STATUS_TO_USER)
-_DETAIL_PLACEHOLDER = "（略）"
 _PART2_REFUSED = "第 2 部分走两路，没有异议这一步"
 
 
@@ -374,10 +373,9 @@ def original_statement(finding: Mapping[str, Any]) -> str:
 
 
 def plain_sentence(text: Any, *, limit: int = 120) -> str:
-    """一句不带实现细节的话：文件名、命令、代码样的词略去，只留第一句。"""
+    """取第一行非空文字并整理空白，保留原文不删词。"""
     first = next((line.strip() for line in str(text or "").splitlines() if line.strip()), "")
-    cleaned, _tokens = plan_text.strip_code_tokens(first, _DETAIL_PLACEHOLDER)
-    return _one_line(cleaned)[:limit]
+    return _one_line(first)[:limit]
 
 
 def reviewer_plain(finding: Mapping[str, Any]) -> str:
@@ -671,13 +669,6 @@ def _refusal(
     template = recheck_template(finding)
     if not plain:
         return "理由文件是空的：第一行写一句大白话说清你为什么不同意，后面写详细理由"
-    _cleaned, tokens = plan_text.strip_code_tokens(plain, _DETAIL_PLACEHOLDER)
-    if tokens:
-        return (
-            "理由文件第一行要交给使用者看，请改成一句不带实现细节的大白话（现在里面有："
-            + "、".join(tokens[:5])
-            + "）"
-        )
     latest = _latest_objection(db, fid)
     if latest is not None and str(latest["status"]) in _PENDING:
         return f"这条问题已经有一条异议在等（{latest['status']}），不另记一条"

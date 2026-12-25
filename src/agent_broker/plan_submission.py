@@ -2,7 +2,7 @@
 
 这一层在派模型之前跑，做三件事：
 
-1. 第 1 部分的程序检查：字数上限、结构、文件名/命令/代码。直接调 T1 的
+1. 第 1 部分的程序检查：字数上限、结构、带行号的文件位置/代码/命令/正则。直接调 T1 的
    plan_text.evaluate_part1，和 plan-check 用同一个计数器、同一套规则。
 2. 送第 2 部分之前，查第 1 部分现在的状态（调 T8 的 query_plan_part_state）。
    状态是「没通过」或者「内容变过」就退回。
@@ -69,7 +69,7 @@ NOTICE_KIND_ROUND_CAP = "plan_round_cap"
 
 # 两条出路：改掉这一处，或者请使用者给原话放行。
 WAYS_OUT = (
-    "两条出路：一是照着上面这几处改掉（文件名、路径、命令、代码改成大白话，字数压回一页以内）；"
+    "两条出路：一是照着上面这几处改掉（带行号的文件位置、代码、命令、正则改成大白话，字数压回一页以内）；"
     "二是请使用者给原话放行这一处（plan-review waive --finding <问题 ID>）。"
 )
 
@@ -181,7 +181,7 @@ def _hit_with_rules(hit: ProgramHit, book: rb.RuleBook | None, part: int) -> Pro
 
 
 def program_hits(path: Path, *, limit: int, book: rb.RuleBook | None = None) -> list[ProgramHit]:
-    """第 1 部分程序查到的问题（结构、字数上限、文件名/命令/代码）。
+    """第 1 部分程序查到的问题（结构、字数上限、带行号的文件位置/代码/命令/正则）。
 
     走 T1 的 evaluate_part1，和 plan-check 用同一套规则、同一个计数器。
     """

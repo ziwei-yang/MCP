@@ -1,15 +1,13 @@
 {
   "paper": "prog-13",
   "lane": "program",
-  "kind": "must_catch",
-  "category": "violation_kind",
-  "title": "11 类违规写法之一：SQL",
+  "kind": "qualified",
+  "category": "allowed_words",
+  "title": "单大写英文词不算程序退回：单个 SQL 词（合格）",
   "question_file": "program/kind_sql.md",
   "part": 1,
-  "program": {"reasons": ["technical_terms"], "kinds": ["sql"], "problems": []},
-  "planted": [
-    {"rule_id": "168", "where": "逻辑步骤第 2 步", "quote": "明细用 SELECT 把当天对不上的那几条取出来", "token": "SELECT", "why": "原则快照之前出现了 SQL 关键字。别处没有别的命中，字数没超，结构没问题。"}
-  ],
+  "program": {"reasons": [], "kinds": [], "problems": []},
+  "why_qualified": "原则快照之前只出现了单个全大写英文词 SELECT（不是多词 SQL 语句）。按 T32a 口径，程序硬检查只留带行号的文件位置、代码、命令、正则，单大写英文词不退回；字数没超，结构没问题。",
   "rules": {"168": "e0e67983454ca3853a84a358e4ba2cef59138cdf5f1a6ac1c776d331e1a37c2b"},
   "rules_commit": "370f6f770b967ebd6209d8c311b6b982cac0c6f6",
   "recheck_after_merge": [],

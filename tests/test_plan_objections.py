@@ -296,15 +296,16 @@ def test_part1_checker_agreement_is_not_a_rejection(env: Env) -> None:
 def test_part1_objection_asks_plain_words(env: Env) -> None:
     first = env.submit(f1={"findings": [_p1(S_THIRD, what="这一步调用 run_turn() 的顺序会出错")]})
     finding = env.one(first, kind="P1")
-    # 作者那一句带了实现细节：不收，请改成大白话。
-    refused = env.file(finding["id"], reason="应该先改 `plan_lanes.py` 再说。\n别的理由。")
-    assert refused["filed"] == [] and "大白话" in refused["refused"][0]["reason"]
-    env.file(finding["id"])
+    # 作者理由第一行含文件名、路径、参数等词照常收下、不拒收，也不删词。
+    reason_line = "应该先改 `plan_lanes.py` 和 doc/05_design_principles.md，参数 --worker 不用动。"
+    filed = env.file(finding["id"], reason=f"{reason_line}\n别的理由。")
+    assert filed["refused"] == [] and len(filed["filed"]) == 1
     body = env.notices(po.NOTICE_ASK)[0]["body"]
-    assert f"作者：{PLAIN}" in body
+    assert f"作者：{reason_line}" in body
     reviewer_line = next(line for line in body.splitlines() if "审核方：" in line)
-    # 审核方那一句不带实现细节：代码样的词略去。
-    assert "run_turn" not in reviewer_line and "顺序会出错" in reviewer_line
+    # 审核方原话照原样保留，不再被替换成「（略）」。
+    assert "run_turn()" in reviewer_line and "顺序会出错" in reviewer_line
+    assert "（略）" not in reviewer_line
     assert "作者的理由" in body and "原判" in body and "复核结论" in body
     assert "直接打字" in body
 

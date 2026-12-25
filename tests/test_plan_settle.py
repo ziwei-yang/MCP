@@ -1045,7 +1045,7 @@ def test_incomplete_round_not_counted(flow: Flow) -> None:
     rejected = flow.submit(adv={57: S_BAD}, prompt="请审。")
     assert (rejected["status"], rejected["round_no"], rejected["counts_round"]) == ("not_converged", 1, 1)
     # 程序退回的也不算一轮。
-    flow.write(_plan_text(purpose=(S_BAD, "这一句里夹了一个文件名 `main.py` 进来。")))
+    flow.write(_plan_text(purpose=(S_BAD, "这一句里夹了一个带行号的位置 `main.py:12` 进来。")))
     program = flow.submit()
     assert program["status"] == "precheck_rejected"
     assert program["counts_round"] is None
@@ -1269,7 +1269,7 @@ def test_same_place_function_shared_with_precheck(flow: Flow, monkeypatch: pytes
         return real(x, y)
 
     monkeypatch.setattr(pt, "same_place", _spy)
-    flow.write(_plan_text(purpose=(S_BAD, "这一句里夹了一个文件名 `main.py` 进来。")))
+    flow.write(_plan_text(purpose=(S_BAD, "这一句里夹了一个带行号的位置 `main.py:12` 进来。")))
     rejected = flow.submit()
     assert rejected["status"] == "precheck_rejected"
     hit = flow.one(rejected)
@@ -1287,7 +1287,7 @@ def test_same_place_function_shared_with_precheck(flow: Flow, monkeypatch: pytes
 
 def test_precheck_decision_void_when_rule_text_changed(flow: Flow) -> None:
     """程序退回的那一处已放行，后来规则正文改了、还没重新确认：不再算已放行。"""
-    flow.write(_plan_text(purpose=(S_BAD, "这一句里夹了一个文件名 `main.py` 进来。")))
+    flow.write(_plan_text(purpose=(S_BAD, "这一句里夹了一个带行号的位置 `main.py:12` 进来。")))
     rejected = flow.submit()
     hit = flow.one(rejected)
     with flow.db.immediate() as conn:

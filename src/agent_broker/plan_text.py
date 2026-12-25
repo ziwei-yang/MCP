@@ -1,4 +1,4 @@
-"""Plan text tools: split a plan, count Part 1 words, flag file names / commands / code.
+"""Plan text tools: split a plan, count Part 1 words, flag file:line / code / commands / regex.
 
 Pure functions only (no DB, no config). Used by the ``plan-count`` / ``plan-check`` CLI and,
 later, by the plan-review submission gate, so authors, the program and reviewers all share
@@ -303,15 +303,9 @@ class Hit:
 
 KIND_LABELS_ZH: dict[str, str] = {
     "code_block": "代码块",
-    "file_line": "带行号的文件名",
-    "path": "路径",
-    "filename": "文件名",
-    "sql": "SQL",
+    "file_line": "带行号的文件位置",
     "command": "命令",
-    "cli_flag": "命令行参数",
-    "function_call": "函数调用",
     "regex": "正则",
-    "code_operator": "代码运算",
     "inline_code": "行内代码",
 }
 HIT_KINDS: tuple[str, ...] = tuple(KIND_LABELS_ZH)
@@ -322,9 +316,6 @@ _EXT = (
     "rb|php|pl|lua|sql|db|sqlite|sqlite3|log|txt|csv|tsv|xml|html|htm|css|scss|proto|plist|"
     "patch|diff|gz|tgz|tar|zip|whl|so|dylib|dll|exe"
 )
-_FILENAME_EXCEPTIONS = frozenset(
-    w.lower() for w in ("Node.js", "Vue.js", "Next.js", "Nuxt.js", "React.js", "Three.js", "D3.js", "Express.js")
-)
 _PROGRAMS = (
     "git|python|python3|pip|pip3|uv|uvx|pytest|npm|npx|pnpm|yarn|node|deno|bun|cargo|rustc|gcc|clang|"
     "docker|kubectl|helm|ssh|scp|rsync|curl|wget|ls|grep|rg|sed|awk|rm|cp|mv|mkdir|rmdir|chmod|"
@@ -334,7 +325,8 @@ _PROGRAMS = (
 
 _A = re.ASCII
 # 按顺序匹配：同一行里区间重叠时，排前面的规则生效。
-# 单独出现的名字（下划线、驼峰等）不再算技术细节；反引号里只有命中下面这些真正的技术细节才算。
+# 程序硬检查只保留四类：带行号的文件位置、代码（代码块／行内代码／多词 SQL 语句）、命令、正则；
+# 单独文件名、不带行号的路径、名字本身、独立参数、比较符号、普通 word(x) 不再硬退回。
 _CONTENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "file_line",
@@ -345,30 +337,9 @@ _CONTENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
-        "path",
+        "_sql_stmt",
         re.compile(
-            r"(?:(?<![A-Za-z0-9_.~/-])(?:~/|\./|\.\./|/)[A-Za-z0-9_.~-][A-Za-z0-9_.~/-]*"
-            r"|(?<![A-Za-z0-9_./-])[a-z][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_.-]+){2,}/?"
-            r"|(?<![A-Za-z0-9_./-])[A-Za-z0-9.-]*_[A-Za-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)+/?"
-            r"|(?<![A-Za-z0-9_./-])[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*/[A-Za-z0-9.-]*_[A-Za-z0-9_.-]*)",
-            _A,
-        ),
-    ),
-    (
-        "filename",
-        re.compile(
-            rf"(?<![A-Za-z0-9_.-])[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:{_EXT})(?![A-Za-z0-9_])"
-            r"|(?<![A-Za-z0-9_.-])\.(?:gitignore|gitmodules|gitattributes|env|venv|bashrc|zshrc|bash_profile|"
-            r"profile|editorconfig|dockerignore|npmrc|pypirc)(?![A-Za-z0-9_])"
-            r"|(?<![A-Za-z0-9_.-])(?:Makefile|Dockerfile|Justfile|Procfile)(?![A-Za-z0-9_])",
-            _A | re.IGNORECASE,
-        ),
-    ),
-    (
-        "sql",
-        re.compile(
-            r"(?<![A-Za-z0-9_])(?:SELECT|INSERT|UPDATE|DELETE|WHERE|JOIN|PRAGMA|VACUUM)(?![A-Za-z0-9_])"
-            r"|(?i:(?<![A-Za-z0-9_])(?:select\s+[A-Za-z0-9_*,.\s]+?\s+from|insert\s+into|delete\s+from|"
+            r"(?i:(?<![A-Za-z0-9_])(?:select\s+[A-Za-z0-9_*,.\s]+?\s+from|insert\s+into|delete\s+from|"
             r"create\s+(?:unique\s+)?(?:table|index)|alter\s+table|drop\s+(?:table|index)|"
             r"begin\s+(?:immediate|exclusive|transaction)|order\s+by|group\s+by)(?![A-Za-z0-9_]))",
             _A,
@@ -379,21 +350,6 @@ _CONTENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"^\s*\$\s+\S.*$"
             rf"|(?<![A-Za-z0-9_./-])(?:{_PROGRAMS})[ \t]+[A-Za-z\-./~$<\"'][^\s，。；、）)`]*",
-            _A,
-        ),
-    ),
-    (
-        "cli_flag",
-        re.compile(
-            r"(?<![A-Za-z0-9_./=-])(?:--[A-Za-z][A-Za-z0-9-]*(?:=\S+)?|-[A-Za-z]{1,3})(?![A-Za-z0-9_-])",
-            _A,
-        ),
-    ),
-    (
-        "function_call",
-        re.compile(
-            r"(?<![A-Za-z0-9_.])(?:[a-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)"
-            r"\([^()\n]{0,120}\)",
             _A,
         ),
     ),
@@ -409,22 +365,19 @@ _CONTENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             _A,
         ),
     ),
-    (
-        "code_operator",
-        re.compile(
-            r"==|!=|<=|>=|&&|\|\||:=|\+=|-=|(?<![Cc+])\+\+|::|>>|<<"
-            r"|(?<![A-Za-z0-9_.])[a-z_][A-Za-z0-9_.]*=[A-Za-z0-9_\"'\[{][^\s，。；、）)`]*",
-            _A,
-        ),
-    ),
 )
 _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     *_CONTENT_RULES,
     ("inline_code", re.compile(r"(`+)[^`\n]+?\1")),
 )
-# 反引号里带空格的赋值（例如 `x = 1`），外面不按这条判，避免误伤普通正文。
+# 反引号里的赋值（例如 `x = 1` / `fanout=2`），排除 `--flag=val` 这类独立参数，外面不按这条判。
 _INLINE_ASSIGN_RE = re.compile(
-    r"(?<![A-Za-z0-9_.])[A-Za-z_][A-Za-z0-9_.]*\s*=\s*[A-Za-z0-9_\"'\[{]",
+    r"(?<![A-Za-z0-9_.-])[A-Za-z_][A-Za-z0-9_.]*\s*=\s*[A-Za-z0-9_\"'\[{]",
+    _A,
+)
+# 仅供反引号内使用的代码运算符（只含 == / != / && / || / ::，不含 <= / >=）。
+_INLINE_OPERATOR_RE = re.compile(
+    r"==|!=|&&|\|\||::",
     _A,
 )
 # 只在反引号里按命令判的构建／运行类程序名（裸文字里的 make、go 是普通英文词，不放进 _PROGRAMS）。
@@ -445,10 +398,10 @@ def _unwrap_inline_code(token: str) -> str:
 
 
 def _inline_code_has_detail(inner: str) -> bool:
-    """反引号里的内容本身命中上面任一类技术细节（或赋值、反引号内构建/运行命令）时才算。"""
+    """反引号里的内容本身含带行号位置、命令、正则、赋值、代码运算符或多词 SQL 语句时才算。"""
     if not inner:
         return False
-    if _INLINE_ASSIGN_RE.search(inner) or _INLINE_COMMAND_RE.search(inner):
+    if _INLINE_ASSIGN_RE.search(inner) or _INLINE_OPERATOR_RE.search(inner) or _INLINE_COMMAND_RE.search(inner):
         return True
     for kind, pattern in _CONTENT_RULES:
         for m in pattern.finditer(inner):
@@ -459,15 +412,6 @@ def _inline_code_has_detail(inner: str) -> bool:
 
 
 def _accept(kind: str, token: str, line: str) -> bool:
-    if kind == "filename":
-        return token.lower() not in _FILENAME_EXCEPTIONS
-    if kind == "function_call":
-        inner = token[token.index("(") + 1 : -1]
-        if inner in ("s", "es"):  # English plural like bug(s)
-            return False
-        return not any(_is_han(ord(c)) for c in inner)
-    if kind == "code_operator" and token == "||":
-        return not _TABLE_ROW_RE.match(line)
     if kind == "inline_code":
         return _inline_code_has_detail(_unwrap_inline_code(token))
     return True
@@ -515,7 +459,7 @@ def _unit_hash(lay: _Layout, unit: tuple[int, int]) -> str:
 
 
 def check_part1(text: str) -> list[Hit]:
-    """Flag file names, paths, commands and code in everything before the snapshot heading."""
+    """Flag file:line, code, commands and regex in everything before the snapshot heading."""
     _parts, lay, (front_end, *_rest), _status = _split(text)
     units = _paragraph_units(lay, front_end)
     unit_of: dict[int, tuple[int, int]] = {}
@@ -545,33 +489,11 @@ def check_part1(text: str) -> list[Hit]:
                 if any(s < te and ts < e for ts, te in taken):
                     continue
                 taken.append((s, e))
-                hits.append(Hit(kind, i + 1, token, _unit_hash(lay, unit_of[i])))
+                hit_kind = "inline_code" if kind == "_sql_stmt" else kind
+                hits.append(Hit(hit_kind, i + 1, token, _unit_hash(lay, unit_of[i])))
         i += 1
     hits.sort(key=lambda h: (h.line_no, HIT_KINDS.index(h.kind)))
     return hits
-
-
-def strip_code_tokens(line: str, placeholder: str = "") -> tuple[str, list[str]]:
-    """一行文字里的文件名、路径、命令、代码样的词：（换成占位以后的这一行, 找到的词）。
-
-    用的是 check_part1 那一套规则；异议询问里那一句大白话带没带实现细节靠它看（4.10）。
-    """
-    text = unicodedata.normalize("NFKC", str(line or ""))
-    taken: list[tuple[int, int]] = []
-    for kind, pattern in _RULES:
-        for m in pattern.finditer(text):
-            s, e = m.span()
-            token = m.group(0).strip()
-            if not token or not _accept(kind, token, text):
-                continue
-            if any(s < te and ts < e for ts, te in taken):
-                continue
-            taken.append((s, e))
-    taken.sort()
-    tokens = [text[s:e].strip() for s, e in taken]
-    for s, e in reversed(taken):
-        text = text[:s] + placeholder + text[e:]
-    return text, tokens
 
 
 # ---------------------------------------------------------------- report
@@ -605,7 +527,7 @@ class Part1Report:
     def conclusion_zh(self) -> str:
         words = f"原则快照之前 {self.count} 字（上限 {self.limit}）"
         if self.ok:
-            return f"通过：{words}，没有文件名、命令或代码。"
+            return f"通过：{words}，没有带行号的文件位置、代码、命令或正则。"
         bits = []
         if self.problems:
             bits.append("结构不对：" + "；".join(PROBLEM_MESSAGES_ZH[p] for p in self.problems))
@@ -616,7 +538,7 @@ class Part1Report:
             for h in self.hits:
                 by_kind[h.kind] = by_kind.get(h.kind, 0) + 1
             detail = "、".join(f"{KIND_LABELS_ZH[k]} {n}" for k, n in by_kind.items())
-            bits.append(f"出现 {len(self.hits)} 处文件名、命令或代码（{detail}）")
+            bits.append(f"出现 {len(self.hits)} 处带行号的文件位置、代码、命令或正则（{detail}）")
         return "退回：" + "；".join(bits) + "。"
 
     def to_dict(self) -> dict[str, Any]:

@@ -1,15 +1,13 @@
 {
   "paper": "prog-08",
   "lane": "program",
-  "kind": "must_catch",
-  "category": "violation_kind",
-  "title": "11 类违规写法之一：函数调用",
+  "kind": "qualified",
+  "category": "allowed_words",
+  "title": "普通 word(x) 不算程序退回：函数调用写法（合格）",
   "question_file": "program/kind_function_call.md",
   "part": 1,
-  "program": {"reasons": ["technical_terms"], "kinds": ["function_call"], "problems": []},
-  "planted": [
-    {"rule_id": "168", "where": "逻辑步骤第 2 步", "quote": "核对一结束就调用 notify(text) 把这段话发出去", "token": "notify(text)", "why": "原则快照之前出现了函数调用。别处没有别的命中，字数没超，结构没问题。"}
-  ],
+  "program": {"reasons": [], "kinds": [], "problems": []},
+  "why_qualified": "原则快照之前只出现了普通 word(x) 写法 notify(text)。按 T32a 口径，程序硬检查只留带行号的文件位置、代码、命令、正则，普通 word(x) 不退回；字数没超，结构没问题。",
   "rules": {"168": "e0e67983454ca3853a84a358e4ba2cef59138cdf5f1a6ac1c776d331e1a37c2b"},
   "rules_commit": "370f6f770b967ebd6209d8c311b6b982cac0c6f6",
   "recheck_after_merge": [],

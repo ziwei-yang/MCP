@@ -538,7 +538,7 @@ def _program_check_violated(check: str, facts: Mapping[str, Any]) -> str:
     if check == "one_page" and bool(facts.get(FACT_OVER_LIMIT)):
         return f"程序数出来第 1 部分 {facts.get(FACT_CHAR_COUNT)} 字，超过上限 {facts.get(FACT_CHAR_LIMIT)}"
     if check == "no_code_tokens" and int(facts.get(FACT_CODE_TOKEN_COUNT) or 0) > 0:
-        return f"程序查出版本快照之前有 {facts.get(FACT_CODE_TOKEN_COUNT)} 处文件名、命令或代码"
+        return f"程序查出版本快照之前有 {facts.get(FACT_CODE_TOKEN_COUNT)} 处带行号的文件位置、代码、命令或正则"
     if check == "snapshot_present" and not bool(facts.get(FACT_SNAPSHOT_PRESENT)):
         return "程序查出版本里没有原则快照"
     return ""
