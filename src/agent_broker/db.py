@@ -3267,9 +3267,9 @@ class BrokerDB:
         if not content_sha256 or not rules_commit or not taskbook_version:
             return []
         with self.readonly() as conn:
-            # An incomplete round that was followed by a round judged with all
-            # three lanes is over: resubmitting the same content after a "not
-            # passed" means all three lanes look again (plan 4.9).
+            # An incomplete round that was followed by a judged multi-lane round
+            # is over: resubmitting the same content after a "not passed" means
+            # the required lanes look again (plan 4.9).
             rows = conn.execute(
                 "SELECT * FROM plan_reviews r WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
                 "AND status='lanes_incomplete' AND NOT EXISTS ("
@@ -3466,12 +3466,12 @@ class BrokerDB:
         primary_worker_info: dict[str, Any] | None = None,
         now: float | None = None,
     ) -> dict[str, Any] | None:
-        """Close one round of the three-lane review in one transaction (plan 4.9).
+        """Close one round of the multi-lane review in one transaction (plan 4.9).
 
         The round number is counted here, inside the transaction that writes it:
-        only a round with three valid lanes that did not pass adds one; a missing
-        lane, an advisory review and a program rejection never do; a pass resets
-        the count. At the cap the round ends as needs_user.
+        only a complete round (required lanes valid) that did not pass adds one;
+        a missing required lane, an advisory review and a program rejection never
+        do; a pass resets the count. At the cap the round ends as needs_user.
 
         build(status, round_no, counts_round, cap, plan_scale) returns
         (PlanReviewSettlement, summary dict, user notice).

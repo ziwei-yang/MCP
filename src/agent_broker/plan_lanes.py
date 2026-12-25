@@ -1948,10 +1948,11 @@ def judge_finding(
 
 
 def judge_round(inp: JudgeInput) -> RoundJudgment:
-    """一轮算不算通过（4.9 第一段）。
+    """一轮算不算通过（4.9 第一段、T31）。
 
-    要同时满足：三路都有效；没有一条必须改的意见照表挡着（两路正向的 P0、P1 也是必须改
-    的意见，照表判成不挡的已定、已放行不计在里面）；原文件和送审时一致。
+    要同时满足：必跑的路都有效（反方有效、正向一路或两路有效）；没有一条必须改的意见照表
+    挡着（正向各路的 P0、P1 也是必须改的意见，照表判成不挡的已定、已放行不计在里面）；
+    原文件和送审时一致。
     """
     decided = [
         view
@@ -1971,7 +1972,14 @@ def judge_round(inp: JudgeInput) -> RoundJudgment:
 
     codes = tuple(code for code in BLOCK_CODE_ORDER if code in counts)
     if not codes:
-        return RoundJudgment(True, (), "三路都跑完，没有必须改的问题挡着", items)
+        valid_fwds = sum(
+            1 for lane in ("forward1", "forward2")
+            if lane in inp.lanes and inp.lanes[lane][0]
+        )
+        has_adv = "adversary" in inp.lanes and inp.lanes["adversary"][0]
+        if valid_fwds == 1 and has_adv:
+            return RoundJudgment(True, (), "多路正反审核跑完（正向一路、反方一路），没有必须改的问题挡着", items)
+        return RoundJudgment(True, (), "多路正反审核都跑完，没有必须改的问题挡着", items)
     parts = []
     for code in codes:
         text = BLOCK_REASONS_ZH[code]

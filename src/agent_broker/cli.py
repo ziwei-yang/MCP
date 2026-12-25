@@ -624,7 +624,7 @@ def _cmd_plan_review(ns: argparse.Namespace) -> int:
             _print_pending_objections(pending)
             return 0
         if not reviews:
-            print("没有正在跑的三路审核。")
+            print("没有正在跑的多路正反审核。")
             print("\n".join(overview["lines"]))
             return 0
     if getattr(ns, "as_json", False):
@@ -634,7 +634,7 @@ def _cmd_plan_review(ns: argparse.Namespace) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     if not reviews:
-        print("这份计划没有三路审核记录。" if plan else "没有正在跑的三路审核。")
+        print("这份计划没有多路正反审核记录。" if plan else "没有正在跑的多路正反审核。")
         _print_pending_objections(pending)
         return 0
     for rv in reviews:
@@ -653,9 +653,13 @@ def _cmd_plan_review(ns: argparse.Namespace) -> int:
                 f"（{ln.get('model_family') or '?'}），子任务 {ln.get('child_task_id') or '-'}{tail}"
             )
         seen = {str(ln["lane"]) for ln in rv["lanes"]}
+        settled = str(rv.get("status") or "") in ("converged", "not_converged", "needs_user")
         for lane in ("forward1", "forward2", "adversary"):
             if lane not in seen:
-                print(f"  {lane} {_LANE_LABELS_ZH[lane]}：还没有记录")
+                if settled and lane in ("forward1", "forward2"):
+                    print(f"  {lane} {_LANE_LABELS_ZH[lane]}：未派（本轮正向只跑了一路）")
+                else:
+                    print(f"  {lane} {_LANE_LABELS_ZH[lane]}：还没有记录")
         print(f"  被换下 {int(rv.get('replaced_lanes') or 0)} 路")
     _print_pending_objections(pending)
     if overview is not None and overview["lines"]:
@@ -1481,8 +1485,8 @@ def main(argv: list[str] | None = None) -> int:
         choices=("legacy", "triple"),
         default=None,
         help=(
-            "How Part 1 of every plan is reviewed: legacy (two lanes) or triple (three lanes); "
-            "Part 2 and code reviews always run two lanes"
+            "How Part 1 of every plan is reviewed: legacy (two lanes) or triple "
+            "(multi-lane forward/adversary review); Part 2 and code reviews always run two lanes"
         ),
     )
     p_pg.add_argument(
@@ -1496,7 +1500,7 @@ def main(argv: list[str] | None = None) -> int:
     p_prv = sub.add_parser(
         "plan-review",
         help=(
-            "Three-lane plan review: status shows the state of each lane (read-only); "
+            "Multi-lane forward/adversary plan review (Part 1): status shows the state of each lane (read-only); "
             "notice prints one notice in full (read-only); "
             "object, waive, continue and decide write the DB "
             "(object starts a re-check; waive and decide start a model check of the user's own words)"
@@ -1505,7 +1509,7 @@ def main(argv: list[str] | None = None) -> int:
     p_prv.add_argument("action", choices=("status", "notice", "object", "decide", "waive", "continue"))
     p_prv.add_argument("--id", dest="notice_id", type=int, default=None, help="Notice ID (notice)")
     p_prv.add_argument(
-        "--plan", dest="plan", default=None, help="Plan path; without it, list the three-lane reviews still running"
+        "--plan", dest="plan", default=None, help="Plan path; without it, list the Part 1 multi-lane reviews still running"
     )
     p_prv.add_argument("--finding", dest="finding", action="append", default=None, help="Finding ID (object / decide / waive)")
     p_prv.add_argument(

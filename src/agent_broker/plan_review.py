@@ -2203,9 +2203,9 @@ def exam_lane_status(
     *,
     state_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """启用前的考试与能用名单检查（P27、第 1 部分 12 步）。
+    """启用前的考试与能用名单检查（P27、P30、第 1 部分 12 步）。
 
-    只看两条：程序题全过；使用者定的能用名单里除 Fable 外排得出三个不同家族。
+    启用前考试这边只卡程序题全过；能用名单与排布如实返回供展示，不再要求凑齐三家模型。
     """
     from agent_broker import plan_exam
 
@@ -2228,9 +2228,9 @@ def check_triple_enable_preconditions(
     settings: "PlanReviewSettings",
     state_dir: Path | str | None = None,
 ) -> TripleEnableCheck:
-    """启用新审核前要满足的条件：规则库读得全、检查表定稿；程序题全过；能用名单除 Fable 外排得出三路。
+    """启用多路正反审核前要满足的三项条件：规则库完整可读无 problems、检查表已定稿、程序题全过。
 
-    按 P27 口径，不再要求任何模型的题库成绩或误判限度。
+    按 P27 与 P30 口径，不要求模型题库成绩或误判限度，也不再要求能用名单凑齐三家模型。
     """
     blockers: list[str] = []
     if rules_repo is None:

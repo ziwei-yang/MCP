@@ -391,6 +391,7 @@ def _fake_child_runner(
     svc: BrokerService,
     monkeypatch: pytest.MonkeyPatch,
     spawned: list[tuple[str, str]],
+    on_before_run: Any = None,
 ) -> None:
     """Run the lane children in this process instead of starting real processes."""
     orig_popen = subprocess.Popen
@@ -406,6 +407,8 @@ def _fake_child_runner(
                 ).fetchone()
             lane = str(row["review_lane"]) if row and row["review_lane"] else ""
             spawned.append((lane, wid))
+            if on_before_run is not None:
+                on_before_run(lane, wid)
             svc.run_turn(child_tid, child_turn, worker=wid)
 
         def poll(self) -> int:
@@ -521,18 +524,18 @@ def test_quota_error_tries_other_account_first(
 def test_all_families_tried_stops_with_notice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """When no family is left, the round stops and the user is told (plan 4.7)."""
-    behavior = {
-        "opus_acc01": {"ok": True, "reply": OK_REPLY},
-        "neo_acc01": {"ok": True, "reply": OK_REPLY},
-        "minimax_acc01": {"ok": False, "summary": "超时了", "error_code": "timeout"},
-        "glm_acc01": {"ok": False, "summary": "超时了", "error_code": "timeout"},
-        "deepseek_acc01": {"ok": False, "summary": "超时了", "error_code": "timeout"},
-        "codex_acc01": {"ok": False, "summary": "超时了", "error_code": "timeout"},
-    }
+    """When adversary fails on every available model, the round stops and the user is told (plan 4.7, T31)."""
+    behavior: dict[str, dict[str, Any]] = {}
     svc, repo, plan, _ = _setup(tmp_path, monkeypatch, behavior=behavior)
     spawned: list[tuple[str, str]] = []
-    _fake_child_runner(svc, monkeypatch, spawned)
+
+    def _fail_adv(lane: str, wid: str) -> None:
+        if lane == "adversary":
+            behavior[wid] = {"ok": False, "summary": "超时了", "error_code": "timeout"}
+        else:
+            behavior[wid] = {"ok": True, "reply": OK_REPLY}
+
+    _fake_child_runner(svc, monkeypatch, spawned, on_before_run=_fail_adv)
 
     task = svc.create_task(
         role="plan_review",
@@ -559,18 +562,19 @@ def test_all_families_tried_stops_with_notice(
 def test_resubmit_incomplete_round_only_runs_missing_lane(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Sending the same content again only runs the lane that is still missing."""
-    behavior = {
-        "opus_acc01": {"ok": True, "reply": OK_REPLY},
-        "neo_acc01": {"ok": True, "reply": OK_REPLY},
-        "minimax_acc01": {"ok": False, "summary": "超时了", "error_code": "timeout"},
-        "glm_acc01": {"ok": False, "summary": "超时了", "error_code": "timeout"},
-        "deepseek_acc01": {"ok": False, "summary": "超时了", "error_code": "timeout"},
-        "codex_acc01": {"ok": False, "summary": "超时了", "error_code": "timeout"},
-    }
+    """Sending the same content again only runs the lane that is still missing (T31)."""
+    behavior: dict[str, dict[str, Any]] = {}
     svc, repo, plan, _ = _setup(tmp_path, monkeypatch, behavior=behavior)
     spawned: list[tuple[str, str]] = []
-    _fake_child_runner(svc, monkeypatch, spawned)
+    adv_should_fail = {"flag": True}
+
+    def _toggle_adv(lane: str, wid: str) -> None:
+        if lane == "adversary" and adv_should_fail["flag"]:
+            behavior[wid] = {"ok": False, "summary": "超时了", "error_code": "timeout"}
+        else:
+            behavior[wid] = {"ok": True, "reply": OK_REPLY}
+
+    _fake_child_runner(svc, monkeypatch, spawned, on_before_run=_toggle_adv)
 
     first = svc.create_task(
         role="plan_review",
@@ -583,10 +587,10 @@ def test_resubmit_incomplete_round_only_runs_missing_lane(
     first_lanes = [lane for lane, _wid in spawned]
     assert first_lanes.count("forward1") == 1
     assert first_lanes.count("forward2") == 1
-    assert first_lanes.count("adversary") == 4
+    assert first_lanes.count("adversary") >= 4
 
-    # The models work again: only the missing lane runs.
-    behavior["minimax_acc01"] = {"ok": True, "reply": OK_REPLY}
+    # The models work again: only the missing lane runs, reusing both forward lanes.
+    adv_should_fail["flag"] = False
     spawned.clear()
     second = svc.create_task(
         role="plan_review",
@@ -1213,14 +1217,24 @@ _ADVERSARY_DOWN = {
 def _unfinished_round(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[BrokerService, Path, Path, list[tuple[str, str]], dict[str, Any]]:
-    """两路正向有效、反方全没跑成的一轮；之后反方恢复。"""
-    behavior = dict(_ADVERSARY_DOWN)
+    """两路正向有效、反方全没跑成的一轮；之后反方恢复（T31：反方可复用正向家族，故按 lane 模拟反方全败）。"""
+    behavior = dict(ALL_OK)
+    adv_down = {"flag": True}
     svc, repo, _plan, rules, spawned = _rig(tmp_path, monkeypatch, behavior)
+
+    def _toggle_adv(lane: str, wid: str) -> None:
+        if lane == "adversary" and adv_down["flag"]:
+            behavior[wid] = {"ok": False, "summary": "超时了", "error_code": "timeout"}
+        else:
+            behavior[wid] = {"ok": True, "reply": OK_REPLY}
+
+    _fake_child_runner(svc, monkeypatch, spawned, on_before_run=_toggle_adv)
     _res, row = _submit_part1(svc, repo)
     assert row["status"] == "lanes_incomplete", row["reason"]
     assert {r["lane"] for r in svc.db.get_lane_rows(int(row["id"])) if r["status"] == "valid"} == {
         "forward1", "forward2",
     }
+    adv_down["flag"] = False
     behavior.update(ALL_OK)
     spawned.clear()
     return svc, repo, rules, spawned, row
@@ -1389,3 +1403,369 @@ def test_finished_part1_round_rerun_fails_without_running_models_or_db_change(
     said = json.dumps(res, ensure_ascii=False)
     for word in ("退回", "没通过", "未通过"):
         assert word not in said, said
+
+
+# ---------------------------------------------------------------------------
+# T31：不用凑齐三家模型、改名「多路正反审核」
+# ---------------------------------------------------------------------------
+
+
+def test_single_model_part1_runs_one_forward_and_adversary_and_converges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """只有 1 个可用模型家族时，正向只跑 forward1 一路、反方一路，正常通过，两处 missing_lanes 同为空。"""
+    behavior = {"opus_acc01": {"ok": True, "reply": OK_REPLY}, "opus_acc02": {"ok": True, "reply": OK_REPLY}}
+    svc, repo, _plan, _ = _setup(
+        tmp_path,
+        monkeypatch,
+        behavior=behavior,
+        exam_lanes={"forward1": ["claude-opus"], "forward2": ["claude-opus"], "adversary": ["claude-opus"]},
+    )
+    spawned: list[tuple[str, str]] = []
+    _fake_child_runner(svc, monkeypatch, spawned)
+
+    task = svc.create_task(
+        role="plan_review",
+        prompt="审第 1 部分",
+        workdir=str(repo),
+        plan_path="wip/plan.md",
+        plan_part=1,
+    )
+    res = svc.run_turn(task["task_id"], 1)
+    assert res["status"] == "completed"
+    row = svc.db.get_plan_review(task["task_id"], 1)
+    assert row is not None and row["status"] == "converged" and row["converged"] == 1
+    assert {lane for lane, _wid in spawned} == {"forward1", "adversary"}, spawned
+    assert "forward2" not in {lane for lane, _wid in spawned}
+    # 两处 missing_lanes 统一为空，不矛盾。
+    assert res["summary"]["triple_review"]["missing_lanes"] == []
+    assert res["summary"]["plan_review"]["missing_lanes"] == []
+    assert "正向一路、反方一路" in str(row["reason"])
+    assert "本轮正向一路、反方一路" in str(row["user_notice"])
+
+
+def test_two_models_part1_runs_two_forwards_and_adversary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2 个可用模型家族时，正向两路各用不同家族，反方共用其中一家，正常通过。"""
+    behavior = {
+        "opus_acc01": {"ok": True, "reply": OK_REPLY},
+        "opus_acc02": {"ok": True, "reply": OK_REPLY},
+        "neo_acc01": {"ok": True, "reply": OK_REPLY},
+    }
+    svc, repo, _plan, _ = _setup(
+        tmp_path,
+        monkeypatch,
+        behavior=behavior,
+        exam_lanes={
+            "forward1": ["claude-opus", "gemini-neon"],
+            "forward2": ["claude-opus", "gemini-neon"],
+            "adversary": ["claude-opus", "gemini-neon"],
+        },
+    )
+    spawned: list[tuple[str, str]] = []
+    _fake_child_runner(svc, monkeypatch, spawned)
+
+    task = svc.create_task(
+        role="plan_review",
+        prompt="审第 1 部分",
+        workdir=str(repo),
+        plan_path="wip/plan.md",
+        plan_part=1,
+    )
+    res = svc.run_turn(task["task_id"], 1)
+    assert res["status"] == "completed"
+    row = svc.db.get_plan_review(task["task_id"], 1)
+    assert row is not None and row["status"] == "converged" and row["converged"] == 1
+    assert {lane for lane, _wid in spawned} == {"forward1", "forward2", "adversary"}
+    cfg, _ = svc.load_config()
+    from agent_broker.router import canonical_model_family
+
+    by_lane = {lane: canonical_model_family(cfg.workers[wid].model) for lane, wid in spawned}
+    assert by_lane["forward1"] != by_lane["forward2"]
+    assert by_lane["adversary"] in {by_lane["forward1"], by_lane["forward2"]}
+
+
+def test_forward2_retry_exhausted_still_judges_with_forward1_and_adversary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """正向第二路重跑不成，还剩 forward1 和 adversary 有效时照常判，不落 lanes_incomplete。"""
+    behavior = {
+        "opus_acc01": {"ok": True, "reply": OK_REPLY},
+        "opus_acc02": {"ok": True, "reply": OK_REPLY},
+        "neo_acc01": {"ok": False, "summary": "超时了", "error_code": "timeout"},
+    }
+    svc, repo, _plan, _ = _setup(
+        tmp_path,
+        monkeypatch,
+        behavior=behavior,
+        exam_lanes={
+            "forward1": ["claude-opus", "gemini-neon"],
+            "forward2": ["claude-opus", "gemini-neon"],
+            "adversary": ["claude-opus", "gemini-neon"],
+        },
+    )
+    spawned: list[tuple[str, str]] = []
+    _fake_child_runner(svc, monkeypatch, spawned)
+
+    task = svc.create_task(
+        role="plan_review",
+        prompt="审第 1 部分",
+        workdir=str(repo),
+        plan_path="wip/plan.md",
+        plan_part=1,
+    )
+    res = svc.run_turn(task["task_id"], 1)
+    assert res["status"] == "completed"
+    row = svc.db.get_plan_review(task["task_id"], 1)
+    assert row is not None and row["status"] == "converged" and row["converged"] == 1
+    assert res["summary"]["triple_review"]["missing_lanes"] == []
+    assert res["summary"]["plan_review"]["missing_lanes"] == []
+    assert "正向一路、反方一路" in str(row["reason"])
+    assert "本轮正向一路、反方一路" in str(row["user_notice"])
+
+
+def test_missing_adversary_stops_as_lanes_incomplete_even_with_two_forwards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """两路正向都跑成了，但反方全部失败：停在 lanes_incomplete，不算通过，只报缺 adversary。"""
+    behavior: dict[str, dict[str, Any]] = {}
+    svc, repo, _plan, _ = _setup(
+        tmp_path,
+        monkeypatch,
+        behavior=behavior,
+        exam_lanes={"forward1": ["claude-opus"], "forward2": ["gemini-neon"], "adversary": ["minimax"]},
+    )
+    spawned: list[tuple[str, str]] = []
+
+    def _fail_adv(lane: str, wid: str) -> None:
+        if lane == "adversary":
+            behavior[wid] = {"ok": False, "summary": "超时了", "error_code": "timeout"}
+        else:
+            behavior[wid] = {"ok": True, "reply": OK_REPLY}
+
+    _fake_child_runner(svc, monkeypatch, spawned, on_before_run=_fail_adv)
+
+    task = svc.create_task(
+        role="plan_review",
+        prompt="审第 1 部分",
+        workdir=str(repo),
+        plan_path="wip/plan.md",
+        plan_part=1,
+    )
+    res = svc.run_turn(task["task_id"], 1)
+    row = svc.db.get_plan_review(task["task_id"], 1)
+    assert row is not None and row["status"] == "lanes_incomplete" and row["converged"] == 0
+    assert res["summary"]["plan_review"]["missing_lanes"] == ["adversary"]
+    assert res["summary"]["triple_review"]["missing_lanes"] == ["adversary"]
+    assert "多路正反审核必跑的路没凑齐" in str(row["reason"]) and "adversary" in str(row["reason"])
+
+
+def test_no_forward_succeeded_stops_as_lanes_incomplete_even_with_adversary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """反方跑成了，但正向一路都没跑成：停在 lanes_incomplete，不算通过。"""
+    behavior: dict[str, dict[str, Any]] = {}
+    svc, repo, _plan, _ = _setup(
+        tmp_path,
+        monkeypatch,
+        behavior=behavior,
+        exam_lanes={"forward1": ["claude-opus"], "forward2": ["claude-opus"], "adversary": ["minimax"]},
+    )
+    spawned: list[tuple[str, str]] = []
+
+    def _fail_fwd(lane: str, wid: str) -> None:
+        if lane in ("forward1", "forward2"):
+            behavior[wid] = {"ok": False, "summary": "超时了", "error_code": "timeout"}
+        else:
+            behavior[wid] = {"ok": True, "reply": OK_REPLY}
+
+    _fake_child_runner(svc, monkeypatch, spawned, on_before_run=_fail_fwd)
+
+    task = svc.create_task(
+        role="plan_review",
+        prompt="审第 1 部分",
+        workdir=str(repo),
+        plan_path="wip/plan.md",
+        plan_part=1,
+    )
+    res = svc.run_turn(task["task_id"], 1)
+    row = svc.db.get_plan_review(task["task_id"], 1)
+    assert row is not None and row["status"] == "lanes_incomplete" and row["converged"] == 0
+    assert res["summary"]["plan_review"]["missing_lanes"] == ["forward1"]
+    assert "正向一路都没有" in str(row["reason"])
+
+
+def test_no_approved_or_available_model_stops_with_broker_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """能用名单内所有模型都因额度不可用时，停在 lanes_incomplete，结果和通知带出 broker 选路错误码与原因。"""
+    behavior = {"minimax_acc01": {"ok": True, "reply": OK_REPLY}}
+    svc, repo, _plan, _ = _setup(
+        tmp_path,
+        monkeypatch,
+        behavior=behavior,
+        exam_lanes={"forward1": ["minimax"], "forward2": ["minimax"], "adversary": ["minimax"]},
+    )
+    cfg, _ = svc.load_config()
+    now = time.time()
+    acct = cfg.accounts["minimax_acc01"]
+    scope = make_quota_scope_id(acct.driver, compute_subject_hash(SUBJECTS["minimax_acc01"]), "default")
+    svc.db.commit_probe_snapshot(
+        cfg,
+        "minimax_acc01",
+        SUBJECTS["minimax_acc01"],
+        None,
+        probe_seq=2,
+        probe_started_at=now - 1,
+        snapshots=[
+            QuotaSnapshot(
+                quota_scope_id=scope,
+                driver=acct.driver,
+                bucket="default",
+                windows={"7d": WindowUsage("7d", 100.0, now + 5 * 86400, required=True)},
+                ordinary_usage_allowed=False,
+                probe_started_at=now - 2,
+                observed_at=now,
+                source="test",
+            )
+        ],
+        now=now,
+    )
+    spawned: list[tuple[str, str]] = []
+    _fake_child_runner(svc, monkeypatch, spawned)
+
+    task = svc.create_task(
+        role="plan_review",
+        prompt="审第 1 部分",
+        workdir=str(repo),
+        plan_path="wip/plan.md",
+        plan_part=1,
+    )
+    res = svc.run_turn(task["task_id"], 1)
+    assert spawned == []
+    row = svc.db.get_plan_review(task["task_id"], 1)
+    assert row is not None and row["status"] == "lanes_incomplete" and row["converged"] == 0
+    assert "quota" in str(row["reason"]).lower() or "minimax_acc01" in str(row["reason"])
+    notices = svc.db.list_plan_notices()
+    assert any(n["kind"] == "lanes_incomplete" and "minimax_acc01" in n["body"] for n in notices)
+
+
+def test_resubmit_after_single_model_incomplete_reuses_valid_lane_with_same_fingerprints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """单模型首轮 forward1 成功、反方失败落 lanes_incomplete，不改内容重送沿用 forward1 只跑 adversary 并通过。"""
+    # 让 opus_acc01 跑 forward1 成功，agy_opus_acc01/opus_acc02 跑 adversary 失败。
+    calls = {"n": 0}
+    behavior = {
+        "opus_acc01": {"ok": True, "reply": OK_REPLY},
+        "opus_acc02": {"ok": False, "summary": "反方超时", "error_code": "timeout"},
+    }
+    svc, repo, _plan, _ = _setup(
+        tmp_path,
+        monkeypatch,
+        behavior=behavior,
+        exam_lanes={"forward1": ["claude-opus"], "forward2": ["claude-opus"], "adversary": ["claude-opus"]},
+    )
+    # 屏蔽 agy_opus_acc01 使只有 opus_acc01/opus_acc02
+    spawned: list[tuple[str, str]] = []
+    orig_load = svc.load_config
+
+    def _load_one_worker() -> Any:
+        cfg, w = orig_load()
+        from dataclasses import replace
+
+        workers = {
+            wid: (replace(wk, enabled=False) if wid in ("agy_opus_acc01", "opus_acc02") else wk)
+            for wid, wk in cfg.workers.items()
+        }
+        return replace(cfg, workers=workers), w
+
+    monkeypatch.setattr(svc, "load_config", _load_one_worker)
+
+    # 第一次跑：forward1 成功，adversary 超时。
+    def _toggle_single(lane: str, wid: str) -> None:
+        if lane == "adversary" and calls["n"] == 0:
+            behavior[wid] = {"ok": False, "summary": "反方超时", "error_code": "timeout"}
+        else:
+            behavior[wid] = {"ok": True, "reply": OK_REPLY}
+
+    _fake_child_runner(svc, monkeypatch, spawned, on_before_run=_toggle_single)
+
+    first = svc.create_task(
+        role="plan_review",
+        prompt="审第 1 部分",
+        workdir=str(repo),
+        plan_path="wip/plan.md",
+        plan_part=1,
+    )
+    svc.run_turn(first["task_id"], 1)
+    r1 = svc.db.get_plan_review(first["task_id"], 1)
+    assert r1 is not None and r1["status"] == "lanes_incomplete"
+    # 确认结果字段只报缺 adversary，不误报缺 forward2。
+    rf1 = svc.get_result(first["task_id"], 1)["plan_review"]
+    assert any("adversary" in item for item in rf1["missing"])
+    assert not any("forward2" in item for item in rf1["missing"])
+
+    # 模型恢复，不改内容重送：沿用 forward1，只跑 adversary 并正常通过。
+    calls["n"] = 1
+    spawned.clear()
+    second = svc.create_task(
+        role="plan_review",
+        prompt="再审第 1 部分",
+        workdir=str(repo),
+        plan_path="wip/plan.md",
+        plan_part=1,
+    )
+    svc.run_turn(second["task_id"], 1)
+    assert [lane for lane, _wid in spawned] == ["adversary"], spawned
+    r2 = svc.db.get_plan_review(second["task_id"], 1)
+    assert r2 is not None and r2["status"] == "converged" and r2["converged"] == 1
+
+
+def test_single_forward_failure_does_not_retry_same_model_on_other_forward_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """单模型正向第一路非账号错误失败后，绝不把同一个模型再派到 forward2 白重跑；通知也不谎报 forward2 试过（P2-4）。"""
+    behavior = {
+        "opus_acc01": {"ok": False, "summary": "超时了", "error_code": "timeout"},
+        "opus_acc02": {"ok": False, "summary": "超时了", "error_code": "timeout"},
+    }
+    svc, repo, _plan, _ = _setup(
+        tmp_path,
+        monkeypatch,
+        behavior=behavior,
+        exam_lanes={"forward1": ["claude-opus"], "forward2": ["claude-opus"], "adversary": ["claude-opus"]},
+    )
+    orig_load = svc.load_config
+
+    def _load_one_worker() -> Any:
+        cfg, w = orig_load()
+        from dataclasses import replace
+
+        workers = {
+            wid: (replace(wk, enabled=False) if wid in ("agy_opus_acc01", "opus_acc02") else wk)
+            for wid, wk in cfg.workers.items()
+        }
+        return replace(cfg, workers=workers), w
+
+    monkeypatch.setattr(svc, "load_config", _load_one_worker)
+    spawned: list[tuple[str, str]] = []
+    _fake_child_runner(svc, monkeypatch, spawned)
+
+    task = svc.create_task(
+        role="plan_review",
+        prompt="审第 1 部分",
+        workdir=str(repo),
+        plan_path="wip/plan.md",
+        plan_part=1,
+    )
+    svc.run_turn(task["task_id"], 1)
+    # 只派了 forward1 和 adversary 各一次，绝不派 forward2。
+    assert [lane for lane, _wid in spawned if lane in ("forward1", "forward2")] == ["forward1"], spawned
+    assert "forward2" not in [lane for lane, _wid in spawned], spawned
+    row = svc.db.get_plan_review(task["task_id"], 1)
+    assert row is not None and row["status"] == "lanes_incomplete"
+    # P2-4：通知和原因里不谎报 forward2 试过模型。
+    assert "forward2 试过" not in str(row["reason"])
+    assert "forward2 试过" not in str(row["user_notice"])

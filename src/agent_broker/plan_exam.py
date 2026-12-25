@@ -1239,16 +1239,56 @@ def pick_checker(
     return None
 
 
-def _arrange_three(forward: Sequence[str], adversary: Sequence[str]) -> tuple[str, str, str] | None:
-    """能不能排出三个不同家族：两个正向加一个反方。"""
-    for first in forward:
-        for second in forward:
-            if second == first:
-                continue
-            for third in adversary:
-                if third not in (first, second):
-                    return first, second, third
-    return None
+def _planned_lanes(usable_families: Sequence[str]) -> dict[str, Any]:
+    """按当前能用名单（不含 Fable）给出多路正反审核的四档排布展示（P30、T31）。"""
+    forward = _ordered_families_for_lane(usable_families, "forward1")
+    adversary = _ordered_families_for_lane(usable_families, "adversary")
+    n = len(forward)
+    if n >= 3:
+        first, second = forward[0], forward[1]
+        third = next(f for f in adversary if f not in (first, second))
+        arranged = [first, second, third]
+        return {
+            "layout": "full",
+            "can_run_part1": True,
+            "distinct": True,
+            "families": arranged,
+            "forward": list(forward),
+            "adversary": list(adversary),
+            "summary_zh": f"正向两路 + 反方一路，可各用不同模型（{'／'.join(arranged)}）",
+        }
+    if n == 2:
+        first, second = forward[0], forward[1]
+        adv = adversary[0]
+        return {
+            "layout": "two_families",
+            "can_run_part1": True,
+            "distinct": False,
+            "families": [first, second, adv],
+            "forward": list(forward),
+            "adversary": list(adversary),
+            "summary_zh": f"正向两路各用 1 个 + 反方一路共用其中一家（正向 {first}／{second}，反方 {adv}）",
+        }
+    if n == 1:
+        only = forward[0]
+        return {
+            "layout": "single_family",
+            "can_run_part1": True,
+            "distinct": False,
+            "families": [only, None, only],
+            "forward": list(forward),
+            "adversary": list(adversary),
+            "summary_zh": f"正向一路 + 反方一路共用同一模型（{only}）",
+        }
+    return {
+        "layout": "none",
+        "can_run_part1": False,
+        "distinct": False,
+        "families": [None, None, None],
+        "forward": [],
+        "adversary": [],
+        "summary_zh": "当前无可用模型，送审第 1 部分会停在 lanes_incomplete",
+    }
 
 
 def program_status(conn: Any, *, version: str | None = None) -> dict[str, Any]:
@@ -1283,9 +1323,9 @@ def enable_exam_check(
     version: str | None = None,
     state_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """启用前的检查（P27、第 1 部分 12 步）：只看两条——程序题全过；能用名单除 Fable 外排得出三路。
+    """启用前的考试检查（P27、P30、第 1 部分 12 步）：只卡程序题全过，不再要求凑齐三家模型。
 
-    模型的题库成绩不再作为启用条件；已有成绩读得到就一并带出来作参考展示。
+    模型的题库成绩不再作为启用条件；能用名单与四档排布、已有题库成绩一并带出来作展示。
     """
     limits = FalsePositiveLimits.from_settings(settings)
     sdir = Path(state_dir) if state_dir is not None else _state_dir_from_conn(conn)
@@ -1307,27 +1347,7 @@ def enable_exam_check(
 
     approved = read_approved_models(sdir)
     usable_families = _ordered_families_for_lane((e.family for e in approved if not e.is_fable), "forward1")
-    forward = _ordered_families_for_lane(usable_families, "forward1")
-    adversary = _ordered_families_for_lane(usable_families, "adversary")
-    arranged = _arrange_three(forward, adversary)
-    if arranged is None:
-        if not usable_families:
-            if any(e.is_fable for e in approved):
-                blockers.append(
-                    "能用名单里除 Fable 外没有可用模型（Fable 不参加正式审核），排不出三路（需要 3 个不同家族）。"
-                    '请用 agent-broker plan-exam approve --worker <模型或家族> --quote "<使用者原话>" 登记能用的模型'
-                )
-            else:
-                blockers.append(
-                    "还没有登记能用的审核模型，排不出三路（需要 3 个不同家族，不含 Fable）。"
-                    '请用 agent-broker plan-exam approve --worker <模型或家族> --quote "<使用者原话>" 登记'
-                )
-        else:
-            blockers.append(
-                f"能用名单里除 Fable 外只有 {len(usable_families)} 个家族（{'、'.join(usable_families)}），"
-                "排不出三路（需要 3 个不同家族）。"
-                '请用 agent-broker plan-exam approve --worker <模型或家族> --quote "<使用者原话>" 补登记能用的模型'
-            )
+    planned = _planned_lanes(usable_families)
 
     verdicts = all_verdicts(conn, limits, version=version)
     return {
@@ -1337,9 +1357,16 @@ def enable_exam_check(
         "program_ok": bool(program["ok"]),
         "approved_models": [e.to_dict() for e in approved],
         "usable_families": list(usable_families),
-        "lanes": {"forward1": list(forward), "forward2": list(forward), "adversary": list(adversary)},
-        "families": list(arranged) if arranged else [None, None, None],
-        "distinct": arranged is not None,
+        "lanes": {
+            "forward1": planned["forward"],
+            "forward2": planned["forward"],
+            "adversary": planned["adversary"],
+        },
+        "families": planned["families"],
+        "distinct": planned["distinct"],
+        "lane_layout": planned["layout"],
+        "lane_layout_zh": planned["summary_zh"],
+        "can_run_part1": planned["can_run_part1"],
         "checker_pool": [f"{f}／{m}" for f, m in checker_pool(conn, settings, version=version, state_dir=sdir)],
         # 已有题库成绩只作参考展示，不影响能不能用。
         "not_used": [v.to_dict() for v in verdicts if not v.passed and v.key.lane != LANE_CHECKER],
@@ -1354,18 +1381,15 @@ def check_shortage(
     now: float | None = None,
     state_dir: Path | str | None = None,
 ) -> str | None:
-    """按能用名单（不含 Fable）重算能不能排出三路；排不出来就写一条通知。"""
+    """按能用名单（不含 Fable）检查是否还有可用模型；除 Fable 外 0 个可用模型时写一条通知。"""
     with db.readonly() as conn:
         sdir = Path(state_dir) if state_dir is not None else _state_dir_from_conn(conn)
     usable = _ordered_families_for_lane((e.family for e in read_approved_models(sdir) if not e.is_fable), "forward1")
-    forward = _ordered_families_for_lane(usable, "forward1")
-    adversary = _ordered_families_for_lane(usable, "adversary")
-    if _arrange_three(forward, adversary) is not None:
+    if usable:
         return None
     body = (
-        "能用名单里除 Fable 外的模型排不出三路（需要 3 个不同家族）："
-        f"当前可用 {'、'.join(usable) or '没有'}。"
-        "计划第 1 部分送审会停在三路凑不齐，新审核不会自动关掉。请转告使用者。"
+        "能用名单里除 Fable 外没有可用模型（Fable 不参加正式审核）。"
+        "计划第 1 部分送审会停在必跑的路没凑齐（lanes_incomplete），多路正反审核不会自动关掉。请转告使用者。"
     )
     add_notice_once(db, NOTICE_SHORTAGE, body, now=now)
     return body
@@ -2467,6 +2491,9 @@ def exam_status(
         "approved_models": check["approved_models"],
         "usable_families": check["usable_families"],
         "can_arrange_three_lanes": check["distinct"],
+        "lane_layout": check["lane_layout"],
+        "lane_layout_zh": check["lane_layout_zh"],
+        "can_run_part1": check["can_run_part1"],
         "families": check["families"],
         "enable_blockers": check["blockers"],
         "checker_pool": check["checker_pool"],
@@ -2518,9 +2545,10 @@ def format_status(status: Mapping[str, Any]) -> str:
             quote = str(item.get("quote") or "")
             when = _format_ts(item.get("approved_at"))
             lines.append(f"- {label}：{status_zh}（来源：{source_zh}；原话：「{quote}」；时间：{when}）")
-    families = [f for f in (status.get("families") or []) if f]
-    three_detail = f"（{'／'.join(families)}）" if families else ""
-    lines.append("三路：" + ("排得出来" + three_detail if status.get("can_arrange_three_lanes") else "排不出来"))
+    layout_zh = str(status.get("lane_layout_zh") or "")
+    if not layout_zh:
+        layout_zh = _planned_lanes(status.get("usable_families") or [])["summary_zh"]
+    lines.append("多路正反审核排布：" + layout_zh)
     lines.append("核对池：" + ("、".join(status.get("checker_pool") or []) or "空着（审第 1 部分的异议照样交使用者定，写明没有复核结论）"))
     lines.append("定期再考：" + ("开" if status.get("periodic_exam_enabled") else "关（默认停用）"))
     models = status.get("models") or []

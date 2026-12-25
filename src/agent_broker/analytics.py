@@ -3479,14 +3479,14 @@ def compute_q2(ctx: "_Ctx") -> Section:
         Metric("track_b_series", len(series), "series", "ok", len(series), win,
                "标定题附表；缺失绝不影响 Q2 主表状态"),
     ]
-    if res["triple_rounds"]:  # 没有三路数据时不加这几项，输出和以前一样
+    if res["triple_rounds"]:  # 没有多路正反审核数据时不加这几项，输出和以前一样
         metrics.extend([
             Metric("triple_rounds_total", res["triple_rounds"], "rounds", "ok", res["triple_rounds"], win,
-                   "三路审核轮次；两路正向当一对进主表，反方不参与"),
+                   "多路正反审核轮次；正向两路当一对进主表，反方不参与"),
             Metric("triple_unpaired_rounds", res["triple_unpaired_rounds"], "rounds", "ok",
-                   res["triple_unpaired_rounds"], win, "缺一路正向，或两路正向都是沿用上一轮的，没有新的一对"),
+                   res["triple_unpaired_rounds"], win, "本轮正向只跑了一路，或正向两路都是沿用上一轮的，没有新的一对"),
             Metric("triple_replaced_lanes", res["triple_replaced_lanes"], "lanes", "ok",
-                   res["triple_replaced_lanes"], win, "三路里被换下的子任务，不进配对，单独计数"),
+                   res["triple_replaced_lanes"], win, "多路正反审核里被换下的子任务，不进配对，单独计数"),
         ])
     return make_section(2, Q2_TITLE, metrics, rows, METHODOLOGY_DOCS[2])
 

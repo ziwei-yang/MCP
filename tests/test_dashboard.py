@@ -1274,18 +1274,18 @@ def test_dual_only_output_unchanged(tmp_path: Path) -> None:
     term, page = render_terminal(rep), render_html(rep)
     assert "  单路计划审核：1 轮（总计划审核 2 轮，双路 1 轮） — pool_degraded(审核池自动降级)=1" in term.splitlines()
     assert "（共 2 轮，双路 1 轮，按顶层审核轮次计一次）" in page
-    assert "三路" not in term and "三路" not in page and "triple" not in report_json_text(rep)
+    assert "多路正反审核" not in term and "多路正反审核" not in page and "triple" not in report_json_text(rep)
 
-    # 三路数据进来：不出错，两路和单路的数不变，三路单独报
+    # 多路正反审核数据进来：不出错，两路和单路的数不变，多路正反审核单独报
     _pg_add_triple(db_path)
     rep3 = _pg_report(db_path, tmp_path)
     pr3 = rep3["plan_gates"]["plan_reviews"]
     assert (pr3["total_rounds"], pr3["dual_rounds"], pr3["single_lane_rounds"]) == (4, 1, 1)
-    assert (pr3["triple_rounds"], pr3["triple_replaced_lanes"]) == (1, 1)  # 还在跑的那轮没有判出结果，不算三路轮次
+    assert (pr3["triple_rounds"], pr3["triple_replaced_lanes"]) == (1, 1)  # 还在跑的那轮没有判出结果，不算多路正反审核轮次
     (q2,) = [s for s in rep3["sections"] if s["question"] == 2]
     assert {m["key"]: m["value"] for m in q2["metrics"]}["degraded_single_count"] == 0
     term3, page3 = render_terminal(rep3), render_html(rep3)
-    assert "双路 1 轮，三路 1 轮" in term3 and "双路 1 轮，三路 1 轮" in page3
+    assert "双路 1 轮，多路正反审核 1 轮" in term3 and "双路 1 轮，多路正反审核 1 轮" in page3
     assert page3.count('<section class="q') == 7  # 不加新的一节
     assert page3.count("<table") == _appendix_body(page3).count("<table")
     assert not FORBIDDEN.search(page3)
@@ -1336,8 +1336,8 @@ def test_lane_status_in_cli_output(cli_env: Path, monkeypatch, capsys) -> None:
     # 没有库、旧库：照常返回，不建库
     db.unlink()
     assert cli.main(["plan-review", "status"]) == 0
-    assert "没有正在跑的三路审核" in capsys.readouterr().out
+    assert "没有正在跑的多路正反审核" in capsys.readouterr().out
     assert not db.exists()
     _legacy_db(db)
     assert cli.main(["plan-review", "status", "--plan", "wip/a/plan.md"]) == 0
-    assert "没有三路审核记录" in capsys.readouterr().out
+    assert "没有多路正反审核记录" in capsys.readouterr().out

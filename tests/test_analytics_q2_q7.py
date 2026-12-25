@@ -1150,3 +1150,42 @@ def test_q7_adoption_row_is_kept(env: Env) -> None:
     rep = env.report(_subs())
     a = one(rep, 7, kind="adoption")
     assert a["suggested"] == 1 and a["adopted"] == 1
+
+
+def test_triple_round_with_single_forward_counts_unpaired_without_error(env: Env) -> None:
+    """T31 回归固定：多路正反审核单正向（forward1 + adversary）轮次照常计入 triple_rounds 和 triple_unpaired_rounds，不混入反方配对。"""
+    env.task("p1", "plan_review", created=T0)
+    env.turn(
+        "p1",
+        1,
+        created=T0,
+        ended=T0 + 120,
+        summary={"plan_review": {"review_scheme": "triple", "status": "converged"}},
+    )
+    env.conn.execute(
+        "INSERT INTO plan_reviews(id, review_task_id, review_turn_id, plan_repo_root, plan_rel_path, "
+        "plan_part, submitted_path, submitted_body_sha256, submitted_has_marker, review_mode, scheme, "
+        "status, converged, created_at, completed_at) VALUES (1,'p1',1,'/r','wip/p.md',1,'/r/wip/p.md',"
+        "'sha',1,'triple','triple','converged',1,?,?)",
+        (T0, T0 + 120),
+    )
+    # 只有 forward1 和 adversary 两路（没有 forward2）。
+    lanes_payload = []
+    for lane, cid, model in (("forward1", "c_f1", "model-a"), ("adversary", "c_adv", "model-a")):
+        env.task(cid, "plan_review", created=T0 + 5, parent="p1")
+        env.conn.execute("UPDATE tasks SET review_lane=? WHERE task_id=?", (lane, cid))
+        aid = env.attempt(cid, 1, model=model, started=T0 + 5, ended=T0 + 60, out=1500)
+        env.turn(cid, 1, created=T0 + 5, ended=T0 + 60, active_attempt=aid)
+        env.conn.execute(
+            "INSERT INTO plan_lanes(review_id, lane, model_index, model_family, model, reask_count, "
+            "status, result_json, created_at, updated_at) VALUES (1,?,1,'claude-opus',?,0,'valid',?,?,?)",
+            (lane, model, json.dumps({"child_task_id": cid}), T0 + 5, T0 + 60),
+        )
+        lanes_payload.append({"lane": lane, "child_task_id": cid, "valid": True})
+    env.conn.execute("UPDATE plan_reviews SET lanes_json=? WHERE id=1", (json.dumps(lanes_payload),))
+    env.conn.commit()
+    rep = env.report(_subs())
+    assert metric(rep, 2, "triple_rounds_total")["value"] == 1
+    assert metric(rep, 2, "triple_unpaired_rounds")["value"] == 1
+    assert metric(rep, 2, "triple_replaced_lanes")["value"] == 0
+    assert rows(rep, 2, kind="pair_main") == []

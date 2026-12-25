@@ -727,3 +727,30 @@ def test_quote_check_brief_wording_and_pass_rule_agree() -> None:
     assert pl.quote_check_passed(None)[0] is False and pl.quote_check_passed({})[0] is False
     # 原话核对和异议复核都不是三路里的一路：子任务的 prompt 就是完整任务书。
     assert pl.PROMPT_CARRIED_LANES == ("quote_check", "recheck")
+
+
+def test_judge_round_reason_notes_single_forward_lane() -> None:
+    """单正向加反方通过时，理由标明「正向一路、反方一路」；双正向或空 lanes 标「多路正反审核都跑完」。"""
+    single = pl.judge_round(
+        pl.JudgeInput(
+            review_id=1,
+            lanes={"forward1": (True, ""), "adversary": (True, "")},
+            findings=(),
+        )
+    )
+    assert single.passed is True
+    assert single.reason == "多路正反审核跑完（正向一路、反方一路），没有必须改的问题挡着"
+
+    both = pl.judge_round(
+        pl.JudgeInput(
+            review_id=2,
+            lanes={"forward1": (True, ""), "forward2": (True, ""), "adversary": (True, "")},
+            findings=(),
+        )
+    )
+    assert both.passed is True
+    assert both.reason == "多路正反审核都跑完，没有必须改的问题挡着"
+
+    empty = pl.judge_round(pl.JudgeInput(review_id=3, lanes={}, findings=()))
+    assert empty.passed is True
+    assert empty.reason == "多路正反审核都跑完，没有必须改的问题挡着"

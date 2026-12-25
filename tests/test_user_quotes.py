@@ -1352,7 +1352,7 @@ def test_status_finds_plan_without_triple_rows(tmp_path: Path, monkeypatch: pyte
     out = _cli_status(sc, monkeypatch, "--plan", str(sc.plan))
     assert f"{REL} 第 1 部分：通过" in out
     assert f"{REL} 第 2 部分：没通过" in out and "还剩 1 个 P1" in out
-    assert "没有正在跑的三路审核" not in out and "没有三路审核记录" not in out and "没有审核记录" not in out
+    assert "没有正在跑的多路正反审核" not in out and "没有多路正反审核记录" not in out and "没有审核记录" not in out
 
     payload = json.loads(_cli_status(sc, monkeypatch, "--plan", str(sc.plan), "--json"))
     assert payload["reviews"] == [] and "pending_objections" not in payload
@@ -1369,8 +1369,8 @@ def test_status_finds_plan_without_triple_rows(tmp_path: Path, monkeypatch: pyte
     _legacy_row(sc, part=2, status="pending", created_at=sc.t0 + 50)
     out = _cli_status(sc, monkeypatch, "--plan", REL)
     assert f"{REL} 第 2 部分：还没判出结果" in out
-    # 不带 --plan 时照旧只看三路的。
-    assert _cli_status(sc, monkeypatch) == "没有正在跑的三路审核。\n"
+    # 不带 --plan 时照旧只看多路正反审核的。
+    assert _cli_status(sc, monkeypatch) == "没有正在跑的多路正反审核。\n"
     # 只显示，不改库。
     now = _dump_db(sc.db)
     _cli_status(sc, monkeypatch, "--plan", REL)

@@ -603,12 +603,17 @@ def test_shortage_writes_notice_immediately(env: Env) -> None:
     env.clock.t = float(env.due(key)["next_due_at"]) + 1
     env.run(key, FakeAsker({"adv-1-bad": adv_reply()}))
     assert env.enable()["distinct"] is True and env.notices(px.NOTICE_SHORTAGE) == []
-    # 移出名单导致排不出三路时，check_shortage 写通知。
+    # 移出 1 家后还剩 2 家（足够运行多路正反审核），check_shortage 不触发。
     px.revoke_models(env.state_dir, ["glm-5"])
+    assert px.check_shortage(env.db, SETTINGS, now=env.clock()) is None
+    assert env.notices(px.NOTICE_SHORTAGE) == []
+    assert env.enable()["distinct"] is False and env.enable()["ok"] is True
+    # 移出所有非 Fable 模型（0 家可用）时，check_shortage 写通知。
+    px.revoke_models(env.state_dir, ["opus-5", "neon-1"])
     assert px.check_shortage(env.db, SETTINGS, now=env.clock()) is not None
     notices = env.notices(px.NOTICE_SHORTAGE)
-    assert len(notices) == 1 and "排不出三路" in notices[0]["body"]
-    assert env.enable()["distinct"] is False
+    assert len(notices) == 1 and "没有可用模型" in notices[0]["body"] and "lanes_incomplete" in notices[0]["body"]
+    assert env.enable()["can_run_part1"] is False
 
 
 def test_new_model_id_unusable_until_approved(env: Env) -> None:
@@ -839,17 +844,19 @@ def _seed_three(env: Env) -> None:
 
 
 def test_enable_requires_three_families(env: Env) -> None:
+    """T31：程序题全过时不要求凑齐 3 个家族即可启用；distinct 仅表示排布是否达到 3 家。"""
     _seed_three(env)
     env.approve("claude-opus-5-6")  # 重复同一家族，仍只有 2 个不同家族
     check = env.enable()
-    assert check["ok"] is False and check["distinct"] is False
-    assert any("3 个不同家族" in b for b in check["blockers"])
+    assert check["ok"] is True and check["blockers"] == []
+    assert check["distinct"] is False and check["lane_layout"] == "two_families"
     env.approve("glm")
     check = env.enable()
-    assert check["ok"] is True and check["families"][2] == "glm"
+    assert check["ok"] is True and check["distinct"] is True and check["lane_layout"] == "full"
+    assert check["families"][2] == "glm"
     assert len(set(check["families"])) == 3
 
-    # 启用命令走的就是这一份检查：缺的那一条和能用名单都带出来。
+    # 启用命令走的就是这一份检查：考试侧无 blocker，能用名单如实带出。
     with env.db.readonly() as conn:
         result = pr.check_triple_enable_preconditions(conn, rules_repo=None, settings=SETTINGS)
     assert not any("考" in b for b in result.blockers)
@@ -857,47 +864,45 @@ def test_enable_requires_three_families(env: Env) -> None:
 
 
 def test_enable_not_blocked_by_incomplete_exam_period(env: Env) -> None:
-    """新口径（P27）：模型题库没考完不影响启用，只列在 not_used 作参考；能用名单不够 3 个家族才拦。"""
+    """新口径（P27、P30）：模型题库没考完不影响启用，也不要求凑齐 3 家，已有题库成绩列在 not_used 作参考。"""
     _seed_three(env)
     key = K("adversary")
     env.run(key, FakeAsker({"adv-2-ok": None}))  # 只考完一部分，其余没跑成
     check = env.enable()
-    assert check["ok"] is False and check["distinct"] is False  # 能用名单只有 2 个家族，排不出三路
-    assert any("3 个不同家族" in b for b in check["blockers"])
+    assert check["ok"] is True and check["distinct"] is False and check["blockers"] == []
     unused = {(v["lane"], v["model_family"]): v["reason"] for v in check["not_used"]}
     assert "一个考期都没考完过" in unused[(key.lane, key.family)]  # 已有题库成绩仍读得到并展示
     with env.db.readonly() as conn:
         result = pr.check_triple_enable_preconditions(conn, rules_repo=None, settings=SETTINGS)
-    assert any("3 个不同家族" in b for b in result.blockers)
+    assert not any("考" in b for b in result.blockers)
 
-    # 批准第 3 个家族后，即使题库没考完、有待重新核对的题，启用仍通过。
+    # 即使有待重新核对的题，只要程序题全过，启用仍通过，批准第 3 个家族后排布升为 full。
     other = Env(env.tmp_path, name="state2")
     _seed_three(other)
     changed = _book({**RULES, 152: "这一条的正文改过了。"}, commit="c-new")
     report = other.run(key, FakeAsker(), book=changed)
     assert "adv-1-bad" in report.pending_recheck and report.advanced is False
-    assert other.enable()["ok"] is False
+    assert other.enable()["ok"] is True
     other.approve("glm")
     check2 = other.enable()
-    assert check2["ok"] is True and check2["distinct"] is True
+    assert check2["ok"] is True and check2["distinct"] is True and check2["lane_layout"] == "full"
     assert check2["not_used"]
 
 
 def test_enable_not_blocked_by_false_positives_over_limit(env: Env) -> None:
-    """新口径（P27）：题库误判超限仍记在 verdict/not_used 作参考，但启用由能用名单决定。"""
+    """新口径（P27、P30）：题库误判超限仍记在 verdict/not_used 作参考，不拦启用。"""
     _seed_three(env)
     env.seed_done(K("adversary"), fps=2, answers=200)  # 每百条 1 条，限度 0.5
     check = env.enable()
-    assert check["ok"] is False and check["distinct"] is False
+    assert check["ok"] is True and check["distinct"] is False
     unused = {(v["lane"], v["model_family"]): v["reason"] for v in check["not_used"]}
     assert "误判 2 条" in unused[("adversary", "glm")] and "允许的 1 条" in unused[("adversary", "glm")]
-    # 即使题库成绩是 not_used，批准进能用名单后启用即通过。
     env.approve("glm")
     assert env.enable(PlanReviewSettings(exam_max_false_positives=0.5))["ok"] is True
 
 
 def test_enable_ignores_failed_or_unfinished_models_when_three_can_arrange(env: Env) -> None:
-    """启用只看程序题全过 + 能用名单排得出三路：考砸的、没考完的、没考过的都不拦，只在结果里作参考展示。"""
+    """启用只看程序题全过：考砸的、没考完的、没考过的都不拦，只在结果里作参考展示。"""
     env.seed_program()
     env.approve("opus", "neon", "glm")
     crashed = K("adversary", "minimax", "mm-1")
@@ -908,6 +913,7 @@ def test_enable_ignores_failed_or_unfinished_models_when_three_can_arrange(env: 
     px.ensure_due_row(env.db, never, now=env.clock())  # 补建了行但一道题都没考
     check = env.enable()
     assert check["ok"] is True and check["blockers"] == [] and check["distinct"] is True
+    assert check["lane_layout"] == "full" and check["can_run_part1"] is True
     unused = {(v["lane"], v["model_family"]): v["reason"] for v in check["not_used"]}
     assert "没判出来" in unused[(crashed.lane, crashed.family)]
     assert "一个考期都没考完过" in unused[(unfinished.lane, unfinished.family)]
@@ -920,16 +926,22 @@ def test_enable_ignores_failed_or_unfinished_models_when_three_can_arrange(env: 
 
 
 def test_enable_requires_three_approved_families(env: Env) -> None:
+    """T31：不卡启用，但未批准模型仍不能进 passed_models_by_lane。"""
     env.seed_program()
     env.approve("opus", "glm")
     neon = K("forward1", "gemini-neon", "neon-1")
     env.run(neon, FakeAsker({"fwd-2-ok": None}))  # 题库没考完、也没进能用名单
     assert [r["passed"] for r in env.rows(neon)] == [1]
     check = env.enable()
-    assert check["ok"] is False and check["distinct"] is False
+    assert check["ok"] is True and check["distinct"] is False
     assert check["usable_families"] == ["claude-opus", "glm"]
+    with env.db.readonly() as conn:
+        passed = px.passed_models_by_lane(conn, SETTINGS)
+    assert "gemini-neon" not in passed["forward1"]
     env.approve("neon")
-    assert env.enable()["ok"] is True
+    assert env.enable()["ok"] is True and env.enable()["distinct"] is True
+    with env.db.readonly() as conn:
+        assert "gemini-neon" in px.passed_models_by_lane(conn, SETTINGS)["forward1"]
 
 
 def test_program_must_pass_and_be_complete(env: Env) -> None:
@@ -1337,7 +1349,8 @@ def test_cli_program_status_import(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     out = capsys.readouterr().out
     status = json.loads(out.splitlines()[0])
     assert rc == 0 and status["program"]["ok"] is True and status["can_arrange_three_lanes"] is False
-    assert "程序题：全过" in out and "三路：排不出来" in out
+    assert status["enable_blockers"] == [] and status["lane_layout"] == "none"
+    assert "程序题：全过" in out and "多路正反审核排布：" in out and "三路：排不出来" not in out
 
     # run 不带 --rules-ref 就拒绝，不起任何模型。
     with pytest.raises(SystemExit):
@@ -1845,12 +1858,12 @@ def test_approve_enables_three_lanes_and_status(tmp_path: Path, monkeypatch: pyt
     monkeypatch.setenv("AGENT_BROKER_CONFIG", str(svc.config_path))
     state_dir = Path(svc.state_dir)
 
-    # 还没 approve 时，启用检查不通过，提示写清缺什么和用哪条命令补。
+    # 还没考程序题时，启用检查不通过，只提示缺程序题，不再卡 plan-exam approve（T31）。
     with svc.db.readonly() as conn:
         before = px.enable_exam_check(conn)
     assert before["ok"] is False and before["distinct"] is False
     assert any("plan-exam program" in b for b in before["blockers"])
-    assert any("plan-exam approve" in b for b in before["blockers"])
+    assert not any("plan-exam approve" in b for b in before["blockers"])
 
     # 写程序题全过。
     px.write_result(
@@ -1912,21 +1925,22 @@ def test_approve_enables_three_lanes_and_status(tmp_path: Path, monkeypatch: pyt
 
 
 def test_approve_two_families_cannot_arrange_three_even_with_fable(tmp_path: Path) -> None:
+    """T31：2 家 + Fable 启用照常通过，Fable 仍被排除在 usable_families 和核对池之外。"""
     env = Env(tmp_path)
     env.seed_program()
     px.approve_models(env.state_dir, ["opus", "neon", "fable"], quote="先批这两个加 Fable")
     with env.db.readonly() as conn:
         check = px.enable_exam_check(conn)
         assert px.pick_checker(conn, exclude_families=["claude-opus", "gemini-neon"]) is None
-    assert check["ok"] is False and check["distinct"] is False
+    assert check["ok"] is True and check["distinct"] is False and check["lane_layout"] == "two_families"
     assert check["usable_families"] == ["claude-opus", "gemini-neon"]
-    assert any("3 个不同家族" in b and "plan-exam approve" in b for b in check["blockers"])
+    assert check["blockers"] == []
 
-    # 再补一个非 Fable 家族就够排三路。
+    # 再补一个非 Fable 家族后排布升为 full。
     px.approve_models(env.state_dir, ["glm"], quote="补一个 GLM")
     with env.db.readonly() as conn:
         check2 = px.enable_exam_check(conn)
-    assert check2["ok"] is True and check2["distinct"] is True
+    assert check2["ok"] is True and check2["distinct"] is True and check2["lane_layout"] == "full"
 
 
 def test_approve_rejects_empty_quote_and_revoke_removes_eligibility(
@@ -1960,7 +1974,8 @@ def test_approve_rejects_empty_quote_and_revoke_removes_eligibility(
     out_rev = capsys.readouterr().out
     assert rc_rev == 0 and json.loads(out_rev.splitlines()[0])["removed"]
     with env.db.readonly() as conn:
-        assert px.enable_exam_check(conn)["ok"] is False
+        after_rev = px.enable_exam_check(conn)
+        assert after_rev["distinct"] is False and "glm" not in after_rev["usable_families"]
         assert "glm" not in px.passed_models_by_lane(conn)["adversary"]
         assert all(f != "glm" for f, _m in px.checker_pool(conn))
         assert uq.pick_checker(conn, {"w_glm": "glm-5.4[1m]"}, author_family="claude-opus") is None
@@ -2249,3 +2264,53 @@ def test_cli_plan_review_notice_prints_full_body_readonly(
         conn.execute("CREATE TABLE t(x)")
     rc, _out, err = run("--id", "1", "--state-dir", str(old))
     assert rc == 2 and "没有通知" in err
+
+
+def test_enable_passes_with_zero_one_or_two_approved_families_when_program_and_rules_ok(
+    tmp_path: Path,
+) -> None:
+    """T31：启用前检查去掉凑三家——程序题全过且规则仓可读、检查表已定稿时，0/1/2 个批准家族都能通过。"""
+    import test_rule_book as trb
+
+    repo = trb.make_repo(tmp_path / "rules", _rules_files())
+    for count, families in ((0, ()), (1, ("opus",)), (2, ("opus", "neon"))):
+        env = Env(tmp_path / f"case_{count}")
+        env.seed_program()
+        if families:
+            env.approve(*families)
+        check = env.enable()
+        assert check["ok"] is True, (count, check["blockers"])
+        assert check["blockers"] == []
+        with env.db.readonly() as conn:
+            pre = pr.check_triple_enable_preconditions(conn, rules_repo=repo, settings=SETTINGS)
+        assert pre.ok is True, (count, pre.blockers)
+        assert pre.blockers == ()
+
+
+def test_status_shows_single_and_two_family_layout_without_enable_blocker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """T31：plan-exam status 如实展示 0/1/2/3+ 家族四档排布，不再写「三路：排不出来」或把不够三家当启用缺项。"""
+    from agent_broker import cli
+
+    monkeypatch.delenv("AGENT_BROKER_WORKER", raising=False)
+    for tag, families, expected_layout, expected_can_run, expected_substr in (
+        ("zero", (), "none", False, "当前无可用模型"),
+        ("one", ("opus",), "single_family", True, "正向一路 + 反方一路"),
+        ("two", ("opus", "neon"), "two_families", True, "正向两路各用 1 个 + 反方一路共用其中一家"),
+        ("three", ("opus", "neon", "glm"), "full", True, "正向两路 + 反方一路，可各用不同模型"),
+    ):
+        env = Env(tmp_path / f"st_{tag}")
+        env.seed_program()
+        if families:
+            env.approve(*families)
+        rc = cli.main(["plan-exam", "status", "--state-dir", str(env.state_dir)])
+        out = capsys.readouterr().out
+        assert rc == 0, (tag, out)
+        payload = json.loads(out.splitlines()[0])
+        assert payload["lane_layout"] == expected_layout, (tag, payload)
+        assert payload["can_run_part1"] is expected_can_run
+        assert payload["enable_blockers"] == []
+        assert "多路正反审核排布：" in out and expected_substr in out
+        assert "三路：排不出来" not in out
+        assert "启用还缺" not in out

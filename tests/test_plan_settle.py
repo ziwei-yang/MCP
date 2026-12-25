@@ -1041,7 +1041,7 @@ def test_missing_lane_never_converges(flow: Flow) -> None:
 
 
 def test_incomplete_round_not_counted(flow: Flow) -> None:
-    flow.submit(f1="FAIL", adv={57: S_BAD})
+    flow.submit(adv="FAIL")
     rejected = flow.submit(adv={57: S_BAD}, prompt="请审。")
     assert (rejected["status"], rejected["round_no"], rejected["counts_round"]) == ("not_converged", 1, 1)
     # 程序退回的也不算一轮。
@@ -1325,10 +1325,10 @@ def test_get_result_returns_triple_fields(flow: Flow) -> None:
     assert all(item["reason"] == pl.BLOCK_REASON_MUST_FIX for item in opened)
     assert review["missing"] and pl.BLOCK_REASON_MUST_FIX in "".join(review["missing"])
     assert review["user_notice"] and "第 1 轮" in review["user_notice"]
-    incomplete = flow.submit(f2="FAIL")
+    incomplete = flow.submit(adv="FAIL")
     review = flow.svc.get_result(incomplete["task_id"], 1)["plan_review"]
     assert review["status"] == "lanes_incomplete"
-    assert any("forward2" in item for item in review["missing"])
+    assert any("adversary" in item for item in review["missing"])
 
 
 def test_old_columns_filled_at_settlement(flow: Flow) -> None:
@@ -1385,3 +1385,41 @@ def test_legacy_result_has_no_new_fields(tmp_path: Path, monkeypatch: pytest.Mon
         "created_at",
         "completed_at",
     }
+
+
+def test_single_forward_rejudge_keeps_single_forward_notice_and_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """单正向 forward1 + adversary 判没通过后，经原话放行/异议重算仍保留单正向标注，不谎报正向两路。"""
+    flow = Flow(tmp_path, monkeypatch)
+    # 模拟单正向一轮：报两条必须改的违反（第 57 条和第 68 条），只有 forward1 和 adversary 有效。
+    row = flow.submit(f2="ABSENT", adv={57: S_BAD, 68: S_THIRD})
+    assert row["status"] == "not_converged", row
+    assert "本轮正向只跑了一路" in str(row.get("user_notice") or "")
+
+    findings = flow.findings(row)
+    f57 = next(f for f in findings if f["rule_id"] == 57)
+    f68 = next(f for f in findings if f["rule_id"] == 68)
+
+    # 先放行一条，还有一条未解：重算后仍为 not_converged，且保留「（本轮正向只跑了一路）」附注。
+    ptr.mark_same_place(flow.db, f57["id"], ps.FINDING_STATUS_WAIVED)
+    re1 = ptr.rejudge_latest_round(flow.svc, str(flow.repo.resolve()), REL, 1)
+    assert re1["rejudged"] is True and re1["passed"] is False
+    row1 = flow.db.get_plan_review(row["task_id"], 1)
+    assert row1 is not None and row1["status"] == "not_converged"
+    assert "本轮正向只跑了一路" in str(row1["user_notice"])
+    res1 = flow.svc.get_result(row["task_id"], 1)["plan_review"]
+    assert "本轮正向只跑了一路" in str(res1["user_notice"])
+
+    # 再把剩下那条判作者对：重算转成通过，user_notice 与 reason 都写明单正向，绝不写「正向两路」。
+    ptr.mark_same_place(flow.db, f68["id"], ps.FINDING_STATUS_SETTLED)
+    re2 = ptr.rejudge_latest_round(flow.svc, str(flow.repo.resolve()), REL, 1)
+    assert re2["rejudged"] is True and re2["passed"] is True and re2["status"] == "converged"
+    row2 = flow.db.get_plan_review(row["task_id"], 1)
+    assert row2 is not None and row2["status"] == "converged"
+    assert "正向一路、反方一路" in str(row2["reason"])
+    assert "本轮正向一路、反方一路" in str(row2["user_notice"])
+    assert "正向两路" not in str(row2["user_notice"])
+    res2 = flow.svc.get_result(row["task_id"], 1)["plan_review"]
+    assert "正向一路、反方一路" in str(res2["reason"])
+    assert "本轮正向一路、反方一路" in str(res2["user_notice"])

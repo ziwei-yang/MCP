@@ -2056,8 +2056,8 @@ def test_s2_col_toggled_off_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 def test_s2_single_model_across_coexistence_columns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """只剩一个模型：两路审核降为一路、能通过；开着时审第 1 部分凑不齐三路，停下告诉使用者
-    （lanes_incomplete）、不算通过，不管这份计划启用前审没审过；第 2 部分照旧降为一路。"""
+    """只剩一个模型：两路审核降为一路、能通过；开着多路正反审核时审第 1 部分跑 1 正 1 反照常通过，
+    只有反方失败或无可用模型时才停在 lanes_incomplete；第 2 部分照旧降为一路（T31）。"""
     _record_periodic_spawns(monkeypatch)
     w = World(tmp_path / "single", monkeypatch, review_workers=["opus_acc01"])
 
@@ -2072,30 +2072,42 @@ def test_s2_single_model_across_coexistence_columns(
     assert r_dis.row["status"] == "converged" and r_dis.row["converged"] == 1
     assert r_dis.row["single_lane_reason"] == prv.SINGLE_LANE_POOL_DEGRADED
 
-    # 3. 标记开着，启用前审过的计划再送第 1 部分：也走三路，凑不齐就停下；以前收敛的结果照认，
-    #    第 2 部分照收，降为一路、能通过。
+    # 3. 标记开着，启用前审过的计划再送第 1 部分：走多路正反审核，1 正 1 反正常通过；第 2 部分照旧降为一路。
     w.enable_triple()
     r_old = w.submit(1)
-    assert (r_old.row["scheme"], r_old.row["status"]) == ("triple", "lanes_incomplete")
+    assert (r_old.row["scheme"], r_old.row["status"]) == ("triple", "converged")
+    assert {ln["lane"] for ln in w.db.get_lane_rows(r_old.review_id) if ln["status"] == "valid"} == {
+        "forward1",
+        "adversary",
+    }
     assert w.part_state(1) == prv.PART_STATE_PASSED
     r_p2 = w.submit(2)
     assert (r_p2.row["scheme"], r_p2.row["status"]) == ("legacy", "converged")
     assert r_p2.row["single_lane_reason"] == prv.SINGLE_LANE_POOL_DEGRADED
 
-    # 4. 标记开着，第一次送审的计划：停下告诉使用者，不算通过。
+    # 4. 标记开着，第一次送审的新计划：单模型跑 1 正 1 反正常通过；反方失败或无可用模型才落 lanes_incomplete。
     new_rel = "wip/single_new/plan.md"
     w.write_plan(plan_text(), rel=new_rel)
     assert _plan_scheme(w, new_rel) == "triple"
     r_new = w.submit(1, rel=new_rel)
     assert r_new.row["scheme"] == "triple"
-    assert r_new.row["status"] == "lanes_incomplete" and r_new.row["converged"] == 0
-    assert w.part_state(1, rel=new_rel) != prv.PART_STATE_PASSED
+    assert r_new.row["status"] == "converged" and r_new.row["converged"] == 1
+    assert w.part_state(1, rel=new_rel) == prv.PART_STATE_PASSED
+
+    # 撤掉能用名单里唯一的模型（0 模型可用）：送审停在 lanes_incomplete 并写通知。
+    zero_rel = "wip/single_zero/plan.md"
+    w.write_plan(plan_text(), rel=zero_rel)
+    px.revoke_models(w.state_dir, ["opus", "neon", "minimax", "glm", "deepseek", "codex"])
+    r_zero = w.submit(1, rel=zero_rel)
+    assert r_zero.row["scheme"] == "triple"
+    assert r_zero.row["status"] == "lanes_incomplete" and r_zero.row["converged"] == 0
+    assert w.part_state(1, rel=zero_rel) != prv.PART_STATE_PASSED
     notices = w.db.list_plan_notices()
     assert any(n["kind"] == "lanes_incomplete" for n in notices)
 
     # 5. 开了又关：再送审降为一路，能通过。
     assert w.gate("set-scheme", scheme="legacy") == 0
-    r_back = w.submit(1, rel=new_rel)
+    r_back = w.submit(1, rel=zero_rel)
     assert r_back.row["status"] == "converged" and r_back.row["converged"] == 1
     assert r_back.row["single_lane_reason"] == prv.SINGLE_LANE_POOL_DEGRADED
 
@@ -3467,6 +3479,7 @@ def test_s15_enable_passes_with_failed_or_unfinished_model_and_lists_not_used(wo
     assert rc_st == 0, (st_out, st_err)
     status_json = json.loads(st_out.splitlines()[0])
     assert status_json["can_arrange_three_lanes"] is True
+    assert status_json["lane_layout"] == "full" and status_json["can_run_part1"] is True
     assert status_json["enable_blockers"] == []
     not_used = {(item["lane"], item["model_family"]): item["reason"] for item in status_json["not_used"]}
     assert (px.LANE_ADVERSARY, mm_fam) in not_used and not_used[(px.LANE_ADVERSARY, mm_fam)]
@@ -3540,3 +3553,30 @@ def test_guardrail_waive_and_decide_require_author_family(world: World) -> None:
     assert rc_d == 2 and "--author-family" in err_d
     assert _db_snapshot() == before
     assert len(w.quote_check_calls) == qc_before
+
+
+def test_single_model_part1_converges_without_three_families(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T31 端到端：只有一个模型（opus_acc01）且能用名单只批了它，启用通过并跑 1 正 1 反收敛，状态命令标明单正向。"""
+    _record_periodic_spawns(monkeypatch)
+    w = World(tmp_path / "single_e2e", monkeypatch, review_workers=["opus_acc01"])
+    period = 1_700_000_000.0
+    px.write_result(w.db, px.program_key(), period, "q1", 1, passed=True, now=period)
+    px.approve_models(w.state_dir, ["opus"], quote="只批 Opus 一个家族", now=period)
+
+    assert w.gate("enable", scheme="triple") == 0
+    assert w.scheme() == "triple"
+
+    r = w.submit(1)
+    assert r.row["status"] == "converged", r.row["reason"]
+    assert r.row["converged"] == 1
+    lanes = w.db.get_lane_rows(r.review_id)
+    assert {ln["lane"] for ln in lanes if ln["status"] == "valid"} == {"forward1", "adversary"}
+    assert "forward2" not in {ln["lane"] for ln in lanes}
+    assert "正向一路、反方一路" in str(r.row["reason"])
+    assert "本轮正向一路、反方一路" in str(r.row["user_notice"])
+
+    rc_st, st_out, st_err = w.run_cli("plan-review", "status", "--plan", str(w.plan), "--state-dir", str(w.state_dir))
+    assert rc_st == 0, (st_out, st_err)
+    assert "forward2 正向第二路：未派（本轮正向只跑了一路）" in st_out

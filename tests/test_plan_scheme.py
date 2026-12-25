@@ -401,6 +401,7 @@ def test_enable_triple_refused_without_exam_or_approved_table(
 def test_enable_triple_needs_three_distinct_families(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """T31：不再要求 3 个不同家族——程序题全过且检查表已定稿时，1 个或 2 个家族也能通过启用检查。"""
     state_dir = tmp_path / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
     yaml_path = _write_plan_review_yaml(tmp_path / "plan_review.yaml", "exam_max_false_positives: 0.5\n")
@@ -409,20 +410,26 @@ def test_enable_triple_needs_three_distinct_families(
     db = BrokerDB(state_dir / "state.db")
     db.set_plan_gate_settings(shared_rule_dictionary_path=str(rules_repo / "rules" / "rule_dictionary.md"))
 
-    # Two different families cannot staff three lanes.
+    # Two families (or even one family) can open the switch once program exam and rules are ok.
     _insert_exam_results(db, families=("claude", "claude", "glm"))
     rc, _out, err = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
-    assert rc != 0
-    assert "家族" in err
-
-    # Three distinct families: the switch goes on.
-    _insert_exam_results(db, families=("claude", "gemini", "glm"), period=1_700_000_100.0)
-    rc2, out2, err2 = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
-    assert rc2 == 0, err2
+    assert rc == 0, err
     with sqlite3.connect(state_dir / "state.db") as conn:
         flags = dict(conn.execute("SELECT key, value FROM runtime_flags").fetchall())
     assert flags["plan_gate.enabled"] == "1"
     assert flags[PLAN_GATE_REVIEW_SCHEME_FLAG_KEY] == "triple"
+
+    # Single family also passes enable check.
+    from agent_broker import plan_exam
+
+    plan_exam.revoke_models(state_dir, ["glm"])
+    assert _run_plan_gate("disable", state_dir=state_dir)[0] == 0
+    rc2, _out2, err2 = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
+    assert rc2 == 0, err2
+    with sqlite3.connect(state_dir / "state.db") as conn:
+        flags2 = dict(conn.execute("SELECT key, value FROM runtime_flags").fetchall())
+    assert flags2["plan_gate.enabled"] == "1"
+    assert flags2[PLAN_GATE_REVIEW_SCHEME_FLAG_KEY] == "triple"
 
 
 # Every command sequence that ends with "scheme triple and the total switch on".
@@ -535,14 +542,24 @@ def test_reenable_with_stored_triple_is_checked_again(tmp_path: Path, monkeypatc
     assert _run_plan_gate("enable", state_dir=state_dir)[0] == 0
     assert _run_plan_gate("disable", state_dir=state_dir)[0] == 0
 
-    # A condition is gone meanwhile (one approved family is revoked, leaving fewer than 3).
+    # A condition is gone meanwhile (latest program exam period failed).
     from agent_broker import plan_exam
 
-    plan_exam.revoke_models(state_dir, ["glm"])
+    plan_exam.write_result(
+        _db_,
+        plan_exam.program_key(),
+        1_700_000_999.0,
+        "prog-1",
+        1,
+        passed=False,
+        expected={"kind": "must_catch", "period_papers": 1},
+        actual={},
+        now=1_700_000_999.0,
+    )
     rc, out, err = _run_plan_gate("enable", state_dir=state_dir)
     assert rc != 0
     assert out == ""
-    assert "排不出三路" in err and "plan-exam approve" in err
+    assert "程序题没全过" in err and "plan-exam program" in err
     flags = _gate_flags(state_dir)
     assert flags["plan_gate.enabled"] == "0"
     assert flags[PLAN_GATE_REVIEW_SCHEME_FLAG_KEY] == "triple"

@@ -30,7 +30,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Mapping
 
 from agent_broker import plan_lanes as pl
 from agent_broker import plan_review as pr
@@ -41,8 +41,9 @@ from agent_broker import rule_book as rb
 from agent_broker.models import AttemptStatus, BrokerConfig, ErrorCode
 from agent_broker.router import canonical_model_family, route_lanes
 
-# The three lanes of the new review (plan 4.7).
+# The lanes of the multi-lane forward/adversary review (plan 4.7, T31).
 LANES: tuple[str, ...] = pr.REVIEW_LANES
+FORWARD_LANES: tuple[str, ...] = ("forward1", "forward2")
 
 # Version of the generated taskbooks. It decides whether a lane of an unfinished
 # round may be reused: v2 is the real taskbook of T11 (the temporary prompt of
@@ -50,12 +51,13 @@ LANES: tuple[str, ...] = pr.REVIEW_LANES
 TASKBOOK_VERSION = "v2"
 
 # Errors that mean "this account cannot work right now": try another account of
-# the same family first (plan 4.7).
+# the same family first (plan 4.7, T31).
 ACCOUNT_LEVEL_ERRORS = frozenset(
     {
         ErrorCode.QUOTA_EXCEEDED.value,
         ErrorCode.QUOTA_BLOCKED.value,
         ErrorCode.COOLDOWN.value,
+        ErrorCode.CONCURRENCY_FULL.value,
         ErrorCode.AUTH_ERROR.value,
         ErrorCode.AUTH_IDENTITY_MISMATCH.value,
     }
@@ -85,7 +87,7 @@ STATUS_EXPLAIN_ZH = {
     "needs_user": "审到轮次上限还没通过，等使用者说继续还是先停下。",
     "precheck_rejected": "程序检查没过，这一轮没有派任何模型，改完再送审。",
     "part1_not_passed": "第 1 部分还没通过，第 2 部分先不审。",
-    "lanes_incomplete": "三路没凑齐，这一轮不算数，模型恢复以后重新送审同一内容。",
+    "lanes_incomplete": "多路正反审核必跑的路没凑齐（反方不能缺，正向至少一路），这一轮不算数，模型恢复以后重新送审同一内容。",
     "advisory": "这是点名单个模型给的参考意见，不算通过，也不占轮次。",
     "pending": "这一轮还在审，结果没出来。",
     "failed": "这一轮没跑成，不算数，重新送审就行。",
@@ -734,6 +736,65 @@ def _lane_reply_text(service: Any, review_id: int, lane: str, child_id: str) -> 
     return None
 
 
+def has_required_lanes(done: Mapping[str, Any]) -> bool:
+    """必跑的路是否都有效：反方必须有效，正向至少有一路有效（P30、第 1 部分第 8 步、T31）。"""
+    adv = done.get("adversary")
+    if adv is None:
+        return False
+    adv_ok = adv.valid if isinstance(adv, LaneOutcome) else bool(adv[0])
+    if not adv_ok:
+        return False
+    for lane in FORWARD_LANES:
+        item = done.get(lane)
+        if item is None:
+            continue
+        if item.valid if isinstance(item, LaneOutcome) else bool(item[0]):
+            return True
+    return False
+
+
+def missing_required_lanes(done: Mapping[str, LaneOutcome]) -> list[str]:
+    """必跑而缺的路：齐了返回空列表；没齐时无任何正向路有效含 forward1，反方无效含 adversary。"""
+    if has_required_lanes(done):
+        return []
+    out: list[str] = []
+    has_fwd = any((item := done.get(lane)) is not None and item.valid for lane in FORWARD_LANES)
+    if not has_fwd:
+        out.append("forward1")
+    adv = done.get("adversary")
+    if adv is None or not adv.valid:
+        out.append("adversary")
+    return out
+
+
+def _forward_count_in(done: Mapping[str, LaneOutcome]) -> int:
+    return sum(1 for lane in FORWARD_LANES if (item := done.get(lane)) is not None and item.valid)
+
+
+def _lanes_from_review_row(review: Mapping[str, Any]) -> tuple[dict[str, tuple[bool, str]], int | None]:
+    """从 plan_reviews.lanes_json 还原该轮已跑过的有效路字典与有效正向路数（T31）。"""
+    try:
+        raw = json.loads(review.get("lanes_json") or "[]")
+    except (TypeError, ValueError):
+        raw = []
+    if not isinstance(raw, list) or not raw:
+        return {}, None
+    lanes: dict[str, tuple[bool, str]] = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("lane") or "")
+        if not name:
+            continue
+        ok = bool(item.get("valid", True))
+        why = str(item.get("reason") or "")
+        lanes[name] = (ok, why)
+    if not lanes:
+        return {}, None
+    fwd_count = sum(1 for lane in FORWARD_LANES if lane in lanes and lanes[lane][0])
+    return lanes, fwd_count
+
+
 def settle_round(
     ctx: TripleContext,
     done: dict[str, LaneOutcome],
@@ -742,32 +803,48 @@ def settle_round(
     tried: dict[str, list[str]],
     validity: dict[str, tuple[bool, str]] | None = None,
     judgment: pl.RoundJudgment | None = None,
+    route_reason: str | None = None,
+    route_error: str | None = None,
 ) -> TripleSettlement:
-    """Judge the round: missing lane -> lanes_incomplete, otherwise plan 4.9 decides.
+    """Judge the round: missing required lane -> lanes_incomplete, otherwise plan 4.9 decides.
 
-    Whether a complete round passes is decided by the table of plan 4.9 only
-    (pl.judge_round); nothing here judges on its own. judgment is what the
-    table said about the findings stored for this round. Without one (no
-    finding was stored) the same function judges the lanes alone. Whether a
-    round that did not pass ends as needs_user is decided when the round is
-    written, together with its round number.
+    Whether a complete round (adversary valid + at least one forward lane valid) passes is
+    decided by the table of plan 4.9 only (pl.judge_round); nothing here judges on its own.
     """
     lanes = [done[lane].to_lane_dict() for lane in LANES if lane in done]
-    if missing:
-        tried_desc = "；".join(
-            f"{lane} 试过：{', '.join(families) or '（没有）'}" for lane, families in sorted(tried.items())
-        )
+    req_missing = missing_required_lanes(done)
+    if req_missing:
+        missing_parts: list[str] = []
+        if "forward1" in req_missing:
+            missing_parts.append("正向一路都没有")
+        if "adversary" in req_missing:
+            missing_parts.append("缺 adversary（反方）这一路")
+        details: list[str] = []
+        if route_reason:
+            if route_error:
+                details.append(f"选路失败（{route_error}）：{route_reason}")
+            else:
+                details.append(f"选路原因：{route_reason}")
+        elif route_error:
+            details.append(f"选路失败（{route_error}）")
+        tried_parts = [
+            f"{lane} 试过：{', '.join(families)}"
+            for lane, families in sorted(tried.items())
+            if families
+        ]
+        if tried_parts:
+            details.append("；".join(tried_parts))
         reason = (
-            "三路凑不齐，缺 " + "、".join(missing) + (
-                f"（{tried_desc}）" if tried_desc else ""
-            )
+            "多路正反审核必跑的路没凑齐："
+            + "、".join(missing_parts)
+            + (f"（{'；'.join(details)}）" if details else "")
         )
         return TripleSettlement(
             status="lanes_incomplete",
             converged=False,
             reason=reason,
             lanes=lanes,
-            missing_lanes=list(missing),
+            missing_lanes=list(req_missing),
             notice=reason + "。这一轮不算轮次，模型恢复后重新送审同一内容即可只跑缺的路。",
         )
 
@@ -1112,20 +1189,25 @@ def user_notice_for(
     cap: int,
     reason: str,
     lanes_notice: str | None = None,
+    forward_count: int | None = None,
 ) -> str:
     """这一轮的结果，一句能直接转给使用者看的话。"""
+    single_fwd = forward_count == 1
     if status == "converged":
-        return f"第 {part} 部分通过了：三路都审完，没有必须改的问题挡着。"
+        if single_fwd:
+            return f"第 {part} 部分通过了：多路正反审核审完（本轮正向一路、反方一路），没有必须改的问题挡着。"
+        return f"第 {part} 部分通过了：多路正反审核都审完（正向两路、反方一路），没有必须改的问题挡着。"
     if status == "lanes_incomplete":
         return lanes_notice or STATUS_EXPLAIN_ZH[status]
+    note = "（本轮正向只跑了一路）" if single_fwd else ""
     if status == "needs_user":
         return (
-            f"第 {part} 部分已经审了 {round_no} 轮还没通过，到了上限（{cap} 轮）。{reason}。"
+            f"第 {part} 部分已经审了 {round_no} 轮还没通过，到了上限（{cap} 轮）{note}。{reason}。"
             "请使用者定：说继续就再审一轮，不说就先停在这里。请在主对话里直接打字回答。"
         )
     if status == "not_converged":
         return (
-            f"第 {part} 部分第 {round_no} 轮没通过（上限 {cap} 轮）。{reason}。"
+            f"第 {part} 部分第 {round_no} 轮没通过（上限 {cap} 轮）{note}。{reason}。"
             "照未处理清单改完再送审；不同意哪一条可以提异议。"
         )
     return STATUS_EXPLAIN_ZH.get(status, status)
@@ -1289,7 +1371,7 @@ def rejudge_ready(db: Any, plan_repo_root: str, plan_rel_path: str, plan_part: i
             return _no("最新一轮已经通过了，不用重算", review)
         if earlier is not None:
             return _no("这之后已经有新一轮送审，不重算，结论在下一轮生效", review)
-        return _no("最新一次送审不是三路判过、没通过的一轮，不重算", review)
+        return _no("最新一次送审不是多路正反审核判过、没通过的一轮，不重算", review)
     try:
         prints = pr.compute_plan_fingerprints(Path(str(review["submitted_path"])))
     except (OSError, UnicodeDecodeError, ValueError):
@@ -1338,7 +1420,8 @@ def rejudge_latest_round(
     if not codes or not codes <= pl.TABLE_BLOCK_CODES:
         return _refuse("这一轮没通过还有别的原因，不重算；改完重新送审")
 
-    judgment = judge_review(service, review_id)
+    stored_lanes, forward_count = _lanes_from_review_row(review)
+    judgment = judge_review(service, review_id, lanes=stored_lanes)
     apply_inherited_decisions(service, review_id, judgment)
     opened = open_findings(service, review_id, judgment)
     new_status = "converged" if judgment.passed else str(review["status"])
@@ -1350,6 +1433,7 @@ def rejudge_latest_round(
         round_no=round_no,
         cap=cap,
         reason=judgment.reason,
+        forward_count=forward_count,
     )
     patch = _plan_review_summary_patch(
         judgment,
@@ -1457,8 +1541,26 @@ def result_fields(db: Any, review: dict[str, Any], summary: dict[str, Any] | Non
     status = str(review.get("status") or "")
     missing: list[str] = []
     if status == "lanes_incomplete":
-        absent = [lane for lane in LANES if lane not in {str(l.get("lane")) for l in settled_lanes if isinstance(l, dict)}]
-        missing = [f"缺 {lane}（{LANE_LABELS.get(lane, lane)}）这一路" for lane in absent]
+        valid_names = {
+            str(l.get("lane"))
+            for l in (settled_lanes if isinstance(settled_lanes, list) else [])
+            if isinstance(l, dict) and bool(l.get("valid", True))
+        }
+        has_fwd = any(fl in valid_names for fl in FORWARD_LANES)
+        has_adv = "adversary" in valid_names
+        if (
+            not settled_lanes
+            and review.get("reason")
+            and not any(kw in str(review.get("reason")) for kw in ("adversary", "正向一路都没有"))
+        ):
+            missing = [str(review["reason"])]
+        else:
+            if not has_fwd:
+                missing.append("正向一路都没有")
+            if not has_adv:
+                missing.append(f"缺 adversary（{LANE_LABELS['adversary']}）这一路")
+            if not missing and review.get("reason"):
+                missing = [str(review["reason"])]
     elif status != "converged":
         missing = [str(text) for text in (stored.get("block_reasons") or [])]
         if not missing and review.get("reason"):
@@ -1600,7 +1702,7 @@ def run_triple_turn(
 ) -> dict[str, Any]:
     """Run one round of the three-lane review of Part 1 and write everything down."""
     if int(pr_row["plan_part"]) != 1:
-        raise ValueError("三路只审第 1 部分；第 2 部分走两路")
+        raise ValueError("多路正反审核只审第 1 部分；第 2 部分走两路")
     warnings = list(warnings or [])
     if config is None:
         config, config_warnings = service.load_config()
@@ -1661,6 +1763,9 @@ def run_triple_turn(
     done = {} if stopped else reusable_lanes(service, ctx)
     tried_families: dict[str, list[str]] = {}
     tried_workers: dict[str, list[str]] = {}
+    actual_tried_families: dict[str, list[str]] = {}
+    last_route_reason: str | None = None
+    last_route_error: str | None = None
 
     try:
         exam_settings = service.plan_review_settings()
@@ -1676,18 +1781,23 @@ def run_triple_turn(
             break
         with service.db.readonly() as conn:
             state = service.db.build_routing_state(conn, config, time.time())
+        used_fwd_fams = [done[fl].model_family for fl in FORWARD_LANES if fl in done]
         decision = route_lanes(
             config,
             state,
             ctx.role,
             missing=missing,
             used_families=[outcome.model_family for outcome in done.values()],
+            used_forward_families=used_fwd_fams,
             tried=tried_families,
             tried_workers=tried_workers,
             passed=passed,
         )
         picks = decision.picked_workers
         if not picks:
+            last_route_reason = getattr(decision, "reason", None)
+            err = getattr(decision, "error_code", None)
+            last_route_error = str(err.value) if hasattr(err, "value") else (str(err) if err else None)
             break
         outcomes = run_lanes(service, ctx, config, picks, plan_copy, lane_context=lane_context)
         for lane in missing:
@@ -1698,21 +1808,29 @@ def run_triple_turn(
             if outcome.valid:
                 done[lane] = outcome
                 continue
-            tried_workers.setdefault(lane, []).append(outcome.worker_id)
-            if not _lane_error_is_account_level(outcome.error_code):
-                # Not an account problem: this family is done for this lane.
-                tried_families.setdefault(lane, []).append(outcome.model_family)
-            else:
-                # Account problem: another account of the same family may still work.
-                tried_families.setdefault(lane, [])
+            # 实际跑过并失败的模型按真实派发的路记录（用于通知展示，避免谎报未派的正向路，P2-4）。
+            actual_list = actual_tried_families.setdefault(lane, [])
+            if outcome.model_family not in actual_list:
+                actual_list.append(outcome.model_family)
+            # 选路去重：正向两路共享失败记录，避免单模型或同家族在另一路正向白重跑。
+            target_lanes = FORWARD_LANES if lane in FORWARD_LANES else (lane,)
+            is_acct = _lane_error_is_account_level(outcome.error_code)
+            for tl in target_lanes:
+                tw = tried_workers.setdefault(tl, [])
+                if outcome.worker_id not in tw:
+                    tw.append(outcome.worker_id)
+                tf = tried_families.setdefault(tl, [])
+                if not is_acct and outcome.model_family not in tf:
+                    tf.append(outcome.model_family)
         if len(attempts) > 12:
             break
 
-    missing = [lane for lane in LANES if lane not in done]
+    complete = (not stopped) and has_required_lanes(done)
+    missing_req = missing_required_lanes(done)
     judgment: pl.RoundJudgment | None = None
     opened: list[dict[str, Any]] = []
-    if not missing:
-        # 三路齐了：把各路的回答和意见写进库，再照 4.9 那张表判。
+    if complete:
+        # 必跑的路齐了（反方有效、正向至少一路有效）：把各路的回答和意见写进库，再照 4.9 那张表判。
         record_lane_findings(service, ctx, done, lane_context, book)
         file_unchanged = False
         if prints is not None:
@@ -1731,7 +1849,15 @@ def run_triple_turn(
         if plan_objection.carry_reworded_decisions(service, ctx.review_id, judgment, config=config):
             judgment = judge_review(service, ctx.review_id, **judge_args)
         opened = open_findings(service, ctx.review_id, judgment)
-    settlement = settle_round(ctx, done, missing, tried=tried_families, judgment=judgment)
+    settlement = settle_round(
+        ctx,
+        done,
+        missing_req,
+        tried=actual_tried_families,
+        judgment=judgment,
+        route_reason=last_route_reason,
+        route_error=last_route_error,
+    )
     if stopped:
         settlement = replace(
             settlement,
@@ -1744,7 +1870,7 @@ def run_triple_turn(
 
     if settlement.status == "lanes_incomplete" and settlement.notice:
         service.db.add_plan_notice("lanes_incomplete", settlement.notice)
-    if not missing:
+    if complete:
         mark_plan_copy_complete(ctx.state_dir, ctx.review_id)
 
     # 旧列也补全（旧代码读升级过的库不缺数据）：收尾时原文件的正文指纹和有没有结尾标记。
@@ -1756,6 +1882,8 @@ def run_triple_turn(
     except Exception:
         completed_sha, completed_marker = None, None
 
+    fwd_count = _forward_count_in(done) if complete else None
+
     def _build(
         status: str, round_no: int | None, counts_round: int, cap: int, scale: str
     ) -> tuple[pr.PlanReviewSettlement, dict[str, Any], str]:
@@ -1766,6 +1894,7 @@ def run_triple_turn(
             cap=cap,
             reason=settlement.reason,
             lanes_notice=settlement.notice,
+            forward_count=fwd_count,
         )
         plan_review_summary = settlement.to_summary_dict()
         if judgment is not None:
@@ -1788,7 +1917,7 @@ def run_triple_turn(
             "triple_review": {
                 "mode": "triple",
                 "lanes": list(LANES),
-                "missing_lanes": list(missing),
+                "missing_lanes": list(settlement.missing_lanes),
                 "attempts": attempts,
                 "notice": settlement.notice,
             },
@@ -1818,12 +1947,12 @@ def run_triple_turn(
                 "driver": account.driver,
                 "model_id": worker.model,
             }
-    # 轮次在写库的同一个事务里数：只有三路都有效、判为没通过的一轮才加 1，到上限记
-    # needs_user；缺路不算，通过后清零。
+    # 轮次在写库的同一个事务里数：只有必跑的路都有效、判为没通过的一轮才加 1，到上限记
+    # needs_user；缺必跑的路不算，通过后清零。
     closed = service.db.finalize_triple_round(
         task_id,
         turn_id,
-        complete=not missing,
+        complete=complete,
         passed=bool(judgment is not None and judgment.passed),
         cap_normal=ROUND_CAP_NORMAL,
         cap_large=ROUND_CAP_LARGE,

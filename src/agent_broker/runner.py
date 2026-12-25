@@ -2048,7 +2048,7 @@ class BrokerService:
             force=False,
         )
 
-        # The new review: three lanes, one model family each (plan T10). Only for Part 1,
+        # Multi-lane forward/adversary review (plan T10, T31). Only for Part 1,
         # when the plan review row says so, nobody named a worker and there is no patch
         # to review; everything else (Part 2 and code reviews included) runs the two lanes.
         if (

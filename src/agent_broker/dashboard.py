@@ -650,12 +650,12 @@ def _terminal_block(sec: Mapping[str, Any], explain: bool = False) -> list[str]:
 
 
 def _triple_rounds_text(pr: Mapping[str, Any]) -> str:
-    """三路审核的轮次单独报，不算进双路和单路；没有三路数据时是空串，页面和以前一样。"""
+    """多路正反审核的轮次单独报，不算进双路和单路；没有多路正反审核数据时是空串，页面和以前一样。"""
     triple_r = int(_num(pr.get("triple_rounds")) or 0)
     if triple_r <= 0:
         return ""
     replaced = int(_num(pr.get("triple_replaced_lanes")) or 0)
-    return f"，三路 {triple_r} 轮" + (f"（其中被换下 {replaced} 路）" if replaced > 0 else "")
+    return f"，多路正反审核 {triple_r} 轮" + (f"（其中被换下 {replaced} 路）" if replaced > 0 else "")
 
 
 def _terminal_plan_gates(pg: Mapping[str, Any]) -> list[str]:
