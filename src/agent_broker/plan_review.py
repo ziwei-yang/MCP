@@ -1934,8 +1934,8 @@ def precheck_apply_for_hook(
 REVIEW_SCHEME_LEGACY = "legacy"
 REVIEW_SCHEME_TRIPLE = "triple"
 
-# Statuses that count as a verdict of the new review (plan 4.9): the three-lane
-# verdicts and the program verdicts. Waiting, failed, cancelled, lanes_incomplete
+# Statuses that count as a verdict of the multi-lane forward/adversary review (plan 4.9):
+# the review verdicts and the program verdicts. Waiting, failed, cancelled, lanes_incomplete
 # and advisory rows are skipped wherever they sit.
 VERDICT_REVIEW_STATUSES = (
     "converged",
@@ -2115,7 +2115,7 @@ def scheme_for_plan(
 ) -> str:
     """Which way this part of this plan is reviewed (plan 4.2).
 
-    Only Part 1 ever goes through the three lanes, and only while the switch is on;
+    Only Part 1 ever goes through the multi-lane forward/adversary review, and only while the switch is on;
     Part 2 always runs the two lanes. How the plan was reviewed before does not matter.
     """
     if not plan_gate_enabled(conn) or current_scheme(conn) != REVIEW_SCHEME_TRIPLE:
@@ -2190,7 +2190,7 @@ def latest_part_verdict_row(
 ) -> dict[str, Any] | None:
     """这一部分最新一条判出结果的记录；还在审、没跑成、取消、缺路、参考意见的一律跳过。
 
-    第 1 部分除了三路的，也认启用前两路判出结果的（收敛、没收敛）：两种放在一起看最新一条。
+    第 1 部分除了多路正反审核的，也认启用前两路判出结果的（收敛、没收敛）：两种放在一起看最新一条。
     """
     placeholders = ",".join("?" for _ in VERDICT_REVIEW_STATUSES)
     wanted = f"(scheme=? AND status IN ({placeholders}))"

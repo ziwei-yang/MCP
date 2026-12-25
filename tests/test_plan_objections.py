@@ -56,14 +56,6 @@ class Env(base.Flow):
     def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         super().__init__(tmp_path, monkeypatch)
         self.tmp_path = tmp_path
-        # T32e 删掉了 plan_exam.passed_models_by_lane，T32f 会从 plan_triple 移除 exam_passed_families；
-        # 这里用 raising=False 兼容合并前后，不改动 plan_triple 的 T32f 范围。
-        monkeypatch.setattr(
-            ptr,
-            "exam_passed_families",
-            lambda *_a, **_kw: {"forward1": [], "forward2": [], "adversary": []},
-            raising=False,
-        )
 
     def file(self, *finding_ids: int, reason: str = REASON) -> dict[str, Any]:
         return po.file_objections(self.svc, [(fid, reason) for fid in finding_ids])

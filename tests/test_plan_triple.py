@@ -1772,3 +1772,87 @@ def test_run_triple_turn_passes_subs_to_route_lanes(
         assert isinstance(kw.get("subs"), Subscriptions)
         assert kw["subs"].loaded is True
         assert "codex_acc01" in kw["subs"].accounts
+
+
+def test_two_consecutive_incomplete_rounds_reuse_both_forward_lanes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """连续两次 lanes_incomplete（第 1 轮 forward1 有效、第 2 轮沿用 forward1 且 forward2 有效但反方又败），
+    第 3 轮不改内容重送应同时沿用 forward1 与 forward2，只跑 adversary，不重复跑一路正向（T32h）。"""
+    round_no = {"n": 1}
+    behavior: dict[str, dict[str, Any]] = {
+        "opus_acc01": {"ok": True, "reply": OK_REPLY},
+        "neo_acc01": {"ok": True, "reply": OK_REPLY},
+        "minimax_acc01": {"ok": True, "reply": OK_REPLY},
+    }
+    svc, repo, _plan, _ = _setup(
+        tmp_path,
+        monkeypatch,
+        behavior=behavior,
+        enabled_families={"claude-opus", "gemini-neon", "minimax"},
+    )
+    spawned: list[tuple[str, str]] = []
+
+    def _on_before_run(lane: str, wid: str) -> None:
+        n = round_no["n"]
+        if n == 1:
+            # 第 1 轮：仅 forward1 成功，forward2 和 adversary 均失败。
+            if lane == "forward1":
+                behavior[wid] = {"ok": True, "reply": OK_REPLY}
+            else:
+                behavior[wid] = {"ok": False, "summary": "超时", "error_code": "timeout"}
+        elif n == 2:
+            # 第 2 轮：沿用 forward1，只跑 forward2 和 adversary；forward2 成功，adversary 又失败。
+            if lane == "forward2":
+                behavior[wid] = {"ok": True, "reply": OK_REPLY}
+            else:
+                behavior[wid] = {"ok": False, "summary": "反方又超时", "error_code": "timeout"}
+        else:
+            # 第 3 轮：全部正常。
+            behavior[wid] = {"ok": True, "reply": OK_REPLY}
+
+    _fake_child_runner(svc, monkeypatch, spawned, on_before_run=_on_before_run)
+
+    # 第 1 轮：forward1 成功，forward2 / adversary 失败 -> lanes_incomplete
+    t1 = svc.create_task(
+        role="plan_review",
+        prompt="审第 1 部分（第 1 次）",
+        workdir=str(repo),
+        plan_path="wip/plan.md",
+        plan_part=1,
+    )
+    svc.run_turn(t1["task_id"], 1)
+    r1 = svc.db.get_plan_review(t1["task_id"], 1)
+    assert r1 is not None and r1["status"] == "lanes_incomplete"
+
+    # 第 2 轮：沿用 forward1，跑 forward2（成功）和 adversary（失败）-> 再次 lanes_incomplete
+    round_no["n"] = 2
+    spawned.clear()
+    t2 = svc.create_task(
+        role="plan_review",
+        prompt="审第 1 部分（第 2 次）",
+        workdir=str(repo),
+        plan_path="wip/plan.md",
+        plan_part=1,
+    )
+    svc.run_turn(t2["task_id"], 1)
+    assert "forward1" not in [lane for lane, _wid in spawned], spawned
+    assert "forward2" in [lane for lane, _wid in spawned], spawned
+    r2 = svc.db.get_plan_review(t2["task_id"], 1)
+    assert r2 is not None and r2["status"] == "lanes_incomplete"
+
+    # 第 3 轮：同时沿用第 1 轮的 forward1 和第 2 轮的 forward2，只跑 adversary 并通过
+    round_no["n"] = 3
+    spawned.clear()
+    t3 = svc.create_task(
+        role="plan_review",
+        prompt="审第 1 部分（第 3 次）",
+        workdir=str(repo),
+        plan_path="wip/plan.md",
+        plan_part=1,
+    )
+    svc.run_turn(t3["task_id"], 1)
+    assert [lane for lane, _wid in spawned] == ["adversary"], spawned
+    r3 = svc.db.get_plan_review(t3["task_id"], 1)
+    assert r3 is not None and r3["status"] == "converged" and r3["converged"] == 1
+

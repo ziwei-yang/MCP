@@ -807,13 +807,13 @@ PLAN_OBJECTION_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("rule_effective_from", "TEXT"),  # 规则改动从哪一轮送审起管
     ("decision_binding", "TEXT"),  # 结论绑定方式：text / meaning
     ("plan_part", "INTEGER"),  # 审的是第几部分：现在只记 1（第 2 部分没有异议这一步）
-    ("recheck_kind", "TEXT"),  # 复核用哪种模板：violation / logic
-    ("recheck_state", "TEXT"),  # 复核有没有跑成：跑成 / 没跑成 / 排不出复核模型
+    ("recheck_kind", "TEXT"),  # 旧列留空兼容（不再派复核）
+    ("recheck_state", "TEXT"),  # 旧列留空兼容（不再派复核）
     ("recheck_task_id", "TEXT"),
     ("recheck_family", "TEXT"),
     ("recheck_reason", "TEXT"),
     ("recheck_error", "TEXT"),
-    ("rule_gap_flag", "INTEGER NOT NULL DEFAULT 0"),  # 复核模型标的「像规则缺口」
+    ("rule_gap_flag", "INTEGER NOT NULL DEFAULT 0"),  # 使用者标的「规则没管到或没写清」（旧库也可能来自历史记录）
     ("rule_change_text", "TEXT"),  # 规则改动说明原文
     ("reported_at", "REAL"),  # 不再写（以前记第 2 部分异议汇报的时间），列留着不删
     ("notice_id", "INTEGER"),  # 交使用者那一次询问（plan_notices 的行）
@@ -929,7 +929,7 @@ class BrokerDB:
                     ("reason", "TEXT"),
                     ("lanes_json", "TEXT"),
                     ("completed_at", "REAL"),
-                    # T8: the new (three-lane) review writes its own columns; all additive.
+                    # T8: the multi-lane forward/adversary review writes its own columns; all additive.
                     ("scheme", "TEXT"),
                     ("part1_sha256", "TEXT"),
                     ("body_norm_sha256", "TEXT"),
@@ -2868,7 +2868,7 @@ class BrokerDB:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    # --- Three-lane review helpers (plan T10) ---
+    # --- Multi-lane forward/adversary review helpers (plan T10) ---
 
     def claim_lane_review_turn(
         self,
@@ -2877,7 +2877,7 @@ class BrokerDB:
         *,
         now: float | None = None,
     ) -> bool:
-        """Move a queued plan-review turn to running for the three-lane review.
+        """Move a queued plan-review turn to running for the multi-lane forward/adversary review.
 
         Only one row is touched, so a plain conditional UPDATE keeps two runners
         from taking the same turn.
@@ -3129,12 +3129,15 @@ class BrokerDB:
         rules_commit: str | None,
         taskbook_version: str | None,
     ) -> list[dict[str, Any]]:
-        """The lanes of the newest incomplete round that may be reused (plan 4.7).
+        """The valid lanes from earlier unfinished rounds that may be reused (plan 4.7 / T32h).
 
-        Only a lanes_incomplete record of the same content, the same rules commit
-        and the same taskbook version may be reused; a round that was judged
-        "not passed" is never reused. A value that is missing, now or in the stored
-        record, cannot be compared, so nothing is reused then.
+        Scans all matching lanes_incomplete records (newest first) not truncated by
+        a later judged round, merging the newest valid record per lane so two
+        consecutive incomplete rounds never lose an earlier valid lane. Only records
+        of the same content, the same rules commit and the same taskbook version may
+        be reused; a round that was judged "not passed" is never reused. A value that
+        is missing, now or in the stored record, cannot be compared, so nothing is
+        reused then.
         """
         if not content_sha256 or not rules_commit or not taskbook_version:
             return []
@@ -3151,6 +3154,7 @@ class BrokerDB:
                 ") ORDER BY id DESC",
                 (str(plan_repo_root), str(plan_rel_path), int(plan_part)),
             ).fetchall()
+        by_lane: dict[str, dict[str, Any]] = {}
         for row in rows:
             record = dict(row)
             if record.get("submitted_body_sha256") != content_sha256:
@@ -3158,9 +3162,11 @@ class BrokerDB:
             if record.get("rules_commit") != rules_commit:
                 continue
             lanes = self.get_lane_rows(int(record["id"]))
-            reusable: list[dict[str, Any]] = []
             for lane_row in lanes:
                 if str(lane_row.get("status") or "") != "valid":
+                    continue
+                lane = str(lane_row.get("lane") or "")
+                if not lane or lane in by_lane:
                     continue
                 try:
                     stored_result = json.loads(lane_row.get("result_json") or "{}")
@@ -3168,10 +3174,8 @@ class BrokerDB:
                     stored_result = {}
                 if not isinstance(stored_result, dict) or stored_result.get("taskbook_version") != taskbook_version:
                     continue
-                reusable.append(lane_row)
-            if reusable:
-                return reusable
-        return []
+                by_lane.setdefault(lane, lane_row)
+        return list(by_lane.values())
 
     # --- Judgment, rounds, implementation questions (plan T12) ---
 
@@ -3276,7 +3280,7 @@ class BrokerDB:
     def current_cycle_round(self, plan_repo_root: str, plan_rel_path: str, plan_part: int) -> int:
         """The newest counted round of this plan part since it last passed; 0 before the first one ends.
 
-        Same counting as finalize_triple_round: three-lane rounds only, and a pass
+        Same counting as finalize_triple_round: multi-lane forward/adversary rounds only, and a pass
         starts the count again (plan 4.9).
         """
         plan = (str(plan_repo_root), str(plan_rel_path), int(plan_part))

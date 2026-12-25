@@ -561,21 +561,16 @@ def test_old_title_dictionary_renders_unchanged(tmp_path: Path) -> None:
     prose = "按第 2 条执行，不要改动旧行为。"
     assert rd.expand_rule_ids(prose, unnumbered / "rules", 2048) == prose
 
-    # 3. Read-only regression sample against the live online unnumbered rule library
-    online_dict_path = REAL_ONLINE_RULES_DIR / "rule_dictionary.md"
-    if online_dict_path.is_file():
-        online_d = rd.load_dictionary_file(online_dict_path, workspace_root=REAL_ONLINE_RULES_DIR.parent)
-        assert online_d is not None and len(online_d.entries) > 0
-        for ent in online_d.entries:
-            assert rd.expand_rule_ids(ent.body, REAL_ONLINE_RULES_DIR, rd.MAX_ENTRY_BYTES) == ent.body
-        # Even prose with 第 2 条 stays untouched when rules are unnumbered
-        assert rd.expand_rule_ids(prose, REAL_ONLINE_RULES_DIR, 2048) == prose
-        # render_reminder on online edit_code entry matches exact unexpanded rendering
-        online_edit = online_d.entries_for_trigger("edit_code")
-        assert online_edit
-        got = rd.render_reminder(online_d, "NOTE_ONLINE", online_edit)
-        assert online_edit[0].body.strip() in got
-        assert "- 第 " not in got
+    # 3. Synthetic unnumbered dictionary entry stays byte-identical on render_reminder too
+    unnumbered_d = rd.load_dictionary_for(unnumbered)
+    assert unnumbered_d is not None and len(unnumbered_d.entries) > 0
+    for ent in unnumbered_d.entries:
+        assert rd.expand_rule_ids(ent.body, unnumbered / "rules", rd.MAX_ENTRY_BYTES) == ent.body
+    unnumbered_edit = unnumbered_d.entries_for_trigger("edit_code")
+    assert unnumbered_edit
+    got = rd.render_reminder(unnumbered_d, "NOTE_UNNUMBERED", unnumbered_edit)
+    assert unnumbered_edit[0].body.strip() in got
+    assert "- 第 " not in got
 
 
 def test_missing_rule_file_falls_back_to_ids(tmp_path: Path) -> None:

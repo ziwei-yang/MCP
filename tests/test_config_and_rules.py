@@ -272,3 +272,29 @@ def test_plan_apply_safety_config_rejects_removed_keys() -> None:
         d["defaults"]["safety"][removed_key] = val
         with pytest.raises(ConfigValidationError, match=f"Unknown key\\(s\\) in defaults\\.safety.*{removed_key}"):
             parse_and_validate_config(yaml.safe_dump(d))
+
+
+def test_plan_review_yaml_silently_ignores_removed_legacy_keys(tmp_path: Path) -> None:
+    """已删的定期再考和日志回看配置项写在旧 plan_review.yaml 里时静默忽略，不报错也不出警告（T32e/T32h）。"""
+    from agent_broker.config import PlanReviewSettings, load_plan_review_settings
+
+    p = tmp_path / "plan_review.yaml"
+    p.write_text(
+        yaml.safe_dump(
+            {
+                "part1_char_limit": 2800,
+                "periodic_exam_enabled": True,
+                "exam_repeats_enable": 3,
+                "exam_repeats_periodic": 2,
+                "exam_interval_days": 30,
+                "exam_recent_start_minutes": 15,
+                "exam_max_failed_starts": 3,
+                "quote_lookback_days": 14,
+            }
+        ),
+        encoding="utf-8",
+    )
+    settings, warnings = load_plan_review_settings(p)
+    assert settings == PlanReviewSettings(part1_char_limit=2800)
+    assert warnings == []
+

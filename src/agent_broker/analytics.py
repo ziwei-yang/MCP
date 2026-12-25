@@ -1656,7 +1656,7 @@ def _dual_pairs(ctx: _Ctx) -> list[dict[str, Any]]:
     for a in ctx.attempts():
         by_task[str(a["task_id"])].append(a)
 
-    # 三路的子任务：每一轮只取两路正向最终有效的当一对；反方和被换下的不参与。
+    # 多路正反审核的子任务：每一轮只取两路正向最终有效的当一对；反方和被换下的不参与。
     lane_kids: set[str] = set()
     if "review_lane" in schema.cols("tasks"):
         lane_kids = {str(x[0]) for x in conn.execute(
@@ -2995,7 +2995,7 @@ _LANE_UNFINISHED = frozenset({"running", "pending"})
 
 
 def _triple_lane_rows(lanes_json: Any, lane_rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """一轮三路里每一路的每一次执行，各标一个 state。
+    """一轮多路正反审核里每一路的每一次执行，各标一个 state。
 
     final：这一路最终有效的那一次。先看这一轮结算时记下的 lanes_json，没记的看 plan_lanes 里最后一个 valid。
     replaced：被换下的（没跑成或回答没通过核对，后面换了模型，或这一路另有最终有效的一次）。
@@ -3052,7 +3052,7 @@ def _triple_lane_rows(lanes_json: Any, lane_rows: Sequence[Mapping[str, Any]]) -
 
 
 def extract_triple_rounds(conn: sqlite3.Connection, schema: SchemaInfo) -> dict[tuple[str, int], dict[str, Any]]:
-    """三路审核的每一轮，按（父任务，父轮次）取：各路每次执行的情况、最终有效的各路、被换下几路。
+    """多路正反审核的每一轮，按（父任务，父轮次）取：各路每次执行的情况、最终有效的各路、被换下几路。
 
     只读。判出结果的轮次 review_mode 是 triple；还没判出结果的看 scheme 是 triple。
     旧库没有这些列和表时返回空，调用方照旧办法算。
@@ -3098,8 +3098,8 @@ def plan_lane_status(
 ) -> list[dict[str, Any]]:
     """`plan-review status` 要显示的各路情况。只读，不改库。
 
-    带 plan（计划的相对路径或文件路径）：这份计划每个部分最近一轮三路审核。
-    不带：全部还没判出结果（正在跑）的三路审核。
+    带 plan（计划的相对路径或文件路径）：这份计划每个部分最近一轮多路正反审核。
+    不带：全部还没判出结果（正在跑）的多路正反审核。
     """
     rounds = sorted(extract_triple_rounds(conn, schema).values(), key=lambda r: r["review_id"])
     if plan is None:
@@ -3129,7 +3129,7 @@ def extract_dual_review_pairs(
     老数据回退同 parent_task_id 且同秒 created_at），每条子任务严格只取 turn_id = 1 的实际执行；
     配好之后再按无序模型对归一化。绝不跨轮混配。
 
-    三路审核的轮次取两路正向最终有效的子任务当一对（任务书一样）；反方任务不同，不参与；
+    多路正反审核的轮次取两路正向最终有效的子任务当一对（任务书一样）；反方任务不同，不参与；
     被换下的子任务不进配对，单独计数（triple_replaced_lanes）。
     """
     out: dict[str, Any] = {"pairs": [], "degraded_single_count": 0, "missing_model_pairs": 0, "parent_rounds": 0,
@@ -3206,7 +3206,7 @@ def extract_dual_review_pairs(
             seen_triple_pairs.add(frozenset(ids))
             rounds.append([(str(f["child_task_id"]), {"model_id": f.get("model")}) for f in fwd if f])
         elif isinstance(summ.get("triple_review"), dict):
-            continue  # 摘要说是三路，但没有判出结果的记录：不能按两路的老办法去猜
+            continue  # 摘要说是多路正反审核，但没有判出结果的记录：不能按两路的老办法去猜
         dual = summ.get("dual_review") if isinstance(summ.get("dual_review"), dict) else {}
         if bool(dual.get("degraded_to_single")):
             out["degraded_single_count"] += 1
@@ -3221,7 +3221,7 @@ def extract_dual_review_pairs(
             groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
             for k in children.get(pid, []):
                 c = _f(k.get("created_at"))
-                if c is None or k.get("review_lane"):  # 三路的子任务不按「同一秒建的两个」去配
+                if c is None or k.get("review_lane"):  # 多路正反审核的子任务不按「同一秒建的两个」去配
                     continue
                 groups[int(round(c))].append(k)
             for g in sorted(groups):
@@ -4280,7 +4280,7 @@ def compute_plan_gates(
             "single_lane_by_reason": dict(sorted(reason_counts.items())),
             "single_lane_rows": single_rows,
         }
-        if triple_keys:  # 没有三路数据时不加这两项，输出和以前一样
+        if triple_keys:  # 没有多路正反审核数据时不加这两项，输出和以前一样
             tri = extract_triple_rounds(conn, schema)
             result["plan_reviews"]["triple_rounds"] = len(triple_keys)
             result["plan_reviews"]["triple_replaced_lanes"] = sum(

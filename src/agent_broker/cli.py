@@ -557,8 +557,8 @@ _LANE_STATE_ZH = {"final": "最终有效", "replaced": "被换下", "failed": "�
 def _cmd_plan_review(ns: argparse.Namespace) -> int:
     """`agent-broker plan-review status [--plan <路径>]`：计划审核的情况（T19、T28）。只读打开库，不升级、不改库。
 
-    带 --plan：这份计划第 1 部分最近一轮三路审核，和两个部分各自的状态；只跑过两路、一条三路
-    记录都没有的计划也一样显示。不带：全部正在跑的第 1 部分三路审核。
+    带 --plan：这份计划第 1 部分最近一轮多路正反审核，和两个部分各自的状态；只跑过两路、一条多路正反审核
+    记录都没有的计划也一样显示。不带：全部正在跑的第 1 部分多路正反审核。
     """
     from agent_broker.analytics import SchemaInfo, open_ro, plan_lane_status
 
@@ -586,7 +586,7 @@ def _cmd_plan_review(ns: argparse.Namespace) -> int:
             has_triple = bool(reviews)
             pending = _pending_objections_for_status(conn, plan)
             if has_triple or (plan and schema.has("plan_reviews", "scheme")):
-                # T14：各部分的状态、未处理的问题、父进程已不在的父轮。带 --plan 时没有三路记录也走
+                # T14：各部分的状态、未处理的问题、父进程已不在的父轮。带 --plan 时没有多路正反审核记录也走
                 # 这里；旧版本的库没有 scheme 这一列，照旧走后面那一支，免得查没有的列报错。
                 overview = _plan_review_overview(conn, plan)
                 reviews = overview["reviews"] if plan else overview["running"]

@@ -26,7 +26,7 @@ DOCS = ("README.md", "PLANNER_GUIDE.md")
 
 SKIP_HEADING_WORDS: tuple[str, ...] = ()
 
-# 文档必须写到的新命令（T20、T29 的验收：几个新命令都要教到）。
+# 文档必须写到的新命令（T20、T29、T32h 的验收：现行计划审核命令都要教到）。
 REQUIRED_COMMANDS = {
     ("plan-count",),
     ("plan-check",),
@@ -37,9 +37,7 @@ REQUIRED_COMMANDS = {
     ("plan-review", "continue"),
     ("plan-review", "decide"),
     ("plan-exam", "program"),
-    ("plan-exam", "run"),
     ("plan-exam", "status"),
-    ("plan-exam", "import"),
     ("plan-gate", "status"),
     ("plan-gate", "enable"),
     ("plan-gate", "disable"),
@@ -49,17 +47,16 @@ REQUIRED_OPTIONS = {
     "--finding",
     "--id",
     "--reason-file",
-    "--rerun",
-    "--author-family",
+    "--decision",
+    "--rule-gap",
     "--quote",
+    "--source",
     "--plan",
     "--part",
     "--scheme",
     "--shared-dict",
     "--rules-ref",
     "--state-dir",
-    "--from",
-    "--restart-period",
 }
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
@@ -273,17 +270,19 @@ def test_documented_statuses_exist() -> None:
 
 
 def test_plan_count_and_check_have_one_documented_form() -> None:
-    """`plan-count`、`plan-check` 只教一种写法：装了 agent-broker 的那个 Python 加 `-B -m agent_broker.cli`。"""
-    one_form = re.compile(r"-B -m agent_broker\.cli plan-(count|check) <计划文件>")
+    """`plan-count`、`plan-check` 只教一种简化写法：`agent-broker plan-count/check <计划文件>`（对齐规则第 152 条）。"""
+    one_form = re.compile(r"agent-broker\s+plan-(count|check)\s+<计划文件>")
     for doc in DOCS:
         taught: set[str] = set()
         for where, _kind, text in _fragments(doc):
-            assert not re.search(r"agent-broker\s+plan-(count|check)", text), f"{where}: 不教 `agent-broker plan-count` 这种写法"
+            assert not re.search(r"-B\s+-m\s+agent_broker\.cli\s+plan-(count|check)", text), (
+                f"{where}: 不再教 `-B -m agent_broker.cli plan-count/check` 这种冗长写法"
+            )
             assert not re.search(r"python3?\s[^`]*agent_broker\.cli\s+plan-(count|check)", text), (
                 f"{where}: 不教 `python3 … plan-count` 这种写法（默认的 python3 里没有这个包）"
             )
             taught.update(m.group(1) for m in one_form.finditer(text))
-        assert taught == {"count", "check"}, f"{doc}: 还没按那一种写法教全 plan-count 和 plan-check（已有 {sorted(taught)}）"
+        assert taught == {"count", "check"}, f"{doc}: 还没按 `agent-broker plan-count/check <计划文件>` 教全（已有 {sorted(taught)}）"
 
 
 def test_documented_plan_markers_match_code() -> None:

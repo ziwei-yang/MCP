@@ -1,4 +1,4 @@
-"""Three-lane plan review: routing the three lanes, running them, swapping models (plan T10).
+"""Multi-lane forward/adversary plan review: routing lanes, running them, swapping models (plan T10).
 
 The old way (two lanes) is untouched. This module only reviews Part 1, and only when
 the plan review row of the turn says the new way (scheme = triple) and nobody named a
@@ -96,7 +96,7 @@ STATUS_EXPLAIN_ZH = {
 
 @dataclass(frozen=True)
 class TripleContext:
-    """Everything one round of the three-lane review needs."""
+    """Everything one round of the multi-lane forward/adversary review needs."""
 
     review_id: int
     task_id: str
@@ -152,7 +152,7 @@ class LaneOutcome:
 
 @dataclass
 class TripleSettlement:
-    """What one round of the three-lane review ends up with."""
+    """What one round of the multi-lane forward/adversary review ends up with."""
 
     status: str
     converged: bool
@@ -316,7 +316,7 @@ def write_lane_context(state_dir: Path | str, review_id: int, context: pl.Review
 
 
 def mark_plan_copy_complete(state_dir: Path | str, review_id: int) -> None:
-    """Record that this round finished with all three lanes."""
+    """Record that this round completed multi-lane forward/adversary review."""
     manifest_path = plan_inputs_dir(state_dir) / str(review_id) / "manifest.json"
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -992,7 +992,7 @@ def record_lane_findings(
     lane_context: pl.ReviewContext | None,
     book: rb.RuleBook | None,
 ) -> None:
-    """把三路的回答和意见写进 plan_findings（一路在一轮里只写一次）。"""
+    """把多路正反审核各路的回答和意见写进 plan_findings（一路在一轮里只写一次）。"""
     if lane_context is None:
         return
     for lane in LANES:
@@ -1329,11 +1329,11 @@ def _latest_round_query(plan_repo_root: str, plan_rel_path: str, part: int) -> t
 def rejudge_ready(db: Any, plan_repo_root: str, plan_rel_path: str, plan_part: int) -> dict[str, Any]:
     """重算之前程序数得出来的那几条（4.9 表后第 1 条），只有这一处写，别处不另写一套。
 
-    返回 {"ok", "reason", "review"}。三条都满足才是 ok：最新一次送审是三路判过、没通过的
+    返回 {"ok", "reason", "review"}。三条都满足才是 ok：最新一次送审是多路正反审核判过、没通过的
     一轮（到了上限、等使用者的那一轮也算）；这之后没有再送过审（在跑的也算送过）；计划
     文件的指纹和那一轮送审时一样。这里不看意见、不判「挡不挡」：没通过的理由是不是只有
     表里说挡的那几种、重算以后通不通过，都在 rejudge_latest_round 里照表判。
-    原话放行、登记使用者决定（user_quotes）和复核（T13）要不要调重算，都先问这里。
+    原话放行和登记使用者决定（user_quotes）要不要调重算，都先问这里。
     """
     part = int(plan_part)
     sql, params = _latest_round_query(plan_repo_root, plan_rel_path, part)
@@ -1381,9 +1381,9 @@ def rejudge_latest_round(
     plan_rel_path: str,
     plan_part: int,
 ) -> dict[str, Any]:
-    """重算最新那一轮（4.9 表后第 1 条）：不重跑三路，不加轮次。
+    """重算最新那一轮（4.9 表后第 1 条）：不重跑多路正反审核，不加轮次。
 
-    使用者定完、核对完或者原话放行以后调。三条都满足才重算：最新一轮没通过的理由只有
+    使用者定完或原话放行以后调。三条都满足才重算：最新一轮没通过的理由只有
     表里说「挡」的那几种（到了上限、等使用者的那一轮也算）；计划文件的指纹和那一轮
     送审时一样；这之后没有再送过审。重算用库里存的意见；通过了就把这一行改成通过，
     没通过就只更新理由。有一条不满足就不重算，结论在下一轮生效。
@@ -1612,7 +1612,7 @@ def _why_not_reviewable(service: Any, book: rb.RuleBook | None) -> str:
 
 
 def _diff_against_previous(service: Any, ctx: TripleContext, plan_copy: Path) -> str:
-    """The line-by-line difference with the last version that finished all three lanes."""
+    """The line-by-line difference with the last version that completed multi-lane forward/adversary review."""
     try:
         rows = service.db.list_plan_reviews_for_plan(
             ctx.plan_repo_root, ctx.plan_rel_path, ctx.plan_part
@@ -1627,7 +1627,7 @@ def _diff_against_previous(service: Any, ctx: TripleContext, plan_copy: Path) ->
                 "content_sha256": row.get("submitted_body_sha256"),
             }
             for row in rows
-            # 只看三路自己的记录（4.9）：启用前两路审的没有冻结副本，选中了就比不出差异。
+            # 只看多路正反审核自己的记录（4.9）：启用前两路审的没有冻结副本，选中了就比不出差异。
             if row.get("scheme") == pr.REVIEW_SCHEME_TRIPLE
         ],
         ctx.content_sha256,
@@ -1693,7 +1693,7 @@ def run_triple_turn(
     config: BrokerConfig | None = None,
     warnings: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Run one round of the three-lane review of Part 1 and write everything down."""
+    """Run one round of the multi-lane forward/adversary review of Part 1 and write everything down."""
     if int(pr_row["plan_part"]) != 1:
         raise ValueError("多路正反审核只审第 1 部分；第 2 部分走两路")
     warnings = list(warnings or [])

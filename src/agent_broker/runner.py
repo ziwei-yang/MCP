@@ -1088,7 +1088,7 @@ class BrokerService:
                 "completed_at": pr["completed_at"],
             }
             if str(pr.get("scheme") or "") == REVIEW_SCHEME_TRIPLE and int(pr["plan_part"]) == 1:
-                # 审第 1 部分的三路记录多返回几项（T12）；两路的记录一个字段都不多。
+                # 审第 1 部分的多路正反审核记录多返回几项（T12）；两路的记录一个字段都不多。
                 from agent_broker.plan_triple import result_fields
 
                 out["plan_review"].update(result_fields(self.db, dict(pr), sdict))
@@ -2535,7 +2535,7 @@ class BrokerService:
                                 str(cur_pr.get("scheme") or "") == REVIEW_SCHEME_TRIPLE
                                 and int(cur_pr["plan_part"]) == 1
                             ):
-                                # A named model does not run the three lanes; its answer is a
+                                # A named model does not run the multi-lane forward/adversary review; its answer is a
                                 # reference opinion only: not a pass, not a round (plan 4.7).
                                 plan_settlement = PlanReviewSettlement(
                                     review_mode="single",
@@ -3162,7 +3162,7 @@ class BrokerService:
                     keep.add(ordered[-1][0])
                 complete = [item for item in ordered if item[1].get("complete")]
                 if complete:
-                    # The last round that finished all three lanes is always kept.
+                    # The last round that completed multi-lane forward/adversary review is always kept.
                     keep.add(complete[-1][0])
                 for d, _manifest in ordered:
                     if d in keep:

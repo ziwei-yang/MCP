@@ -3,12 +3,11 @@
 这一层是纯函数：输入回答全文和上下文，输出「合格的、要补的、原因」。
 不碰库、不碰配置、不起进程；任务书里的路径由调用方填进来。
 
-三份任务书（4.8）：
+两类任务书（4.8）：
 - 反方：只给规则编号和规则文件的位置，不贴规则正文；原则快照的条目逐条列出；
   程序数出来的事实也给它。
 - 正向：计划所在仓根目录、冻结目录里各副本的绝对路径、作者附言（标明只作背景）、
   送审差异、问题一行一条的格式。
-复核（recheck）和原话核对（quote_check）两份模板也在这一层，T13、T14 只调用，不另写。
 
 回答核对照 4.8 那张表：每种结论要写什么、程序怎么核对。引的原句用 4.5 的 quote_found。
 补答：把缺的、错的编号和原因列出来，续同一个会话，只要求答这几条；每批最多补 2 次，
@@ -59,7 +58,7 @@ FACT_SNAPSHOT_PRESENT = "snapshot_present"
 FACT_SECTIONS = "part1_sections"
 FACT_PLAN_PATH = "plan_path"
 
-# 一轮三路完整结束的状态；别的状态（程序退回、缺路、点名模型）不做差异基准。
+# 一轮多路正反审核完整结束的状态；别的状态（程序退回、缺路、点名模型）不做差异基准。
 COMPLETE_REVIEW_STATUSES = ("converged", "not_converged")
 # 明确跳过的状态（4.8：跳过程序退回、缺路和点名单模型的轮次）。
 SKIPPED_REVIEW_STATUSES = (
@@ -323,7 +322,7 @@ def select_diff_base(
     reviews: Sequence[Mapping[str, Any]],
     content_sha256: str | None,
 ) -> Mapping[str, Any] | None:
-    """送审差异的基准：最近一条三路完整结束、内容指纹和这一版不同的记录。
+    """送审差异的基准：最近一条多路正反审核完整结束、内容指纹和这一版不同的记录。
 
     程序退回、缺路和点名单模型的轮次都不算（4.8）。
     """
@@ -1373,7 +1372,7 @@ BLOCK_REASONS_ZH = {
 }
 BLOCK_CODE_ORDER = tuple(BLOCK_REASONS_ZH)
 
-# 表后第 1 条：最新一轮没通过的理由只有这几种时，才可以不重跑三路、重算这一轮。
+# 表后第 1 条：最新一轮没通过的理由只有这几种时，才可以不重跑多路正反审核、重算这一轮。
 TABLE_BLOCK_CODES = frozenset({BLOCK_CODE_MUST_FIX, BLOCK_CODE_OBJECTION, BLOCK_CODE_REJECTED})
 
 # 4.9 那张表的行（顺序和表里一样）。

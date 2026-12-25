@@ -1075,11 +1075,14 @@ def test_s10_objection_cannot_bypass_round_cap(world: World) -> None:
     row = w.reload(r1)
     assert (row["status"], row["round_no"], row["counts_round"]) == ("not_converged", 1, 1)
 
-    # 计数不会因为提了异议退回去：接着是第 2 轮、第 3 轮，第 3 轮到上限。
-    r2 = w.submit(1)
-    assert (r2.row["status"], r2.row["round_no"]) == ("not_converged", 2)
-    r3 = w.submit(1)
-    assert (r3.row["status"], r3.row["round_no"]) == ("needs_user", 3)
+    # 计数不会因为提了异议退回去：接着第 2～5 轮未通过（第 3 轮提醒不拦），第 6 轮到硬停上限。
+    for expected in range(2, 6):
+        rn = w.submit(1)
+        assert (rn.row["status"], rn.row["round_no"]) == ("not_converged", expected)
+        if expected == 3:
+            assert "常规计划的上限是 3 轮" in str(rn.row["user_notice"])
+    r6 = w.submit(1)
+    assert (r6.row["status"], r6.row["round_no"]) == ("needs_user", 6)
     assert any(n["kind"] == uq.NOTICE_KIND_ROUND_CAP for n in w.db.list_plan_notices())
 
     # 真实命令：使用者判「审核对」——这一轮本来就是没通过，什么都不用改（只刷新理由）。
@@ -1089,23 +1092,23 @@ def test_s10_objection_cannot_bypass_round_cap(world: World) -> None:
     assert rc == 0, (out_txt, err_txt)
     dec = json.loads(out_txt)
     assert dec["rejudge"]["called"] is True and dec["rejudge"]["result"]["passed"] is False
-    row3 = w.reload(r3)
-    assert (row3["status"], row3["converged"], row3["round_no"]) == ("needs_user", 0, 3)
+    row6 = w.reload(r6)
+    assert (row6["status"], row6["converged"], row6["round_no"]) == ("needs_user", 0, 6)
     assert w.finding(v1["id"])["status"] == ps.FINDING_STATUS_OPEN
     assert w.part_state(1) == prv.PART_STATE_NOT_PASSED
 
     # 上限照常起作用：再送审不收，不派模型。
-    r4 = w.submit(1)
-    assert r4.spawned == [] and r4.row["status"] == "needs_user"
-    assert "轮次已到上限" in r4.row["reason"]
+    r7 = w.submit(1)
+    assert r7.spawned == [] and r7.row["status"] == "needs_user"
+    assert "轮次已到上限" in r7.row["reason"]
 
     # 真实命令：T32c 允许重提异议，但提异议照样换不来新的一轮。
-    v3 = w.one(r3, kind=pl.KIND_VIOLATION)
-    rc_again, out_again, _ = w.cmd_object(v3["id"])
+    v6 = w.one(r6, kind=pl.KIND_VIOLATION)
+    rc_again, out_again, _ = w.cmd_object(v6["id"])
     assert rc_again == 0, out_again
-    r5 = w.submit(1)
-    assert r5.spawned == [] and r5.row["status"] == "needs_user"
-    assert w.reload(r3)["round_no"] == 3
+    r8 = w.submit(1)
+    assert r8.spawned == [] and r8.row["status"] == "needs_user"
+    assert w.reload(r6)["round_no"] == 6
 
 
 # ---------------------------------------------------------------------------
@@ -2574,16 +2577,19 @@ def test_s10_objection_and_continue_with_real_commands(world: World) -> None:
     assert w.cmd_object(f1["id"])[0] == 0
     assert (w.reload(r1)["status"], w.reload(r1)["round_no"]) == ("not_converged", 1)
 
-    r2 = w.submit(1)
-    assert (r2.row["status"], r2.row["round_no"]) == ("not_converged", 2)
-    r3 = w.submit(1)
-    assert (r3.row["status"], r3.row["round_no"]) == ("needs_user", 3)
+    for expected in range(2, 6):
+        rn = w.submit(1)
+        assert (rn.row["status"], rn.row["round_no"]) == ("not_converged", expected)
+        if expected == 3:
+            assert "常规计划的上限是 3 轮" in str(rn.row["user_notice"])
+    r6 = w.submit(1)
+    assert (r6.row["status"], r6.row["round_no"]) == ("needs_user", 6)
 
     # 到上限后不登记 continue 再送审被拒。
     rejected_submit = w.submit(1)
     assert rejected_submit.spawned == [] and rejected_submit.row["status"] == "needs_user"
 
-    # 真实命令：使用者在到上限之后亲手打字说继续 → continue 登记（不派核对模型）。
+    # 真实命令：使用者说继续 → continue 登记（不派模型）。
     cont_quote = "再继续审一轮，看看改完之后怎么样。"
     time.sleep(0.05)
     quote_ts = time.time()
@@ -2595,13 +2601,13 @@ def test_s10_objection_and_continue_with_real_commands(world: World) -> None:
     assert json.loads(c_txt)["outcome"] == uq.OUTCOME_REGISTERED
     assert len(w.quote_check_calls) == qc_before  # continue 只做程序查，不派模型
 
-    # 加的这一轮照常跑三路、照常计数（第 4 轮），没收敛再次停在 needs_user。
-    r4 = w.submit(1)
-    assert {lane for lane, _wid, _turn in r4.spawned} == set(prv.REVIEW_LANES)
-    assert (r4.row["status"], r4.row["round_no"], r4.row["counts_round"]) == ("needs_user", 4, 1)
+    # 加的这一轮照常跑多路正反审核、照常计数（第 7 轮），没收敛再次停在 needs_user。
+    r7 = w.submit(1)
+    assert {lane for lane, _wid, _turn in r7.spawned} == set(prv.REVIEW_LANES)
+    assert (r7.row["status"], r7.row["round_no"], r7.row["counts_round"]) == ("needs_user", 7, 1)
     # 没再登记新的 continue：再送审又被上限拦下。
-    r5 = w.submit(1)
-    assert r5.spawned == [] and r5.row["status"] == "needs_user"
+    r8 = w.submit(1)
+    assert r8.spawned == [] and r8.row["status"] == "needs_user"
 
 
 def test_continue_after_rejected_resubmit_respects_round_cap_notice(world: World) -> None:
