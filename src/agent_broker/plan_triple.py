@@ -70,10 +70,10 @@ LANE_LABELS = {
     "adversary": "反方",
 }
 
-# 轮次上限（T32d）：程序对审第 1 部分只在第 6 轮硬停；常规计划 3 轮上限由主会话照规则数，
-# 第 3 轮没通过时只在通知里提醒，不拦第 4 轮。
-ROUND_CAP_NORMAL = 3
-ROUND_CAP_LARGE = 6
+# 轮次和收敛趋势（P33）：审第 1 部分不再分常规／大规模，也没有硬上限。
+# 第 1、2 轮没通过照常；第 3 轮起每一轮判完看「没通过的条数」有没有比上一轮少：
+# 少了就是还在收敛，直接接着审，不用找使用者；没有变少（持平或变多）就停下找使用者。
+TREND_FROM_ROUND = 3
 PLAN_SCALE_NORMAL = "normal"
 
 # 「再送过审」不看这几种记录（4.9：点名单模型的、没跑成的、取消的一律看不到）。
@@ -83,7 +83,7 @@ _INVISIBLE_STATUSES = ("advisory", "failed", "cancelled")
 STATUS_EXPLAIN_ZH = {
     "converged": "这一部分通过了。",
     "not_converged": "这一部分没通过，照未处理清单改完再送审；不同意哪一条可以提异议。",
-    "needs_user": "审到轮次上限还没通过，等使用者说继续还是先停下。",
+    "needs_user": "这一轮没通过，而且没比上一轮少（收敛趋势没了），等使用者说继续还是先停下。",
     "precheck_rejected": "程序检查没过，这一轮没有派任何模型，改完再送审。",
     "part1_not_passed": "第 1 部分还没通过，第 2 部分先不审。",
     "lanes_incomplete": "多路正反审核必跑的路没凑齐（反方不能缺，正向至少一路），这一轮不算数，模型恢复以后重新送审同一内容。",
@@ -1168,15 +1168,82 @@ def open_findings(service: Any, review_id: int, judgment: pl.RoundJudgment) -> l
     return out
 
 
+# 收敛趋势（P33）：这一轮没通过的条数就是通知里已经在数的那个数
+# （「还有必须改的问题没改（N 条）」那一类），别处不再另数一套。
+_COUNT_IN_REASON = re.compile(r"（(\d+) 条）")
+
+
+def failing_count(judgment: pl.RoundJudgment | None) -> int:
+    """这一轮没通过的条数：照 4.9 那张表判下来还挡着的条数。"""
+    if judgment is None:
+        return 0
+    return sum(1 for item in judgment.items if item.blocks)
+
+
+def failing_count_from_reason(reason: str | None) -> int | None:
+    """从这一轮记下的理由里数出没通过的条数；数不出来就返回 None（看不出来）。"""
+    text = str(reason or "")
+    if not text.startswith("没通过"):
+        return None
+    counts = [int(m) for m in _COUNT_IN_REASON.findall(text)]
+    if not counts:
+        return None
+    return sum(counts)
+
+
+@dataclass(frozen=True)
+class RoundTrend:
+    """一轮的收敛趋势：这一轮和上一轮没通过的条数，以及各轮的条数。"""
+
+    current: int | None = None
+    previous: int | None = None
+    history: tuple[tuple[int, int | None], ...] = ()
+
+    @property
+    def converging(self) -> bool:
+        """这一轮比上一轮少：还在收敛，可以直接接着审。"""
+        if self.current is None or self.previous is None:
+            return False
+        return self.current < self.previous
+
+    def history_zh(self) -> str:
+        """各轮没通过的条数，一句能直接给使用者看的话。"""
+        parts = []
+        for no, count in self.history:
+            parts.append(f"第 {no} 轮 {count} 条" if count is not None else f"第 {no} 轮 看不出来")
+        return "、".join(parts)
+
+
+def trend_from_rows(
+    rows: Any,
+    *,
+    round_no: int | None,
+    current_count: int,
+) -> RoundTrend:
+    """按前面各轮记下的条数，算这一轮的收敛趋势。
+
+    rows 是这次送审之前计入轮次的各轮（通过以后又送审的，轮次重新算）。
+    每一轮的条数从那一轮记下的理由里数（和通知里的是同一个数）；数不出来就留空。
+    """
+    history: list[tuple[int, int | None]] = []
+    previous: int | None = None
+    for row in rows:
+        count = failing_count_from_reason(row["reason"])
+        history.append((int(row["round_no"] or 0), count))
+        previous = count
+    history.append((int(round_no or 0), current_count))
+    return RoundTrend(current=current_count, previous=previous, history=tuple(history))
+
+
 def user_notice_for(
     status: str,
     *,
     part: int,
     round_no: int | None,
-    cap: int,
     reason: str,
     lanes_notice: str | None = None,
     forward_count: int | None = None,
+    trend: RoundTrend | None = None,
 ) -> str:
     """这一轮的结果，一句能直接转给使用者看的话。"""
     single_fwd = forward_count == 1
@@ -1188,19 +1255,28 @@ def user_notice_for(
         return lanes_notice or STATUS_EXPLAIN_ZH[status]
     note = "（本轮正向只跑了一路）" if single_fwd else ""
     if status == "needs_user":
+        if trend is not None and trend.previous is not None:
+            trend_line = (
+                f"这一轮没通过的有 {trend.current} 条，上一轮 {trend.previous} 条，"
+                + ("比上一轮少。" if trend.converging else "没有变少，收敛趋势没了。")
+            )
+        else:
+            trend_line = "这一轮没通过，而且没法比出收敛趋势（上一轮的条数看不出来）。"
+        history = trend.history_zh() if trend is not None else "看不出来"
         return (
-            f"第 {part} 部分已经审了 {round_no} 轮还没通过，到了上限（{cap} 轮）{note}。{reason}。"
+            f"第 {part} 部分审到第 {round_no} 轮还没通过{note}。{trend_line}"
+            f"各轮没通过的条数：{history}。{reason}。"
             "请使用者定：说继续就再审一轮，不说就先停在这里。"
         )
     if status == "not_converged":
-        normal_hint = (
-            f"常规计划的上限是 {ROUND_CAP_NORMAL} 轮，如果是常规计划请先找使用者定，大规模计划可继续送审。"
-            if part == 1 and round_no == ROUND_CAP_NORMAL
-            else ""
-        )
+        if trend is not None and trend.converging:
+            return (
+                f"第 {part} 部分第 {round_no} 轮没通过（没通过的有 {trend.current} 条，"
+                f"比上一轮的 {trend.previous} 条少，还在收敛，直接接着审，不用使用者说继续）{note}。{reason}。"
+                "照未处理清单改完再送审；不同意哪一条可以提异议。"
+            )
         return (
-            f"第 {part} 部分第 {round_no} 轮没通过（上限 {cap} 轮）{note}。{reason}。"
-            f"{normal_hint}"
+            f"第 {part} 部分第 {round_no} 轮没通过{note}。{reason}。"
             "照未处理清单改完再送审；不同意哪一条可以提异议。"
         )
     return STATUS_EXPLAIN_ZH.get(status, status)
@@ -1296,24 +1372,35 @@ def _plan_review_summary_patch(
     reason: str,
     round_no: int | None,
     counts_round: int,
-    cap: int,
     plan_scale: str,
     user_notice: str,
     opened: list[dict[str, Any]],
+    failing: int | None = None,
+    trend: RoundTrend | None = None,
 ) -> dict[str, Any]:
-    return {
+    patch = {
         "status": status,
         "converged": status == "converged",
         "reason": reason,
         "round_no": round_no,
         "counts_round": bool(counts_round),
-        "round_cap": cap,
         "plan_scale": plan_scale,
         "block_codes": list(judgment.codes),
         "block_reasons": [pl.BLOCK_REASONS_ZH[code] for code in judgment.codes],
         "open_findings": opened,
         "user_notice": user_notice,
     }
+    # 这一轮没通过的条数（P33 的收敛趋势用的就是这个数，和通知里的是同一个）。
+    if failing is not None:
+        patch["failing_count"] = failing
+    if trend is not None:
+        patch["trend"] = {
+            "current": trend.current,
+            "previous": trend.previous,
+            "converging": trend.converging,
+            "history": [list(item) for item in trend.history],
+        }
+    return patch
 
 
 def _latest_round_query(plan_repo_root: str, plan_rel_path: str, part: int) -> tuple[str, tuple[Any, ...]]:
@@ -1330,7 +1417,7 @@ def rejudge_ready(db: Any, plan_repo_root: str, plan_rel_path: str, plan_part: i
     """重算之前程序数得出来的那几条（4.9 表后第 1 条），只有这一处写，别处不另写一套。
 
     返回 {"ok", "reason", "review"}。三条都满足才是 ok：最新一次送审是多路正反审核判过、没通过的
-    一轮（到了上限、等使用者的那一轮也算）；这之后没有再送过审（在跑的也算送过）；计划
+    一轮（停下等使用者说继续的那一轮也算）；这之后没有再送过审（在跑的也算送过）；计划
     文件的指纹和那一轮送审时一样。这里不看意见、不判「挡不挡」：没通过的理由是不是只有
     表里说挡的那几种、重算以后通不通过，都在 rejudge_latest_round 里照表判。
     原话放行和登记使用者决定（user_quotes）要不要调重算，都先问这里。
@@ -1375,6 +1462,20 @@ def rejudge_ready(db: Any, plan_repo_root: str, plan_rel_path: str, plan_part: i
     return {"ok": True, "reason": "", "review": review}
 
 
+def trend_for_review(
+    service: Any,
+    review_id: int,
+    *,
+    round_no: int,
+    current_count: int,
+) -> RoundTrend:
+    """某一轮的收敛趋势：前面各轮记下的条数，加上这一轮的条数（重算时用）。"""
+    with service.db.readonly() as conn:
+        row = conn.execute("SELECT * FROM plan_reviews WHERE id=?", (int(review_id),)).fetchone()
+        rows = service.db.counted_triple_rounds(conn, row) if row is not None else []
+    return trend_from_rows(rows, round_no=round_no, current_count=current_count)
+
+
 def rejudge_latest_round(
     service: Any,
     plan_repo_root: str,
@@ -1384,7 +1485,7 @@ def rejudge_latest_round(
     """重算最新那一轮（4.9 表后第 1 条）：不重跑多路正反审核，不加轮次。
 
     使用者定完或原话放行以后调。三条都满足才重算：最新一轮没通过的理由只有
-    表里说「挡」的那几种（到了上限、等使用者的那一轮也算）；计划文件的指纹和那一轮
+    表里说「挡」的那几种（停下等使用者说继续的那一轮也算）；计划文件的指纹和那一轮
     送审时一样；这之后没有再送过审。重算用库里存的意见；通过了就把这一行改成通过，
     没通过就只更新理由。有一条不满足就不重算，结论在下一轮生效。
     """
@@ -1418,15 +1519,20 @@ def rejudge_latest_round(
     apply_inherited_decisions(service, review_id, judgment)
     opened = open_findings(service, review_id, judgment)
     new_status = "converged" if judgment.passed else str(review["status"])
-    cap = int(stored.get("round_cap") or ROUND_CAP_LARGE)
     round_no = review.get("round_no")
+    # 重算不加工轮次：这一轮停不停照原来判的来，条数按重算后的来。
+    trend = (
+        trend_for_review(service, int(review["id"]), round_no=int(round_no or 0), current_count=failing_count(judgment))
+        if round_no is not None
+        else None
+    )
     notice = user_notice_for(
         new_status,
         part=part,
         round_no=round_no,
-        cap=cap,
         reason=judgment.reason,
         forward_count=forward_count,
+        trend=trend if int(round_no or 0) >= TREND_FROM_ROUND else None,
     )
     patch = _plan_review_summary_patch(
         judgment,
@@ -1434,10 +1540,11 @@ def rejudge_latest_round(
         reason=judgment.reason,
         round_no=round_no,
         counts_round=0 if judgment.passed else 1,
-        cap=cap,
         plan_scale=str(review.get("plan_scale") or PLAN_SCALE_NORMAL),
         user_notice=notice,
         opened=opened,
+        failing=failing_count(judgment),
+        trend=trend,
     )
     summary["plan_review"] = {**stored, **patch}
     with service.db.immediate() as conn:
@@ -1859,18 +1966,37 @@ def run_triple_turn(
         completed_sha, completed_marker = None, None
 
     fwd_count = _forward_count_in(done) if complete else None
+    current_failing = failing_count(judgment)
+
+    def _decide(conn: Any, round_no: int) -> tuple[str, dict[str, Any]]:
+        """这一轮停不停（P33）：第 3 轮起看「没通过的条数」有没有比上一轮少。
+
+        第 1、2 轮没通过照常；第 3 轮起每一轮判完：条数比上一轮少就是还在收敛，
+        直接接着审，不用使用者说继续；没有变少（持平或变多）就停下找使用者。
+        """
+        row = conn.execute("SELECT * FROM plan_reviews WHERE id=?", (ctx.review_id,)).fetchone()
+        rows = service.db.counted_triple_rounds(conn, row) if row is not None else []
+        trend = trend_from_rows(rows, round_no=round_no, current_count=current_failing)
+        if int(round_no or 0) < TREND_FROM_ROUND:
+            status = "not_converged"
+        else:
+            status = "not_converged" if trend.converging else "needs_user"
+        return status, {"trend": trend}
 
     def _build(
-        status: str, round_no: int | None, counts_round: int, cap: int, scale: str
+        status: str, round_no: int | None, counts_round: int, scale: str, extra: dict[str, Any]
     ) -> tuple[pr.PlanReviewSettlement, dict[str, Any], str]:
+        trend = extra.get("trend") if isinstance(extra, dict) else None
+        # 第 1、2 轮照常，通知里不写趋势（趋势从第 3 轮起才算）。
+        notice_trend = trend if int(round_no or 0) >= TREND_FROM_ROUND else None
         notice = user_notice_for(
             status,
             part=ctx.plan_part,
             round_no=round_no,
-            cap=cap,
             reason=settlement.reason,
             lanes_notice=settlement.notice,
             forward_count=fwd_count,
+            trend=notice_trend,
         )
         plan_review_summary = settlement.to_summary_dict()
         if judgment is not None:
@@ -1881,10 +2007,11 @@ def run_triple_turn(
                     reason=settlement.reason,
                     round_no=round_no,
                     counts_round=counts_round,
-                    cap=cap,
                     plan_scale=scale,
                     user_notice=notice,
                     opened=opened,
+                    failing=current_failing,
+                    trend=trend,
                 )
             )
         else:
@@ -1923,20 +2050,20 @@ def run_triple_turn(
                 "driver": account.driver,
                 "model_id": worker.model,
             }
-    # 轮次在写库的同一个事务里数：只有必跑的路都有效、判为没通过的一轮才加 1，到上限记
-    # needs_user；缺必跑的路不算，通过后清零。
+    # 轮次在写库的同一个事务里数：只有必跑的路都有效、判为没通过的一轮才加 1；
+    # 缺必跑的路不算，通过后清零。停不停由 _decide 按收敛趋势定（P33）。
     closed = service.db.finalize_triple_round(
         task_id,
         turn_id,
         complete=complete,
         passed=bool(judgment is not None and judgment.passed),
-        round_cap=ROUND_CAP_LARGE,
         build=_build,
+        decide=_decide,
         primary_worker_info=primary_worker_info,
     )
     summary_obj: dict[str, Any] = closed["summary"] if closed else {}
     if closed and closed["status"] == "needs_user":
-        # 到上限要问使用者继不继续：每次到上限写一条带计划和部分标签的 plan_round_cap 通知，
+        # 收敛趋势没了要问使用者继不继续：每次停下写一条带计划和部分标签的 plan_round_cap 通知，
         # 4.10 的 continue 和送审入口检查都以这条通知的产生时间为门槛。
         from agent_broker import user_quotes as uq
 

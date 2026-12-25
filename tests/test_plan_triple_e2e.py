@@ -1059,7 +1059,7 @@ def test_s9_no_rejudge_when_file_changed_conclusion_applies_next_round(world: Wo
 # ---------------------------------------------------------------------------
 
 
-def test_s10_objection_cannot_bypass_round_cap(world: World) -> None:
+def test_s10_objection_cannot_bypass_stop(world: World) -> None:
     w = world
     w.enable_triple(with_checkers=True)
     w.script = Script(adv_violations={"57": S_BAD})
@@ -1075,14 +1075,13 @@ def test_s10_objection_cannot_bypass_round_cap(world: World) -> None:
     row = w.reload(r1)
     assert (row["status"], row["round_no"], row["counts_round"]) == ("not_converged", 1, 1)
 
-    # 计数不会因为提了异议退回去：接着第 2～5 轮未通过（第 3 轮提醒不拦），第 6 轮到硬停上限。
-    for expected in range(2, 6):
-        rn = w.submit(1)
-        assert (rn.row["status"], rn.row["round_no"]) == ("not_converged", expected)
-        if expected == 3:
-            assert "常规计划的上限是 3 轮" in str(rn.row["user_notice"])
-    r6 = w.submit(1)
-    assert (r6.row["status"], r6.row["round_no"]) == ("needs_user", 6)
+    # 计数不会因为提了异议退回去：第 2 轮照常没通过；第 3 轮起看收敛趋势（P33），
+    # 这一轮没通过的条数和上一轮持平（都是 1 条），没有变少 → 停下找使用者。
+    r2 = w.submit(1)
+    assert (r2.row["status"], r2.row["round_no"]) == ("not_converged", 2)
+    r3 = w.submit(1)
+    assert (r3.row["status"], r3.row["round_no"]) == ("needs_user", 3)
+    assert "没有变少" in str(r3.row["user_notice"])
     assert any(n["kind"] == uq.NOTICE_KIND_ROUND_CAP for n in w.db.list_plan_notices())
 
     # 真实命令：使用者判「审核对」——这一轮本来就是没通过，什么都不用改（只刷新理由）。
@@ -1092,23 +1091,23 @@ def test_s10_objection_cannot_bypass_round_cap(world: World) -> None:
     assert rc == 0, (out_txt, err_txt)
     dec = json.loads(out_txt)
     assert dec["rejudge"]["called"] is True and dec["rejudge"]["result"]["passed"] is False
-    row6 = w.reload(r6)
-    assert (row6["status"], row6["converged"], row6["round_no"]) == ("needs_user", 0, 6)
+    row3 = w.reload(r3)
+    assert (row3["status"], row3["converged"], row3["round_no"]) == ("needs_user", 0, 3)
     assert w.finding(v1["id"])["status"] == ps.FINDING_STATUS_OPEN
     assert w.part_state(1) == prv.PART_STATE_NOT_PASSED
 
-    # 上限照常起作用：再送审不收，不派模型。
-    r7 = w.submit(1)
-    assert r7.spawned == [] and r7.row["status"] == "needs_user"
-    assert "轮次已到上限" in r7.row["reason"]
+    # 停下以后照常不收新的送审，不派模型。
+    r4 = w.submit(1)
+    assert r4.spawned == [] and r4.row["status"] == "needs_user"
+    assert "停下等使用者定" in r4.row["reason"]
 
     # 真实命令：T32c 允许重提异议，但提异议照样换不来新的一轮。
-    v6 = w.one(r6, kind=pl.KIND_VIOLATION)
-    rc_again, out_again, _ = w.cmd_object(v6["id"])
+    v3 = w.one(r3, kind=pl.KIND_VIOLATION)
+    rc_again, out_again, _ = w.cmd_object(v3["id"])
     assert rc_again == 0, out_again
-    r8 = w.submit(1)
-    assert r8.spawned == [] and r8.row["status"] == "needs_user"
-    assert w.reload(r6)["round_no"] == 6
+    r5 = w.submit(1)
+    assert r5.spawned == [] and r5.row["status"] == "needs_user"
+    assert w.reload(r3)["round_no"] == 3
 
 
 # ---------------------------------------------------------------------------
@@ -2565,8 +2564,8 @@ def test_s9_table_rows_with_real_commands(world: World) -> None:
 
 
 def test_s10_objection_and_continue_with_real_commands(world: World) -> None:
-    """场景 10 真命令版：提异议不改状态和轮次；到上限后提异议换不来新一轮；
-    使用者说继续（plan-review continue）登记后才加一轮，加的这一轮照常计数。"""
+    """场景 10 真命令版：提异议不改状态和轮次；第 3 轮起趋势没了就停下，
+    使用者说继续（plan-review continue）登记后才加一轮，加的这一轮照常照这条判。"""
     w = world
     w.enable_triple(with_checkers=True)
     w.script = Script(adv_violations={"57": S_BAD})
@@ -2577,15 +2576,13 @@ def test_s10_objection_and_continue_with_real_commands(world: World) -> None:
     assert w.cmd_object(f1["id"])[0] == 0
     assert (w.reload(r1)["status"], w.reload(r1)["round_no"]) == ("not_converged", 1)
 
-    for expected in range(2, 6):
-        rn = w.submit(1)
-        assert (rn.row["status"], rn.row["round_no"]) == ("not_converged", expected)
-        if expected == 3:
-            assert "常规计划的上限是 3 轮" in str(rn.row["user_notice"])
-    r6 = w.submit(1)
-    assert (r6.row["status"], r6.row["round_no"]) == ("needs_user", 6)
+    # 第 2 轮照常没通过；第 3 轮条数持平 → 停下找使用者。
+    r2 = w.submit(1)
+    assert (r2.row["status"], r2.row["round_no"]) == ("not_converged", 2)
+    r3 = w.submit(1)
+    assert (r3.row["status"], r3.row["round_no"]) == ("needs_user", 3)
 
-    # 到上限后不登记 continue 再送审被拒。
+    # 停下后不登记 continue 再送审被拒。
     rejected_submit = w.submit(1)
     assert rejected_submit.spawned == [] and rejected_submit.row["status"] == "needs_user"
 
@@ -2601,34 +2598,36 @@ def test_s10_objection_and_continue_with_real_commands(world: World) -> None:
     assert json.loads(c_txt)["outcome"] == uq.OUTCOME_REGISTERED
     assert len(w.quote_check_calls) == qc_before  # continue 只做程序查，不派模型
 
-    # 加的这一轮照常跑多路正反审核、照常计数（第 7 轮），没收敛再次停在 needs_user。
-    r7 = w.submit(1)
-    assert {lane for lane, _wid, _turn in r7.spawned} == set(prv.REVIEW_LANES)
-    assert (r7.row["status"], r7.row["round_no"], r7.row["counts_round"]) == ("needs_user", 7, 1)
-    # 没再登记新的 continue：再送审又被上限拦下。
-    r8 = w.submit(1)
-    assert r8.spawned == [] and r8.row["status"] == "needs_user"
+    # 加的这一轮照常跑多路正反审核、照常计数（第 4 轮）；条数还是持平 → 再次停在 needs_user。
+    r4 = w.submit(1)
+    assert {lane for lane, _wid, _turn in r4.spawned} == set(prv.REVIEW_LANES)
+    assert (r4.row["status"], r4.row["round_no"], r4.row["counts_round"]) == ("needs_user", 4, 1)
+    # 没再登记新的 continue：再送审又被拦下。
+    r5 = w.submit(1)
+    assert r5.spawned == [] and r5.row["status"] == "needs_user"
 
 
-def test_continue_after_rejected_resubmit_respects_round_cap_notice(world: World) -> None:
-    """最小复现：到第 6 轮硬停上限通知发出后使用者已打字说继续，作者误先送审一次被拒后再跑 continue 应能登记并放行第 7 轮。"""
+def test_continue_after_rejected_resubmit_respects_stop_notice(world: World) -> None:
+    """最小复现：停下等使用者定（收敛趋势没了）的通知发出后，使用者已打字说继续，
+    作者误先送审一次被拒后再跑 continue 应能登记并放行下一轮。"""
     w = world
     w.enable_triple(with_checkers=True)
     w.script = Script(adv_violations={"57": S_BAD})
-    for expected in range(1, 6):
-        rn = w.submit(1)
-        assert (rn.row["status"], rn.row["round_no"]) == ("not_converged", expected)
-        if expected == 3:
-            assert "常规计划的上限是 3 轮" in str(rn.row["user_notice"])
-    r6 = w.submit(1)
-    assert (r6.row["status"], r6.row["round_no"]) == ("needs_user", 6)
-    cap_notices = w.notices(uq.NOTICE_KIND_ROUND_CAP)
-    assert len(cap_notices) == 1
-    cap_notice = cap_notices[0]
-    assert uq.notice_tag_plan(w.root, REL, 1) in cap_notice["body"]
-    assert "请在主对话里直接打字回答" not in cap_notice["body"]
+    r1 = w.submit(1)
+    assert (r1.row["status"], r1.row["round_no"]) == ("not_converged", 1)
+    r2 = w.submit(1)
+    assert (r2.row["status"], r2.row["round_no"]) == ("not_converged", 2)
+    r3 = w.submit(1)
+    assert (r3.row["status"], r3.row["round_no"]) == ("needs_user", 3)
+    stop_notices = w.notices(uq.NOTICE_KIND_ROUND_CAP)
+    assert len(stop_notices) == 1
+    stop_notice = stop_notices[0]
+    assert uq.notice_tag_plan(w.root, REL, 1) in stop_notice["body"]
+    assert "请在主对话里直接打字回答" not in stop_notice["body"]
+    # 通知里写明各轮没通过的条数（P33）。
+    assert "各轮没通过的条数" in stop_notice["body"]
 
-    # hook 仍能把这条 plan_round_cap 通知原样贴给主对话转告使用者。
+    # hook 仍能把这条通知原样贴给主对话转告使用者。
     hook_raw = ph.handle_hook(
         "claude-post-tool",
         json.dumps({"session_id": "s-cap", "cwd": str(w.plan_repo), "tool_name": "Read"}),
@@ -2637,26 +2636,26 @@ def test_continue_after_rejected_resubmit_respects_round_cap_notice(world: World
     )
     hook_out = json.loads(hook_raw)
     assert hook_out["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
-    assert cap_notice["body"] in hook_out["hookSpecificOutput"]["additionalContext"]
+    assert stop_notice["body"] in hook_out["hookSpecificOutput"]["additionalContext"]
 
-    # 使用者在到上限通知发出之后亲手打字说继续。
-    cont_quote = "我看了上限通知，同意继续再审一轮。"
+    # 使用者在停下通知发出之后亲手打字说继续。
+    cont_quote = "我看了通知，同意继续再审一轮。"
     time.sleep(0.05)
-    w.say_user(cont_quote, ts=max(float(cap_notice["created_at"]) + 0.02, time.time()))
+    w.say_user(cont_quote, ts=max(float(stop_notice["created_at"]) + 0.02, time.time()))
     time.sleep(0.05)
 
-    # 作者忘了先跑 continue，误直接送审一次被上限退回；不另写新的到上限询问。
+    # 作者忘了先跑 continue，误直接送审一次被退回；不另写新的询问。
     assert w.submit(1).spawned == []
     assert len(w.notices(uq.NOTICE_KIND_ROUND_CAP)) == 1
 
-    # 随后补跑 continue 登记刚才那句原话：它晚于到上限通知的产生时间，应成功登记并允许第 7 轮。
+    # 随后补跑 continue 登记刚才那句原话：它晚于通知的产生时间，应成功登记并允许第 4 轮。
     rc_c, c_txt, c_err = w.cmd_continue(1, cont_quote, as_json=True)
     assert rc_c == 0, (c_txt, c_err)
     assert json.loads(c_txt)["outcome"] == uq.OUTCOME_REGISTERED
-    r7 = w.submit(1)
-    assert {lane for lane, _wid, _turn in r7.spawned} == set(prv.REVIEW_LANES)
-    assert (r7.row["status"], r7.row["round_no"]) == ("needs_user", 7)
-    # 第 7 轮仍没通过再次到上限：写出一条新的到上限询问。
+    r4 = w.submit(1)
+    assert {lane for lane, _wid, _turn in r4.spawned} == set(prv.REVIEW_LANES)
+    assert (r4.row["status"], r4.row["round_no"]) == ("needs_user", 4)
+    # 这一轮还是持平：又停下，写出一条新的询问。
     assert len(w.notices(uq.NOTICE_KIND_ROUND_CAP)) == 2
 
 
@@ -2680,20 +2679,20 @@ def test_continue_refused_before_round_cap(world: World) -> None:
     assert w.notices(uq.NOTICE_KIND_ROUND_CAP) == []
 
 
-def test_continue_rejects_old_quote_from_previous_round_cap(world: World) -> None:
-    """使用者早于本次上限询问的话（如上一次上限时说的旧话）和作者自述都不能用来放行这一次。"""
+def test_continue_rejects_old_quote_from_previous_stop(world: World) -> None:
+    """使用者早于本次询问的话（如上一次停下时说的旧话）和作者自述都不能用来放行这一次。"""
     w = world
     w.enable_triple(with_checkers=True)
     w.script = Script(adv_violations={"57": S_BAD})
 
-    # 第 1 次到上限（第 6 轮）：产生第 1 条到上限询问。
-    for expected in range(1, 6):
-        assert w.submit(1).row["round_no"] == expected
-    r6 = w.submit(1)
-    assert (r6.row["status"], r6.row["round_no"]) == ("needs_user", 6)
+    # 第 1 次停下（第 3 轮：条数持平，没有变少）：产生第 1 条询问。
+    assert w.submit(1).row["round_no"] == 1
+    assert w.submit(1).row["round_no"] == 2
+    r3 = w.submit(1)
+    assert (r3.row["status"], r3.row["round_no"]) == ("needs_user", 3)
     first_notice = w.notices(uq.NOTICE_KIND_ROUND_CAP)[0]
 
-    old_quote = "第 6 轮到上限了，我同意继续再审一轮。"
+    old_quote = "第 3 轮停下了，我同意继续再审一轮。"
     time.sleep(0.05)
     old_ts = max(float(first_notice["created_at"]) + 0.02, time.time())
     w.say_user(old_quote, ts=old_ts)
@@ -2702,31 +2701,128 @@ def test_continue_rejects_old_quote_from_previous_round_cap(world: World) -> Non
     assert rc1 == 0, (out1, err1)
     assert json.loads(out1)["outcome"] == uq.OUTCOME_REGISTERED
 
-    # 放行第 7 轮，仍未通过：再次到上限，产生第 2 条到上限询问（时间晚于旧话）。
-    r7 = w.submit(1)
-    assert (r7.row["status"], r7.row["round_no"]) == ("needs_user", 7)
-    notices_after_r7 = w.notices(uq.NOTICE_KIND_ROUND_CAP)
-    assert len(notices_after_r7) == 2
-    second_notice = notices_after_r7[0]
+    # 放行第 4 轮，仍未通过：条数还是持平 → 又停下，产生第 2 条询问（时间晚于旧话）。
+    r4 = w.submit(1)
+    assert (r4.row["status"], r4.row["round_no"]) == ("needs_user", 4)
+    notices_after_r4 = w.notices(uq.NOTICE_KIND_ROUND_CAP)
+    assert len(notices_after_r4) == 2
+    second_notice = notices_after_r4[0]
     assert float(second_notice["created_at"]) > old_ts
 
-    # AI 转述句拒收，第 8 轮仍被挡。
+    # AI 转述句拒收，第 5 轮仍被挡。
     rc_fake, out_fake, err_fake = w.cmd_continue(1, "使用者已同意", as_json=True)
     assert rc_fake == 1, (out_fake, err_fake)
     assert json.loads(out_fake)["outcome"] == uq.OUTCOME_REFUSED
     assert w.submit(1).spawned == []
-    # 多次拒收和误送审都不新增到上限询问，仍只有 2 条。
+    # 多次拒收和误送审都不新增询问，仍只有 2 条。
     assert len(w.notices(uq.NOTICE_KIND_ROUND_CAP)) == 2
 
-    # 附上使用者原话：登记成功并放行第 8 轮。
-    new_quote = "第 7 轮也看了，这次同意再继续审一轮。"
+    # 附上使用者原话：登记成功并放行第 5 轮。
+    new_quote = "第 4 轮也看了，这次同意再继续审一轮。"
     time.sleep(0.05)
     rc_new, out_new, err_new = w.cmd_continue(1, new_quote, as_json=True)
     assert rc_new == 0, (out_new, err_new)
     assert json.loads(out_new)["outcome"] == uq.OUTCOME_REGISTERED
-    r8 = w.submit(1)
-    assert {lane for lane, _wid, _turn in r8.spawned} == set(prv.REVIEW_LANES)
-    assert (r8.row["status"], r8.row["round_no"]) == ("needs_user", 8)
+    r5 = w.submit(1)
+    assert {lane for lane, _wid, _turn in r5.spawned} == set(prv.REVIEW_LANES)
+    assert (r5.row["status"], r5.row["round_no"]) == ("needs_user", 5)
+
+
+# ---------------------------------------------------------------------------
+# 场景 13：收敛趋势（P33）——第 3 轮起看「没通过的条数」有没有比上一轮少
+# ---------------------------------------------------------------------------
+
+
+def _trend_p1(quote: str, no: int) -> dict[str, Any]:
+    """一条 P1 意见：每一句都要有自己的一段「这是什么」，不然程序当成同一条合并掉。"""
+    return {
+        "level": "P1",
+        "plan_quotes": [quote],
+        "what": f"第 {no} 句话这一步照写的顺序做会出错",
+        "effect": "计划照着做做不完",
+        "trigger": "先做了后一步，前一步要的东西还没有，流程就停在半路。",
+    }
+
+
+def test_p33_trend_38_11_3_1_keeps_going_and_7_stops(world: World) -> None:
+    """各轮没通过的条数 38、11、3、1 一路接着审；下一轮变成 7，立刻停下找使用者。"""
+    w = world
+    w.enable_triple(with_checkers=True)
+    sentences = [f"第 {i} 句话写的是这一步要做什么。" for i in range(1, 39)]
+    w.write_plan(plan_text(purpose=tuple(sentences)))
+    rounds = [38, 11, 3, 1, 7]
+    for idx, n in enumerate(rounds):
+        w.script = Script(
+            findings={"forward1": [_trend_p1(s, i + 1) for i, s in enumerate(sentences[:n])]}
+        )
+        rn = w.submit(1)
+        assert rn.row["round_no"] == idx + 1, (idx, rn.row)
+        if idx < 4:
+            # 38、11、3、1：每轮都比上一轮少（或还没到第 3 轮），还在收敛，直接接着审。
+            assert rn.row["status"] == "not_converged", (idx, rn.row["status"], rn.row["reason"])
+            if idx >= 2:
+                assert "还在收敛" in str(rn.row["user_notice"])
+        else:
+            # 7：比上一轮的 1 多，收敛趋势没了 → 这一轮就停下找使用者。
+            assert rn.row["status"] == "needs_user", (idx, rn.row["status"], rn.row["reason"])
+            assert "没有变少" in str(rn.row["user_notice"])
+            assert "各轮没通过的条数" in str(rn.row["user_notice"])
+            # 通知里写明各轮没通过的条数。
+            for n in rounds:
+                assert f"{n} 条" in str(rn.row["user_notice"])
+
+
+def test_p33_round3_flat_count_stops_for_the_user(world: World) -> None:
+    """第 3 轮起：这一轮没通过的条数和上一轮持平，就停下找使用者，不等到第 6 轮。"""
+    w = world
+    w.enable_triple(with_checkers=True)
+    sentences = [f"第 {i} 句话写的是这一步要做什么。" for i in range(1, 6)]
+    w.write_plan(plan_text(purpose=tuple(sentences)))
+    w.script = Script(findings={"forward1": [_trend_p1(s, i + 1) for i, s in enumerate(sentences[:3])]})
+    r1 = w.submit(1)
+    assert (r1.row["status"], r1.row["round_no"]) == ("not_converged", 1)
+    r2 = w.submit(1)
+    assert (r2.row["status"], r2.row["round_no"]) == ("not_converged", 2)
+    r3 = w.submit(1)
+    assert (r3.row["status"], r3.row["round_no"]) == ("needs_user", 3)
+    assert "没有变少" in str(r3.row["user_notice"])
+    assert any(n["kind"] == uq.NOTICE_KIND_ROUND_CAP for n in w.db.list_plan_notices())
+
+
+def test_p33_after_continue_converging_keeps_going_without_asking_again(world: World) -> None:
+    """使用者说继续后再审一轮：条数比上一轮少就继续审，不用再找使用者。"""
+    w = world
+    w.enable_triple(with_checkers=True)
+    sentences = [f"第 {i} 句话写的是这一步要做什么。" for i in range(1, 6)]
+    w.write_plan(plan_text(purpose=tuple(sentences)))
+    w.script = Script(findings={"forward1": [_trend_p1(s, i + 1) for i, s in enumerate(sentences[:3])]})
+    assert w.submit(1).row["status"] == "not_converged"
+    assert w.submit(1).row["status"] == "not_converged"
+    r3 = w.submit(1)
+    assert (r3.row["status"], r3.row["round_no"]) == ("needs_user", 3)
+
+    # 使用者说继续：登记成功（第 4 轮照常跑）。
+    cont_quote = "再审一轮看看。"
+    time.sleep(0.05)
+    w.say_user(cont_quote, ts=time.time())
+    time.sleep(0.05)
+    rc_c, c_txt, c_err = w.cmd_continue(1, cont_quote, as_json=True)
+    assert rc_c == 0, (c_txt, c_err)
+    assert json.loads(c_txt)["outcome"] == uq.OUTCOME_REGISTERED
+
+    # 第 4 轮只剩 1 条：比上一轮的 3 条少 → 还在收敛，不用再找使用者。
+    w.script = Script(findings={"forward1": [_trend_p1(sentences[0], 1)]})
+    r4 = w.submit(1)
+    assert (r4.row["status"], r4.row["round_no"]) == ("not_converged", 4)
+    assert "还在收敛" in str(r4.row["user_notice"])
+
+    # 不用再登记 continue：第 5 轮照收照跑。
+    w.script = Script(findings={"forward1": [_trend_p1(sentences[0], 1)]})
+    r5 = w.submit(1)
+    assert {lane for lane, _wid, _turn in r5.spawned} == set(prv.REVIEW_LANES)
+    # 第 5 轮还是 1 条，和上一轮持平 → 又停下找使用者。
+    assert (r5.row["status"], r5.row["round_no"]) == ("needs_user", 5)
+    assert "没有变少" in str(r5.row["user_notice"])
 
 
 def test_s11_same_place_reuses_decision_without_recheck(world: World) -> None:

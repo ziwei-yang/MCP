@@ -751,7 +751,7 @@ def test_part2_submission_still_blocks_new_plan_without_part1(tmp_path: Path) ->
     assert (res_pre.ok, res_pre.status) == (False, "part1_not_passed")
 
 
-def test_part2_does_not_hit_triple_round_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_part2_does_not_hit_triple_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """第 2 部分两路连着 7 轮没收敛，第 8 轮送审照收、照样派两路，不记轮次、不写到上限的通知。"""
     import test_plan_triple as _t10
 
@@ -1045,12 +1045,12 @@ def test_implement_and_test_tasks_never_blocked(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 8. 轮次到上限
+# 8. 停下等使用者说继续
 # ---------------------------------------------------------------------------
 
 
-def test_submission_after_round_cap_refused_until_continue(tmp_path: Path) -> None:
-    """轮次到上限以后再送审要退回；使用者登记过 continue 以后照常收。"""
+def test_submission_after_stop_refused_until_continue(tmp_path: Path) -> None:
+    """上一轮停下等使用者定（收敛趋势没了）以后再送审要退回；使用者登记过 continue 以后照常收。"""
     db = BrokerDB(tmp_path / "state.db")
     _enable_new_review(db)
     repo = _init_git_repo(tmp_path / "repo")
@@ -1062,14 +1062,14 @@ def test_submission_after_round_cap_refused_until_continue(tmp_path: Path) -> No
         repo_root=repo_root,
         part=1,
         status="needs_user",
-        reason="轮次已到上限",
+        reason="这一轮没通过，而且没比上一轮少（收敛趋势没了）",
         submitted_path=str(plan),
     )
 
     pr = _insert_review(db, repo_root=repo_root, part=1, submitted_path=str(plan))
     res = _gate(db, pr)
     assert res.ok is False
-    assert "轮次已到上限" in res.reason
+    assert "停下等使用者定" in res.reason
     assert "要使用者说继续" in res.reason
     assert res.status == ps.GATE_STATUS_NEEDS_USER
 

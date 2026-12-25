@@ -3281,6 +3281,26 @@ class BrokerDB:
         ).fetchone()
         return int(found["id"]) if found is not None and found["id"] is not None else 0
 
+    @staticmethod
+    def counted_triple_rounds(conn: sqlite3.Connection, row: Any) -> list[Any]:
+        """The counted rounds before this submission (a pass resets the count).
+
+        Only rounds that ran all required lanes and did not pass count
+        (plan 4.9); rounds after the last passed one belong to this streak.
+        """
+        last_passed = BrokerDB._last_passed_review_id(conn, row)
+        return conn.execute(
+            "SELECT * FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
+            "AND scheme='triple' AND counts_round=1 AND id>? AND id<? ORDER BY id ASC",
+            (
+                row["plan_repo_root"],
+                row["plan_rel_path"],
+                int(row["plan_part"]),
+                last_passed,
+                int(row["id"]),
+            ),
+        ).fetchall()
+
     def finalize_triple_round(
         self,
         task_id: str,
@@ -3288,20 +3308,24 @@ class BrokerDB:
         *,
         complete: bool,
         passed: bool,
-        round_cap: int = 6,
         build: Any,
         primary_worker_info: dict[str, Any] | None = None,
+        decide: Any = None,
         now: float | None = None,
     ) -> dict[str, Any] | None:
-        """Close one round of the multi-lane review in one transaction (plan 4.9 / T32d).
+        """Close one round of the multi-lane review in one transaction (plan 4.9 / P33).
 
         The round number is counted here, inside the transaction that writes it:
         only a complete round (required lanes valid) that did not pass adds one;
         a missing required lane, an advisory review and a program rejection never
-        do; a pass resets the count. Program hard-caps at round_cap (default 6)
-        and marks needs_user.
+        do; a pass resets the count. There is no round cap any more: decide()
+        (the caller) tells whether this round keeps going or stops for the user
+        (plan P33: from the third round on, fewer unfinished items means the
+        review is still converging, so it goes on without asking the user).
 
-        build(status, round_no, counts_round, cap, plan_scale) returns
+        decide(conn, round_no) returns (status, extra) and decides whether the
+        round ends in not_converged or needs_user.
+        build(status, round_no, counts_round, plan_scale, extra) returns
         (PlanReviewSettlement, summary dict, user notice).
         """
         ts = time.time() if now is None else now
@@ -3313,31 +3337,23 @@ class BrokerDB:
             if row is None:
                 return None
             scale = str(row["plan_scale"] or "normal")
-            cap = int(round_cap)
             round_no: int | None = None
             counts = 0
+            extra: dict[str, Any] = {}
             if not complete:
                 status = "lanes_incomplete"
             else:
-                last_passed = self._last_passed_review_id(conn, row)
-                counted = conn.execute(
-                    "SELECT COUNT(*) AS n FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? "
-                    "AND plan_part=? AND scheme='triple' AND counts_round=1 AND id<? AND id>?",
-                    (
-                        row["plan_repo_root"],
-                        row["plan_rel_path"],
-                        int(row["plan_part"]),
-                        int(row["id"]),
-                        last_passed,
-                    ),
-                ).fetchone()
-                round_no = int(counted["n"]) + 1
+                counted = self.counted_triple_rounds(conn, row)
+                round_no = len(counted) + 1
                 if passed:
                     status = "converged"
                 else:
                     counts = 1
-                    status = "needs_user" if round_no >= cap else "not_converged"
-            settlement, summary, user_notice = build(status, round_no, counts, cap, scale)
+                    if decide is not None:
+                        status, extra = decide(conn, round_no)
+                    else:
+                        status = "not_converged"
+            settlement, summary, user_notice = build(status, round_no, counts, scale, extra)
             cur = conn.execute(
                 "UPDATE turns SET status=?, summary_json=?, error_code=NULL, ended_at=? "
                 "WHERE task_id=? AND turn_id=? AND status IN ('starting','running','cancelling')",
@@ -3372,7 +3388,6 @@ class BrokerDB:
                 "status": status,
                 "round_no": round_no,
                 "counts_round": counts,
-                "cap": cap,
                 "plan_scale": scale,
                 "summary": summary,
             }

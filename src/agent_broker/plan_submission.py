@@ -6,7 +6,8 @@
    plan_text.evaluate_part1，和 plan-check 用同一个计数器、同一套规则。
 2. 送第 2 部分之前，查第 1 部分现在的状态（调 T8 的 query_plan_part_state）。
    状态是「没通过」或者「内容变过」就退回。
-3. 第 1 部分轮次到上限以后不再收新的送审（同样用 T8 的状态查询，不另查轮次表）。
+3. 第 1 部分上一轮停下等使用者定以后不再收新的送审（同样用 T8 的状态查询，不另查轮次表）。
+   什么时候停由收敛趋势定（P33）：第 3 轮起没通过的条数没有比上一轮少，就停下找使用者。
    第 2 部分走两路，程序不拦轮次，由主会话照规则判断（计划 4.9）。
 
 程序查到的问题写进 plan_findings，这样异议和原话放行能指到它；程序问题对应的
@@ -43,7 +44,7 @@ from agent_broker.plan_review import (
     query_plan_part_state,
 )
 
-# 审核记录的状态（4.3）：程序退回、第 1 部分没通过、到轮次上限等使用者说继续。
+# 审核记录的状态（4.3）：程序退回、第 1 部分没通过、停下等使用者说继续。
 GATE_STATUS_PRECHECK_REJECTED = "precheck_rejected"
 GATE_STATUS_PART1_NOT_PASSED = "part1_not_passed"
 GATE_STATUS_NEEDS_USER = "needs_user"
@@ -65,7 +66,8 @@ FINDING_KIND_VIOLATION = "violation"
 # 原话登记的用途（4.10）：continue 是「使用者说继续」。
 QUOTE_PURPOSE_CONTINUE = "continue"
 
-# 到轮次上限写进 plan_notices 的种类（和 user_quotes.continue_round 共用同一套口径）。
+# 停下等使用者说继续写进 plan_notices 的种类（和 user_quotes.continue_round 共用同一套口径）。
+# 种类沿用 plan_round_cap：旧库里已经写下的通知还要认，不改。
 NOTICE_KIND_ROUND_CAP = "plan_round_cap"
 
 # 两条出路：改掉这一处，或者请使用者给原话放行。
@@ -338,7 +340,7 @@ def latest_round_cap_notice(
     plan_rel_path: str,
     plan_part: int,
 ) -> dict[str, Any] | None:
-    """找这份计划这一部分最近一条到轮次上限的询问通知。"""
+    """找这份计划这一部分最近一条停下等使用者说继续的询问通知。"""
     tag = notice_tag_plan(plan_repo_root, plan_rel_path, plan_part)
     rows = conn.execute(
         "SELECT * FROM plan_notices WHERE kind=? ORDER BY id DESC",
@@ -358,10 +360,10 @@ def round_cap_threshold(
     *,
     fallback_record: Mapping[str, Any] | None = None,
 ) -> float:
-    """到轮次上限后判断使用者原话是否晚于本次询问的门槛时间（4.10）。
+    """停下以后判断使用者原话是否晚于本次询问的门槛时间（4.10）。
 
     优先用这份计划这一部分最近一条 plan_round_cap 通知的产生时间；
-    只有在旧数据或单元测试没有写通知行时，才退回取到上限那一轮审核记录的时间
+    只有在旧数据或单元测试没有写通知行时，才退回取停下那一轮审核记录的时间
     （优先取计入轮次的那一轮，不被退回的重复送审往后推）。
     """
     ask = latest_round_cap_notice(conn, plan_repo_root, plan_rel_path, plan_part)
@@ -393,7 +395,7 @@ def _continue_registered(
     plan_part: int,
     since: float,
 ) -> bool:
-    """到上限以后，使用者有没有登记过「继续」（4.10 的 continue）。"""
+    """停下以后，使用者有没有登记过「继续」（4.10 的 continue）。"""
     rows = conn.execute(
         "SELECT quoted_at, created_at, plan_part FROM user_quotes "
         "WHERE purpose=? AND plan_repo_root=? AND plan_rel_path=?",
@@ -620,19 +622,19 @@ def gate_submission(
             detail={"part": part, "part1_state": state1.to_dict()},
         )
 
-    # --- 第 1 部分的轮次上限：到上限以后不收新的送审（只看 T8 的状态查询） ---
+    # --- 第 1 部分停下等使用者定以后不收新的送审（只看 T8 的状态查询） ---
     with db.readonly() as conn:
         state = query_plan_part_state(conn, repo_root, rel_path, part, plan_path=submitted_path)
         state_row = state.record
-        at_cap = state_row is not None and str(state_row.get("status") or "") == GATE_STATUS_NEEDS_USER
+        stopped = state_row is not None and str(state_row.get("status") or "") == GATE_STATUS_NEEDS_USER
         continued = False
-        if at_cap:
+        if stopped:
             threshold = round_cap_threshold(
                 conn, repo_root, rel_path, part, fallback_record=state_row
             )
             continued = _continue_registered(conn, repo_root, rel_path, part, threshold)
-    if at_cap and not continued:
-        reason = f"轮次已到上限，要使用者说继续（第 {part} 部分）"
+    if stopped and not continued:
+        reason = f"上一轮停下等使用者定（收敛趋势没了），要使用者说继续（第 {part} 部分）"
         conclusion = _reject_conclusion(
             f"退回：{reason}。这一轮没有派任何模型。",
             (),

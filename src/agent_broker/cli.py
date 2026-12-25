@@ -1334,7 +1334,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Where the user said it (optional, default: user_reply)",
     )
-    p_prv.add_argument("--part", dest="part", type=int, choices=(1,), default=None, help="Plan part (continue): only Part 1 has a round cap")
+    p_prv.add_argument("--part", dest="part", type=int, choices=(1,), default=None, help="Plan part (continue): only the Part 1 review stops for the user")
     p_prv.add_argument(
         "--json",
         dest="as_json",

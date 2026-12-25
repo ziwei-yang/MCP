@@ -295,7 +295,7 @@ def test_waive_rejects_empty_quote_or_ai_paraphrase(tmp_path: Path, bad_quote: s
 
 
 def test_continue_accepts_quote_without_log_scan(tmp_path: Path) -> None:
-    """到轮次上限后，附上使用者原话直接登记 continue，不扫描对话日志、不派模型，并能放行下一次送审。"""
+    """停下等使用者说继续以后，附上使用者原话直接登记 continue，不扫描对话日志、不派模型，并能放行下一次送审。"""
     sc = _scene(tmp_path, status="needs_user")
     uq.ask_user(
         sc.db,
@@ -334,12 +334,12 @@ def test_continue_accepts_quote_without_log_scan(tmp_path: Path) -> None:
         threshold = ps.round_cap_threshold(conn, str(sc.repo), REL, 1)
         assert ps._continue_registered(conn, str(sc.repo), REL, 1, threshold) is True
 
-    # 没停在轮次上限上时拒收。
+    # 没停下等使用者说继续时拒收。
     sc2 = _scene(tmp_path / "not_cap", status="not_converged")
     refused = uq.continue_round(
         sc2.db, _env(sc2), plan_repo_root=str(sc2.repo), plan_rel_path=REL, plan_part=1, quote="继续"
     )
-    assert refused.outcome == uq.OUTCOME_REFUSED and "轮次上限" in refused.reason
+    assert refused.outcome == uq.OUTCOME_REFUSED and "停下等使用者说继续" in refused.reason
 
 
 def test_waive_rejudges_and_marks_same_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -2,7 +2,7 @@
 
 三个命令共用这里的最小检查：
 - waive（放行某条违反）：校验非空原话、非 AI 转述与规则库完整，写入 user_quotes、标同一处已放行并重算最新一轮。
-- continue（到轮次上限后加一轮）：校验停在轮次上限、非空原话且非 AI 转述，写入 user_quotes 后立即登记。
+- continue（停下等使用者说继续后加一轮）：校验这一部分正停在等使用者说继续、非空原话且非 AI 转述，写入 user_quotes 后立即登记。
 - decide（登记使用者对异议的决定）：校验非空原话、非 AI 转述与规则库完整，写入 user_quotes 与决定并重算最新一轮。
 
 两条底线：
@@ -471,7 +471,7 @@ def continue_round(
     quote: str,
     source: str | None = None,
 ) -> QuoteOutcome:
-    """plan-review continue：到轮次上限后附上使用者原话登记加一轮，不扫描对话日志、不派模型。"""
+    """plan-review continue：停下等使用者说继续以后，附上使用者原话登记加一轮，不扫描对话日志、不派模型。"""
     action = PURPOSE_CONTINUE
     now = time.time() if env.now is None else float(env.now)
     root, rel, part = str(plan_repo_root), str(plan_rel_path), pr.validate_plan_part(plan_part)
@@ -482,7 +482,7 @@ def continue_round(
             return _refused(action, "第 2 部分走两路，程序不拦轮次，不用登记")
         record = pr.query_plan_part_state(conn, root, rel, part).record
         if record is None or str(record.get("status") or "") != "needs_user":
-            return _refused(action, "这一部分没有停在轮次上限上，不用登记")
+            return _refused(action, "这一部分没有停下等使用者说继续，不用登记")
     if is_ai_paraphrase(quote):
         return _refused(action, AI_PARAPHRASE_REASON)
     clean_source = _normalize_source(source)
