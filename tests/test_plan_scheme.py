@@ -143,22 +143,6 @@ def _write_plan_review_yaml(path: Path, body: str) -> Path:
     return path
 
 
-def _insert_exam_results(
-    db: BrokerDB,
-    *,
-    families: tuple[str, ...] = ("claude", "gemini", "glm"),
-    period: float = 1_700_000_000.0,
-) -> None:
-    # 新口径（P27）：程序题全过 + 使用者定能用名单（除 Fable 外排得出三路）。
-    from agent_broker import plan_exam
-
-    plan_exam.write_result(db, plan_exam.program_key(), period, "q1", 1, passed=True, now=period)
-    with db.readonly() as conn:
-        sdir = plan_exam._state_dir_from_conn(conn)
-    assert sdir is not None
-    plan_exam.approve_models(sdir, list(families), quote="测试批准这几个家族", now=period)
-
-
 # ------------------------------------------------------------------ scheme marker
 
 
@@ -368,7 +352,7 @@ def test_migration_from_current_schema(tmp_path: Path) -> None:
 # ------------------------------------------------------------------ enable guard
 
 
-def test_enable_triple_refused_without_exam_or_approved_table(
+def test_enable_triple_refused_without_approved_table_and_needs_no_exam(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     state_dir = tmp_path / "state"
@@ -381,7 +365,7 @@ def test_enable_triple_refused_without_exam_or_approved_table(
 
     rc, out, err = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
     assert rc != 0
-    assert "triple" in err or "考试" in err or "表" in err
+    assert "triple" in err or "规则仓" in err or "表" in err
     assert out == ""
     # Nothing was switched on.
     with sqlite3.connect(state_dir / "state.db") as conn:
@@ -389,41 +373,17 @@ def test_enable_triple_refused_without_exam_or_approved_table(
     assert flags.get("plan_gate.enabled") != "1"
     assert flags.get(PLAN_GATE_REVIEW_SCHEME_FLAG_KEY) != "triple"
 
-    # An approved table alone is not enough: no exam results yet.
+    # Unapproved table is refused even when rules repo path is set.
+    unapproved_repo = _write_rules_repo(tmp_path / "unapproved", approved=False)
+    db = BrokerDB(state_dir / "state.db")
+    db.set_plan_gate_settings(shared_rule_dictionary_path=str(unapproved_repo / "rules" / "rule_dictionary.md"))
+    rc_unapp, out_unapp, err_unapp = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
+    assert rc_unapp != 0 and out_unapp == ""
+    assert "检查表" in err_unapp
+
+    # T32e: an approved table with readable rule book is sufficient; no exam results or approved models needed.
     rules_repo = _write_rules_repo(tmp_path / "approved", approved=True)
-    db = BrokerDB(state_dir / "state.db")
     db.set_plan_gate_settings(shared_rule_dictionary_path=str(rules_repo / "rules" / "rule_dictionary.md"))
-    rc2, _out2, err2 = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
-    assert rc2 != 0
-    assert "考试" in err2
-
-
-def test_enable_triple_needs_three_distinct_families(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """T31：不再要求 3 个不同家族——程序题全过且检查表已定稿时，1 个或 2 个家族也能通过启用检查。"""
-    state_dir = tmp_path / "state"
-    state_dir.mkdir(parents=True, exist_ok=True)
-    yaml_path = _write_plan_review_yaml(tmp_path / "plan_review.yaml", "exam_max_false_positives: 0.5\n")
-    monkeypatch.setenv("AGENT_BROKER_PLAN_REVIEW", str(yaml_path))
-    rules_repo = _write_rules_repo(tmp_path, approved=True)
-    db = BrokerDB(state_dir / "state.db")
-    db.set_plan_gate_settings(shared_rule_dictionary_path=str(rules_repo / "rules" / "rule_dictionary.md"))
-
-    # Two families (or even one family) can open the switch once program exam and rules are ok.
-    _insert_exam_results(db, families=("claude", "claude", "glm"))
-    rc, _out, err = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
-    assert rc == 0, err
-    with sqlite3.connect(state_dir / "state.db") as conn:
-        flags = dict(conn.execute("SELECT key, value FROM runtime_flags").fetchall())
-    assert flags["plan_gate.enabled"] == "1"
-    assert flags[PLAN_GATE_REVIEW_SCHEME_FLAG_KEY] == "triple"
-
-    # Single family also passes enable check.
-    from agent_broker import plan_exam
-
-    plan_exam.revoke_models(state_dir, ["glm"])
-    assert _run_plan_gate("disable", state_dir=state_dir)[0] == 0
     rc2, _out2, err2 = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
     assert rc2 == 0, err2
     with sqlite3.connect(state_dir / "state.db") as conn:
@@ -450,17 +410,17 @@ _ROUTES_TO_TRIPLE_ON: dict[str, tuple[tuple[str, str | None], ...]] = {
 }
 
 
-def _gate_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, exam_passed: bool) -> tuple[Path, BrokerDB, Path]:
-    """A state dir whose table is final and whose limit is set; the exam is passed or not taken."""
+def _gate_rig(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, table_approved: bool = True
+) -> tuple[Path, BrokerDB, Path]:
+    """A state dir whose rule repo has either a finalized or unfinalized check table."""
     state_dir = tmp_path / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
     yaml_path = _write_plan_review_yaml(tmp_path / "plan_review.yaml", "exam_max_false_positives: 0.5\n")
     monkeypatch.setenv("AGENT_BROKER_PLAN_REVIEW", str(yaml_path))
-    rules_repo = _write_rules_repo(tmp_path, approved=True)
+    rules_repo = _write_rules_repo(tmp_path, approved=table_approved)
     db = BrokerDB(state_dir / "state.db")
     db.set_plan_gate_settings(shared_rule_dictionary_path=str(rules_repo / "rules" / "rule_dictionary.md"))
-    if exam_passed:
-        _insert_exam_results(db)
     return state_dir, db, yaml_path
 
 
@@ -477,7 +437,7 @@ def _triple_is_on(flags: dict[str, str]) -> bool:
 def test_every_route_to_triple_on_runs_the_enable_check(
     route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    state_dir, _db_, _yaml = _gate_rig(tmp_path, monkeypatch, exam_passed=False)
+    state_dir, _db_, _yaml = _gate_rig(tmp_path, monkeypatch, table_approved=False)
     *lead, last = _ROUTES_TO_TRIPLE_ON[route]
     for action, scheme in lead:
         rc, _out, err = _run_plan_gate(action, state_dir=state_dir, scheme=scheme)
@@ -488,7 +448,7 @@ def test_every_route_to_triple_on_runs_the_enable_check(
     rc, out, err = _run_plan_gate(last[0], state_dir=state_dir, scheme=last[1])
     assert rc != 0, (route, out)
     assert out == ""
-    assert "考试" in err
+    assert "检查表" in err
     # The refused step wrote nothing: the switch and the scheme are what they were.
     assert _gate_flags(state_dir) == before
 
@@ -497,7 +457,7 @@ def test_every_route_to_triple_on_runs_the_enable_check(
 def test_every_route_to_triple_on_opens_once_the_check_passes(
     route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    state_dir, _db_, _yaml = _gate_rig(tmp_path, monkeypatch, exam_passed=True)
+    state_dir, _db_, _yaml = _gate_rig(tmp_path, monkeypatch, table_approved=True)
     for action, scheme in _ROUTES_TO_TRIPLE_ON[route]:
         rc, _out, err = _run_plan_gate(action, state_dir=state_dir, scheme=scheme)
         assert rc == 0, (action, scheme, err)
@@ -509,8 +469,8 @@ def test_every_route_to_triple_on_opens_once_the_check_passes(
 def test_set_scheme_triple_while_off_is_recorded_but_not_in_force(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Writing the scheme down while the total switch is off needs no exam; status shows both."""
-    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, exam_passed=False)
+    """Writing the scheme down while the total switch is off is allowed; enabling checks the rule table."""
+    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, table_approved=False)
     rc, out, err = _run_plan_gate("set-scheme", state_dir=state_dir, scheme="triple")
     assert rc == 0, err
     payload = json.loads(out)
@@ -528,38 +488,26 @@ def test_set_scheme_triple_while_off_is_recorded_but_not_in_force(
     rc3, out3, err3 = _run_plan_gate("enable", state_dir=state_dir)
     assert rc3 != 0
     assert out3 == ""
-    assert "triple" in err3 and "考试" in err3
+    assert "triple" in err3 and "检查表" in err3
     assert _gate_flags(state_dir).get("plan_gate.enabled") != "1"
     assert json.loads(_run_plan_gate("status", state_dir=state_dir)[1])["enabled"] is False
 
 
 def test_reenable_with_stored_triple_is_checked_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Off and on again: the scheme stays triple in the DB, so the plain enable checks again."""
-    state_dir, _db_, yaml_path = _gate_rig(tmp_path, monkeypatch, exam_passed=True)
+    state_dir, _db_, _yaml_path = _gate_rig(tmp_path, monkeypatch, table_approved=True)
     assert _run_plan_gate("enable", state_dir=state_dir, scheme="triple")[0] == 0
     assert _run_plan_gate("disable", state_dir=state_dir)[0] == 0
     # Still fine: it opens again.
     assert _run_plan_gate("enable", state_dir=state_dir)[0] == 0
     assert _run_plan_gate("disable", state_dir=state_dir)[0] == 0
 
-    # A condition is gone meanwhile (latest program exam period failed).
-    from agent_broker import plan_exam
-
-    plan_exam.write_result(
-        _db_,
-        plan_exam.program_key(),
-        1_700_000_999.0,
-        "prog-1",
-        1,
-        passed=False,
-        expected={"kind": "must_catch", "period_papers": 1},
-        actual={},
-        now=1_700_000_999.0,
-    )
+    # A condition is gone meanwhile (the check table is no longer finalized).
+    _write_rules_repo(tmp_path, approved=False)
     rc, out, err = _run_plan_gate("enable", state_dir=state_dir)
     assert rc != 0
     assert out == ""
-    assert "程序题没全过" in err and "plan-exam program" in err
+    assert "检查表" in err
     flags = _gate_flags(state_dir)
     assert flags["plan_gate.enabled"] == "0"
     assert flags[PLAN_GATE_REVIEW_SCHEME_FLAG_KEY] == "triple"
@@ -569,7 +517,7 @@ def test_enable_with_other_shared_dict_while_triple_on_is_checked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Pointing a running new review at a rule repo whose table is not final is refused."""
-    state_dir, _db_, _yaml = _gate_rig(tmp_path, monkeypatch, exam_passed=True)
+    state_dir, _db_, _yaml = _gate_rig(tmp_path, monkeypatch, table_approved=True)
     assert _run_plan_gate("enable", state_dir=state_dir, scheme="triple")[0] == 0
     before = _gate_flags(state_dir)
 
@@ -677,8 +625,9 @@ def test_plan_command_help_says_what_the_commands_do() -> None:
     assert "set-scheme" in listed["plan-gate"]
 
     assert "JSON" in _option_help(top.choices["plan-review"], "--json")
-    run_parser = _subparsers(top.choices["plan-exam"]).choices["run"]
-    assert "quote" in _option_help(run_parser, "--with-quote-samples").lower()
+    exam_choices = set(_subparsers(top.choices["plan-exam"]).choices)
+    assert exam_choices == {"program", "status"}
+    assert "program" in listed["plan-exam"] and "status" in listed["plan-exam"]
 
 
 # ------------------------------------------------------------------ state query
@@ -892,20 +841,23 @@ def test_plan_review_yaml_defaults_and_overrides(tmp_path: Path) -> None:
     assert warnings == []
     assert settings.part1_char_limit == 3000
     assert settings.exam_max_false_positives is None
-    assert settings.exam_repeats_enable == 2
-    assert settings.exam_repeats_periodic == 1
-    assert settings.exam_interval_days == 14
-    assert settings.exam_recent_start_minutes == 60
-    assert settings.exam_max_failed_starts == 3
     assert settings.parent_gone_minutes == 10
     assert settings.max_reasks == 2
     assert settings.adversary_batch_size == 40
     assert settings.min_quote_chars == 6
-    assert settings.quote_lookback_days == 30
 
     path = tmp_path / "plan_review.yaml"
     path.write_text(
-        "part1_char_limit: 1200\nexam_max_false_positives: 0.5\nmin_quote_chars: 8\n",
+        "part1_char_limit: 1200\n"
+        "exam_max_false_positives: 0.5\n"
+        "min_quote_chars: 8\n"
+        "periodic_exam_enabled: true\n"
+        "exam_repeats_enable: 2\n"
+        "exam_repeats_periodic: 1\n"
+        "exam_interval_days: 14\n"
+        "exam_recent_start_minutes: 60\n"
+        "exam_max_failed_starts: 3\n"
+        "quote_lookback_days: 30\n",
         encoding="utf-8",
     )
     settings2, warnings2 = load_plan_review_settings(path)
@@ -1232,7 +1184,7 @@ def test_part1_hash_not_stored_without_unique_end_marker(tmp_path: Path, case: s
 
 @pytest.mark.parametrize("route", ["enable", "set-scheme"])
 def test_enable_backfills_part1_baseline(route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, exam_passed=True)
+    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, table_approved=True)
     repo, plan = _repo_with_plan(tmp_path / "plan_repo", _plan_text())
     _legacy_part1(db, "t-old", repo)
     if route == "enable":
@@ -1263,7 +1215,7 @@ def test_baseline_skips_unmarked_missing_or_differing_copies(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """三样不全的留空、写明原因、不拦启用；送审那份和主仓那份第 1 部分相同的照补。"""
-    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, exam_passed=True)
+    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, table_approved=True)
     repo, _plan = _repo_with_plan(tmp_path / "plan_repo", _plan_text())
     copies = tmp_path / "copies"
     copies.mkdir()
@@ -1310,7 +1262,7 @@ def test_baseline_skips_unmarked_missing_or_differing_copies(
 
 
 def test_baseline_never_overwrites_and_is_repeatable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, exam_passed=True)
+    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, table_approved=True)
     repo, plan = _repo_with_plan(tmp_path / "plan_repo", _plan_text())
     _legacy_part1(db, "t-old", repo)
     assert _run_plan_gate("enable", state_dir=state_dir, scheme="triple")[0] == 0
@@ -1330,7 +1282,7 @@ def test_baseline_never_overwrites_and_is_repeatable(tmp_path: Path, monkeypatch
 
 def test_second_enable_records_content_at_that_moment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """第一次没补上、这期间才补上结束标记的，按第二次那一刻的内容记。"""
-    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, exam_passed=True)
+    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, table_approved=True)
     repo, plan = _repo_with_plan(tmp_path / "plan_repo", _bad_marker_texts()["missing"])
     _legacy_part1(db, "t-old", repo)
     rc, out, _err = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")
@@ -1344,7 +1296,7 @@ def test_second_enable_records_content_at_that_moment(tmp_path: Path, monkeypatc
 
 
 def test_baseline_not_written_when_enable_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, exam_passed=False)
+    state_dir, db, _yaml = _gate_rig(tmp_path, monkeypatch, table_approved=False)
     repo, _plan = _repo_with_plan(tmp_path / "plan_repo", _plan_text())
     _legacy_part1(db, "t-old", repo)
     rc, out, _err = _run_plan_gate("enable", state_dir=state_dir, scheme="triple")

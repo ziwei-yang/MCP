@@ -2838,43 +2838,6 @@ class BrokerDB:
                 children.append((ctid, wid))
             return children
 
-    # --- Exam tasks (plan 4.11, T16) ---
-
-    def create_exam_task(
-        self,
-        *,
-        workdir: str,
-        prompt: str,
-        worker_id: str,
-        role: str = "review",
-        title: str | None = None,
-        now: float | None = None,
-    ) -> str:
-        """Create one exam task and its first queued turn in one transaction.
-
-        An exam task lives in a frozen directory outside any git repo, so it cannot
-        go through create_task (that one checks the git baseline first). The rows are
-        written directly, the way claim_dual_review_turn writes its child tasks. The
-        task is marked with origin = plan_exam so the usage statistics leave it out.
-        """
-        ts = time.time() if now is None else now
-        task_id = f"t-{uuid.uuid4().hex[:10]}"
-        with self.immediate() as conn:
-            conn.execute(
-                "INSERT INTO tasks("
-                "task_id, role, mode, repo_root, workdir, target_branch, base_oid, "
-                "latest_turn_id, apply_status, source_task_id, source_turn_id, source_patch_sha256, "
-                "title, caller, step, requested_worker, parent_task_id, origin, created_at, updated_at"
-                ") VALUES (?, ?, 'read_only', ?, ?, '', '', 1, 'none', NULL, NULL, NULL, "
-                "?, 'plan-exam', NULL, ?, NULL, 'plan_exam', ?, ?)",
-                (task_id, str(role), str(workdir), str(workdir), title, str(worker_id), ts, ts),
-            )
-            conn.execute(
-                "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES (?, 1, ?, 'queued', ?)",
-                (task_id, str(prompt), ts),
-            )
-        return task_id
-
     def create_recheck_task(
         self,
         *,
@@ -2887,8 +2850,8 @@ class BrokerDB:
         """Create one read-only recheck task (plan 4.10) and its first queued turn.
 
         A recheck looks at one objection batch only. It has no parent review turn,
-        so the rows are written directly, the way create_exam_task does it. The
-        task carries review_lane = recheck and origin = plan_recheck.
+        so the rows are written directly. The task carries review_lane = recheck
+        and origin = plan_recheck.
         """
         ts = time.time() if now is None else now
         task_id = f"t-{uuid.uuid4().hex[:10]}"

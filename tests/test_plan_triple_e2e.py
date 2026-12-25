@@ -33,11 +33,9 @@ from typing import Any, Callable
 import pytest
 
 import test_plan_apply as _apply
-import test_plan_exam as _t16
 import test_plan_triple as _t10
 
 from agent_broker import cli
-from agent_broker import periodic_exam as pex
 from agent_broker import plan_exam as px
 from agent_broker import plan_lanes as pl
 from agent_broker import plan_objection as po
@@ -342,42 +340,21 @@ class World:
         return str(self.db.get_plan_gate_scheme())
 
     def seed_exams(self) -> None:
-        """让启用条件齐全：程序题全过，EXAM_LANES 里的家族进能用名单（顺带写题库成绩）；核对题谁都没考。"""
-        period = 1_700_000_000.0
-        px.write_result(self.db, px.program_key(), period, "q1", 1, passed=True, now=period)
-        _t10._insert_exam_results(self.svc, EXAM_LANES)
+        """T32e：启用多路正反审核不再依赖考试成绩或能用名单。"""
+        return
 
     def seed_checkers(self, *families: str) -> None:
-        """把指定家族记进能用名单（同时保留写核对题库行的兼容）；不传则批准 EXAM_LANES 里的全部家族。"""
-        want = set(families) if families else {f for fams in EXAM_LANES.values() for f in fams}
-        cfg, _ = self.svc.load_config()
-        period = 1_700_000_000.0
-        seen: set[tuple[str, str]] = set()
-        models_to_approve: list[str] = []
-        for worker in cfg.workers.values():
-            fam = canonical_model_family(worker.model)
-            if fam not in want or (fam, worker.model) in seen:
-                continue
-            seen.add((fam, worker.model))
-            models_to_approve.append(worker.model)
-            key = px.ExamKey(px.LANE_CHECKER, fam, worker.model, px.taskbook_version())
-            due_period = float(px.ensure_due_row(self.db, key, now=period)["period_start"])
-            px.write_result(self.db, key, due_period, "chk-1", 1, passed=True, now=due_period)
-            px.advance_period(self.db, key, due_period, now=due_period, interval_s=14 * 86400.0)
-        if models_to_approve:
-            px.approve_models(self.state_dir, models_to_approve, quote="测试批准复核模型", now=period)
+        """T32e：不再维护能用名单与核对题成绩。"""
+        del families
+        return
 
     def clear_approved(self) -> None:
-        """清空能用名单（测排不出复核模型时的兜底路径）。"""
-        path = px.approved_models_path(self.state_dir)
-        if path.is_file():
-            path.unlink()
+        """T32e：已撤掉 approved_models.json 能用名单。"""
+        return
 
     def enable_triple(self, *, with_checkers: bool = False) -> None:
-        """上线第 U5 步：程序题全过、能用名单排得出三路才开得了。"""
-        self.seed_exams()
-        if with_checkers:
-            self.seed_checkers()
+        """启用多路正反审核：规则库完整且检查表已定稿即可直接打开。"""
+        del with_checkers
         assert self.gate("enable", scheme="triple") == 0
         assert self.scheme() == "triple"
 
@@ -613,7 +590,6 @@ class World:
 
         self.monkeypatch.setattr("agent_broker.plan_triple.subprocess.Popen", _dispatch)
         self.monkeypatch.setattr("agent_broker.runner.subprocess.Popen", _dispatch)
-        self.monkeypatch.setattr("agent_broker.plan_exam.subprocess.Popen", _dispatch)
 
     def model_reply(self, worker_id: str, prompt: str) -> dict[str, Any]:
         cur = self.current
@@ -1287,31 +1263,15 @@ def test_s10_objection_cannot_bypass_round_cap(world: World) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 场景 12：谁都没考核对题时启用照样通过（不用 T13 命令的部分）
+# 场景 12：无需考试成绩与能用名单即可启用多路正反审核（T32e）
 # ---------------------------------------------------------------------------
 
 
-def test_s12_enable_passes_without_checker_exam(world: World) -> None:
+def test_s12_enable_passes_without_exam_or_approved_models(world: World) -> None:
     w = world
-    # 还没跑程序题、也没登记能用名单：开不了，标记不动。
-    assert w.gate("enable", scheme="triple") != 0
-    assert w.gate("set-scheme", scheme="triple") != 0
-    assert w.scheme() == "legacy"
-
-    w.seed_exams()
-    settings = w.svc.plan_review_settings()
-    # 新口径（P27）：核对池直接认能用名单（不含 Fable），不再要求单独考核对题。
-    with w.db.readonly() as conn:
-        pool = px.checker_pool(conn, settings)
-        assert pool and all("fable" not in f.lower() for f, _m in pool)
-        assert px.pick_checker(conn, settings) is not None
+    # 规则库可读且检查表已定稿，不考任何题、不建能用名单就能直接启用。
     assert w.gate("enable", scheme="triple") == 0
     assert w.scheme() == "triple"
-
-    # 三路排得出来就行：照常审、照常通过。
-    r = w.submit(1)
-    assert r.row["scheme"] == "triple" and r.row["status"] == "converged", r.row["reason"]
-    assert {lane for lane, _wid, _turn in r.spawned} == set(prv.REVIEW_LANES)
 
 
 # ---------------------------------------------------------------------------
@@ -1394,110 +1354,6 @@ def test_s5_no_new_lock_in_added_lines() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 场景 6：两个考试进程同时考同一个模型（真的起两个进程，模型是假的）
-# ---------------------------------------------------------------------------
-
-_EXAM_PROCESS = r'''
-import json
-import sys
-import time
-from pathlib import Path
-
-import test_plan_exam as t
-
-tmp, me, other = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-env = t.Env(tmp)
-key = t.K("adversary")
-
-
-def wait_for(name, seconds=60.0):
-    end = time.time() + seconds
-    while not (tmp / name).exists() and time.time() < end:
-        time.sleep(0.01)
-
-
-def first_paper(_request):
-    # 假模型里的对齐点：两个进程都拿到第一份题以后才交卷，保证撞上同一份题。
-    (tmp / ("asked." + me)).write_text("1", encoding="utf-8")
-    wait_for("asked." + other)
-    return t.adv_reply({152: t.BAD_SENTENCE})
-
-
-def slow(reply):
-    def _answer(_request):
-        time.sleep(0.3)
-        return reply
-    return _answer
-
-
-ask = t.FakeAsker({
-    ("adv-1-bad", 1): first_paper,
-    ("adv-2-ok", 1): slow(t.adv_reply()),
-    ("adv-1-bad", 2): slow(t.adv_reply({152: t.BAD_SENTENCE})),
-    ("adv-2-ok", 2): slow(t.adv_reply()),
-})
-started = time.time()
-report = env.run(key, ask)
-seconds = time.time() - started
-(tmp / ("done." + me)).write_text("1", encoding="utf-8")
-# 考试到上一行就结束了。下面只是为了回报：等另一个进程也结束，再从库里读一次合格与否。
-wait_for("done." + other)
-verdict = env.verdict(key)
-print(json.dumps({
-    "me": me, "asked": ask.asked, "written": report.written, "stopped": report.stopped,
-    "advanced": report.advanced, "seconds": seconds,
-    "passed": verdict.passed, "reason": verdict.reason,
-}, ensure_ascii=False))
-'''
-
-
-def test_s6_two_exam_processes_on_the_same_model(tmp_path: Path) -> None:
-    """撞上同一份题后只剩一个往下考，成绩不重复，合格与否相同，谁都不用等谁。"""
-    env = _t16.Env(tmp_path)  # 先把题库和库建好，两个进程打开的是同一份
-    key = _t16.K("adversary")
-    script = tmp_path / "exam_process.py"
-    script.write_text(_EXAM_PROCESS, encoding="utf-8")
-    child_env = dict(os.environ)
-    child_env["PYTHONPATH"] = os.pathsep.join([str(REPO_ROOT / "src"), str(REPO_ROOT / "tests")])
-    child_env["PYTHONDONTWRITEBYTECODE"] = "1"
-    procs = [
-        subprocess.Popen(
-            [sys.executable, "-B", str(script), str(tmp_path), me, other],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=child_env,
-        )
-        for me, other in (("a", "b"), ("b", "a"))
-    ]
-    reports = []
-    for proc in procs:
-        out, err = proc.communicate(timeout=180)
-        assert proc.returncode == 0, err[-2000:]
-        reports.append(json.loads(out.strip().splitlines()[-1]))
-
-    # 两个进程都开考了第一份题；写成绩时只有一个写得进去。
-    assert all(r["asked"][0] == "adv-1-bad#1" for r in reports)
-    went_on = [r for r in reports if r["advanced"]]
-    stopped = [r for r in reports if not r["advanced"]]
-    assert len(went_on) == 1 and len(stopped) == 1, reports
-    winner, loser = went_on[0], stopped[0]
-    # 只剩一个往下考；撞上的那个不再开下一份题。
-    assert winner["asked"] == ["adv-1-bad#1", "adv-2-ok#1", "adv-1-bad#2", "adv-2-ok#2"]
-    assert winner["stopped"] == "" and len(winner["written"]) == 4
-    assert loser["asked"] == ["adv-1-bad#1"] and loser["written"] == []
-    assert "别的进程写过" in loser["stopped"]
-    # 成绩不重复：每份题每一遍只有一行。
-    rows = env.rows(key)
-    assert sorted((r["question_no"], r["repeat_no"]) for r in rows) == [
-        ("adv-1-bad", 1), ("adv-1-bad", 2), ("adv-2-ok", 1), ("adv-2-ok", 2),
-    ]
-    # 谁都不用等谁：撞上的那个马上就结束了，不等另一个把剩下三份题考完（每份至少 0.3 秒）。
-    assert loser["seconds"] < winner["seconds"] - 0.5, reports
-    # 合格与否相同：两边从库里读出来的是同一个结论。
-    assert (winner["passed"], winner["reason"]) == (loser["passed"], loser["reason"])
-    assert winner["passed"] is True
-    assert env.verdict(key).passed is True
-
-
-# ---------------------------------------------------------------------------
 # 场景 2：开关各种状态逐格验证，加上在途计划（6.2）
 # ---------------------------------------------------------------------------
 
@@ -1525,17 +1381,6 @@ def _review_status(w: World, plan: str | None = None) -> dict[str, Any]:
 def _plan_scheme(w: World, rel: str = REL) -> str:
     with w.db.readonly() as conn:
         return str(prv.scheme_for_plan(conn, w.root, rel))
-
-
-def _record_periodic_spawns(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
-    """把定期考试起进程的函数换成记录函数，绝不真起考试进程。"""
-    started: list[dict[str, Any]] = []
-
-    def _fake_spawn(cmd: list[str], *, env: dict[str, str], log_path: Path) -> None:
-        started.append({"cmd": list(cmd), "env": dict(env), "log_path": Path(log_path)})
-
-    monkeypatch.setattr(pex, "_spawn", _fake_spawn)
-    return started
 
 
 def _commit_code_repo(w: World, msg: str = "applied") -> None:
@@ -1662,13 +1507,11 @@ def _assert_rule_numbering_and_pasting(
 
 
 def test_s2_col_master_gate_disabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """开关状态「总开关关」（即便 scheme 曾记成 triple）：送审两路、合入不拦、定期考试不跑、
+    """开关状态「总开关关」（即便 scheme 曾记成 triple）：送审两路、合入不拦、
     状态查询显示关闭、旧 MCP 固定行照旧、规则编号与贴正文不受影响。"""
-    started = _record_periodic_spawns(monkeypatch)
     w = World(tmp_path / "w", monkeypatch)
     w.enable_triple()
     assert w.gate("disable") == 0
-    # 启用前 seed_exams 留下的到期表行先清掉，验关掉总开关后不会再建行也不会起考试。
     with w.db.immediate() as conn:
         conn.execute("DELETE FROM plan_exam_due")
 
@@ -1703,8 +1546,7 @@ def test_s2_col_master_gate_disabled(tmp_path: Path, monkeypatch: pytest.MonkeyP
     tid_cr, _ = w.write_task("print('cr')\n")
     _run_code_review(w, tid_cr)
 
-    # 定期考试：总开关关着不跑，也不建到期表行。
-    assert started == []
+    # 定期考试已删除，不建到期表行。
     with w.db.readonly() as conn:
         assert conn.execute("SELECT COUNT(*) FROM plan_exam_due").fetchone()[0] == 0
 
@@ -1713,7 +1555,6 @@ def test_s2_col_master_gate_disabled(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
 def test_s2_col_flag_off_legacy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """并存表第 1 列「标记关着」（总开关开着、方案是 legacy）：逐格验证。"""
-    started = _record_periodic_spawns(monkeypatch)
     w = World(tmp_path / "w", monkeypatch)
 
     st = _gate_status(w)
@@ -1749,8 +1590,7 @@ def test_s2_col_flag_off_legacy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     tid_cr, _ = w.write_task("print('cr_legacy')\n")
     _run_code_review(w, tid_cr)
 
-    # 定期考试：标记关着不跑。
-    assert started == []
+    # 定期考试已删除，不建到期表行。
     with w.db.readonly() as conn:
         assert conn.execute("SELECT COUNT(*) FROM plan_exam_due").fetchone()[0] == 0
 
@@ -1903,7 +1743,6 @@ def test_s2_in_flight_7_baseline_catches_part1_change_after_enable(world: World)
 
 def test_s2_col_flag_on_new_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """标记开着、第一次送审的计划：逐格验证。"""
-    started = _record_periodic_spawns(monkeypatch)
     w = World(tmp_path / "w", monkeypatch)
     w.enable_triple()
 
@@ -1980,15 +1819,11 @@ def test_s2_col_flag_on_new_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     tid_cr, _ = w.write_task("print('cr_new_plan')\n")
     _run_code_review(w, tid_cr)
 
-    # 定期考试：新口径（P27）默认关闭，不再在任务结束时起后台考试进程。
-    assert started == []
-
     _assert_rule_numbering_and_pasting(w, tmp_path, monkeypatch, "on_new_plan")
 
 
 def test_s2_col_toggled_off_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """并存表第 4 列「开了又关」：逐格验证。"""
-    started = _record_periodic_spawns(monkeypatch)
     w = World(tmp_path / "w", monkeypatch)
     w.enable_triple()
 
@@ -1997,7 +1832,6 @@ def test_s2_col_toggled_off_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert rp1.row["scheme"] == "triple" and rp1.row["status"] == "converged"
     rp2 = w.submit(2)
     assert rp2.row["scheme"] == "legacy" and rp2.row["status"] == "converged"
-    assert started == []  # 新口径（P27）：定期考试默认关闭，开着期间也不自动触发
 
     # 关掉标记（回到 legacy）。
     assert w.gate("set-scheme", scheme="legacy") == 0
@@ -2043,13 +1877,6 @@ def test_s2_col_toggled_off_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     tid_cr, _ = w.write_task("print('cr_after_off')\n")
     _run_code_review(w, tid_cr)
 
-    # 定期考试：把到期表清回立即到期且没开考过，再跑普通任务 → 关掉后不跑。
-    started.clear()
-    with w.db.immediate() as conn:
-        conn.execute("UPDATE plan_exam_due SET next_due_at=0, last_started_at=NULL")
-    _run_ordinary(w, "explore", "关掉后跑普通任务检查定期考试")
-    assert started == []
-
     _assert_rule_numbering_and_pasting(w, tmp_path, monkeypatch, "toggled_off")
 
 
@@ -2058,7 +1885,6 @@ def test_s2_single_model_across_coexistence_columns(
 ) -> None:
     """只剩一个模型：两路审核降为一路、能通过；开着多路正反审核时审第 1 部分跑 1 正 1 反照常通过，
     只有反方失败或无可用模型时才停在 lanes_incomplete；第 2 部分照旧降为一路（T31）。"""
-    _record_periodic_spawns(monkeypatch)
     w = World(tmp_path / "single", monkeypatch, review_workers=["opus_acc01"])
 
     # 1. 标记关着（legacy）：降为一路，能通过。
@@ -2094,20 +1920,9 @@ def test_s2_single_model_across_coexistence_columns(
     assert r_new.row["status"] == "converged" and r_new.row["converged"] == 1
     assert w.part_state(1, rel=new_rel) == prv.PART_STATE_PASSED
 
-    # 撤掉能用名单里唯一的模型（0 模型可用）：送审停在 lanes_incomplete 并写通知。
-    zero_rel = "wip/single_zero/plan.md"
-    w.write_plan(plan_text(), rel=zero_rel)
-    px.revoke_models(w.state_dir, ["opus", "neon", "minimax", "glm", "deepseek", "codex"])
-    r_zero = w.submit(1, rel=zero_rel)
-    assert r_zero.row["scheme"] == "triple"
-    assert r_zero.row["status"] == "lanes_incomplete" and r_zero.row["converged"] == 0
-    assert w.part_state(1, rel=zero_rel) != prv.PART_STATE_PASSED
-    notices = w.db.list_plan_notices()
-    assert any(n["kind"] == "lanes_incomplete" for n in notices)
-
     # 5. 开了又关：再送审降为一路，能通过。
     assert w.gate("set-scheme", scheme="legacy") == 0
-    r_back = w.submit(1, rel=zero_rel)
+    r_back = w.submit(1, rel=new_rel)
     assert r_back.row["status"] == "converged" and r_back.row["converged"] == 1
     assert r_back.row["single_lane_reason"] == prv.SINGLE_LANE_POOL_DEGRADED
 
@@ -2329,7 +2144,6 @@ def test_s4_old_62f3bff_code_opens_upgraded_db(
     if _git_text("cat-file", "-e", BASE_COMMIT + "^{commit}") is None:
         pytest.skip(f"这里不是带 {BASE_COMMIT} 的 git 仓，无法提取旧代码 {BASE_COMMIT}")
 
-    _record_periodic_spawns(monkeypatch)
     old_src = _archive_commit_src(BASE_COMMIT, tmp_path / "old_62f3bff")
 
     # 父进程用当前新代码升级库，并写入新表、新列、三路通过记录和新状态记录。
@@ -3276,226 +3090,6 @@ def test_s11_other_place_numbered_counts_as_new_unnumbered_asks_recheck(world: W
     assert len(w.notices(po.NOTICE_SAME_PLACE_NEW)) == new_n_before + 3
 
 
-def test_s12_only_approved_models_recheck(world: World) -> None:
-    """新口径（P27）：只有能用名单里的模型能当复核模型；复核模型不能和原判同家族，也不能和作者同家族或选 Fable。"""
-    w = world
-    w.enable_triple(with_checkers=False)
-    w.script = Script(adv_violations={"57": S_BAD})
-    r1 = w.submit(1)
-    f57 = w.one(r1, rule_id=57)
-    orig_fam = po.original_family(w.db, f57)
-    assert orig_fam in {"minimax", "glm", "gpt"}
-
-    # 1. 清空能用名单（即使库里有题库成绩）：排不出复核模型。
-    w.clear_approved()
-    assert po.pick_recheck_model(w.svc, "violation", [orig_fam, DEFAULT_AUTHOR_FAMILY]) is None
-
-    # 2. 只批准原判同一个家族，再加批准 Fable：都排不出复核模型。
-    w.seed_checkers(orig_fam)
-    px.approve_models(w.state_dir, ["fable", "claude-fable-5-2"], quote="批准 Fable 但不参加正式审核")
-    assert po.pick_recheck_model(w.svc, "violation", [orig_fam, DEFAULT_AUTHOR_FAMILY]) is None
-
-    # 3. 再批准另一个非原判、非作者、非 Fable 家族：这次挑到它。
-    other_adv = next(f for f in ("minimax", "glm", "gpt") if f != orig_fam)
-    w.seed_checkers(other_adv)
-    w.script = Script(recheck_verdict=pl.RECHECK_AGREE)
-    rc, out_txt, err_txt = w.cmd_object(f57["id"])
-    assert rc == 0, (out_txt, err_txt)
-    assert len(w.recheck_calls) == 1
-    picked_fam = w.recheck_calls[-1]["family"]
-    assert picked_fam == other_adv and picked_fam != orig_fam and picked_fam != DEFAULT_AUTHOR_FAMILY
-    assert "fable" not in w.recheck_calls[-1]["model"].lower()
-
-
-def test_s12_empty_checker_pool_objections(world: World) -> None:
-    """核对池空着时（排不出复核模型）：审第 1 部分的异议照样交使用者，写明没有复核结论；
-    作者只把理由换个说法重提，仍按「内容没改」处理。"""
-    w = world
-    w.enable_triple(with_checkers=False)
-
-    # 排不出复核模型时照样交使用者，询问里写明没有复核结论。
-    w.script = Script(adv_violations={"57": S_BAD})
-    r1 = w.submit(1)
-    f1 = w.one(r1, rule_id=57)
-    w.clear_approved()
-    assert w.cmd_object(f1["id"])[0] == 0
-    obj1 = w.latest_objection(f1["id"])
-    assert obj1["status"] == prv.OBJECTION_STATUS_TO_USER
-    assert obj1["recheck_state"] == po.RECHECK_STATE_NO_CHECKER
-    assert w.recheck_calls == []
-    assert "没有复核结论（排不出复核模型）" in w.notices(po.NOTICE_ASK)[0]["body"]
-
-    # 恢复能用名单，让原话核对和后续三路正常跑。
-    w.seed_checkers()
-    # 使用者判「审核对」后，作者只把理由换个说法重提，仍按「内容没改」拒绝。
-    ans_rev = "第 57 条判审核对，老实改。"
-    w.say_user(ans_rev, ts=float(obj1["asked_at"]) + 10.0)
-    w.script = Script(decide_reply='DECIDE_CHECK {"own":"是","side":"reviewer","reason":"审核对"}')
-    assert w.cmd_decide(f1["id"], ans_rev)[0] == 0
-    rc_re, re_txt, _ = w.cmd_object(f1["id"], reason="换个大白话再讲一遍。\n把理由彻底换了一套说法。")
-    assert rc_re == 1 and "驳回过" in re_txt
-
-    # 改掉那一句以后通过。
-    w.write_plan(plan_text(purpose=(S_BAD_CHANGED, S_THIRD)))
-    w.script = Script()
-    assert w.submit(1).row["status"] == "converged"
-
-
-# ---------------------------------------------------------------------------
-# 场景 13：复核派出去没跑成以后的重跑
-# ---------------------------------------------------------------------------
-
-
-def test_status_lists_pending_check_objections_and_rerun_keeps_one_objection(world: World) -> None:
-    """复核派出去没跑成：异议停在「待核对」，plan-review status --plan 把它列出来；
-    程序不自动重跑；再派一次（object --rerun）后 plan_objections 里仍是同一行，跑成后带着这一次的结论交使用者。"""
-    w = world
-    w.enable_triple(with_checkers=True)
-
-    w.script = Script(adv_violations={"57": S_BAD})
-    r2 = w.submit(1)
-    f2 = w.one(r2, rule_id=57)
-
-    # 1. 第一次提异议：复核没跑成 → 停在「待核对」，挡通过。
-    w.script = Script(recheck_fail=True)
-    rc, out_txt, err_txt = w.cmd_object(f2["id"])
-    assert rc == 0, (out_txt, err_txt)
-    objs_before = w.objections_for(f2["id"])
-    assert len(objs_before) == 1
-    oid = int(objs_before[0]["id"])
-    assert objs_before[0]["status"] == prv.OBJECTION_STATUS_PENDING
-    assert objs_before[0]["recheck_state"] == po.RECHECK_STATE_NOT_RUN
-    assert w.reload(r2)["status"] == "not_converged"
-
-    # 2. plan-review status --plan（文本和 JSON）把停在「待核对」的异议列出来，且程序不自动重跑复核。
-    calls_before = len(w.recheck_calls)
-    rc_st, st_txt, _ = w.cmd_status(plan=str(w.plan))
-    assert rc_st == 0 and f"F{f2['id']}" in st_txt and "待核对" in st_txt and "没跑成" in st_txt
-    rc_js, js_txt, _ = w.cmd_status(plan=str(w.plan), as_json=True)
-    assert rc_js == 0
-    js = json.loads(js_txt)
-    p1_part = next(p for p in js["parts"] if p["part"] == 1)
-    assert any(o["finding_id"] == f2["id"] and o["status"] == prv.OBJECTION_STATUS_PENDING for o in p1_part["pending_objections"])
-    assert len(w.recheck_calls) == calls_before  # 只读查状态不会自动重跑复核
-
-    # 3. plan-review object --rerun：仍是原来那一行（不多出一条），跑成后带着这一次的结论交使用者。
-    w.script = Script(recheck_verdict=pl.RECHECK_DISAGREE)
-    rc_rr, rr_txt, rr_err = w.cmd_object(rerun=True, plan=str(w.plan), as_json=True)
-    assert rc_rr == 0, (rr_txt, rr_err)
-    assert len(w.recheck_calls) == calls_before + 1
-    objs_after = w.objections_for(f2["id"])
-    assert len(objs_after) == 1 and int(objs_after[0]["id"]) == oid
-    assert objs_after[0]["status"] == prv.OBJECTION_STATUS_TO_USER
-    assert objs_after[0]["recheck_state"] == po.RECHECK_STATE_RAN
-    assert objs_after[0]["review_verdict"] == pl.RECHECK_DISAGREE
-    assert w.finding(f2["id"])["status"] == ps.FINDING_STATUS_TO_USER
-    assert w.reload(r2)["status"] == "not_converged"
-
-
-# ---------------------------------------------------------------------------
-# 场景 14：两路报同一处，一行判作者对时，另一行停在「待核对」的异议跟着收成「已定」
-# ---------------------------------------------------------------------------
-
-
-def test_s14_two_lanes_same_finding_author_win_closes_pending_recheck_objection(world: World) -> None:
-    """一条意见在两路各有一行，一行的异议判作者对，另一行上停在「待核对」的异议跟着收成「已定」，不再挡通过。"""
-    w = world
-    w.enable_triple(with_checkers=True)
-
-    # 反方和正向第 1 路同时报第 57 条在 S_BAD：库里出现两行同一处的 plan_findings，原判家族不同。
-    w.script = Script(adv_violations={"57": S_BAD}, fwd_rules={"forward1": {"57": S_BAD}})
-    r1 = w.submit(1)
-    assert r1.row["status"] == "not_converged"
-    f_adv = w.one(r1, source="adversary", rule_id=57)
-    f_fwd = w.one(r1, source="forward1", rule_id=57)
-    assert f_adv["id"] != f_fwd["id"] and f_adv["locator"] == f_fwd["locator"]
-
-    # 同一次对两行提异议：因原判家族不同会拆成两组复核；让正向那一行的复核没跑成（停在「待核对」），
-    # 反方那一行的复核跑成（停在「待使用者定」）。
-    w.script = Script(recheck_verdict=pl.RECHECK_AGREE, recheck_fail={int(f_fwd["id"])})
-    rc, out_txt, err_txt = w.cmd_object(f_adv["id"], f_fwd["id"])
-    assert rc == 0, (out_txt, err_txt)
-    obj_adv = w.latest_objection(f_adv["id"])
-    obj_fwd = w.latest_objection(f_fwd["id"])
-    assert obj_adv["status"] == prv.OBJECTION_STATUS_TO_USER
-    assert obj_fwd["status"] == prv.OBJECTION_STATUS_PENDING
-    assert obj_fwd["recheck_state"] == po.RECHECK_STATE_NOT_RUN
-
-    # 使用者对反方那一行判「作者对」：两行都标成已定，正向那一行停在「待核对」的异议跟着收成「已定」，
-    # 最新一轮重算通过，不再被那条「待核对」挡住。
-    ans = "这一处两路报的是同一句话，我判作者对。"
-    w.say_user(ans, ts=float(obj_adv["asked_at"]) + 10.0)
-    w.script = Script(decide_reply='DECIDE_CHECK {"own":"是","side":"author","reason":"判作者对"}')
-    rc_d, d_txt, d_err = w.cmd_decide(f_adv["id"], ans, as_json=True)
-    assert rc_d == 0, (d_txt, d_err)
-    assert w.finding(f_adv["id"])["status"] == ps.FINDING_STATUS_SETTLED
-    assert w.finding(f_fwd["id"])["status"] == ps.FINDING_STATUS_SETTLED
-    assert w.objection(int(obj_adv["id"]))["status"] == prv.OBJECTION_STATUS_SETTLED
-    assert w.objection(int(obj_fwd["id"]))["status"] == prv.OBJECTION_STATUS_SETTLED
-    assert w.reload(r1)["status"] == "converged"
-
-
-# ---------------------------------------------------------------------------
-# 场景 15：有模型题库漏判或没考完，能用名单排得出三个不同家族时启用照样通过，输出列出 not_used
-# ---------------------------------------------------------------------------
-
-
-def test_s15_enable_passes_with_failed_or_unfinished_model_and_lists_not_used(world: World) -> None:
-    """能用名单以外有一个模型题库漏判、一个没考完，名单本身排得出三个不同家族：启用照样通过，
-    状态输出里看得到那两个的题库成绩（not_used，仅供参考），正式送审只排能用名单里的三个家族。"""
-    w = world
-    cfg, _ = w.svc.load_config()
-    period = 1_700_000_000.0
-    px.write_result(w.db, px.program_key(), period, "q1", 1, passed=True, now=period)
-
-    def _model_of(wid: str) -> tuple[str, str]:
-        m = cfg.workers[wid].model
-        return canonical_model_family(m), m
-
-    # 能用名单批准三个不同家族：claude-opus、gemini-neon、glm。
-    px.approve_models(w.state_dir, ["opus", "neon", "glm"], quote="这三个家族都能用", now=period)
-    for lane, wid in (("forward1", "opus_acc01"), ("forward1", "neo_acc01"), ("adversary", "glm_acc01")):
-        fam, model = _model_of(wid)
-        key = px.ExamKey(lane, fam, model, px.taskbook_version())
-        px.ensure_due_row(w.db, key, now=period)
-        px.write_result(w.db, key, period, "q1", 1, passed=True, now=period)
-        px.advance_period(w.db, key, period, now=period, interval_s=14 * 86400.0)
-
-    # 题库漏判：minimax 反方考完考期但漏判，也没进能用名单。
-    mm_fam, mm_model = _model_of("minimax_acc01")
-    mm_key = px.ExamKey(px.LANE_ADVERSARY, mm_fam, mm_model, px.taskbook_version())
-    px.ensure_due_row(w.db, mm_key, now=period)
-    px.write_result(w.db, mm_key, period, "q1", 1, passed=False, now=period)
-    px.advance_period(w.db, mm_key, period, now=period, interval_s=14 * 86400.0)
-
-    # 没考完：deepseek 反方只写了一道成绩，考期没推进，也没进能用名单。
-    ds_fam, ds_model = _model_of("deepseek_acc01")
-    ds_key = px.ExamKey(px.LANE_ADVERSARY, ds_fam, ds_model, px.taskbook_version())
-    px.ensure_due_row(w.db, ds_key, now=period)
-    px.write_result(w.db, ds_key, period, "q1", 1, passed=True, now=period)
-
-    # plan-exam status 的 JSON 输出里能排出三路，且 not_used 列出漏判和没考完的两个模型。
-    rc_st, st_out, st_err = w.run_cli("plan-exam", "status", "--state-dir", str(w.state_dir))
-    assert rc_st == 0, (st_out, st_err)
-    status_json = json.loads(st_out.splitlines()[0])
-    assert status_json["can_arrange_three_lanes"] is True
-    assert status_json["lane_layout"] == "full" and status_json["can_run_part1"] is True
-    assert status_json["enable_blockers"] == []
-    not_used = {(item["lane"], item["model_family"]): item["reason"] for item in status_json["not_used"]}
-    assert (px.LANE_ADVERSARY, mm_fam) in not_used and not_used[(px.LANE_ADVERSARY, mm_fam)]
-    assert (px.LANE_ADVERSARY, ds_fam) in not_used and "考期" in not_used[(px.LANE_ADVERSARY, ds_fam)]
-
-    # 启用照样通过。
-    assert w.gate("enable", scheme="triple") == 0
-    assert w.scheme() == "triple"
-
-    # 正式送审照常三路通过，且绝不用能用名单以外的那两个家族。
-    r = w.submit(1)
-    assert r.row["status"] == "converged", r.row["reason"]
-    used_families = {row["model_family"] for row in w.db.get_lane_rows(r.review_id) if row["status"] == "valid"}
-    assert used_families == {"claude-opus", "gemini-neon", "glm"}
-
-
 # ---------------------------------------------------------------------------
 # 两条守底线用例
 # ---------------------------------------------------------------------------
@@ -3558,12 +3152,8 @@ def test_guardrail_waive_and_decide_require_author_family(world: World) -> None:
 def test_single_model_part1_converges_without_three_families(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """T31 端到端：只有一个模型（opus_acc01）且能用名单只批了它，启用通过并跑 1 正 1 反收敛，状态命令标明单正向。"""
-    _record_periodic_spawns(monkeypatch)
+    """T31 端到端：只有一个模型（opus_acc01），启用通过并跑 1 正 1 反收敛，状态命令标明单正向。"""
     w = World(tmp_path / "single_e2e", monkeypatch, review_workers=["opus_acc01"])
-    period = 1_700_000_000.0
-    px.write_result(w.db, px.program_key(), period, "q1", 1, passed=True, now=period)
-    px.approve_models(w.state_dir, ["opus"], quote="只批 Opus 一个家族", now=period)
 
     assert w.gate("enable", scheme="triple") == 0
     assert w.scheme() == "triple"

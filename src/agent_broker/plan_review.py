@@ -2197,24 +2197,9 @@ def backfill_part1_baseline(db: "BrokerDB") -> dict[str, list[dict[str, Any]]]:
     return {"filled": filled, "skipped": skipped}
 
 
-def exam_lane_status(
-    conn: sqlite3.Connection,
-    settings: "PlanReviewSettings | None" = None,
-    *,
-    state_dir: Path | str | None = None,
-) -> dict[str, Any]:
-    """启用前的考试与能用名单检查（P27、P30、第 1 部分 12 步）。
-
-    启用前考试这边只卡程序题全过；能用名单与排布如实返回供展示，不再要求凑齐三家模型。
-    """
-    from agent_broker import plan_exam
-
-    return plan_exam.enable_exam_check(conn, settings, state_dir=state_dir)
-
-
 @dataclass(frozen=True)
 class TripleEnableCheck:
-    """Whether the new review may be switched on, and why not."""
+    """Whether the multi-lane forward/adversary review may be switched on, and why not."""
 
     ok: bool
     blockers: tuple[str, ...]
@@ -2228,10 +2213,11 @@ def check_triple_enable_preconditions(
     settings: "PlanReviewSettings",
     state_dir: Path | str | None = None,
 ) -> TripleEnableCheck:
-    """启用多路正反审核前要满足的三项条件：规则库完整可读无 problems、检查表已定稿、程序题全过。
+    """启用多路正反审核前要满足的两项条件：规则库完整可读无 problems、检查表已定稿。
 
-    按 P27 与 P30 口径，不要求模型题库成绩或误判限度，也不再要求能用名单凑齐三家模型。
+    按 T32e / P27 / P30 口径，启用检查不再卡考试成绩与能用名单；规则正文改字不会拦启用。
     """
+    del conn, settings, state_dir
     blockers: list[str] = []
     if rules_repo is None:
         blockers.append("规则仓位置定不出来（plan_gate.shared_rule_dictionary_path 没设）")
@@ -2246,6 +2232,4 @@ def check_triple_enable_preconditions(
                 blockers.append(incomplete_reason(book))
             if not book.ready_for_triple:
                 blockers.append("规则仓的检查表还没定稿（第一行要是「状态：使用者已定」）")
-    exam = exam_lane_status(conn, settings, state_dir=state_dir)
-    blockers.extend("考试：" + str(item) for item in exam["blockers"])
-    return TripleEnableCheck(ok=not blockers, blockers=tuple(blockers), exam=exam)
+    return TripleEnableCheck(ok=not blockers, blockers=tuple(blockers), exam={})

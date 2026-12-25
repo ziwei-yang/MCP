@@ -1591,24 +1591,29 @@ PLAN_REVIEW_SETTINGS_ENV = "AGENT_BROKER_PLAN_REVIEW"
 _PLAN_REVIEW_USER_KEYS = ("part1_char_limit", "exam_max_false_positives")
 # Settings the implementation decides (documented defaults; changing them needs no one).
 _PLAN_REVIEW_IMPL_KEYS = (
-    "periodic_exam_enabled",
-    "exam_repeats_enable",
-    "exam_repeats_periodic",
-    "exam_interval_days",
-    "exam_recent_start_minutes",
-    "exam_max_failed_starts",
     "parent_gone_minutes",
     "max_reasks",
     "adversary_batch_size",
     "min_quote_chars",
-    "quote_lookback_days",
+)
+# Removed periodic-exam / quote-lookback keys: kept silently ignored so existing plan_review.yaml files never fail.
+_PLAN_REVIEW_LEGACY_IGNORED_KEYS = frozenset(
+    {
+        "periodic_exam_enabled",
+        "exam_repeats_enable",
+        "exam_repeats_periodic",
+        "exam_interval_days",
+        "exam_recent_start_minutes",
+        "exam_max_failed_starts",
+        "quote_lookback_days",
+    }
 )
 PLAN_REVIEW_KEYS = _PLAN_REVIEW_USER_KEYS + _PLAN_REVIEW_IMPL_KEYS
 
 
 @dataclass(frozen=True)
 class PlanReviewSettings:
-    """Values the new (three-lane) plan review reads; the old way needs none of them."""
+    """Values the multi-lane forward/adversary plan review reads; the legacy way needs none of them."""
 
     part1_char_limit: int = 3000
     # Adversary: wrong answers allowed per hundred answers. None counts as 0. Only the score shown by
@@ -1618,34 +1623,19 @@ class PlanReviewSettings:
     # with the mapping form of exam_max_false_positives; a plain number sets the adversary only.
     exam_max_false_positives_forward: int = 1
     exam_max_false_positives_checker: int = 1
-    # 定期自动再考默认关闭（P27：考试由使用者决定，不再定期自动重考）。
-    periodic_exam_enabled: bool = False
-    exam_repeats_enable: int = 2
-    exam_repeats_periodic: int = 1
-    exam_interval_days: int = 14
-    exam_recent_start_minutes: int = 60
-    exam_max_failed_starts: int = 3
     parent_gone_minutes: int = 10
     max_reasks: int = 2
     adversary_batch_size: int = 40
     min_quote_chars: int = 6
-    quote_lookback_days: int = 30
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "part1_char_limit": self.part1_char_limit,
             "exam_max_false_positives": self.exam_max_false_positives,
-            "periodic_exam_enabled": self.periodic_exam_enabled,
-            "exam_repeats_enable": self.exam_repeats_enable,
-            "exam_repeats_periodic": self.exam_repeats_periodic,
-            "exam_interval_days": self.exam_interval_days,
-            "exam_recent_start_minutes": self.exam_recent_start_minutes,
-            "exam_max_failed_starts": self.exam_max_failed_starts,
             "parent_gone_minutes": self.parent_gone_minutes,
             "max_reasks": self.max_reasks,
             "adversary_batch_size": self.adversary_batch_size,
             "min_quote_chars": self.min_quote_chars,
-            "quote_lookback_days": self.quote_lookback_days,
         }
 
 
@@ -1735,15 +1725,9 @@ def load_plan_review_settings(
             else:
                 values[key] = float(raw)
             continue
-        if key == "periodic_exam_enabled":
-            if not isinstance(raw, bool):
-                warnings.append(f"plan_review.yaml：{key} 的值 {raw!r} 不对，要是 true 或 false，用默认值")
-            else:
-                values[key] = raw
-            continue
         values[key] = _plan_review_int(raw, key, warnings, min_value=1)
 
-    unknown = sorted(set(root) - set(PLAN_REVIEW_KEYS))
+    unknown = sorted(set(root) - set(PLAN_REVIEW_KEYS) - _PLAN_REVIEW_LEGACY_IGNORED_KEYS)
     for key in unknown:
         warnings.append(f"plan_review.yaml：{key} 不认识，忽略")
     return PlanReviewSettings(**values), warnings
