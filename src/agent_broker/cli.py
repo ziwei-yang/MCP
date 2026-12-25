@@ -1424,7 +1424,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_rep = sub.add_parser(
         "usage-report",
-        help="Summarize recorded quota_history 7d% burn and attempt tokens per service (month/week)",
+        help="Summarize recorded quota_history 7d%% burn and attempt tokens per service (month/week)",
     )
     p_rep.add_argument("--by", dest="group_by", choices=("month", "week"), default="month")
     p_rep.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON instead of table")

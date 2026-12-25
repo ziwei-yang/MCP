@@ -302,3 +302,26 @@ def test_documented_plan_markers_match_code() -> None:
                 parts = plan_text.split_plan(f"# 标题\n\n{text}\n\n## 第 1 部分\n")
                 assert parts.status_line == text, f"{where}: 这个状态行的例子不符合固定格式"
         assert marker_seen, f"{doc}: 还没写第 1 部分结束标记"
+
+
+def _walk_command_paths(
+    parser: argparse.ArgumentParser, prefix: tuple[str, ...] = ()
+) -> Iterator[tuple[str, ...]]:
+    yield prefix
+    for name, child in (_subparsers(parser) or {}).items():
+        yield from _walk_command_paths(child, prefix + (name,))
+
+
+def test_cli_help_all_commands_exit_zero(
+    cli_parser: argparse.ArgumentParser, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """顶层 `--help` 和所有子命令（含嵌套子命令）的 `--help` 都能正常打印并以 0 退出。"""
+    checked: list[tuple[str, ...]] = []
+    for path in _walk_command_paths(cli_parser):
+        with pytest.raises(SystemExit) as exc:
+            cli_parser.parse_args([*path, "--help"])
+        assert exc.value.code == 0, f"`agent-broker {' '.join((*path, '--help'))}` 退出码为 {exc.value.code}"
+        out = capsys.readouterr().out
+        assert "usage:" in out, f"`agent-broker {' '.join((*path, '--help'))}` 没有打印 usage"
+        checked.append(path)
+    assert () in checked and len(checked) > 1
