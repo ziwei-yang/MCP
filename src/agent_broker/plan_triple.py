@@ -1174,9 +1174,11 @@ _COUNT_IN_REASON = re.compile(r"（(\d+) 条）")
 
 
 def failing_count(judgment: pl.RoundJudgment | None) -> int:
-    """这一轮没通过的条数：照 4.9 那张表判下来还挡着的条数。"""
+    """这一轮没通过的条数：照 4.9 那张表判下来还挡着的条数（同一个问题只算一条）。"""
     if judgment is None:
         return 0
+    if judgment.failing is not None:
+        return int(judgment.failing)
     return sum(1 for item in judgment.items if item.blocks)
 
 

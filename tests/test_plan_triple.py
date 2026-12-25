@@ -1933,3 +1933,60 @@ def test_failing_count_counts_the_blocking_items() -> None:
     assert ptr.failing_count(None) == 0
 
 
+def test_failing_count_counts_one_problem_reported_by_two_lanes() -> None:
+    """同一个问题被几路或几行重复报的只算一条（4.9 的条数口径）。"""
+    from agent_broker import plan_lanes as pl
+    from agent_broker import plan_text as pt
+    from agent_broker import plan_triple as ptr
+
+    quoted = pt.quote_place("168", "第 1 部分写了命令", "逻辑步骤")
+    same_place = pt.quote_place("168", "第 1 部分写了命令", "逻辑步骤")
+    other_place = pt.quote_place("152", "第 1 部分超了一页", "逻辑步骤")
+    views = (
+        pl.FindingView(
+            id=1, review_id=9, source="forward1", rule_id=168,
+            plan_quote="第 1 部分写了命令", must_fix=True, locator=quoted, reason="写了命令",
+        ),
+        pl.FindingView(
+            id=2, review_id=9, source="forward2", rule_id=168,
+            plan_quote="第 1 部分写了命令", must_fix=True, locator=same_place, reason="写了命令",
+        ),
+        pl.FindingView(
+            id=3, review_id=9, source="forward2", rule_id=152,
+            plan_quote="第 1 部分超了一页", must_fix=True, locator=other_place, reason="超了一页",
+        ),
+    )
+    lanes = {"forward1": (True, ""), "forward2": (True, ""), "adversary": (True, "")}
+    judgment = pl.judge_round(pl.JudgeInput(review_id=9, lanes=lanes, findings=views))
+    assert not judgment.passed
+    # 同一处报了两遍只算一条，另一处另算一条。
+    assert judgment.failing == 2
+    assert ptr.failing_count(judgment) == 2
+    assert "（2 条）" in judgment.reason
+
+
+def test_failing_count_counts_one_problem_without_a_place_by_reason() -> None:
+    """认不出「同一处」的（没有定位串）按同一条理由归并。"""
+    from agent_broker import plan_lanes as pl
+    from agent_broker import plan_triple as ptr
+
+    views = (
+        pl.FindingView(
+            id=1, review_id=9, source="forward1", kind=pl.KIND_P0,
+            must_fix=True, locator="程序退回的第一条", reason="第 1 部分里写了命令",
+        ),
+        pl.FindingView(
+            id=2, review_id=9, source="forward2", kind=pl.KIND_P0,
+            must_fix=True, locator="程序退回的第一条", reason="第 1 部分里写了命令",
+        ),
+        pl.FindingView(
+            id=3, review_id=9, source="forward2", kind=pl.KIND_P0,
+            must_fix=True, locator="程序退回的第二条", reason="第 1 部分里写了命令",
+        ),
+    )
+    lanes = {"forward1": (True, ""), "forward2": (True, ""), "adversary": (True, "")}
+    judgment = pl.judge_round(pl.JudgeInput(review_id=9, lanes=lanes, findings=views))
+    assert judgment.failing == 1
+    assert ptr.failing_count(judgment) == 1
+
+

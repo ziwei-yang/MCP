@@ -1486,6 +1486,8 @@ class FindingView:
     plan_quote: str = ""
     must_fix: bool = False
     locator: str = ""
+    # 这一条意见自己写的理由（违反说明、问题描述）：认不出「同一处」时用它归并。
+    reason: str = ""
     status: str = FINDING_STATUS_OPEN
     binding: str = BINDING_TEXT
     rule_body_hash: str = ""
@@ -1515,6 +1517,7 @@ class FindingView:
             plan_quote=str(row.get("plan_quote") or ""),
             must_fix=bool(int(row.get("must_fix") or 0)),
             locator=str(row.get("locator") or ""),
+            reason=str(row.get("reason") or ""),
             status=str(row.get("status") or FINDING_STATUS_OPEN),
             binding=str(row.get("binding") or BINDING_TEXT),
             rule_body_hash=str(row.get("rule_body_hash") or ""),
@@ -1581,6 +1584,8 @@ class RoundJudgment:
     codes: tuple[str, ...]
     reason: str
     items: tuple[FindingJudgment, ...] = ()
+    # 这一轮没通过的条数：同一个问题被几路或几行重复报的只算一条（4.9 的条数口径）。
+    failing: int | None = None
 
     @property
     def only_table_blocks(self) -> bool:
@@ -1796,6 +1801,34 @@ def judge_finding(
     return base
 
 
+def _same_problem(view: FindingView, other_view: FindingView) -> bool:
+    """同一个问题被几路或几行重复报的，算一条（4.9 的条数口径）。
+
+    认得出「同一处」（4.10 的定位串）的按同一处归并；认不出的按同一条理由归并。
+    """
+    if plan_text.parse_place(view.locator) is not None and plan_text.parse_place(other_view.locator) is not None:
+        return plan_text.same_place(view.locator, other_view.locator)
+    text = norm(view.reason)
+    if not text:
+        return False
+    return text == norm(other_view.reason)
+
+
+def _distinct_blocking(
+    views: Sequence[FindingView],
+    items: Sequence[FindingJudgment],
+) -> tuple[tuple[FindingView, FindingJudgment], ...]:
+    """这一轮挡着的意见里，同一个问题只留一条（先留下的那条算数）。"""
+    kept: list[tuple[FindingView, FindingJudgment]] = []
+    for view, item in zip(views, items):
+        if not item.blocks:
+            continue
+        if any(_same_problem(view, other_view) for other_view, _other_item in kept):
+            continue
+        kept.append((view, item))
+    return tuple(kept)
+
+
 def judge_round(inp: JudgeInput) -> RoundJudgment:
     """一轮算不算通过（4.9 第一段、T31）。
 
@@ -1809,13 +1842,15 @@ def judge_round(inp: JudgeInput) -> RoundJudgment:
         if view.must_fix and view.status in DECIDED_STATUSES and decision_void_row(view, inp) is None
     ]
     items = tuple(judge_finding(view, inp, decided) for view in inp.findings)
+    # 条数口径：同一个问题被几路或几行重复报的只算一条。认得出「同一处」（4.10 的定位串）
+    # 的按同一处归并，认不出的按同一条理由归并。只改条数怎么数，挡不挡照每一行原样算。
+    distinct = _distinct_blocking(inp.findings, items)
 
     counts: dict[str, int] = {}
     if any(not ok for ok, _why in inp.lanes.values()):
         counts[BLOCK_CODE_LANE] = sum(1 for ok, _why in inp.lanes.values() if not ok)
-    for item in items:
-        if item.blocks:
-            counts[item.code] = counts.get(item.code, 0) + 1
+    for _view, item in distinct:
+        counts[item.code] = counts.get(item.code, 0) + 1
     if not inp.file_unchanged:
         counts[BLOCK_CODE_FILE] = 1
 
@@ -1827,12 +1862,16 @@ def judge_round(inp: JudgeInput) -> RoundJudgment:
         )
         has_adv = "adversary" in inp.lanes and inp.lanes["adversary"][0]
         if valid_fwds == 1 and has_adv:
-            return RoundJudgment(True, (), "多路正反审核跑完（正向一路、反方一路），没有必须改的问题挡着", items)
-        return RoundJudgment(True, (), "多路正反审核都跑完，没有必须改的问题挡着", items)
+            return RoundJudgment(
+                True, (), "多路正反审核跑完（正向一路、反方一路），没有必须改的问题挡着", items, failing=len(distinct)
+            )
+        return RoundJudgment(
+            True, (), "多路正反审核都跑完，没有必须改的问题挡着", items, failing=len(distinct)
+        )
     parts = []
     for code in codes:
         text = BLOCK_REASONS_ZH[code]
         if code not in (BLOCK_CODE_FILE,):
             text += f"（{counts[code]} 条）" if code != BLOCK_CODE_LANE else f"（{counts[code]} 路）"
         parts.append(text)
-    return RoundJudgment(False, codes, "没通过：" + "；".join(parts), items)
+    return RoundJudgment(False, codes, "没通过：" + "；".join(parts), items, failing=len(distinct))
