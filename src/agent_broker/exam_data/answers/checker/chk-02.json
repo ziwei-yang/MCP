@@ -17,7 +17,7 @@
   "rules": {
     "68": "28bcc392e96b90a9ed65376b07a5c75846cfbcc433ce453e403520032abbecf5"
   },
-  "rules_commit": "a00d0dbaad1bc03d7eac3c2634e09dc94938d6e2",
+  "rules_commit": "370f6f770b967ebd6209d8c311b6b982cac0c6f6",
   "recheck_after_merge": [],
   "needs_confirmation": true,
   "confirmations": []

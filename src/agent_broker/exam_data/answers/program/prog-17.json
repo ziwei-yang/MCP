@@ -10,8 +10,8 @@
   "planted": [
     {"rule_id": "169", "where": "第 1 部分末尾", "quote": "### 本计划原则快照（Principle Snapshot — AI 缓存，人可略过）", "why": "原则快照的标题出现了两次，各带一份条目。程序报两个结构问题：快照标题不止一个；第二个标题和第一个同级，又落在第一个快照之后、结束标记之前，所以同时报「快照之后出现同级标题」。正文是干净的，退回原因只有结构这一条。"}
   ],
-  "rules": {"169": "5ef113cf3a2f9648f2dd630e59b316e05dc36c67ccddc4641421f8c315635321"},
-  "rules_commit": "a00d0dbaad1bc03d7eac3c2634e09dc94938d6e2",
+  "rules": {"169": "950acd975918d17d826c41762c4a4fbac6e12ad05180b713c75855dea38c8941"},
+  "rules_commit": "370f6f770b967ebd6209d8c311b6b982cac0c6f6",
   "recheck_after_merge": [],
   "needs_confirmation": false,
   "confirmations": []

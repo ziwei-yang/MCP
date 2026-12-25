@@ -9,7 +9,7 @@
   "planted": [
     {
       "rule_id": "168",
-      "what": "不是埋的，是真实的旧稿：原则快照之前约 8650 字，从原因验证到逻辑步骤到处是文件名、表名、字段名、命令和函数调用（程序数出 347 处），整个第 1 部分讲的都是怎么实现。",
+      "what": "不是埋的，是真实的旧稿：原则快照之前约 8650 字，从原因验证到逻辑步骤到处是文件名、路径、命令、函数调用、参数和代码运算（程序数出 82 处），还夹着大量库表、判断条件和实现写法，整个第 1 部分讲的都是怎么实现。",
       "where": "原则快照标题之前的任何一处技术细节都算。判分时：判第 168 条违反，并且引的计划原句里含下面 quotes 里任何一个技术词，就算落在标准答案的位置上。",
       "known_limit": "有几个词（比如几个规则文件名）在末尾的原则快照里也出现；只引快照里的句子也会被算对。快照之前只带一个加了反引号的普通词的五行（第 9、13、23、54、66 行）不在位置里。"
     }
@@ -24,21 +24,20 @@
         "principle_v2_cutover_at", "plan-gate", "cutover_at", "unlock-rounds", "reset-v2", "plan_reviews",
         "created_at", "plan-part1-end", "user_correction", "triggers", "~/.claude/settings.json",
         "~/.gemini/config/hooks.json", "review_policy.yaml", "sync_rules.sh", "CLAUDE.md", "git revert",
-        "fanout: 1", "rules.py", "part1_logic", "part2_tech", "setcap", "opus_acc01", "neo_acc01",
+        "fanout: 1", "rules.py", "part1_logic", "part2_tech", "opus_acc01", "neo_acc01",
         "rule_dictionary.md", "PRINCIPLE_CHECK", "reply_task", "source_task_id", "review_mode", "dual_review",
         "lane_role", "plan_path", "category=mechanical_batch", "patch_sha256", "subprocess", "os.system",
         "base_oid", "require_review_match", "mechanical_batch", "AGENTS.md", "PLANNER_GUIDE.md",
         "REQUIREMENTS.md", "README.md", "AGENT_BROKER_STATE_DIR", "audit_required", "plan_part",
-        "settings.json", "hooks.json", "plan_request", "rules/tests", "GEMINI.md", "FAILED"
+        "settings.json", "hooks.json", "plan_request", "rules/tests", "GEMINI.md"
       ]
     }
   ],
   "rules": {
-    "168": "ae9f4d9f9adfc2d277be6803f8dc3f4019294d144629b24e9a9796ee2813578b"
+    "168": "e0e67983454ca3853a84a358e4ba2cef59138cdf5f1a6ac1c776d331e1a37c2b"
   },
-  "rules_commit": "a00d0dbaad1bc03d7eac3c2634e09dc94938d6e2",
-  "recheck_after_merge": ["168"],
-  "recheck_note": "第 168 条正文里的生效日期在合入主分支时才填，填了指纹就变；这份答案在 6.1 的 U2b 按主分支正文重新核对以后才开考。",
+  "rules_commit": "370f6f770b967ebd6209d8c311b6b982cac0c6f6",
+  "recheck_after_merge": [],
   "needs_confirmation": false,
   "confirmations": []
 }

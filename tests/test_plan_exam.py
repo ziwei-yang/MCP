@@ -1533,7 +1533,7 @@ def test_answers_reference_active_rule_ids(env: Env) -> None:
         pytest.skip("本机没有规则仓里答案记的那一版，编号有没有效没法对")
     part1 = {str(r.id) for r in rb.rules_for(book, 1, "adversary", scheme="triple")}
     program = {str(r.id) for r in rb.rules_for(book, 1, "program", scheme="triple")}
-    assert len(part1) == 66 and program == {"152", "168", "169"}
+    assert len(part1) == 31 and program == {"152", "168", "169"}
     for paper in bank:
         for rule_id in paper.rules:
             assert int(rule_id) in book.rules and int(rule_id) not in book.void_ids, (paper.paper, rule_id)
@@ -1716,13 +1716,12 @@ def test_answers_record_rule_text_fingerprint(tmp_path: Path) -> None:
     for paper in bank:
         assert px.stale_rule_refs(paper, book) == [], paper.paper
     assert px.update_pending_recheck(tmp_path / "bank", bank, book) == {}
-    # 正文里还留着生效日期占位符的条目，合入主分支时会填日期、指纹会变：
-    # 引用它们的答案都标明合入后要重新核对，别的答案不标。
+    # 主分支生效后正文里已没有生效日期占位符，答案也已核对完，不再标待合入后核对。
     placeholder = {str(i) for i, rule in book.rules.items() if MERGE_DAY_PLACEHOLDER in rule.body}
-    assert placeholder == {"152", "168"}
+    assert placeholder == set()
     for paper in bank:
         marked = [str(x) for x in (_raw(paper).get("recheck_after_merge") or [])]
-        assert sorted(marked) == sorted(placeholder & set(paper.rules)), paper.paper
+        assert marked == [], paper.paper
 
 
 def test_rule_text_change_lists_answers_to_recheck(tmp_path: Path) -> None:
@@ -1733,7 +1732,7 @@ def test_rule_text_change_lists_answers_to_recheck(tmp_path: Path) -> None:
     assert px.update_pending_recheck(state_dir, bank, _bank_book(bank)) == {}
     assert px.read_pending_recheck(state_dir) == {}
 
-    # 第 152、168 条的正文改了（合入时填了生效日期）：引用它们的答案都列出来，一并标上。
+    # 第 152、168 条的正文改了：引用它们的答案都列出来，一并标上。
     changed = _bank_book(bank, changed=("152", "168"))
     want = sorted(p.paper for p in bank if {"152", "168"} & set(p.rules))
     assert want and len(want) < len(bank)
@@ -1742,7 +1741,6 @@ def test_rule_text_change_lists_answers_to_recheck(tmp_path: Path) -> None:
     for paper_no, problems in stale.items():
         assert problems and all(re.fullmatch(r"第 (152|168) 条的正文改过", p) for p in problems), paper_no
     assert sorted(px.read_pending_recheck(state_dir)) == want
-    assert sorted(p.paper for p in bank if _raw(p).get("recheck_after_merge")) == want
 
     # 没有一道题在被标着的状态下开考：程序题只跑没被标的，成绩不算全过。
     program_papers = {p.paper for p in px.papers_for_lane(bank, "program")}
