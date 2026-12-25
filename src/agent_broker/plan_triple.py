@@ -70,13 +70,11 @@ LANE_LABELS = {
     "adversary": "反方",
 }
 
-# 轮次上限（4.9）：常规 3 轮、大规模 6 轮。作者在自己写的任务说明里写一行
-# 「计划规模：大规模」才按 6 轮算。
+# 轮次上限（T32d）：程序对审第 1 部分只在第 6 轮硬停；常规计划 3 轮上限由主会话照规则数，
+# 第 3 轮没通过时只在通知里提醒，不拦第 4 轮。
 ROUND_CAP_NORMAL = 3
 ROUND_CAP_LARGE = 6
 PLAN_SCALE_NORMAL = "normal"
-PLAN_SCALE_LARGE = "large"
-_PLAN_SCALE_LARGE_RE = re.compile(r"^\s*计划规模\s*[：:]\s*大规模\s*$", re.MULTILINE)
 
 # 「再送过审」不看这几种记录（4.9：点名单模型的、没跑成的、取消的一律看不到）。
 _INVISIBLE_STATUSES = ("advisory", "failed", "cancelled")
@@ -1195,8 +1193,14 @@ def user_notice_for(
             "请使用者定：说继续就再审一轮，不说就先停在这里。"
         )
     if status == "not_converged":
+        normal_hint = (
+            f"常规计划的上限是 {ROUND_CAP_NORMAL} 轮，如果是常规计划请先找使用者定，大规模计划可继续送审。"
+            if part == 1 and round_no == ROUND_CAP_NORMAL
+            else ""
+        )
         return (
             f"第 {part} 部分第 {round_no} 轮没通过（上限 {cap} 轮）{note}。{reason}。"
+            f"{normal_hint}"
             "照未处理清单改完再送审；不同意哪一条可以提异议。"
         )
     return STATUS_EXPLAIN_ZH.get(status, status)
@@ -1414,7 +1418,7 @@ def rejudge_latest_round(
     apply_inherited_decisions(service, review_id, judgment)
     opened = open_findings(service, review_id, judgment)
     new_status = "converged" if judgment.passed else str(review["status"])
-    cap = int(stored.get("round_cap") or ROUND_CAP_NORMAL)
+    cap = int(stored.get("round_cap") or ROUND_CAP_LARGE)
     round_no = review.get("round_no")
     notice = user_notice_for(
         new_status,
@@ -1725,12 +1729,6 @@ def run_triple_turn(
         )
     design_path = pl.locate_design_principles(ctx.plan_repo_root)
     plan_copy = freeze_plan_copy(ctx, book=book, design_principles_path=design_path)
-    # 规模（4.9）：作者在自己写的任务说明里写了「计划规模：大规模」才按 6 轮算；
-    # 到上限之前写过一次就记住，到了上限之后才补写的不算。
-    service.db.set_plan_review_scale(
-        ctx.review_id,
-        wrote_large=bool(_PLAN_SCALE_LARGE_RE.search(str(turn.get("prompt") or ""))),
-    )
     prints = None
     try:
         prints = pr.compute_plan_fingerprints(ctx.submitted_path)
@@ -1932,8 +1930,7 @@ def run_triple_turn(
         turn_id,
         complete=complete,
         passed=bool(judgment is not None and judgment.passed),
-        cap_normal=ROUND_CAP_NORMAL,
-        cap_large=ROUND_CAP_LARGE,
+        round_cap=ROUND_CAP_LARGE,
         build=_build,
         primary_worker_info=primary_worker_info,
     )

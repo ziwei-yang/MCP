@@ -3263,41 +3263,6 @@ class BrokerDB:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def set_plan_review_scale(
-        self,
-        review_id: int,
-        *,
-        wrote_large: bool,
-    ) -> str:
-        """Decide and store the plan scale of one round: 'large' or 'normal' (plan 4.9).
-
-        Once a round wrote "large" before the cap was reached, later rounds keep
-        it. Writing it only after the cap was reached does not count.
-        """
-        with self.immediate() as conn:
-            row = conn.execute("SELECT * FROM plan_reviews WHERE id=?", (int(review_id),)).fetchone()
-            if row is None:
-                return "normal"
-            plan = (row["plan_repo_root"], row["plan_rel_path"])
-            remembered = conn.execute(
-                "SELECT 1 FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? "
-                "AND scheme='triple' AND plan_scale='large' AND id<? LIMIT 1",
-                (*plan, int(review_id)),
-            ).fetchone()
-            scale = "normal"
-            if remembered is not None:
-                scale = "large"
-            elif wrote_large:
-                last_passed = self._last_passed_review_id(conn, row)
-                cap_hit = conn.execute(
-                    "SELECT 1 FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
-                    "AND scheme='triple' AND status='needs_user' AND id<? AND id>? LIMIT 1",
-                    (*plan, int(row["plan_part"]), int(review_id), last_passed),
-                ).fetchone()
-                scale = "normal" if cap_hit is not None else "large"
-            conn.execute("UPDATE plan_reviews SET plan_scale=? WHERE id=?", (scale, int(review_id)))
-            return scale
-
     @staticmethod
     def _last_passed_review_id(conn: sqlite3.Connection, row: Any) -> int:
         """The newest earlier round of this plan part that passed (0 when there is none)."""
@@ -3332,18 +3297,18 @@ class BrokerDB:
         *,
         complete: bool,
         passed: bool,
-        cap_normal: int,
-        cap_large: int,
+        round_cap: int = 6,
         build: Any,
         primary_worker_info: dict[str, Any] | None = None,
         now: float | None = None,
     ) -> dict[str, Any] | None:
-        """Close one round of the multi-lane review in one transaction (plan 4.9).
+        """Close one round of the multi-lane review in one transaction (plan 4.9 / T32d).
 
         The round number is counted here, inside the transaction that writes it:
         only a complete round (required lanes valid) that did not pass adds one;
         a missing required lane, an advisory review and a program rejection never
-        do; a pass resets the count. At the cap the round ends as needs_user.
+        do; a pass resets the count. Program hard-caps at round_cap (default 6)
+        and marks needs_user.
 
         build(status, round_no, counts_round, cap, plan_scale) returns
         (PlanReviewSettlement, summary dict, user notice).
@@ -3357,7 +3322,7 @@ class BrokerDB:
             if row is None:
                 return None
             scale = str(row["plan_scale"] or "normal")
-            cap = int(cap_large) if scale == "large" else int(cap_normal)
+            cap = int(round_cap)
             round_no: int | None = None
             counts = 0
             if not complete:

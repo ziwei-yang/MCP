@@ -932,11 +932,11 @@ def test_rejudge_refused_when_round_failed_for_other_reason(flow: Flow) -> None:
 
 
 def test_needs_user_round_rejudged_after_objection_settled(flow: Flow) -> None:
-    for _ in range(2):
+    for _ in range(5):
         flow.submit(adv={57: S_BAD})
-    third = flow.submit(adv={57: S_BAD})
-    assert third["status"] == "needs_user"
-    finding = flow.one(third, kind="violation")
+    sixth = flow.submit(adv={57: S_BAD})
+    assert sixth["status"] == "needs_user"
+    finding = flow.one(sixth, kind="violation")
     flow.object(
         finding["id"], status=prv.OBJECTION_STATUS_SETTLED, user_decision=pl.USER_DECISION_AUTHOR
     )
@@ -944,8 +944,8 @@ def test_needs_user_round_rejudged_after_objection_settled(flow: Flow) -> None:
     flow.ran = []
     result = flow.rejudge()
     assert result["rejudged"] is True and result["passed"] is True
-    row = flow.row(third)
-    assert _passed(row) and row["round_no"] == 3
+    row = flow.row(sixth)
+    assert _passed(row) and row["round_no"] == 6
     assert flow.ran == []
 
 
@@ -1076,54 +1076,49 @@ def test_named_review_not_counted_in_rounds(flow: Flow) -> None:
     assert (second["status"], second["round_no"], second["counts_round"]) == ("not_converged", 2, 1)
 
 
-def test_round_cap_3_and_6(flow: Flow) -> None:
-    statuses = [flow.submit(adv={57: S_BAD})["status"] for _ in range(3)]
-    assert statuses == ["not_converged", "not_converged", "needs_user"]
-    capped = flow.submit(adv={57: S_BAD})
-    # 到上限后不再开新一轮：送审入口直接退回，三路没有跑。
-    assert capped["status"] == "needs_user" and flow.ran == []
-    assert capped["counts_round"] is None
+def test_part1_round3_not_converged_warns_without_blocking(flow: Flow) -> None:
+    r1 = flow.submit(adv={57: S_BAD})
+    r2 = flow.submit(adv={57: S_BAD})
+    r3 = flow.submit(adv={57: S_BAD})
+    assert [r1["status"], r2["status"], r3["status"]] == ["not_converged"] * 3
+    assert [r1["round_no"], r2["round_no"], r3["round_no"]] == [1, 2, 3]
+    assert "常规计划的上限是 3 轮" not in str(r1["user_notice"])
+    assert "常规计划的上限是 3 轮" not in str(r2["user_notice"])
+    assert "常规计划的上限是 3 轮" in str(r3["user_notice"])
+    res3 = flow.svc.get_result(r3["task_id"], 1)["plan_review"]
+    assert "常规计划的上限是 3 轮" in str(res3["user_notice"])
+    assert [n for n in flow.db.list_plan_notices(limit=20) if n["kind"] == ps.NOTICE_KIND_ROUND_CAP] == []
+    # 不拦第 4 轮送审：照常跑三路，状态仍为 not_converged。
+    r4 = flow.submit(adv={57: S_BAD})
+    assert sorted(flow.ran) == ["adversary", "forward1", "forward2"]
+    assert (r4["status"], r4["round_no"]) == ("not_converged", 4)
+    assert "常规计划的上限是 3 轮" not in str(r4["user_notice"])
 
 
-def test_round_cap_6_for_large_scale(flow: Flow) -> None:
-    rows = [
-        flow.submit(adv={57: S_BAD}, prompt="请审。\n计划规模：大规模\n")
-        for _ in range(6)
-    ]
+def test_part1_hard_caps_at_round_6_and_continue_adds_round(flow: Flow) -> None:
+    rows = [flow.submit(adv={57: S_BAD}) for _ in range(6)]
     assert [r["status"] for r in rows] == ["not_converged"] * 5 + ["needs_user"]
     assert [r["round_no"] for r in rows] == [1, 2, 3, 4, 5, 6]
-    assert {r["plan_scale"] for r in rows} == {ptr.PLAN_SCALE_LARGE}
-    assert "6" in rows[-1]["user_notice"]
-
-
-def test_large_scale_remembered_across_rounds(flow: Flow) -> None:
-    first = flow.submit(adv={57: S_BAD}, prompt="请审。\n计划规模：大规模\n")
-    assert first["plan_scale"] == ptr.PLAN_SCALE_LARGE
-    rows = [flow.submit(adv={57: S_BAD}) for _ in range(3)]
-    # 之后各轮沿用，不用每轮重写：第 3、4 轮还没到上限。
-    assert [r["status"] for r in rows] == ["not_converged"] * 3
-    assert {r["plan_scale"] for r in rows} == {ptr.PLAN_SCALE_LARGE}
-
-
-def test_large_scale_added_after_cap_ignored(flow: Flow) -> None:
-    rows = [flow.submit(adv={57: S_BAD}) for _ in range(3)]
-    assert rows[-1]["status"] == "needs_user"
-    assert {r["plan_scale"] for r in rows} == {ptr.PLAN_SCALE_NORMAL}
-    large_prompt = "请审。\n计划规模：大规模\n"
-    refused = flow.submit(adv={57: S_BAD}, prompt=large_prompt)
-    # 到上限后才补写：状态仍是 needs_user，不开新一轮。
-    assert refused["status"] == "needs_user" and flow.ran == []
-    # 使用者说继续以后多跑一轮；规模仍按常规算，没通过还是停下等使用者。
+    assert "6" in str(rows[-1]["user_notice"])
+    # 到第 6 轮硬停后不再开新一轮：送审入口直接退回，三路没有跑。
+    capped = flow.submit(adv={57: S_BAD})
+    assert capped["status"] == "needs_user" and flow.ran == []
+    assert capped["counts_round"] is None
+    # 使用者说继续以后可审第 7 轮；没通过再次停在 needs_user。
+    time.sleep(0.02)
+    now = time.time()
     with flow.db.immediate() as conn:
         conn.execute(
             "INSERT INTO user_quotes(purpose, plan_repo_root, plan_rel_path, plan_part, quote,"
             " quoted_at, created_at) VALUES ('continue', ?, ?, 1, '继续', ?, ?)",
-            (str(flow.repo.resolve()), REL, time.time() + 1, time.time() + 1),
+            (str(flow.repo.resolve()), REL, now, now),
         )
-    extra = flow.submit(adv={57: S_BAD}, prompt=large_prompt)
+    time.sleep(0.02)
+    r7 = flow.submit(adv={57: S_BAD})
     assert sorted(flow.ran) == ["adversary", "forward1", "forward2"]
-    assert (extra["status"], extra["round_no"]) == ("needs_user", 4)
-    assert extra["plan_scale"] == ptr.PLAN_SCALE_NORMAL
+    assert (r7["status"], r7["round_no"]) == ("needs_user", 7)
+    capped_again = flow.submit(adv={57: S_BAD})
+    assert capped_again["status"] == "needs_user" and flow.ran == []
 
 
 def test_rounds_reset_after_converged(flow: Flow) -> None:

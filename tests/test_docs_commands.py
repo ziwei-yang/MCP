@@ -287,7 +287,7 @@ def test_plan_count_and_check_have_one_documented_form() -> None:
 
 
 def test_documented_plan_markers_match_code() -> None:
-    """文档里教的固定标记、规模那一行、状态行的例子，照着写出来程序要认。"""
+    """文档里教的固定标记、状态行的例子，照着写出来程序要认。"""
     for doc in DOCS:
         marker_seen = False
         for where, kind, text in _fragments(doc):
@@ -296,8 +296,6 @@ def test_documented_plan_markers_match_code() -> None:
                 marker_seen = True
             if "plan-body-end" in text:
                 assert plan_text.PLAN_BODY_END_MARKER in text, f"{where}: 正文结束标记写得和代码里不一样"
-            if "计划规模" in text:
-                assert plan_triple._PLAN_SCALE_LARGE_RE.search(text), f"{where}: 规模那一行照这样写程序认不出来"
             if kind == "block" and text.startswith("状态：") and "<" not in text:
                 parts = plan_text.split_plan(f"# 标题\n\n{text}\n\n## 第 1 部分\n")
                 assert parts.status_line == text, f"{where}: 这个状态行的例子不符合固定格式"
