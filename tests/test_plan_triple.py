@@ -1901,23 +1901,32 @@ def test_round_failing_count_is_none_when_the_count_cannot_be_told() -> None:
 
 
 def test_trend_from_counts_compares_with_the_previous_round() -> None:
-    """第 3 轮起：这一轮的条数比上一轮少就是还在收敛；没有变少就停下。"""
+    """第 3 轮起：这一轮的条数比最近算得出来的那一轮少就是还在收敛；没有变少就停下。"""
     from agent_broker import plan_triple as ptr
 
     # 线上已有记录：38、11、3、1 → 一路接着审；下一轮 7 → 停下。
     history = [(1, 38), (2, 11), (3, 3), (4, 1)]
     trend = ptr.trend_from_counts(history, round_no=5, current_count=7)
-    assert trend.previous == 1 and trend.current == 7
+    assert trend.previous == 1 and trend.previous_round_no == 4 and trend.current == 7
     assert trend.converging is False
     assert trend.history_zh() == "第 1 轮 38 条、第 2 轮 11 条、第 3 轮 3 条、第 4 轮 1 条、第 5 轮 7 条"
 
     trend_ok = ptr.trend_from_counts(history[:3], round_no=4, current_count=1)
     assert trend_ok.converging is True
 
-    # 上一轮的条数算不出来 → 没法说还在收敛，照停下找使用者。
-    trend_unknown = ptr.trend_from_counts([(2, None)], round_no=3, current_count=1)
-    assert trend_unknown.previous is None
-    assert trend_unknown.converging is False
+    # 紧邻上一轮算不出来（例如审核期间改了计划文件）：跟最近一轮算得出来的比。
+    trend_skip_one = ptr.trend_from_counts([(1, 5), (2, 4), (3, None)], round_no=4, current_count=1)
+    assert trend_skip_one.previous == 4 and trend_skip_one.previous_round_no == 2
+    assert trend_skip_one.converging is True
+
+    trend_skip_flat = ptr.trend_from_counts([(1, 5), (2, 4), (3, None)], round_no=4, current_count=4)
+    assert trend_skip_flat.previous == 4 and trend_skip_flat.previous_round_no == 2
+    assert trend_skip_flat.converging is False
+
+    # 前面一轮都算不出来 → 没法比出趋势，才停下找使用者。
+    trend_all_unknown = ptr.trend_from_counts([(1, None), (2, None)], round_no=3, current_count=1)
+    assert trend_all_unknown.previous is None and trend_all_unknown.previous_round_no is None
+    assert trend_all_unknown.converging is False
 
     # 这一轮的条数算不出来（例如只因为文件在审核期间变了而失败）→ 也照停下找使用者。
     trend_no_current = ptr.trend_from_counts([(2, 3)], round_no=3, current_count=None)

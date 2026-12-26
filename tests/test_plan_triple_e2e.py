@@ -2964,6 +2964,170 @@ def test_p33_stop_notice_includes_rule_469_per_round_breakdown(world: World) -> 
     ]
 
 
+def test_p33_skips_uncountable_previous_round_and_compares_with_latest_countable(world: World) -> None:
+    """上一轮审核期间文件改过导致条数算不出来时，跟最近一轮算得出来的比；一轮都算不出来才停。"""
+    w = world
+    w.enable_triple(with_checkers=True)
+    sentences = [f"第 {i} 句话写的是这一步要做什么。" for i in range(1, 8)]
+    w.write_plan(plan_text(purpose=tuple(sentences[:6])))
+
+    # 第 1 轮 5 条、第 2 轮 4 条。
+    w.script = Script(findings={"forward1": [_trend_p1(s, i + 1) for i, s in enumerate(sentences[:5])]})
+    assert (w.submit(1).row["status"], 1) == ("not_converged", 1)
+    w.script = Script(findings={"forward1": [_trend_p1(s, i + 1) for i, s in enumerate(sentences[:4])]})
+    assert (w.submit(1).row["status"], 2) == ("not_converged", 2)
+
+    # 第 3 轮审核期间改了计划文件 → 条数算不出来 → 停下找使用者。
+    def _change_r3(_cur: Any) -> None:
+        w.write_plan(plan_text(purpose=tuple(sentences[:7])))
+
+    w.script = Script(on_lane_reply=_change_r3)
+    r3 = w.submit(1)
+    assert (r3.row["status"], r3.row["round_no"]) == ("needs_user", 3)
+
+    # 使用者说继续。
+    time.sleep(0.05)
+    assert w.cmd_continue(1, "继续审下一轮。", as_json=True)[0] == 0
+
+    # 第 4 轮只剩 1 条：跳过算不出来的第 3 轮，跟最近算得出来的第 2 轮（4 条）比，1 < 4 → 还在收敛，不停。
+    w.script = Script(findings={"forward1": [_trend_p1(sentences[0], 1)]})
+    r4 = w.submit(1)
+    assert (r4.row["status"], r4.row["round_no"]) == ("not_converged", 4), r4.row
+    assert "还在收敛" in str(r4.row["user_notice"])
+    assert "最近算得出来的第 2 轮" in str(r4.row["user_notice"])
+
+    # 另开一份计划：第 1、2 轮审核期间都改了文件（前面一轮都算不出来）→ 第 3 轮虽只有 1 条仍停下。
+    rel_none = "wip/p33_all_uncountable/plan.md"
+    w.write_plan(plan_text(purpose=tuple(sentences[:5])), rel=rel_none)
+
+    def _change_a(_cur: Any) -> None:
+        w.write_plan(plan_text(purpose=tuple(sentences[:6])), rel=rel_none)
+
+    def _change_b(_cur: Any) -> None:
+        w.write_plan(plan_text(purpose=tuple(sentences[:7])), rel=rel_none)
+
+    w.script = Script(on_lane_reply=_change_a)
+    assert (w.submit(1, rel=rel_none).row["status"], 1) == ("not_converged", 1)
+    w.script = Script(on_lane_reply=_change_b)
+    assert (w.submit(1, rel=rel_none).row["status"], 2) == ("not_converged", 2)
+    w.script = Script(findings={"forward1": [_trend_p1(sentences[0], 1)]})
+    r3_none = w.submit(1, rel=rel_none)
+    assert (r3_none.row["status"], r3_none.row["round_no"]) == ("needs_user", 3), r3_none.row
+    assert "条数算不出来" in str(r3_none.row["user_notice"])
+
+
+def test_p33_previous_round_baseline_stays_at_settlement_count_after_waive_and_decide(
+    world: World,
+) -> None:
+    """上一轮结算时的条数作为基线，不跟着后来使用者的放行和异议决定变小（4→1 仍在收敛，不停）。"""
+    w = world
+    w.enable_triple(with_checkers=True)
+    sentences = [f"第 {i} 句话写的是这一步要做什么。" for i in range(1, 7)]
+
+    # 路径一：第 2 轮结算时 4 条，使用者放行其中 3 条（触发第 2 轮重算到 1 条），第 3 轮报 1 条 → 对比基线 4，1 < 4 不停。
+    rel_w = "wip/p33_baseline_waive/plan.md"
+    w.write_plan(plan_text(purpose=tuple(sentences)), rel=rel_w)
+    w.script = Script(findings={"forward1": [_trend_p1(s, i + 1) for i, s in enumerate(sentences[:5])]})
+    assert w.submit(1, rel=rel_w).row["status"] == "not_converged"
+    w.script = Script(findings={"forward1": [_trend_p1(s, i + 1) for i, s in enumerate(sentences[:4])]})
+    r2_w = w.submit(1, rel=rel_w)
+    assert (r2_w.row["status"], r2_w.row["round_no"]) == ("not_converged", 2)
+    r2_findings = [f for f in w.findings(r2_w) if f["kind"] == "P1"]
+    assert len(r2_findings) == 4
+    for f in r2_findings[:3]:
+        assert w.cmd_waive(f["id"], f"第 {f['id']} 条我确认放行。")[0] == 0
+    # 第 2 轮被重算为还剩 1 条，但结算基线仍保持 4 条。
+    assert w.reload(r2_w)["status"] == "not_converged"
+
+    w.script = Script(findings={"forward1": [_trend_p1(sentences[4], 5)]})
+    r3_w = w.submit(1, rel=rel_w)
+    assert (r3_w.row["status"], r3_w.row["round_no"]) == ("not_converged", 3), r3_w.row
+    assert "还在收敛" in str(r3_w.row["user_notice"])
+    assert "上一轮的 4 条少" in str(r3_w.row["user_notice"])
+
+    # 路径二：第 2 轮结算时 4 条，作者对其中 3 条提异议且使用者判「作者对」，第 3 轮报 1 条 → 对比基线 4，1 < 4 不停。
+    rel_d = "wip/p33_baseline_decide/plan.md"
+    w.write_plan(plan_text(purpose=tuple(sentences)), rel=rel_d)
+    w.script = Script(findings={"forward1": [_trend_p1(s, i + 1) for i, s in enumerate(sentences[:5])]})
+    assert w.submit(1, rel=rel_d).row["status"] == "not_converged"
+    w.script = Script(findings={"forward1": [_trend_p1(s, i + 1) for i, s in enumerate(sentences[:4])]})
+    r2_d = w.submit(1, rel=rel_d)
+    r2_d_findings = [f for f in w.findings(r2_d) if f["kind"] == "P1"]
+    for f in r2_d_findings[:3]:
+        assert w.cmd_object(f["id"])[0] == 0
+        assert w.cmd_decide(f["id"], f"第 {f['id']} 条作者对。", decision="author")[0] == 0
+    assert w.reload(r2_d)["status"] == "not_converged"
+
+    w.script = Script(findings={"forward1": [_trend_p1(sentences[4], 5)]})
+    r3_d = w.submit(1, rel=rel_d)
+    assert (r3_d.row["status"], r3_d.row["round_no"]) == ("not_converged", 3), r3_d.row
+    assert "还在收敛" in str(r3_d.row["user_notice"])
+    assert "上一轮的 4 条少" in str(r3_d.row["user_notice"])
+
+
+def test_p33_rejudge_after_flat_stop_unblocks_next_submission_when_converging(world: World) -> None:
+    """持平停在 needs_user 后，使用者放行或判异议使本轮条数变少 → 重算改回 not_converged，下次送审不再拦。"""
+    w = world
+    w.enable_triple(with_checkers=True)
+    sentences = [f"第 {i} 句话写的是这一步要做什么。" for i in range(1, 6)]
+
+    # 路径一：放行同处重复问题（mark_same_place 会一并把第 2 轮同处也标 waived，基线仍为 2，重算第 3 轮 1 < 2 → 解锁）。
+    rel_w = "wip/p33_unblock_waive/plan.md"
+    w.write_plan(plan_text(purpose=tuple(sentences)), rel=rel_w)
+    w.script = Script(findings={"forward1": [_trend_p1(s, i + 1) for i, s in enumerate(sentences[:3])]})
+    assert w.submit(1, rel=rel_w).row["status"] == "not_converged"
+    w.script = Script(findings={"forward1": [_trend_p1(s, i + 1) for i, s in enumerate(sentences[:2])]})
+    assert w.submit(1, rel=rel_w).row["status"] == "not_converged"
+    # 第 3 轮仍 2 条（持平）→ needs_user。
+    r3 = w.submit(1, rel=rel_w)
+    assert (r3.row["status"], r3.row["round_no"]) == ("needs_user", 3)
+
+    r3_findings = [f for f in w.findings(r3) if f["kind"] == "P1"]
+    assert len(r3_findings) == 2
+    rc_w, out_w, err_w = w.cmd_waive(r3_findings[0]["id"], "第一条不用改，放行。", as_json=True)
+    assert rc_w == 0, (out_w, err_w)
+    reloaded = w.reload(r3)
+    assert reloaded["status"] == "not_converged", reloaded
+    assert "还在收敛" in str(reloaded["user_notice"])
+    assert "请使用者定" not in str(reloaded["user_notice"])
+
+    # 不登记 continue，直接再送第 4 轮：送审入口不再拦，正常派模型通过。
+    w.script = Script()
+    r4 = w.submit(1, rel=rel_w)
+    assert r4.row["status"] == "converged", r4.row
+    assert {lane for lane, _wid, _turn in r4.spawned} == set(prv.REVIEW_LANES)
+
+    # 路径二：通过异议 decide(author) 降条数，且先降一次仍持平（3→2 对比上一轮 2 仍停），再降一次（2→1 < 2）才解锁。
+    rel_d = "wip/p33_unblock_decide/plan.md"
+    w.write_plan(plan_text(purpose=tuple(sentences)), rel=rel_d)
+    w.script = Script(findings={"forward1": [_trend_p1(s, i + 1) for i, s in enumerate(sentences[:3])]})
+    assert w.submit(1, rel=rel_d).row["status"] == "not_converged"
+    w.script = Script(findings={"forward1": [_trend_p1(s, i + 1) for i, s in enumerate(sentences[:2])]})
+    assert w.submit(1, rel=rel_d).row["status"] == "not_converged"
+    w.script = Script(findings={"forward1": [_trend_p1(s, i + 1) for i, s in enumerate(sentences[:3])]})
+    r3_d = w.submit(1, rel=rel_d)
+    assert (r3_d.row["status"], r3_d.row["round_no"]) == ("needs_user", 3)
+
+    r3_d_findings = [f for f in w.findings(r3_d) if f["kind"] == "P1"]
+    assert len(r3_d_findings) == 3
+    # 判掉第 1 条：3 → 2（与第 2 轮基线 2 持平）→ 仍停在 needs_user。
+    assert w.cmd_object(r3_d_findings[0]["id"])[0] == 0
+    assert w.cmd_decide(r3_d_findings[0]["id"], "第一条作者对。", decision="author")[0] == 0
+    assert w.reload(r3_d)["status"] == "needs_user"
+
+    # 再判掉第 2 条：2 → 1（< 第 2 轮基线 2）→ 恢复收敛，改回 not_converged，不需 continue 就能送第 4 轮。
+    assert w.cmd_object(r3_d_findings[1]["id"])[0] == 0
+    assert w.cmd_decide(r3_d_findings[1]["id"], "第二条作者对。", decision="author")[0] == 0
+    reloaded_d = w.reload(r3_d)
+    assert reloaded_d["status"] == "not_converged", reloaded_d
+    assert "还在收敛" in str(reloaded_d["user_notice"])
+
+    w.script = Script()
+    r4_d = w.submit(1, rel=rel_d)
+    assert r4_d.row["status"] == "converged", r4_d.row
+    assert {lane for lane, _wid, _turn in r4_d.spawned} == set(prv.REVIEW_LANES)
+
+
 def test_s11_same_place_reuses_decision_without_recheck(world: World) -> None:
     """已成立的 P0、P1 同一处换个说法再报：程序直接沿用原决定并写通知；
     「一处」含所在小节：同一句在别的小节算另一处。"""

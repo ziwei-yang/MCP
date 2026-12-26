@@ -306,6 +306,11 @@ def request_rejudge(
                 out["why"] = f"没有重算：{result.get('reason') or ''}"
             elif result.get("passed"):
                 out["why"] = "用库里存的意见重算了最新一轮：通过了，这一行已经改成通过"
+            elif result.get("unblocked"):
+                out["why"] = (
+                    f"用库里存的意见重算了最新一轮：还没通过，但没通过的条数已经变少、恢复收敛，"
+                    f"下次送审不再拦（{result.get('reason') or ''}）"
+                )
             else:
                 out["why"] = f"用库里存的意见重算了最新一轮：还没通过（{result.get('reason') or ''}）"
     return out

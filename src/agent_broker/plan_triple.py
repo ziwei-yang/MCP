@@ -1204,16 +1204,17 @@ def round_breakdown(judgment: pl.RoundJudgment | None) -> pl.RoundBreakdown | No
 
 @dataclass(frozen=True)
 class RoundTrend:
-    """一轮的收敛趋势：这一轮和上一轮没通过的条数，以及各轮的条数与分项（规则第 469 条）。"""
+    """一轮的收敛趋势：这一轮和最近算得出来的那一轮没通过的条数，以及各轮的条数与分项（规则第 469 条）。"""
 
     current: int | None = None
     previous: int | None = None
+    previous_round_no: int | None = None
     history: tuple[tuple[int, int | None], ...] = ()
     breakdowns: tuple[tuple[int, pl.RoundBreakdown | None], ...] = ()
 
     @property
     def converging(self) -> bool:
-        """这一轮比上一轮少：还在收敛，可以直接接着审。"""
+        """这一轮比最近算得出来的那一轮少：还在收敛，可以直接接着审。"""
         if self.current is None or self.previous is None:
             return False
         return self.current < self.previous
@@ -1234,6 +1235,70 @@ class RoundTrend:
         return "、".join(parts)
 
 
+def _breakdown_to_dict(bd: pl.RoundBreakdown | None) -> dict[str, int] | None:
+    if bd is None:
+        return None
+    return {
+        "p0": int(bd.p0),
+        "p1": int(bd.p1),
+        "p2": int(bd.p2),
+        "must_fix_violations": int(bd.must_fix_violations),
+    }
+
+
+def _breakdown_from_dict(raw: Any) -> pl.RoundBreakdown | None:
+    if not isinstance(raw, Mapping):
+        return None
+    keys = ("p0", "p1", "p2", "must_fix_violations")
+    vals: list[int] = []
+    for key in keys:
+        val = raw.get(key)
+        if not isinstance(val, int) or isinstance(val, bool):
+            return None
+        vals.append(int(val))
+    return pl.RoundBreakdown(p0=vals[0], p1=vals[1], p2=vals[2], must_fix_violations=vals[3])
+
+
+def _breakdown_from_trend(pr_summary: Mapping[str, Any], round_no: int) -> pl.RoundBreakdown | None:
+    trend = pr_summary.get("trend")
+    if not isinstance(trend, Mapping):
+        return None
+    bds = trend.get("breakdowns")
+    if not isinstance(bds, list):
+        return None
+    for item in reversed(bds):
+        if isinstance(item, Mapping) and item.get("round_no") == round_no:
+            parsed = _breakdown_from_dict(item)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _turn_plan_review_summary(service: Any, row: Any) -> dict[str, Any]:
+    task_id = row["review_task_id"]
+    turn_id = row["review_turn_id"]
+    if not task_id or turn_id is None:
+        return {}
+    try:
+        with service.db.readonly() as conn:
+            found = conn.execute(
+                "SELECT summary_json FROM turns WHERE task_id=? AND turn_id=?",
+                (str(task_id), int(turn_id)),
+            ).fetchone()
+    except Exception:
+        return {}
+    if found is None or not found["summary_json"]:
+        return {}
+    try:
+        parsed = json.loads(found["summary_json"])
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    pr_summary = parsed.get("plan_review")
+    return pr_summary if isinstance(pr_summary, dict) else {}
+
+
 def trend_from_counts(
     history: Sequence[tuple[int, int | None]],
     *,
@@ -1246,9 +1311,13 @@ def trend_from_counts(
 
     history 是这次送审之前计入轮次的各轮和它们的条数（通过以后又送审的，轮次重新算）；
     条数都按 4.9 的口径数（同一个问题只算一条），数不出来就留空。
+    紧邻上一轮算不出来时，跟最近一轮算得出来的比；前面一轮都算不出来才无法比较。
     """
     entries = [(int(no), count) for no, count in history]
-    previous = entries[-1][1] if entries else None
+    previous_round_no, previous = next(
+        ((no, count) for no, count in reversed(entries) if count is not None),
+        (None, None),
+    )
     cur_no = int(round_no or 0)
     entries.append((cur_no, current_count))
     bd_entries: tuple[tuple[int, pl.RoundBreakdown | None], ...] = ()
@@ -1262,6 +1331,7 @@ def trend_from_counts(
     return RoundTrend(
         current=current_count,
         previous=previous,
+        previous_round_no=previous_round_no,
         history=tuple(entries),
         breakdowns=bd_entries,
     )
@@ -1279,19 +1349,58 @@ def counted_round_rows(service: Any, review_id: int) -> list[Any]:
 def recomputed_round_stats(
     service: Any, rows: Any
 ) -> list[tuple[int, int | None, pl.RoundBreakdown | None]]:
-    """前面各轮挡着的条数与规则第 469 条分项：照同一数法从库里存的意见重算。
+    """前面各轮结算时挡着的条数与规则第 469 条分项。
 
-    每一轮按「那一轮的行算本轮新报」重判一次，判出来挡着的意见再按 4.9 的口径归并去重，
-    和这一轮用的是同一个数法。旧记录里那些按行数写的总数不拿来比。
+    优先读那一轮结算时记在 turns.summary_json["plan_review"] 里的 settled_failing_count /
+    settled_breakdown（或旧版 T33 记下的 failing_count）：基线固定为那一轮结算时的条数，
+    不跟着后来使用者的放行、异议决定或重算变小。
+    只有既没有 settled_failing_count 也没有 failing_count 的更早旧记录，才从库里存的意见
+    按同一去重口径重算（不读旧理由里按行数写的总数）。
     那一轮的理由里若有不带条数的挡（有一路没通过核对、计划文件在审核期间改过），
-    条数与分项都算不出来，留空；留空就是「算不出来」，照停下找使用者处理。
+    条数与分项都算不出来，留空；后续轮次会跳过这一轮、跟最近一轮算得出来的比。
     """
-    book = _load_rule_book(service)
+    book: Any = _BOOK_UNSET
     out: list[tuple[int, int | None, pl.RoundBreakdown | None]] = []
     for row in rows:
         round_no = int(row["round_no"] or 0)
-        count: int | None = None
-        bd: pl.RoundBreakdown | None = None
+        reason = str(row["reason"] or "")
+        if pl.BLOCK_REASON_LANE in reason or pl.BLOCK_REASON_FILE in reason:
+            out.append((round_no, None, None))
+            continue
+
+        pr_summary = _turn_plan_review_summary(service, row)
+        if "settled_failing_count" in pr_summary:
+            raw_cnt = pr_summary["settled_failing_count"]
+            if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool):
+                count: int | None = int(raw_cnt)
+                bd = _breakdown_from_dict(pr_summary.get("settled_breakdown"))
+                if bd is None:
+                    bd = _breakdown_from_trend(pr_summary, round_no)
+            else:
+                count = None
+                bd = None
+            out.append((round_no, count, bd))
+            continue
+
+        raw_fc = pr_summary.get("failing_count")
+        if isinstance(raw_fc, int) and not isinstance(raw_fc, bool):
+            count = int(raw_fc)
+            bd = _breakdown_from_trend(pr_summary, round_no)
+            if bd is None:
+                if book is _BOOK_UNSET:
+                    book = _load_rule_book(service)
+                try:
+                    judgment = judge_review(service, int(row["id"]), book=book)
+                    bd = round_breakdown(judgment)
+                except Exception:
+                    bd = None
+            out.append((round_no, count, bd))
+            continue
+
+        if book is _BOOK_UNSET:
+            book = _load_rule_book(service)
+        count = None
+        bd = None
         try:
             judgment = judge_review(service, int(row["id"]), book=book)
         except Exception:
@@ -1299,10 +1408,6 @@ def recomputed_round_stats(
         if judgment is not None:
             count = round_failing_count(judgment)
             bd = round_breakdown(judgment)
-        reason = str(row["reason"] or "")
-        if pl.BLOCK_REASON_LANE in reason or pl.BLOCK_REASON_FILE in reason:
-            count = None
-            bd = None
         out.append((round_no, count, bd))
     return out
 
@@ -1331,11 +1436,21 @@ def user_notice_for(
     if status == "lanes_incomplete":
         return lanes_notice or STATUS_EXPLAIN_ZH[status]
     note = "（本轮正向只跑了一路）" if single_fwd else ""
+    def _prev_label(t: RoundTrend) -> str:
+        if (
+            t.previous_round_no is not None
+            and round_no is not None
+            and t.previous_round_no != int(round_no) - 1
+        ):
+            return f"最近算得出来的第 {t.previous_round_no} 轮"
+        return "上一轮"
+
     if status == "needs_user":
         if trend is not None and trend.current is not None and trend.previous is not None:
+            prev_lbl = _prev_label(trend)
             trend_line = (
-                f"这一轮没通过的有 {trend.current} 条，上一轮 {trend.previous} 条，"
-                + ("比上一轮少。" if trend.converging else "没有变少，收敛趋势没了。")
+                f"这一轮没通过的有 {trend.current} 条，{prev_lbl} {trend.previous} 条，"
+                + (f"比{prev_lbl}少。" if trend.converging else "没有变少，收敛趋势没了。")
             )
         else:
             trend_line = "这一轮没通过，而且没法比出收敛趋势（条数算不出来）。"
@@ -1347,9 +1462,10 @@ def user_notice_for(
         )
     if status == "not_converged":
         if trend is not None and trend.converging:
+            prev_lbl = _prev_label(trend)
             return (
                 f"第 {part} 部分第 {round_no} 轮没通过（没通过的有 {trend.current} 条，"
-                f"比上一轮的 {trend.previous} 条少，还在收敛，直接接着审，不用使用者说继续）{note}。{reason}。"
+                f"比{prev_lbl}的 {trend.previous} 条少，还在收敛，直接接着审，不用使用者说继续）{note}。{reason}。"
                 "照未处理清单改完再送审；不同意哪一条可以提异议。"
             )
         return (
@@ -1454,8 +1570,10 @@ def _plan_review_summary_patch(
     opened: list[dict[str, Any]],
     failing: int | None = None,
     trend: RoundTrend | None = None,
+    record_settled: bool = False,
+    settled_breakdown: pl.RoundBreakdown | None = None,
 ) -> dict[str, Any]:
-    patch = {
+    patch: dict[str, Any] = {
         "status": status,
         "converged": status == "converged",
         "reason": reason,
@@ -1470,10 +1588,15 @@ def _plan_review_summary_patch(
     # 这一轮没通过的条数（P33 的收敛趋势用的就是这个数，和通知里的是同一个）。
     if failing is not None:
         patch["failing_count"] = failing
+    # 结算时的条数与分项固定记下，作为后续轮次比较的基线，不跟着后来的放行、异议决定或重算变。
+    if record_settled:
+        patch["settled_failing_count"] = failing
+        patch["settled_breakdown"] = _breakdown_to_dict(settled_breakdown) if failing is not None else None
     if trend is not None:
         trend_payload: dict[str, Any] = {
             "current": trend.current,
             "previous": trend.previous,
+            "previous_round_no": trend.previous_round_no,
             "converging": trend.converging,
             "history": [list(item) for item in trend.history],
         }
@@ -1614,9 +1737,7 @@ def rejudge_latest_round(
     judgment = judge_review(service, review_id, lanes=stored_lanes)
     apply_inherited_decisions(service, review_id, judgment)
     opened = open_findings(service, review_id, judgment)
-    new_status = "converged" if judgment.passed else str(review["status"])
     round_no = review.get("round_no")
-    # 重算不加工轮次：这一轮停不停照原来判的来，条数按重算后的来。
     trend = (
         trend_for_review(
             service,
@@ -1628,6 +1749,21 @@ def rejudge_latest_round(
         if round_no is not None
         else None
     )
+    old_status = str(review["status"])
+    # 重算不加轮次：通过了转成 converged；原来因趋势没了停在 needs_user、重算后条数已经比前面少
+    # （还在收敛）的，改回 not_converged，下次送审不再拦。
+    if judgment.passed:
+        new_status = "converged"
+    elif (
+        old_status == "needs_user"
+        and int(round_no or 0) >= TREND_FROM_ROUND
+        and trend is not None
+        and trend.converging
+    ):
+        new_status = "not_converged"
+    else:
+        new_status = old_status
+    unblocked = old_status == "needs_user" and new_status == "not_converged"
     notice = user_notice_for(
         new_status,
         part=part,
@@ -1648,11 +1784,19 @@ def rejudge_latest_round(
         failing=round_failing_count(judgment),
         trend=trend,
     )
-    summary["plan_review"] = {**stored, **patch}
+    # 保留结算时的基线，不因重算覆盖；旧记录若只记了 failing_count，趁更新前先留存成 settled_failing_count。
+    preserved: dict[str, Any] = {}
+    if "settled_failing_count" not in stored and isinstance(stored.get("failing_count"), int):
+        preserved["settled_failing_count"] = int(stored["failing_count"])
+        if "settled_breakdown" not in stored and round_no is not None:
+            bd_from_stored = _breakdown_from_trend(stored, int(round_no))
+            if bd_from_stored is not None:
+                preserved["settled_breakdown"] = _breakdown_to_dict(bd_from_stored)
+    summary["plan_review"] = {**stored, **preserved, **patch}
     with service.db.immediate() as conn:
         # 在写的这个事务里再看一遍：还是最新一次送审、状态没被别人改过，才写。
         again = conn.execute(latest_sql, latest_params).fetchone()
-        if again is None or int(again["id"]) != review_id or str(again["status"]) != str(review["status"]):
+        if again is None or int(again["id"]) != review_id or str(again["status"]) != old_status:
             return _refuse("这一轮之后又送过审，不重算，结论在下一轮生效")
         conn.execute(
             "UPDATE plan_reviews SET status=?, converged=?, reason=?, counts_round=?, user_notice=? "
@@ -1664,7 +1808,7 @@ def rejudge_latest_round(
                 0 if judgment.passed else 1,
                 notice,
                 review_id,
-                str(review["status"]),
+                old_status,
             ),
         )
         conn.execute(
@@ -1675,6 +1819,7 @@ def rejudge_latest_round(
         "rejudged": True,
         "passed": judgment.passed,
         "status": new_status,
+        "unblocked": unblocked,
         "reason": judgment.reason,
         "review_id": review_id,
     }
@@ -2076,11 +2221,11 @@ def run_triple_turn(
     counted_breakdowns = [(no, bd) for no, _count, bd in counted_stats]
 
     def _decide(conn: Any, round_no: int) -> tuple[str, dict[str, Any]]:
-        """这一轮停不停（P33）：第 3 轮起看「没通过的条数」有没有比上一轮少。
+        """这一轮停不停（P33）：第 3 轮起看「没通过的条数」有没有比最近算得出来的那一轮少。
 
-        第 1、2 轮没通过照常；第 3 轮起每一轮判完：条数比上一轮少就是还在收敛，
+        第 1、2 轮没通过照常；第 3 轮起每一轮判完：条数比最近算得出来的那一轮少就是还在收敛，
         直接接着审，不用使用者说继续；没有变少（持平或变多）就停下找使用者。
-        这一轮的条数算不出来（缺一路、计划文件在审核期间改过）也照停下找使用者。
+        这一轮的条数算不出来（缺一路、计划文件在审核期间改过），或前面一轮都算不出来时，才停下找使用者。
         """
         trend = trend_from_counts(
             counted_history,
@@ -2124,6 +2269,8 @@ def run_triple_turn(
                     opened=opened,
                     failing=current_failing,
                     trend=trend,
+                    record_settled=True,
+                    settled_breakdown=current_breakdown,
                 )
             )
         else:

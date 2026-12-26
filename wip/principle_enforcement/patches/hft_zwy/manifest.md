@@ -1,3 +1,5 @@
+> **【已作废】** 本补丁清单及同目录 `sync.patch`、`manual.patch` 已作废，不再套用、不再刷新；上线规则同步改走 `01_shared_headers/rules/sync_rules.sh` 与 T32i 规定的手写段落流程（见 `wip/principle_enforcement/plan.md` T32i）。
+
 # T21 hft_zwy 补丁清单（T29 做，T27 刷新，T31 对着规则仓 `ff5857e` 重新生成）
 
 基线：`hft_zwy` 仓已提交的内容（`HEAD` = `bf06616b4bee7b98805af900b8f0550ca1b48a76`）。
