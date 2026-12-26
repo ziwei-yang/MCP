@@ -1,5 +1,7 @@
 # macOS 内核泄漏：直接执行脚本文件导致 kernel panic（zone map exhausted）
 
+编号：001（旧文件名 `2026-11-28-macos-asp-script-exec-kernel-leak`，2026-12-27 改成三位数编号）
+
 - 日期：2026-11-28
 - 状态：已规避（循环来源全部改为经解释器调用）；内核 bug 本身只能等 Apple 修复
 - 影响：本仓库的 tmux 状态栏脚本、`agent-broker` 入口脚本、hooks

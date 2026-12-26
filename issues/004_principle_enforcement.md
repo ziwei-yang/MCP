@@ -1,5 +1,7 @@
 # 让计划审核真正守住原则
 
+编号：004（旧文件名 `2026-12-27-principle-enforcement`，2026-12-27 改成三位数编号）
+
 状态：已结案（2026-12-27，使用者原话「結案吧。」）。
 
 计划：`wip/principle_enforcement/plan.md`（第 1 部分 15 个逻辑步骤，第 14 步的技术细节单独在 `wip/principle_enforcement/plan_steps/step14.md`）。过程记录：`wip/principle_enforcement/PROGRESS.md`。

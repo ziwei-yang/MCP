@@ -1,5 +1,7 @@
 # 定时/关口原则提醒机制（AGY + Claude Code Hook + agent-broker 子代理）
 
+编号：002（旧文件名 `2026-12-08-periodic-principle-reminder-hooks`，2026-12-27 改成三位数编号）
+
 ## 第 1 部分：目的、方向与逻辑步骤
 
 ### 目的
@@ -33,7 +35,7 @@
 | P1 | 设计 | 通用原则 / `跨仓通用` / `只守约定前提` | 原则卡 100% 动态发现并直读源文档，**绝不对任何特定仓库做特殊化**；不猜未引用的文件，无规则入口目录直接静默跳过。 | 无 |
 | P2 | 设计 | 通用原则 / `时序竞态靠结构隔开` | 计数状态采用永不删除的单一常驻 `.lock` 文件 + 单 `state.json` 原子替换，在持锁内存内做过期清理，彻底消除 POSIX unlink-lock 竞态。 | 无 |
 | P3 | 协作 | `../01_shared_headers/rules/01_collaboration_and_plan.md`（`SSOT` / `禁虚构假设`） | 绝不在脚本或配置中复制维护原则正文；所有 hook 事件语义、延迟数字与宿主行为均以实测或文档为准，AGY 未证实压缩信号不做猜测。 | 无 |
-| P4 | 安全/macOS | `issues/2026-11-28-macos-asp-script-exec-kernel-leak.md` | 所有 hook 命令一律以 Mach-O 解释器显式调用（`<.venv/bin/python> <script>`），绝不直接执行脚本路径（shebang）。 | 无 |
+| P4 | 安全/macOS | `issues/001_macos_asp_script_exec_kernel_leak.md` | 所有 hook 命令一律以 Mach-O 解释器显式调用（`<.venv/bin/python> <script>`），绝不直接执行脚本路径（shebang）。 | 无 |
 | P5 | 隔离/清理 | `../01_shared_headers/rules/02_execution_and_git.md`（`隔离` / `删除红线`） | 主对话状态只写 `~/.cache/agent-broker-hooks/{.lock,state.json}`；AGY worker 显式写各自 `pin_dir/.cache/principle-reminder/{.lock,state.json}`，不污染任何 git 工作区。 | `rules.py:41` 在 detached worktree 下向上扫描越界；`git_ops.py:75` 对 linked worktree 返回 worktree 根而非主仓根（本计划在 `principles.py` 中统一通过 Git 元数据反推主仓根并修复 `rules.py`） |
 | P6 | 测试 | `../01_shared_headers/rules/02_execution_and_git.md`（`纯函数可模拟就造输入测`） | 发现、主仓反推、预算分配、原子锁与过期清理全部离线单测覆盖，再以真实宿主多工具循环 + `/compact` 冒烟闭环验收。 | 无 |
 

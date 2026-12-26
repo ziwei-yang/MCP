@@ -275,7 +275,7 @@ class AgyAdapter:
                     {
                         "matcher": "invoke_subagent|define_subagent|run_workflow|swarm",
                         # `/bin/sh <script>`, not `<script>`: a direct script exec leaks kernel memory on macOS
-                        # (see issues/2026-11-28-macos-asp-script-exec-kernel-leak.md).
+                        # (see issues/001_macos_asp_script_exec_kernel_leak.md).
                         "hooks": [
                             {"type": "command", "command": f"/bin/sh {shlex.quote(str(deny_script))}", "timeout": 5}
                         ],
