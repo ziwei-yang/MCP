@@ -719,3 +719,248 @@ def test_decision_binding_holds_rejects_empty_hash_for_text_binding() -> None:
         assert holds(bound_hash=empty, rule_id=None) is True
         assert holds(bound_hash=empty, binding=pt.BINDING_MEANING) is True
         assert holds(bound_hash=empty, binding=pt.BINDING_MEANING, rule_hashes={}) is False
+
+
+# ---------------------------------------------------------------- T35a: step detail header & logical steps
+
+
+def test_parse_step_detail_header_absent_returns_none() -> None:
+    assert pt.parse_step_detail_header("") is None
+    assert pt.parse_step_detail_header(FIXTURE.read_text(encoding="utf-8")) is None
+    assert pt.parse_step_detail_header(make_plan("普通整份计划。")) is None
+
+    # 代码块内（``` 和 ~~~）的两行头一律忽略，按整份计划处理。
+    in_backtick_fence = (
+        "# 整份计划\n\n"
+        "```text\n"
+        "主计划：wip/demo/plan.md\n"
+        "逻辑步骤：1\n"
+        "```\n"
+    )
+    in_tilde_fence = (
+        "# 整份计划\n\n"
+        "~~~\n"
+        "主计划：wip/demo/plan.md\n"
+        "逻辑步骤：1\n"
+        "~~~\n"
+    )
+    # 正文结束标记之后的两行头也忽略。
+    after_body_end = (
+        "# 整份计划\n\n正文。\n\n"
+        f"{pt.PLAN_BODY_END_MARKER}\n"
+        "主计划：wip/demo/plan.md\n"
+        "逻辑步骤：1\n"
+    )
+    # 引用块、列表项、4 空格缩进代码块不是独占一行的两行头。
+    non_standalone = (
+        "# 整份计划\n\n"
+        "> 主计划：wip/demo/plan.md\n"
+        "> 逻辑步骤：1\n\n"
+        "- 主计划：wip/demo/plan.md\n"
+        "- 逻辑步骤：1\n\n"
+        "    主计划：wip/demo/plan.md\n"
+        "    逻辑步骤：1\n"
+    )
+    for sample in (in_backtick_fence, in_tilde_fence, after_body_end, non_standalone):
+        assert pt.parse_step_detail_header(sample) is None, sample
+
+
+def test_parse_step_detail_header_valid() -> None:
+    text = (
+        "# 第 14 步细节\n\n"
+        "主计划：wip/principle_enforcement/plan.md\n"
+        "逻辑步骤：14\n\n"
+        "做什么：...\n"
+        "```text\n"
+        "主计划：wip/other/plan.md\n"
+        "逻辑步骤：99\n"
+        "```\n"
+        f"{pt.PLAN_BODY_END_MARKER}\n"
+        "主计划：wip/ignored/plan.md\n"
+        "逻辑步骤：88\n"
+    )
+    hdr = pt.parse_step_detail_header(text)
+    assert hdr == pt.StepDetailHeader(
+        main_plan_rel_path="wip/principle_enforcement/plan.md",
+        step_id="14",
+    )
+
+    # 半角冒号、逆序、BOM、CRLF、最多 3 个前导空格、前后空白、根路径与字母编号均支持。
+    variant = "\ufeff   逻辑步骤:  S1 \r\n主计划:  plan.md  \r\n\r\n正文。\r\n"
+    assert pt.parse_step_detail_header(variant) == pt.StepDetailHeader(
+        main_plan_rel_path="plan.md",
+        step_id="S1",
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_text",
+    [
+        "主计划：wip/a/plan.md\n",
+        "逻辑步骤：1\n",
+        "主计划：wip/a/plan.md\n主计划：wip/b/plan.md\n逻辑步骤：1\n",
+        "主计划：wip/a/plan.md\n逻辑步骤：1\n逻辑步骤：2\n",
+        "主计划：\n逻辑步骤：1\n",
+        "主计划：   \n逻辑步骤：1\n",
+        "主计划：wip/a/plan.md\n逻辑步骤：\n",
+        "主计划：wip/a/plan.md\n逻辑步骤：   \n",
+        "主计划：/Users/hft/Proj/mcp/wip/a/plan.md\n逻辑步骤：1\n",
+        "主计划：~/wip/a/plan.md\n逻辑步骤：1\n",
+        "主计划：../plan.md\n逻辑步骤：1\n",
+        "主计划：wip/../plan.md\n逻辑步骤：1\n",
+        "主计划：./wip/a/plan.md\n逻辑步骤：1\n",
+        "主计划：.\n逻辑步骤：1\n",
+        "主计划：wip/a/\n逻辑步骤：1\n",
+        "主计划：wip//a/plan.md\n逻辑步骤：1\n",
+        "主计划：wip\\a\\plan.md\n逻辑步骤：1\n",
+        "主计划：C:wip/a/plan.md\n逻辑步骤：1\n",
+    ],
+)
+def test_parse_step_detail_header_invalid_raises(bad_text: str) -> None:
+    with pytest.raises(pt.StepDetailHeaderError) as exc_info:
+        pt.parse_step_detail_header(bad_text)
+    assert isinstance(exc_info.value, ValueError)
+    msg = str(exc_info.value)
+    assert "主计划：" in msg and "逻辑步骤：" in msg
+
+
+def test_extract_logical_steps_real_fixture_ignores_part1_overview_heading() -> None:
+    """真实样例同时有「第 1 部分：目的、方向、逻辑步骤」总标题和「### 逻辑步骤」小节标题。"""
+    text = FIXTURE.read_text(encoding="utf-8")
+    assert "## 第 1 部分：目的、方向、逻辑步骤" in text
+    assert "### 逻辑步骤" in text
+
+    steps = pt.extract_logical_steps(text)
+    assert list(steps.keys()) == [str(i) for i in range(1, 15)]
+    # 不能把前面「原因验证与逻辑推演」里的 1. 审什么... 误当成逻辑步骤，也不能夹带导语。
+    assert steps["1"].startswith("1. **拆规则。**")
+    assert "改之前：" not in steps["1"]
+    assert steps["14"].startswith("14. **对照计划三问自查**")
+    assert "原则快照" not in steps["14"]
+
+
+def test_extract_logical_steps_formats_and_boundaries() -> None:
+    # 1) 带序号的逻辑步骤标题 + 缩进子项 + 末尾分隔线与非缩进尾注不并入最后一步。
+    numbered = make_plan(
+        "### 目的\n\n目标。\n\n"
+        "### 四、逻辑步骤（先逻辑，不写代码细节）\n\n"
+        "1. **步骤一**：做第一件事。\n"
+        "   - 输入：A\n"
+        "   - 输出：B\n\n"
+        "   补充说明。\n\n"
+        "2. **步骤二**：做第二件事。\n\n"
+        "先后关系：1 -> 2。\n\n"
+        "---\n"
+    )
+    s_num = pt.extract_logical_steps(numbered)
+    assert list(s_num.keys()) == ["1", "2"]
+    assert "补充说明。" in s_num["1"]
+    assert s_num["2"] == "2. **步骤二**：做第二件事。"
+
+    # 2) Markdown 表格格式（类似 wip/rule_dictionary/plan.md）。
+    table_plan = make_plan(
+        "### 逻辑步骤\n\n"
+        "| 步骤 | 做什么 | 输入 → 输出 |\n"
+        "|---|---|---|\n"
+        "| S0 | 核实前提 | 清单 → 事实表 |\n"
+        "| **S1** | 写草稿 | 原文 → 草稿 |\n\n"
+        "先后关系：S0 → S1。\n"
+    )
+    s_tbl = pt.extract_logical_steps(table_plan)
+    assert list(s_tbl.keys()) == ["S0", "S1"]
+    assert "核实前提" in s_tbl["S0"]
+    assert "写草稿" in s_tbl["S1"]
+    assert "先后关系" not in s_tbl["S1"]
+
+    # 3) 子标题格式（#### 步骤 A / #### 步骤 B）。
+    subheading_plan = make_plan(
+        "### 逻辑步骤\n\n"
+        "#### 步骤 A：准备数据\n"
+        "- 输入：原始文件\n"
+        "- 输出：清洗结果\n\n"
+        "#### 步骤 B：校验输出\n"
+        "- 输入：清洗结果\n"
+        "- 输出：校验报告\n"
+    )
+    s_sub = pt.extract_logical_steps(subheading_plan)
+    assert list(s_sub.keys()) == ["A", "B"]
+    assert "原始文件" in s_sub["A"] and "校验输出" not in s_sub["A"]
+    assert "校验报告" in s_sub["B"]
+
+    # 4) 独立加粗步骤头格式（类似 wip/principle_gates/plan.md）。
+    bold_plan = make_plan(
+        "### 逻辑步骤\n\n"
+        "**步骤 1：登记结果。**\n\n"
+        "- 要点一\n\n"
+        "**步骤 2：合入检查。**\n\n"
+        "- 要点二\n"
+    )
+    s_bold = pt.extract_logical_steps(bold_plan)
+    assert list(s_bold.keys()) == ["1", "2"]
+    assert "要点一" in s_bold["1"] and "要点二" not in s_bold["1"]
+    assert "要点二" in s_bold["2"]
+
+    # 5) 边界：代码块内或第 2 部分的逻辑步骤标题不算；缺失或重复逻辑步骤节返回空；重复步骤号不算唯一。
+    only_in_part2 = make_plan(
+        "### 目的\n\n没有逻辑步骤节。\n\n```\n### 逻辑步骤\n1. 假的\n```",
+        part2="\n## 第 2 部分\n\n### 逻辑步骤\n\n1. 第 2 部分的\n",
+    )
+    assert pt.extract_logical_steps(only_in_part2) == {}
+
+    dup_section = make_plan("### 逻辑步骤\n\n1. 第一处\n\n### 逻辑步骤\n\n2. 第二处\n")
+    assert pt.extract_logical_steps(dup_section) == {}
+
+    dup_step = make_plan("### 逻辑步骤\n\n1. 第一次\n1. 第二次\n2. 唯一一步\n")
+    assert pt.extract_logical_steps(dup_step) == {"2": "2. 唯一一步"}
+
+
+def test_logical_step_sha256_isolates_edits_per_step() -> None:
+    # 1) 真实样例上只改第 1 步，不改变第 2 步指纹；改状态行、目的、原则快照都不改变步骤指纹。
+    raw = FIXTURE.read_text(encoding="utf-8")
+    h1 = pt.logical_step_sha256(raw, "1")
+    h2 = pt.logical_step_sha256(raw, "2")
+    assert h1 is not None and h2 is not None and len(h1) == 64 and h1 != h2
+    steps = pt.extract_logical_steps(raw)
+    assert h1 == hashlib.sha256(steps["1"].encode("utf-8")).hexdigest()
+
+    edit_step1 = raw.replace("拆成一条只管一个要求", "拆成一条只管一件事")
+    assert pt.logical_step_sha256(edit_step1, "1") != h1
+    assert pt.logical_step_sha256(edit_step1, "2") == h2
+
+    edit_elsewhere = (
+        raw.replace("状态：第 1 部分已定案，审核中。", "状态：第 1 部分已通过。")
+        .replace("计划第 1 部分是给人看的", "计划第 1 部分给人看")
+        .replace("出现一处即退回", "出现一处就退回")
+    )
+    assert pt.logical_step_sha256(edit_elsewhere, "1") == h1
+    assert pt.logical_step_sha256(edit_elsewhere, "2") == h2
+
+    # 2) 字母步骤 A / B：只改步骤 A，不改变步骤 B 指纹；两步间加空行也不改变各自指纹。
+    plan_ab = make_plan(
+        "### 逻辑步骤\n\n"
+        "#### 步骤 A：解析头\n"
+        "- 输入：文件原文\n"
+        "- 输出：主计划路径和步骤编号\n\n"
+        "#### 步骤 B：算指纹\n"
+        "- 输入：主计划原文和步骤编号\n"
+        "- 输出：单步指纹\n"
+    )
+    ha = pt.logical_step_sha256(plan_ab, "A")
+    hb = pt.logical_step_sha256(plan_ab, "B")
+    assert ha is not None and hb is not None and ha != hb
+
+    plan_ab_edited = plan_ab.replace("文件原文", "步骤文件原文")
+    assert pt.logical_step_sha256(plan_ab_edited, "A") != ha
+    assert pt.logical_step_sha256(plan_ab_edited, "B") == hb
+
+    plan_ab_blank = plan_ab.replace("\n\n#### 步骤 B", "\n\n\n#### 步骤 B")
+    assert pt.logical_step_sha256(plan_ab_blank, "A") == ha
+    assert pt.logical_step_sha256(plan_ab_blank, "B") == hb
+
+    # 3) 找不到唯一步骤（缺编号、空编号、无逻辑步骤节、重复编号）返回 None。
+    assert pt.logical_step_sha256(plan_ab, "C") is None
+    assert pt.logical_step_sha256(plan_ab, "") is None
+    assert pt.logical_step_sha256(make_plan("### 目的\n\n无步骤。\n"), "A") is None
+    dup_plan = make_plan("### 逻辑步骤\n\n1. 甲\n1. 乙\n2. 丙\n")
+    assert pt.logical_step_sha256(dup_plan, "1") is None
+    assert pt.logical_step_sha256(dup_plan, "2") is not None

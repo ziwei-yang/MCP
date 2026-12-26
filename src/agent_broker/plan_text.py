@@ -747,3 +747,329 @@ def decision_binding_holds(
     if by_meaning:
         return current is not None
     return current is not None and str(current) == str(bound_hash)
+
+
+# ---------------------------------------------------------------------------
+# 单步细节文件头解析与第 1 部分逻辑步骤提取、按步算指纹（T35a）
+# ---------------------------------------------------------------------------
+
+STEP_DETAIL_HEADER_USAGE_ZH = (
+    "正确写法：在正文里（代码块外、正文结束标记之前）各独占一行写 "
+    "`主计划：<相对本仓根目录的主计划路径>` 和 "
+    "`逻辑步骤：<主计划第 1 部分逻辑步骤里的步骤编号>`。"
+)
+
+
+class StepDetailHeaderError(ValueError):
+    """单步细节文件的两行头写错、缺行、重复，或主计划路径不是相对本仓根目录的文件路径。"""
+
+
+@dataclass(frozen=True)
+class StepDetailHeader:
+    main_plan_rel_path: str
+    step_id: str
+
+
+_STEP_MAIN_PLAN_RE = re.compile(r"^ {0,3}主计划[：:](.*)$")
+_STEP_LOGICAL_STEP_RE = re.compile(r"^ {0,3}逻辑步骤[：:](.*)$")
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+_LOGICAL_STEPS_HEADING_RE = re.compile(
+    r"^(#{2,6})\s+"
+    r"(?:(?:\d+|[一二三四五六七八九十]+)\s*[.、)）]\s*|[（(](?:\d+|[一二三四五六七八九十]+)[）)]\s*)?"
+    r"逻辑步骤"
+    r"(?:\s*(?:[（(：:—\-].*)?)?$"
+)
+_PART2_HEADING_RE = re.compile(
+    r"^#{1,2}\s*(?:第\s*[2二]\s*部分|Part\s*2)(?:[\s：:—\-（(]|$)",
+    re.IGNORECASE,
+)
+_HRULE_RE = re.compile(r"^ {0,3}(?:-\s*-\s*-+|_\s*_\s*_+|[*]\s*[*]\s*[*]+)\s*$")
+_STEP_ID_TOKEN = r"[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*"
+_STEP_SUBHEADING_ID_RE = re.compile(
+    rf"^(?:(?:步骤\s*|第\s*)({_STEP_ID_TOKEN})(?:\s*步)?|({_STEP_ID_TOKEN}))"
+    r"(?=$|[\s：:.、)）—\-])"
+)
+_STEP_BOLD_HEADER_RE = re.compile(
+    rf"^\*\*(?:步骤\s*|第\s*)({_STEP_ID_TOKEN})(?:\s*步)?(?:[\s：:.、)）—\-*].*)?$"
+)
+_STEP_NUMBERED_ITEM_RE = re.compile(r"^(\d+[A-Za-z]?)[.)、]\s+")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*(?::?-{3,}:?\s*)?\|?\s*$")
+_TABLE_CELL_STEP_PREFIX_RE = re.compile(rf"^(?:步骤\s*|第\s*)({_STEP_ID_TOKEN})(?:\s*步)?$")
+
+
+def _is_valid_repo_rel_path(path: str) -> bool:
+    if not path or "\x00" in path or "\\" in path:
+        return False
+    if path.startswith("~") or _WIN_DRIVE_RE.match(path):
+        return False
+    return not any(seg in ("", ".", "..") for seg in path.split("/"))
+
+
+def parse_step_detail_header(text: str) -> StepDetailHeader | None:
+    """识别单步细节文件的两行头（`主计划：` 与 `逻辑步骤：`）。
+
+    两行都不出现（代码块外、`<!-- plan-body-end -->` 之前）返回 ``None``，按整份计划处理；
+    出现不完整、重复、空值或主计划路径不是相对本仓根目录的合法文件路径时抛 ``StepDetailHeaderError``。
+    """
+    lay = _layout(text)
+    body_end = lay.body_end_idx if lay.body_end_idx is not None else len(lay.lines)
+    main_plans: list[tuple[int, str]] = []
+    step_ids: list[tuple[int, str]] = []
+
+    for i in range(body_end):
+        if lay.in_fence[i]:
+            continue
+        line = _content(lay.lines[i])
+        if i == 0:
+            line = line.lstrip("\ufeff")
+        m_main = _STEP_MAIN_PLAN_RE.match(line)
+        if m_main is not None:
+            main_plans.append((i + 1, m_main.group(1).strip()))
+            continue
+        m_step = _STEP_LOGICAL_STEP_RE.match(line)
+        if m_step is not None:
+            step_ids.append((i + 1, m_step.group(1).strip()))
+
+    if not main_plans and not step_ids:
+        return None
+    if not main_plans:
+        raise StepDetailHeaderError(
+            f"单步细节文件头缺少 `主计划：` 行。{STEP_DETAIL_HEADER_USAGE_ZH}"
+        )
+    if not step_ids:
+        raise StepDetailHeaderError(
+            f"单步细节文件头缺少 `逻辑步骤：` 行。{STEP_DETAIL_HEADER_USAGE_ZH}"
+        )
+    if len(main_plans) > 1:
+        raise StepDetailHeaderError(
+            f"`主计划：` 只能写一行，当前出现 {len(main_plans)} 行。{STEP_DETAIL_HEADER_USAGE_ZH}"
+        )
+    if len(step_ids) > 1:
+        raise StepDetailHeaderError(
+            f"`逻辑步骤：` 只能写一行，当前出现 {len(step_ids)} 行。{STEP_DETAIL_HEADER_USAGE_ZH}"
+        )
+
+    main_line_no, main_path = main_plans[0]
+    step_line_no, step_id = step_ids[0]
+    if not main_path:
+        raise StepDetailHeaderError(
+            f"第 {main_line_no} 行 `主计划：` 后路径为空。{STEP_DETAIL_HEADER_USAGE_ZH}"
+        )
+    if not _is_valid_repo_rel_path(main_path):
+        raise StepDetailHeaderError(
+            f"第 {main_line_no} 行 `主计划：` 路径 {main_path!r} 无效："
+            f"只认相对本仓根目录的文件路径，不能用绝对路径、`~`、`./`、`..`、反斜杠或目录路径。"
+            f"{STEP_DETAIL_HEADER_USAGE_ZH}"
+        )
+    if not step_id:
+        raise StepDetailHeaderError(
+            f"第 {step_line_no} 行 `逻辑步骤：` 后步骤编号为空。{STEP_DETAIL_HEADER_USAGE_ZH}"
+        )
+    return StepDetailHeader(main_plan_rel_path=main_path, step_id=step_id)
+
+
+def _part1_front_end(lay: _Layout, front_end: int) -> int:
+    if lay.snapshot_idx or lay.marker_idx:
+        return front_end
+    for i in sorted(lay.headings):
+        if i >= front_end:
+            break
+        if _PART2_HEADING_RE.match(_content(lay.lines[i])):
+            return i
+    return front_end
+
+
+def _find_logical_steps_section(lay: _Layout, front_end: int) -> tuple[int, int, int] | None:
+    search_end = _part1_front_end(lay, front_end)
+    matches: list[tuple[int, int]] = []
+    for i in sorted(lay.headings):
+        if i >= search_end:
+            break
+        if _LOGICAL_STEPS_HEADING_RE.match(_content(lay.lines[i])):
+            matches.append((i, lay.headings[i]))
+    if len(matches) != 1:
+        return None
+    sec_idx, sec_level = matches[0]
+    sec_end = search_end
+    for i in sorted(lay.headings):
+        if i <= sec_idx:
+            continue
+        if i >= search_end:
+            break
+        if lay.headings[i] <= sec_level:
+            sec_end = i
+            break
+    return sec_idx + 1, sec_end, sec_level
+
+
+def _trim_step_lines(lines: list[str]) -> str:
+    end = len(lines)
+    while end > 0 and (not lines[end - 1].strip() or _HRULE_RE.match(lines[end - 1])):
+        end -= 1
+    return "\n".join(lines[:end])
+
+
+def _unique_steps(pairs: list[tuple[str, str]]) -> dict[str, str]:
+    counts: dict[str, int] = {}
+    for sid, _ in pairs:
+        counts[sid] = counts.get(sid, 0) + 1
+    return {sid: body for sid, body in pairs if counts[sid] == 1}
+
+
+def _strip_inline_emphasis(token: str) -> str:
+    s = token.strip()
+    for wrap in ("**", "__", "`"):
+        if len(s) > 2 * len(wrap) and s.startswith(wrap) and s.endswith(wrap):
+            s = s[len(wrap) : -len(wrap)].strip()
+    return s
+
+
+def _extract_steps_from_subheadings(
+    lay: _Layout, sec_start: int, sec_end: int, sub_level: int
+) -> list[tuple[str, str]]:
+    sub_indices = [i for i in sorted(lay.headings) if sec_start <= i < sec_end and lay.headings[i] == sub_level]
+    if not sub_indices:
+        return []
+    parsed: list[tuple[int, str | None]] = []
+    for idx in sub_indices:
+        title = re.sub(r"^#{2,6}\s+", "", _content(lay.lines[idx])).strip().lstrip("*").strip()
+        m = _STEP_SUBHEADING_ID_RE.match(title)
+        sid = (m.group(1) or m.group(2)) if m else None
+        parsed.append((idx, sid))
+    if not any(sid is not None for _, sid in parsed):
+        return []
+    pairs: list[tuple[str, str]] = []
+    for pos, (idx, sid) in enumerate(parsed):
+        if sid is None:
+            continue
+        stop = parsed[pos + 1][0] if pos + 1 < len(parsed) else sec_end
+        body = _trim_step_lines([_content(lay.lines[j]) for j in range(idx, stop)])
+        pairs.append((sid, body))
+    return pairs
+
+
+def _extract_steps_from_bold_headers(
+    lay: _Layout, sec_start: int, sec_end: int
+) -> list[tuple[str, str]]:
+    headers: list[tuple[int, str]] = []
+    for i in range(sec_start, sec_end):
+        if lay.in_fence[i]:
+            continue
+        m = _STEP_BOLD_HEADER_RE.match(_content(lay.lines[i]))
+        if m is not None:
+            headers.append((i, m.group(1)))
+    if not headers:
+        return []
+    pairs: list[tuple[str, str]] = []
+    for pos, (idx, sid) in enumerate(headers):
+        stop = headers[pos + 1][0] if pos + 1 < len(headers) else sec_end
+        body = _trim_step_lines([_content(lay.lines[j]) for j in range(idx, stop)])
+        pairs.append((sid, body))
+    return pairs
+
+
+def _extract_steps_from_numbered_list(
+    lay: _Layout, sec_start: int, sec_end: int
+) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    current_id: str | None = None
+    current_lines: list[str] = []
+    pending_blanks: list[str] = []
+
+    def flush() -> None:
+        nonlocal current_id, current_lines, pending_blanks
+        if current_id is not None:
+            pairs.append((current_id, _trim_step_lines(current_lines)))
+        current_id = None
+        current_lines = []
+        pending_blanks = []
+
+    for i in range(sec_start, sec_end):
+        line = _content(lay.lines[i])
+        if lay.in_fence[i]:
+            if current_id is not None:
+                current_lines.extend(pending_blanks)
+                pending_blanks = []
+                current_lines.append(line)
+            continue
+        m = _STEP_NUMBERED_ITEM_RE.match(line)
+        if m is not None:
+            flush()
+            current_id = m.group(1)
+            current_lines = [line]
+            continue
+        if current_id is None:
+            continue
+        if not line.strip():
+            pending_blanks.append(line)
+            continue
+        if _HRULE_RE.match(line) or (pending_blanks and not line[0].isspace()):
+            flush()
+            continue
+        current_lines.extend(pending_blanks)
+        pending_blanks = []
+        current_lines.append(line)
+
+    flush()
+    return pairs
+
+
+def _extract_steps_from_table(
+    lay: _Layout, sec_start: int, sec_end: int
+) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    for i in range(sec_start, max(sec_start, sec_end - 1)):
+        if lay.in_fence[i] or lay.in_fence[i + 1]:
+            continue
+        if not (_TABLE_ROW_RE.match(_content(lay.lines[i])) and _TABLE_SEP_RE.match(_content(lay.lines[i + 1]))):
+            continue
+        for j in range(i + 2, sec_end):
+            if lay.in_fence[j]:
+                break
+            row = _content(lay.lines[j])
+            if not _TABLE_ROW_RE.match(row):
+                break
+            first_cell = _strip_inline_emphasis(row.strip().strip("|").split("|", 1)[0])
+            if not first_cell:
+                continue
+            m = _TABLE_CELL_STEP_PREFIX_RE.match(first_cell)
+            sid = m.group(1) if m else first_cell
+            pairs.append((sid, row))
+        break
+    return pairs
+
+
+def extract_logical_steps(text: str) -> dict[str, str]:
+    """从主计划第 1 部分「逻辑步骤」节提取各步骤原文，返回 ``{步骤编号: 原文}``。
+
+    只在原则快照之前（或第 1 部分结束标记 / 第 2 部分标题之前）找唯一的「逻辑步骤」小节标题，
+    不把「第 1 部分：目的、方向、逻辑步骤」这类总标题当成逻辑步骤节。
+    缺失或重复出现「逻辑步骤」节时返回空字典；同一编号重复出现时不计入结果。
+    """
+    _parts, lay, (front_end, *_rest), _status = _split(text)
+    section = _find_logical_steps_section(lay, front_end)
+    if section is None:
+        return {}
+    sec_start, sec_end, sec_level = section
+    for extractor in (
+        lambda: _extract_steps_from_subheadings(lay, sec_start, sec_end, sec_level + 1),
+        lambda: _extract_steps_from_bold_headers(lay, sec_start, sec_end),
+        lambda: _extract_steps_from_numbered_list(lay, sec_start, sec_end),
+        lambda: _extract_steps_from_table(lay, sec_start, sec_end),
+    ):
+        pairs = extractor()
+        if pairs:
+            return _unique_steps(pairs)
+    return {}
+
+
+def logical_step_sha256(text: str, step_id: str) -> str | None:
+    """计算主计划第 1 部分「逻辑步骤」节中指定步骤原文的 SHA-256；找不到唯一步骤返回 ``None``。"""
+    key = str(step_id or "").strip()
+    if not key:
+        return None
+    step_text = extract_logical_steps(text).get(key)
+    if step_text is None:
+        return None
+    return hashlib.sha256(step_text.encode("utf-8")).hexdigest()
