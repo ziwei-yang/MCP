@@ -1182,6 +1182,149 @@ def _evaluate_part1_for_apply(
     return None
 
 
+@dataclass(frozen=True)
+class Part2ReviewCheck:
+    """Result of checking one plan or step detail file's latest Part 2 review against disk."""
+
+    passed: bool
+    reason_code: str | None
+    record: dict[str, Any] | None
+    current_body_sha256: str | None = None
+    reviewed_body_sha256: str | None = None
+    current_step_sha256: str | None = None
+    reviewed_step_sha256: str | None = None
+    missing_current_marker: bool = False
+
+
+def evaluate_part2_review_state(
+    conn: sqlite3.Connection,
+    *,
+    plan_repo_root: str,
+    plan_rel_path: str,
+    main_path: Path,
+    current_fp: PlanBodyFingerprint | None = None,
+    prints: PlanFingerprints | None = None,
+    use_norm_body: bool | None = None,
+    step_detail: StepDetailBinding | None = None,
+) -> Part2ReviewCheck:
+    """Shared Part 2 convergence, marker, body-fingerprint, and step-fingerprint check.
+
+    Shared by ``evaluate_plans_for_apply`` and ``plan-review status`` so apply gating
+    and status display follow the exact same rules.
+    """
+    latest_p2 = query_latest_plan_review_for_plan(conn, plan_repo_root, plan_rel_path, 2)
+    step_sha = step_detail.step_sha256 if step_detail is not None else None
+    if latest_p2 is None:
+        return Part2ReviewCheck(
+            passed=False,
+            reason_code="part2_not_reviewed",
+            record=None,
+            current_body_sha256=current_fp.sha256 if current_fp is not None else None,
+            current_step_sha256=step_sha,
+        )
+
+    rec = dict(latest_p2)
+    reviewed_sha = str(rec.get("submitted_body_sha256") or "")
+    completed_sha = str(rec.get("completed_body_sha256") or "")
+    stored_step_sha = str(rec.get("part1_sha256") or "")
+
+    if not is_plan_review_converged(rec):
+        return Part2ReviewCheck(
+            passed=False,
+            reason_code="review_not_converged",
+            record=rec,
+            current_body_sha256=current_fp.sha256 if current_fp is not None else None,
+            reviewed_body_sha256=reviewed_sha or None,
+            current_step_sha256=step_sha,
+            reviewed_step_sha256=stored_step_sha or None,
+        )
+
+    fp = current_fp
+    if fp is None:
+        if not main_path.is_file():
+            return Part2ReviewCheck(
+                passed=False,
+                reason_code="plan_file_missing",
+                record=rec,
+                reviewed_body_sha256=reviewed_sha or None,
+                current_step_sha256=step_sha,
+                reviewed_step_sha256=stored_step_sha or None,
+            )
+        fp = compute_plan_body_fingerprint(main_path)
+
+    if not fp.has_marker:
+        return Part2ReviewCheck(
+            passed=False,
+            reason_code="missing_body_marker",
+            record=rec,
+            current_body_sha256=fp.sha256,
+            reviewed_body_sha256=reviewed_sha or None,
+            current_step_sha256=step_sha,
+            reviewed_step_sha256=stored_step_sha or None,
+            missing_current_marker=True,
+        )
+
+    if not int(rec.get("submitted_has_marker") or 0) or not int(rec.get("completed_has_marker") or 0):
+        return Part2ReviewCheck(
+            passed=False,
+            reason_code="missing_body_marker",
+            record=rec,
+            current_body_sha256=fp.sha256,
+            reviewed_body_sha256=reviewed_sha or None,
+            current_step_sha256=step_sha,
+            reviewed_step_sha256=stored_step_sha or None,
+            missing_current_marker=False,
+        )
+
+    norm_prints = prints
+    if norm_prints is None:
+        should_norm = (
+            scheme_for_plan(conn, plan_repo_root, plan_rel_path, 1) == REVIEW_SCHEME_TRIPLE
+            if use_norm_body is None
+            else bool(use_norm_body)
+        )
+        if should_norm:
+            try:
+                norm_prints = compute_plan_fingerprints(main_path)
+            except (OSError, UnicodeDecodeError):
+                norm_prints = None
+
+    # 开着新审核时，只改了状态行、或者只补了一行第 1 部分结束标记的，不算改过正文：
+    # 这两样都不进 body_norm_sha256。关着时 norm_prints 是空的，照旧只比原始字节。
+    same_norm_body = norm_prints is not None and rec.get("body_norm_sha256") == norm_prints.body_norm_sha256
+    if not same_norm_body and (fp.sha256 != reviewed_sha or fp.sha256 != completed_sha):
+        return Part2ReviewCheck(
+            passed=False,
+            reason_code="body_changed_after_review",
+            record=rec,
+            current_body_sha256=fp.sha256,
+            reviewed_body_sha256=reviewed_sha or None,
+            current_step_sha256=step_sha,
+            reviewed_step_sha256=stored_step_sha or None,
+        )
+
+    if step_detail is not None and (not stored_step_sha or stored_step_sha != step_detail.step_sha256):
+        return Part2ReviewCheck(
+            passed=False,
+            reason_code="part1_step_changed_after_review",
+            record=rec,
+            current_body_sha256=fp.sha256,
+            reviewed_body_sha256=reviewed_sha or None,
+            current_step_sha256=step_detail.step_sha256,
+            reviewed_step_sha256=stored_step_sha or None,
+        )
+
+    return Part2ReviewCheck(
+        passed=True,
+        reason_code=None,
+        record=rec,
+        current_body_sha256=fp.sha256,
+        reviewed_body_sha256=reviewed_sha or None,
+        current_step_sha256=step_sha,
+        reviewed_step_sha256=stored_step_sha or None if step_detail is not None else None,
+    )
+
+
 def evaluate_plans_for_apply(
     conn: sqlite3.Connection,
     *,
@@ -1333,13 +1476,18 @@ def evaluate_plans_for_apply(
             if part1_rejection is not None:
                 return None, (part1_rejection[0], part1_rejection[1], involved)
 
-        latest_p2 = query_latest_plan_review_for_plan(
+        p2_check = evaluate_part2_review_state(
             conn,
-            ident.plan_repo_root,
-            ident.plan_rel_path,
-            2,
+            plan_repo_root=ident.plan_repo_root,
+            plan_rel_path=ident.plan_rel_path,
+            main_path=main_path,
+            current_fp=current_fp,
+            prints=prints,
+            use_norm_body=False,
+            step_detail=step_detail,
         )
-        if latest_p2 is None:
+        latest_p2 = p2_check.record
+        if p2_check.reason_code == "part2_not_reviewed" or latest_p2 is None:
             p1_row = conn.execute(
                 "SELECT status, review_task_id, review_turn_id FROM plan_reviews "
                 "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=1 "
@@ -1363,7 +1511,7 @@ def evaluate_plans_for_apply(
         plan_entry["submitted_path"] = latest_p2["submitted_path"]
         plan_entry["reviewed_body_sha256"] = latest_p2["submitted_body_sha256"]
 
-        if not is_plan_review_converged(dict(latest_p2)):
+        if p2_check.reason_code == "review_not_converged":
             msg = (
                 f"Plan {canon_label} latest Part 2 review ({latest_p2['review_task_id']} turn {latest_p2['review_turn_id']}) "
                 f"did not converge (status={latest_p2['status']}, reason={latest_p2['reason'] or 'n/a'}). "
@@ -1372,7 +1520,7 @@ def evaluate_plans_for_apply(
             )
             return None, ("review_not_converged", msg, involved)
 
-        if not int(latest_p2["submitted_has_marker"] or 0) or not int(latest_p2["completed_has_marker"] or 0):
+        if p2_check.reason_code == "missing_body_marker":
             msg = (
                 f"Plan {canon_label} latest Part 2 review ({latest_p2['review_task_id']} turn {latest_p2['review_turn_id']}) "
                 f"was recorded without the standalone body-end marker '{PLAN_BODY_END_MARKER}'. "
@@ -1382,11 +1530,7 @@ def evaluate_plans_for_apply(
             return None, ("missing_body_marker", msg, involved)
 
         reviewed_sha = str(latest_p2["submitted_body_sha256"] or "")
-        completed_sha = str(latest_p2["completed_body_sha256"] or "")
-        # 开着新审核时，只改了状态行、或者只补了一行第 1 部分结束标记的，不算改过正文：
-        # 这两样都不进 body_norm_sha256。关着时 prints 是空的，照旧只比原始字节。
-        same_norm_body = prints is not None and latest_p2.get("body_norm_sha256") == prints.body_norm_sha256
-        if not same_norm_body and (current_fp.sha256 != reviewed_sha or current_fp.sha256 != completed_sha):
+        if p2_check.reason_code == "body_changed_after_review":
             submitted_src = str(latest_p2["submitted_path"] or "")
             cause = find_matching_plan_body_edit_journal(
                 conn,
@@ -1422,7 +1566,7 @@ def evaluate_plans_for_apply(
         if step_detail is not None:
             stored_step_sha = str(latest_p2.get("part1_sha256") or "")
             plan_entry["step_detail"]["reviewed_step_sha256"] = latest_p2.get("part1_sha256")
-            if not stored_step_sha or stored_step_sha != step_detail.step_sha256:
+            if p2_check.reason_code == "part1_step_changed_after_review":
                 cause_detail = (
                     f"Logical step `{step_detail.step_id}` in main plan `{step_detail.main_plan_rel_path}` "
                     f"changed after step detail {canon_label} was reviewed "

@@ -675,23 +675,158 @@ _PART_STATE_ZH = {
     "cancelled": "最近一轮取消了",
     "plan_file_missing": "最近一轮没审成，计划文件读不出来",
     "invalid_declaration": "最近一轮没审成，送审的写法不对",
+    "part1_not_passed": "主计划第 1 部分未通过",
+    "missing_body_marker": "缺少正文结束标记",
+    "invalid_step_detail": "单步文件头无效",
 }
 
 
-def _part2_state(conn: sqlite3.Connection, root: str, rel: str) -> pr.PlanPartState:
-    """第 2 部分走两路：显示两路最近一轮的状态，和合入检查查的是同一条记录。"""
-    record = query_latest_plan_review_for_plan(conn, root, rel, 2)
-    if record is None:
+def _part2_state(
+    conn: sqlite3.Connection,
+    root: str,
+    rel: str,
+    *,
+    step_detail: pr.StepDetailBinding | None = None,
+) -> pr.PlanPartState:
+    """第 2 部分走两路：显示两路最近一轮的状态；单步文件共用合入检查的同一段判定。"""
+    if step_detail is None:
+        record = query_latest_plan_review_for_plan(conn, root, rel, 2)
+        if record is None:
+            return pr.PlanPartState(pr.PART_STATE_NOT_REVIEWED, None, "第 2 部分没有审核记录")
+        status = str(record.get("status") or "")
+        if pr.is_plan_review_converged(record):
+            state = pr.PART_STATE_PASSED
+        else:
+            state = pr.PART_STATE_NOT_PASSED if status == "not_converged" else status
+        reason = f"两路最近一轮：{record['review_task_id']} 第 {record['review_turn_id']} 轮"
+        if state != pr.PART_STATE_PASSED and record.get("reason"):
+            reason += f"，{record['reason']}"
+        return pr.PlanPartState(state, record, reason)
+
+    check = pr.evaluate_part2_review_state(
+        conn,
+        plan_repo_root=root,
+        plan_rel_path=rel,
+        main_path=pr.main_checkout_plan_path(root, rel),
+        step_detail=step_detail,
+    )
+    record = check.record
+    if check.reason_code == "part2_not_reviewed" or record is None:
         return pr.PlanPartState(pr.PART_STATE_NOT_REVIEWED, None, "第 2 部分没有审核记录")
-    status = str(record.get("status") or "")
-    if pr.is_plan_review_converged(record):
-        state = pr.PART_STATE_PASSED
-    else:
+    round_desc = f"两路最近一轮：{record['review_task_id']} 第 {record['review_turn_id']} 轮"
+    if check.passed:
+        return pr.PlanPartState(pr.PART_STATE_PASSED, record, round_desc)
+    if check.reason_code == "review_not_converged":
+        status = str(record.get("status") or "")
         state = pr.PART_STATE_NOT_PASSED if status == "not_converged" else status
-    reason = f"两路最近一轮：{record['review_task_id']} 第 {record['review_turn_id']} 轮"
-    if state != pr.PART_STATE_PASSED and record.get("reason"):
-        reason += f"，{record['reason']}"
-    return pr.PlanPartState(state, record, reason)
+        reason = f"{round_desc}，{record['reason']}" if record.get("reason") else round_desc
+        return pr.PlanPartState(state, record, reason)
+    if check.reason_code == "missing_body_marker":
+        detail = (
+            f"本步文件缺少独立的 {pr.PLAN_BODY_END_MARKER} 行"
+            if check.missing_current_marker
+            else "审核记录缺少正文结束标记"
+        )
+        return pr.PlanPartState("missing_body_marker", record, f"{round_desc}，{detail}")
+    if check.reason_code == "body_changed_after_review":
+        return pr.PlanPartState(pr.PART_STATE_CHANGED, record, f"{round_desc}，本步细节正文在审核之后改过，需重审本步")
+    if check.reason_code == "part1_step_changed_after_review":
+        if not check.reviewed_step_sha256:
+            detail = f"审核记录缺少主计划逻辑步骤 {step_detail.step_id} 的指纹，需重审本步"
+        else:
+            detail = f"主计划第 1 部分对应逻辑步骤 {step_detail.step_id} 在审核之后改过，需重审本步"
+        return pr.PlanPartState(pr.PART_STATE_CHANGED, record, f"{round_desc}，{detail}")
+    return pr.PlanPartState("plan_file_missing", record, f"{round_desc}，本步文件读不出来")
+
+
+def _part1_state_for_status(
+    conn: sqlite3.Connection,
+    root: str,
+    rel: str,
+    *,
+    plan_path: Path | None = None,
+    triple_on: bool = False,
+    pre_enable: bool = False,
+) -> pr.PlanPartState:
+    state1 = pr.query_plan_part_state(conn, root, rel, 1, plan_path=plan_path)
+    rec1 = state1.record or {}
+    if (
+        triple_on
+        and not pre_enable
+        and state1.passed
+        and not str(rec1.get("part1_sha256") or "")
+        and rec1.get("scheme") == pr.REVIEW_SCHEME_TRIPLE
+    ):
+        return pr.PlanPartState(pr.PART_STATE_CHANGED, state1.record, "第 1 部分审核记录缺少指纹，无法核对")
+    return state1
+
+
+def _resolve_unreviewed_step_target(
+    conn: sqlite3.Connection, plan: str
+) -> tuple[str, str, pr.StepDetailBinding | None, str | None] | None:
+    """库里还没有审核记录时，若传入路径指向磁盘上的单步细节文件，仍识别出来用于状态查看。"""
+    raw = str(plan or "").strip()
+    if not raw:
+        return None
+    candidate: Path | None = None
+    known_roots = sorted(
+        {
+            str(row["plan_repo_root"])
+            for row in conn.execute("SELECT DISTINCT plan_repo_root FROM plan_reviews").fetchall()
+            if row["plan_repo_root"]
+        }
+    )
+    direct = Path(raw).expanduser()
+    if direct.is_file():
+        candidate = direct.resolve()
+    elif not direct.is_absolute():
+        for known_root in known_roots:
+            probe = Path(known_root) / raw
+            if probe.is_file():
+                candidate = probe.resolve()
+                break
+    if candidate is None:
+        return None
+
+    try:
+        text = candidate.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    header_err: str | None = None
+    try:
+        header = pt.parse_step_detail_header(text)
+    except pt.StepDetailHeaderError as exc:
+        header = None
+        header_err = str(exc)
+    if header is None and header_err is None:
+        return None
+
+    root: str | None = None
+    rel: str | None = None
+    try:
+        ident = pr.resolve_plan_identity(str(candidate), base_repo_root=candidate.parent)
+        root, rel = ident.plan_repo_root, ident.plan_rel_path
+    except Exception:
+        for known_root in known_roots:
+            try:
+                rel = candidate.relative_to(Path(known_root).resolve()).as_posix()
+                root = known_root
+                break
+            except ValueError:
+                continue
+    if root is None or rel is None:
+        if header_err is not None:
+            return str(candidate.parent), candidate.name, None, header_err
+        return None
+    if header_err is not None:
+        return root, rel, None, header_err
+    try:
+        step_detail = pr.resolve_step_detail(candidate, plan_repo_root=root, plan_part=2)
+    except pr.StepDetailError as exc:
+        return root, rel, None, str(exc)
+    if step_detail is None:
+        return None
+    return root, rel, step_detail, None
 
 
 def _parent_gone(conn: sqlite3.Connection, review: Mapping[str, Any], now: float, minutes: float) -> bool:
@@ -776,60 +911,149 @@ def status_overview(
                 if _plan_matches(str(plan), str(row["plan_repo_root"]), str(row["plan_rel_path"]))
             }
         )
+        targets: list[tuple[str, str, pr.StepDetailBinding | None, str | None]] = []
+        if idents:
+            for root, rel in idents:
+                step_detail: pr.StepDetailBinding | None = None
+                step_err: str | None = None
+                try:
+                    step_detail = pr.resolve_step_detail(
+                        pr.main_checkout_plan_path(root, rel),
+                        plan_repo_root=root,
+                        plan_part=2,
+                    )
+                except pr.StepDetailError as exc:
+                    step_err = str(exc)
+                targets.append((root, rel, step_detail, step_err))
+        else:
+            unreviewed = _resolve_unreviewed_step_target(conn, str(plan))
+            if unreviewed is not None:
+                targets.append(unreviewed)
+
         triple_on = _is_triple(conn)
-        for root, rel in idents:
+
+        def _append_part(
+            p_root: str,
+            p_rel: str,
+            part: int,
+            state: pr.PlanPartState,
+            *,
+            label: str,
+            pre_enable_part1: bool = False,
+            step_meta: dict[str, str] | None = None,
+        ) -> None:
+            record = state.record or {}
+            findings = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT f.id, f.rule_id, f.plan_quote, f.reason, f.status, f.review_id FROM plan_findings f"
+                    " JOIN plan_reviews r ON r.id = f.review_id WHERE r.plan_repo_root=? AND r.plan_rel_path=?"
+                    " AND r.plan_part=? AND f.must_fix=1 AND f.status IN (?, ?) AND f.review_id=? ORDER BY f.id",
+                    (p_root, p_rel, part, FINDING_STATUS_OPEN, FINDING_STATUS_TO_USER, int(record.get("id") or 0)),
+                ).fetchall()
+            ]
+            objections = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT o.id, o.finding_id, o.status FROM plan_objections o JOIN plan_findings f"
+                    " ON f.id = o.finding_id JOIN plan_reviews r ON r.id = f.review_id WHERE r.plan_repo_root=?"
+                    " AND r.plan_rel_path=? AND r.plan_part=? AND o.status IN (?, ?) ORDER BY o.id",
+                    (p_root, p_rel, part, pr.OBJECTION_STATUS_PENDING, pr.OBJECTION_STATUS_TO_USER),
+                ).fetchall()
+            ]
+            part_entry: dict[str, Any] = {
+                "plan_repo_root": p_root,
+                "plan_rel_path": p_rel,
+                "part": part,
+                "state": state.state,
+                "reason": state.reason,
+                "verdict_review_id": record.get("id"),
+                "verdict_status": record.get("status"),
+                "open_findings": findings,
+                "pending_objections": objections,
+            }
+            if pre_enable_part1:
+                part_entry["pre_enable_in_flight"] = True
+            if step_meta is not None:
+                part_entry["step_detail"] = step_meta
+            parts.append(part_entry)
+            if pre_enable_part1:
+                lines.append(
+                    f"{label}：{_PART_STATE_ZH.get(state.state, state.state)}"
+                    f"（{state.reason}；启用前已在做，照旧放行）"
+                )
+            else:
+                lines.append(f"{label}：{_PART_STATE_ZH.get(state.state, state.state)}（{state.reason}）")
+            for f in findings:
+                mark = "交使用者" if f["status"] == FINDING_STATUS_TO_USER else "未处理"
+                rule = f"第 {f['rule_id']} 条" if f["rule_id"] is not None else "没有编号"
+                lines.append(f"  问题 #{f['id']}（{rule}，{mark}）：{str(f['plan_quote'] or f['reason'] or '')[:80]}")
+            for o in objections:
+                lines.append(
+                    f"  问题 #{o['finding_id']} 的异议：等使用者定（可用 plan-review decide 登记）。"
+                )
+
+        for root, rel, step_detail, step_err in targets:
+            if step_err is not None:
+                latest_p2 = query_latest_plan_review_for_plan(conn, root, rel, 2)
+                _append_part(
+                    root,
+                    rel,
+                    2,
+                    pr.PlanPartState("invalid_step_detail", latest_p2, step_err),
+                    label=f"{rel} 第 2 部分",
+                )
+                continue
+            if step_detail is not None:
+                main_root = step_detail.main_plan_repo_root
+                main_rel = step_detail.main_plan_rel_path
+                main_pre_enable = triple_on and pr.is_pre_enable_in_flight_plan(conn, main_root, main_rel)
+                state1 = _part1_state_for_status(
+                    conn,
+                    main_root,
+                    main_rel,
+                    plan_path=Path(step_detail.main_plan_path),
+                    triple_on=triple_on,
+                    pre_enable=main_pre_enable,
+                )
+                _append_part(
+                    main_root,
+                    main_rel,
+                    1,
+                    state1,
+                    label=f"主计划 {main_rel} 第 1 部分",
+                    pre_enable_part1=main_pre_enable,
+                )
+                state2 = _part2_state(conn, root, rel, step_detail=step_detail)
+                _append_part(
+                    root,
+                    rel,
+                    2,
+                    state2,
+                    label=f"{rel}（步骤 {step_detail.step_id}）第 2 部分",
+                    step_meta={
+                        "main_plan_repo_root": main_root,
+                        "main_plan_rel_path": main_rel,
+                        "step_id": step_detail.step_id,
+                    },
+                )
+                continue
+
             pre_enable = triple_on and pr.is_pre_enable_in_flight_plan(conn, root, rel)
             for part in (1, 2):
-                state = pr.query_plan_part_state(conn, root, rel, 1) if part == 1 else _part2_state(conn, root, rel)
-                record = state.record or {}
-                findings = [
-                    dict(row)
-                    for row in conn.execute(
-                        "SELECT f.id, f.rule_id, f.plan_quote, f.reason, f.status, f.review_id FROM plan_findings f"
-                        " JOIN plan_reviews r ON r.id = f.review_id WHERE r.plan_repo_root=? AND r.plan_rel_path=?"
-                        " AND r.plan_part=? AND f.must_fix=1 AND f.status IN (?, ?) AND f.review_id=? ORDER BY f.id",
-                        (root, rel, part, FINDING_STATUS_OPEN, FINDING_STATUS_TO_USER, int(record.get("id") or 0)),
-                    ).fetchall()
-                ]
-                objections = [
-                    dict(row)
-                    for row in conn.execute(
-                        "SELECT o.id, o.finding_id, o.status FROM plan_objections o JOIN plan_findings f"
-                        " ON f.id = o.finding_id JOIN plan_reviews r ON r.id = f.review_id WHERE r.plan_repo_root=?"
-                        " AND r.plan_rel_path=? AND r.plan_part=? AND o.status IN (?, ?) ORDER BY o.id",
-                        (root, rel, part, pr.OBJECTION_STATUS_PENDING, pr.OBJECTION_STATUS_TO_USER),
-                    ).fetchall()
-                ]
-                pre_enable_part1 = part == 1 and pre_enable
-                part_entry: dict[str, Any] = {
-                    "plan_repo_root": root,
-                    "plan_rel_path": rel,
-                    "part": part,
-                    "state": state.state,
-                    "reason": state.reason,
-                    "verdict_review_id": record.get("id"),
-                    "verdict_status": record.get("status"),
-                    "open_findings": findings,
-                    "pending_objections": objections,
-                }
-                if pre_enable_part1:
-                    part_entry["pre_enable_in_flight"] = True
-                parts.append(part_entry)
-                if pre_enable_part1:
-                    lines.append(
-                        f"{rel} 第 {part} 部分：{_PART_STATE_ZH.get(state.state, state.state)}"
-                        f"（{state.reason}；启用前已在做，照旧放行）"
-                    )
-                else:
-                    lines.append(f"{rel} 第 {part} 部分：{_PART_STATE_ZH.get(state.state, state.state)}（{state.reason}）")
-                for f in findings:
-                    mark = "交使用者" if f["status"] == FINDING_STATUS_TO_USER else "未处理"
-                    rule = f"第 {f['rule_id']} 条" if f["rule_id"] is not None else "没有编号"
-                    lines.append(f"  问题 #{f['id']}（{rule}，{mark}）：{str(f['plan_quote'] or f['reason'] or '')[:80]}")
-                for o in objections:
-                    lines.append(
-                        f"  问题 #{o['finding_id']} 的异议：等使用者定（可用 plan-review decide 登记）。"
-                    )
+                state = (
+                    pr.query_plan_part_state(conn, root, rel, 1)
+                    if part == 1
+                    else _part2_state(conn, root, rel)
+                )
+                _append_part(
+                    root,
+                    rel,
+                    part,
+                    state,
+                    label=f"{rel} 第 {part} 部分",
+                    pre_enable_part1=(part == 1 and pre_enable),
+                )
     return {"reviews": reviews, "running": running, "stale": stale, "parts": parts, "lines": lines}
 
 

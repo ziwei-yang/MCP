@@ -301,6 +301,19 @@ def test_documented_plan_markers_match_code() -> None:
         assert marker_seen, f"{doc}: 还没写第 1 部分结束标记"
 
 
+def test_documented_step_detail_header_matches_code() -> None:
+    """文档里教的单步细节文件两行头，照着填真实值程序要认（T35d）。"""
+    for doc in DOCS:
+        text = (REPO / doc).read_text(encoding="utf-8")
+        assert "主计划：" in text and "逻辑步骤：" in text, f"{doc}: 还没写单步细节文件的两行头写法"
+        assert "plan-review status --plan <单步文件路径>" in text, f"{doc}: 还没写单步状态查看用法"
+    sample = "主计划：wip/demo/plan.md\n逻辑步骤：1\n"
+    header = plan_text.parse_step_detail_header(sample)
+    assert header is not None
+    assert header.main_plan_rel_path == "wip/demo/plan.md"
+    assert header.step_id == "1"
+
+
 def _walk_command_paths(
     parser: argparse.ArgumentParser, prefix: tuple[str, ...] = ()
 ) -> Iterator[tuple[str, ...]]:

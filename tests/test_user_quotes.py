@@ -833,3 +833,265 @@ def test_status_marks_pre_enable_in_flight_plan_even_after_precheck_rejection(
     _insert_review(sc.db, str(sc.repo), part=1, status="not_converged", created_at=sc.t0 + 70.0)
     out_after_verdict = _cli_status(sc, monkeypatch, "--plan", str(sc.plan))
     assert "启用前已在做，照旧放行" not in out_after_verdict
+
+
+# ---------------------------------------------------------------------------
+# T35d：单步细节文件状态查看（plan-review status --plan <单步文件>）
+# ---------------------------------------------------------------------------
+
+STEP_MAIN_REL = "wip/sample/plan.md"
+STEP1_REL = "wip/sample/plan_steps/step1.md"
+STEP2_REL = "wip/sample/plan_steps/step2.md"
+
+
+def _make_step_main_text(step1_body: str = "输入原始报文，输出结构化记录。", step2_body: str = "输入结构化记录，输出汇总结果。") -> str:
+    return (
+        "# 样例主计划\n\n"
+        "状态：第 1 部分已通过。\n\n"
+        "## 第 1 部分：目的、方向、逻辑步骤\n\n"
+        "### 目的\n\n"
+        "把技术细节按逻辑步骤拆开。\n\n"
+        "### 逻辑步骤\n\n"
+        f"1. **解析步骤。** {step1_body}\n"
+        f"2. **汇总步骤。** {step2_body}\n\n"
+        "### 本计划原则快照\n\n"
+        "- P36：一步一份细节。\n"
+        f"{pt.PART1_END_MARKER}\n"
+    )
+
+
+def _make_step_detail_text(step_id: str, detail: str, *, include_marker: bool = True) -> str:
+    marker_block = f"\n{pr.PLAN_BODY_END_MARKER}\n" if include_marker else "\n"
+    return (
+        f"# 步骤 {step_id} 技术细节\n\n"
+        f"主计划：{STEP_MAIN_REL}\n"
+        f"逻辑步骤：{step_id}\n\n"
+        f"- 做什么：{detail}\n"
+        f"{marker_block}"
+    )
+
+
+def _init_git_repo(repo: Path) -> None:
+    import subprocess
+
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+
+
+def _record_part1_passed(db: BrokerDB, repo: Path, main_path: Path, *, created_at: float) -> dict[str, Any]:
+    part1_sha, body_norm_sha = pr.fingerprints_to_store(main_path)
+    fp = pr.compute_plan_body_fingerprint(main_path)
+    row = _insert_review(db, str(repo), rel=STEP_MAIN_REL, part=1, status="converged", created_at=created_at)
+    with db.immediate() as conn:
+        conn.execute(
+            "UPDATE plan_reviews SET submitted_body_sha256=?, completed_body_sha256=?, "
+            "submitted_has_marker=?, completed_has_marker=?, part1_sha256=?, body_norm_sha256=? WHERE id=?",
+            (fp.sha256, fp.sha256, int(fp.has_marker), int(fp.has_marker), part1_sha, body_norm_sha, row["id"]),
+        )
+    return row
+
+
+def _record_step_part2(
+    db: BrokerDB,
+    repo: Path,
+    step_rel: str,
+    step_path: Path,
+    *,
+    status: str = "converged",
+    created_at: float,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    binding = pr.build_plan_review_binding(str(step_path), 2, base_repo_root=repo)
+    row = _insert_review(db, str(repo), rel=step_rel, part=2, status=status, created_at=created_at)
+    with db.immediate() as conn:
+        conn.execute(
+            "UPDATE plan_reviews SET scheme='legacy', review_mode='dual', counts_round=NULL, "
+            "submitted_body_sha256=?, completed_body_sha256=?, submitted_has_marker=?, completed_has_marker=?, "
+            "part1_sha256=?, body_norm_sha256=?, converged=?, reason=? WHERE id=?",
+            (
+                binding.body_sha256,
+                binding.body_sha256,
+                int(binding.has_marker),
+                int(binding.has_marker),
+                binding.part1_sha256,
+                binding.body_norm_sha256,
+                1 if status == "converged" else 0,
+                reason,
+                row["id"],
+            ),
+        )
+    return row
+
+
+def _step_scene(tmp_path: Path) -> SimpleNamespace:
+    db = BrokerDB(tmp_path / "state.db")
+    _enable_triple(db, enabled=True)
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    main_path = repo / STEP_MAIN_REL
+    main_path.parent.mkdir(parents=True, exist_ok=True)
+    main_path.write_text(_make_step_main_text(), encoding="utf-8")
+    step1_path = repo / STEP1_REL
+    step2_path = repo / STEP2_REL
+    step1_path.parent.mkdir(parents=True, exist_ok=True)
+    step1_path.write_text(_make_step_detail_text("1", "解析原始报文并校验字段。"), encoding="utf-8")
+    step2_path.write_text(_make_step_detail_text("2", "按分组汇总并输出统计。"), encoding="utf-8")
+    t0 = 1_700_000_000.0
+    return SimpleNamespace(
+        tmp=tmp_path,
+        db=db,
+        repo=repo,
+        main_path=main_path,
+        step1_path=step1_path,
+        step2_path=step2_path,
+        t0=t0,
+        now=t0 + 200.0,
+    )
+
+
+def test_status_step_detail_unreviewed_passed_and_main_part1_states(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """plan-review status --plan <单步文件> 能看到本步过没过和主计划第 1 部分状态；查主计划行为不变。"""
+    sc = _step_scene(tmp_path)
+    _record_part1_passed(sc.db, sc.repo, sc.main_path, created_at=sc.t0 + 10.0)
+
+    # 单步文件尚未审过，仍能看到主计划第 1 部分已通过、本步没审过。
+    out_unrev = _cli_status(sc, monkeypatch, "--plan", str(sc.step1_path))
+    assert f"主计划 {STEP_MAIN_REL} 第 1 部分：通过" in out_unrev
+    assert f"{STEP1_REL}（步骤 1）第 2 部分：没审过" in out_unrev
+
+    # 单步文件两路通过后，用绝对路径和相对路径查都能看到通过，且与 evaluate_plans_for_apply 一致。
+    _record_step_part2(sc.db, sc.repo, STEP1_REL, sc.step1_path, status="converged", created_at=sc.t0 + 20.0)
+    out_abs = _cli_status(sc, monkeypatch, "--plan", str(sc.step1_path))
+    out_rel = _cli_status(sc, monkeypatch, "--plan", STEP1_REL)
+    for out in (out_abs, out_rel):
+        assert f"主计划 {STEP_MAIN_REL} 第 1 部分：通过" in out
+        assert f"{STEP1_REL}（步骤 1）第 2 部分：通过" in out
+
+    with sc.db.readonly() as conn:
+        validated, rejection = pr.evaluate_plans_for_apply(
+            conn, repo_root=sc.repo, plan_paths=[STEP1_REL], code_files=["src/a.py"]
+        )
+    assert rejection is None and validated is not None
+
+    # 查主计划本身：行为不变（不把主计划当单步文件）。
+    out_main = _cli_status(sc, monkeypatch, "--plan", str(sc.main_path))
+    assert f"{STEP_MAIN_REL} 第 1 部分：通过" in out_main
+    assert f"{STEP_MAIN_REL} 第 2 部分：没审过" in out_main
+    assert "步骤 1" not in out_main
+
+    # 主计划第 1 部分没通过时，单步状态也要如实显示主计划第 1 部分没通过。
+    bad_p1 = _insert_review(sc.db, str(sc.repo), rel=STEP_MAIN_REL, part=1, status="not_converged", created_at=sc.t0 + 30.0)
+    _insert_finding(sc.db, bad_p1["id"], created_at=sc.t0 + 30.0)
+    out_p1_bad = _cli_status(sc, monkeypatch, "--plan", str(sc.step1_path))
+    assert f"主计划 {STEP_MAIN_REL} 第 1 部分：没通过" in out_p1_bad
+    assert f"{STEP1_REL}（步骤 1）第 2 部分：通过" in out_p1_bad
+
+    # 只读核对：status_overview 不改库。
+    before = _dump_db(sc.db)
+    with sc.db.readonly() as conn:
+        uq.status_overview(conn, plan=str(sc.step1_path), now=sc.now)
+    assert _dump_db(sc.db) == before
+
+
+def test_status_step_detail_detects_body_change_step_change_and_empty_step_sha(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """本步正文改过、主计划对应逻辑步骤改过或 part1_sha256 为空时，状态显示内容变过，与合入检查一致。"""
+    sc = _step_scene(tmp_path)
+    _record_part1_passed(sc.db, sc.repo, sc.main_path, created_at=sc.t0 + 10.0)
+    _record_step_part2(sc.db, sc.repo, STEP1_REL, sc.step1_path, status="converged", created_at=sc.t0 + 20.0)
+    p2_step2 = _record_step_part2(sc.db, sc.repo, STEP2_REL, sc.step2_path, status="converged", created_at=sc.t0 + 25.0)
+
+    # 1. 只改步骤 1 细节正文 -> 步骤 1 显示内容变过，步骤 2 仍通过。
+    original_step1 = sc.step1_path.read_text(encoding="utf-8")
+    sc.step1_path.write_text(_make_step_detail_text("1", "改了步骤 1 的实现细节。"), encoding="utf-8")
+    out_s1_body = _cli_status(sc, monkeypatch, "--plan", str(sc.step1_path))
+    assert f"{STEP1_REL}（步骤 1）第 2 部分：内容变过" in out_s1_body and "本步细节正文" in out_s1_body
+    out_s2_ok = _cli_status(sc, monkeypatch, "--plan", str(sc.step2_path))
+    assert f"{STEP2_REL}（步骤 2）第 2 部分：通过" in out_s2_ok
+
+    with sc.db.readonly() as conn:
+        _, rej_body = pr.evaluate_plans_for_apply(
+            conn, repo_root=sc.repo, plan_paths=[STEP1_REL], code_files=["src/a.py"]
+        )
+    assert rej_body is not None and rej_body[0] == "body_changed_after_review"
+
+    # 恢复步骤 1 正文后，修改主计划第 1 部分里步骤 1 的文字并重过第 1 部分 -> 只步骤 1 失效，步骤 2 定住。
+    sc.step1_path.write_text(original_step1, encoding="utf-8")
+    sc.main_path.write_text(_make_step_main_text(step1_body="输入原始报文，输出带时间戳的结构化记录。"), encoding="utf-8")
+    _record_part1_passed(sc.db, sc.repo, sc.main_path, created_at=sc.t0 + 40.0)
+
+    out_s1_step = _cli_status(sc, monkeypatch, "--plan", str(sc.step1_path))
+    assert f"主计划 {STEP_MAIN_REL} 第 1 部分：通过" in out_s1_step
+    assert f"{STEP1_REL}（步骤 1）第 2 部分：内容变过" in out_s1_step and "对应逻辑步骤 1" in out_s1_step
+    out_s2_still = _cli_status(sc, monkeypatch, "--plan", str(sc.step2_path))
+    assert f"{STEP2_REL}（步骤 2）第 2 部分：通过" in out_s2_still
+
+    with sc.db.readonly() as conn:
+        _, rej_s1 = pr.evaluate_plans_for_apply(
+            conn, repo_root=sc.repo, plan_paths=[STEP1_REL], code_files=["src/a.py"]
+        )
+        val_s2, rej_s2 = pr.evaluate_plans_for_apply(
+            conn, repo_root=sc.repo, plan_paths=[STEP2_REL], code_files=["src/a.py"]
+        )
+    assert rej_s1 is not None and rej_s1[0] == "part1_step_changed_after_review"
+    assert rej_s2 is None and val_s2 is not None
+
+    # 3. part1_sha256 为空按不一致处理，状态显示内容变过。
+    with sc.db.immediate() as conn:
+        conn.execute("UPDATE plan_reviews SET part1_sha256=NULL WHERE id=?", (p2_step2["id"],))
+    out_s2_null = _cli_status(sc, monkeypatch, "--plan", str(sc.step2_path))
+    assert f"{STEP2_REL}（步骤 2）第 2 部分：内容变过" in out_s2_null and "缺少主计划逻辑步骤 2 的指纹" in out_s2_null
+    with sc.db.readonly() as conn:
+        _, rej_null = pr.evaluate_plans_for_apply(
+            conn, repo_root=sc.repo, plan_paths=[STEP2_REL], code_files=["src/a.py"]
+        )
+    assert rej_null is not None and rej_null[0] == "part1_step_changed_after_review"
+
+
+def test_status_step_detail_invalid_header_missing_marker_not_converged_and_pre_enable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """单步头无效、缺结束标记、第 2 部分未收敛、以及主计划启用前已在途的场景都与合入判定一致。"""
+    sc = _step_scene(tmp_path)
+    # 主计划启用前已在途（未审第 1 部分、启用前已有记录）。
+    with sc.db.immediate() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO runtime_flags(key, value, updated_at) VALUES (?, ?, ?)",
+            (PLAN_GATE_REVIEW_SCHEME_FLAG_KEY, pr.REVIEW_SCHEME_TRIPLE, sc.t0 + 50.0),
+        )
+    _insert_review(sc.db, str(sc.repo), rel=STEP_MAIN_REL, part=2, status="converged", created_at=sc.t0 + 10.0)
+    with sc.db.immediate() as conn:
+        conn.execute("UPDATE plan_reviews SET scheme='legacy', review_mode='dual', counts_round=NULL")
+
+    _record_step_part2(
+        sc.db, sc.repo, STEP1_REL, sc.step1_path, status="not_converged", created_at=sc.t0 + 60.0, reason="还剩 1 个 P1"
+    )
+    out_nc = _cli_status(sc, monkeypatch, "--plan", str(sc.step1_path))
+    assert f"主计划 {STEP_MAIN_REL} 第 1 部分：没审过" in out_nc and "启用前已在做，照旧放行" in out_nc
+    assert f"{STEP1_REL}（步骤 1）第 2 部分：没通过" in out_nc and "还剩 1 个 P1" in out_nc
+
+    # 审过后删掉正文结束标记 -> 报缺少正文结束标记，与合入检查一致。
+    _record_step_part2(sc.db, sc.repo, STEP1_REL, sc.step1_path, status="converged", created_at=sc.t0 + 70.0)
+    sc.step1_path.write_text(_make_step_detail_text("1", "解析原始报文并校验字段。", include_marker=False), encoding="utf-8")
+    out_no_marker = _cli_status(sc, monkeypatch, "--plan", str(sc.step1_path))
+    assert f"{STEP1_REL}（步骤 1）第 2 部分：缺少正文结束标记" in out_no_marker
+    with sc.db.readonly() as conn:
+        _, rej_marker = pr.evaluate_plans_for_apply(
+            conn, repo_root=sc.repo, plan_paths=[STEP1_REL], code_files=["src/a.py"]
+        )
+    assert rej_marker is not None and rej_marker[0] == "missing_body_marker"
+
+    # 单步头无效（找不到步骤 99）-> 报单步文件头无效，与合入检查一致。
+    bad_step_path = sc.repo / "wip/sample/plan_steps/bad.md"
+    bad_step_path.write_text(_make_step_detail_text("99", "不存在的步骤。"), encoding="utf-8")
+    out_bad = _cli_status(sc, monkeypatch, "--plan", str(bad_step_path))
+    assert "单步文件头无效" in out_bad and "99" in out_bad
+    with sc.db.readonly() as conn:
+        _, rej_bad = pr.evaluate_plans_for_apply(
+            conn, repo_root=sc.repo, plan_paths=[str(bad_step_path)], code_files=["src/a.py"]
+        )
+    assert rej_bad is not None and rej_bad[0] == "invalid_step_detail"
+
