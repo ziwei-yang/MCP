@@ -1861,47 +1861,59 @@ def test_two_consecutive_incomplete_rounds_reuse_both_forward_lanes(
 # ---------------------------------------------------------------------------
 
 
-def test_failing_count_from_reason_reads_the_count_in_the_notice() -> None:
-    """通知里已经在数的那个数（「还有必须改的问题没改（N 条）」）就是趋势用的数。"""
+def test_round_failing_count_is_none_when_the_count_cannot_be_told() -> None:
+    """条数算不出来（缺一路、计划文件在审核期间改过）就是 None，不是 0（第十二节）。"""
+    from agent_broker import plan_lanes as pl
     from agent_broker import plan_triple as ptr
 
-    assert ptr.failing_count_from_reason("没通过：还有必须改的问题没改（38 条）") == 38
-    assert ptr.failing_count_from_reason("没通过：还有必须改的问题没改（11 条）；还有异议没定（1 条）") == 12
-    # 挡的原因里没有条数（文件在审核期间改过）→ 看不出来。
-    assert ptr.failing_count_from_reason("没通过：计划文件在审核期间改过") is None
-    # 通过了的轮次没有条数。
-    assert ptr.failing_count_from_reason("多路正反审核都跑完，没有必须改的问题挡着") is None
-    assert ptr.failing_count_from_reason("") is None
+    items = (
+        pl.FindingJudgment(
+            finding_id=1,
+            row=pl.ROW_NEW_REPORT,
+            status="open",
+            blocks=True,
+            code=pl.BLOCK_CODE_MUST_FIX,
+            reason=pl.BLOCK_REASON_MUST_FIX,
+        ),
+    )
+    normal = pl.RoundJudgment(False, (pl.BLOCK_CODE_MUST_FIX,), "没通过", items, failing=1)
+    assert ptr.round_failing_count(normal) == 1
+    # 这一轮没判出结果（必跑的路没凑齐）→ 条数算不出来。
+    assert ptr.round_failing_count(None) is None
+    # 挡着的东西里有不带条数的两种 → 条数也算不出来。
+    changed = pl.RoundJudgment(
+        False, (pl.BLOCK_CODE_FILE,), "没通过：计划文件在审核期间改过", items, failing=1
+    )
+    assert ptr.round_failing_count(changed) is None
+    lane = pl.RoundJudgment(
+        False, (pl.BLOCK_CODE_LANE,), "没通过：有一路的回答没通过核对（1 路）", items, failing=1
+    )
+    assert ptr.round_failing_count(lane) is None
 
 
-def test_trend_from_rows_compares_with_the_previous_round() -> None:
+def test_trend_from_counts_compares_with_the_previous_round() -> None:
     """第 3 轮起：这一轮的条数比上一轮少就是还在收敛；没有变少就停下。"""
     from agent_broker import plan_triple as ptr
 
-    def _row(no: int, reason: str) -> dict[str, Any]:
-        return {"round_no": no, "reason": reason}
-
     # 线上已有记录：38、11、3、1 → 一路接着审；下一轮 7 → 停下。
-    rows = [
-        _row(1, "没通过：还有必须改的问题没改（38 条）"),
-        _row(2, "没通过：还有必须改的问题没改（11 条）"),
-        _row(3, "没通过：还有必须改的问题没改（3 条）"),
-        _row(4, "没通过：还有必须改的问题没改（1 条）"),
-    ]
-    trend = ptr.trend_from_rows(rows, round_no=5, current_count=7)
+    history = [(1, 38), (2, 11), (3, 3), (4, 1)]
+    trend = ptr.trend_from_counts(history, round_no=5, current_count=7)
     assert trend.previous == 1 and trend.current == 7
     assert trend.converging is False
     assert trend.history_zh() == "第 1 轮 38 条、第 2 轮 11 条、第 3 轮 3 条、第 4 轮 1 条、第 5 轮 7 条"
 
-    trend_ok = ptr.trend_from_rows(rows[:3], round_no=4, current_count=1)
+    trend_ok = ptr.trend_from_counts(history[:3], round_no=4, current_count=1)
     assert trend_ok.converging is True
 
-    # 上一轮的条数看不出来（老记录挡的原因里没有条数）→ 没法说还在收敛。
-    trend_unknown = ptr.trend_from_rows(
-        [_row(2, "没通过：计划文件在审核期间改过")], round_no=3, current_count=1
-    )
+    # 上一轮的条数算不出来 → 没法说还在收敛，照停下找使用者。
+    trend_unknown = ptr.trend_from_counts([(2, None)], round_no=3, current_count=1)
     assert trend_unknown.previous is None
     assert trend_unknown.converging is False
+
+    # 这一轮的条数算不出来（例如只因为文件在审核期间变了而失败）→ 也照停下找使用者。
+    trend_no_current = ptr.trend_from_counts([(2, 3)], round_no=3, current_count=None)
+    assert trend_no_current.current is None
+    assert trend_no_current.converging is False
 
 
 def test_failing_count_counts_the_blocking_items() -> None:

@@ -2825,6 +2825,72 @@ def test_p33_after_continue_converging_keeps_going_without_asking_again(world: W
     assert "没有变少" in str(r5.row["user_notice"])
 
 
+def test_p33_previous_round_count_is_recomputed_with_the_same_counting_rule(world: World) -> None:
+    """上一轮的条数也按去重后的数法从库里存的意见重算，不读旧理由里的总数。
+
+    旧记录里那个数是按行数写的：同一个问题被两路各报一次，旧口径写 2 条，
+    去重以后只算 1 条。前后两轮用同一种数法比：第 3 轮时上一轮是 1 条、这一轮也是 1 条，
+    持平就停下找使用者（照旧理由里的 2 条会误判成还在收敛）。
+    """
+    w = world
+    w.enable_triple(with_checkers=True)
+    sentences = [f"第 {i} 句话写的是这一步要做什么。" for i in range(1, 6)]
+    w.write_plan(plan_text(purpose=tuple(sentences)))
+
+    # 第 1 轮：一条问题。
+    w.script = Script(findings={"forward1": [_trend_p1(sentences[0], 1)]})
+    r1 = w.submit(1)
+    assert (r1.row["status"], r1.row["round_no"]) == ("not_converged", 1)
+
+    # 第 2 轮：同一个问题被两路各报一次 → 去重以后只算 1 条。
+    same = _trend_p1(sentences[0], 1)
+    w.script = Script(findings={"forward1": [same], "forward2": [dict(same)]})
+    r2 = w.submit(1)
+    assert (r2.row["status"], r2.row["round_no"]) == ("not_converged", 2)
+    assert "（1 条）" in str(r2.row["reason"])
+
+    # 把这一轮记下的理由改成旧口径（按行数写的 2 条），模拟旧记录。
+    with w.db.immediate() as conn:
+        conn.execute(
+            "UPDATE plan_reviews SET reason=? WHERE id=?",
+            ("没通过：还有必须改的问题没改（2 条）", r2.review_id),
+        )
+
+    # 第 3 轮：还是一条问题。上一轮按同一数法重算是 1 条，这一轮也是 1 条 → 持平 → 停下。
+    w.script = Script(findings={"forward1": [_trend_p1(sentences[0], 1)]})
+    r3 = w.submit(1)
+    assert (r3.row["status"], r3.row["round_no"]) == ("needs_user", 3)
+    assert "没有变少" in str(r3.row["user_notice"])
+    assert "第 2 轮 1 条" in str(r3.row["user_notice"])
+
+
+def test_p33_round_with_file_changed_stops_instead_of_counting_zero(world: World) -> None:
+    """这一轮只因为计划文件在审核期间改过而失败：条数算不出来，照停下找使用者。
+
+    不把它当成 0 条：0 比上一轮少，会被误判成还在收敛。
+    """
+    w = world
+    w.enable_triple(with_checkers=True)
+    sentences = [f"第 {i} 句话写的是这一步要做什么。" for i in range(1, 6)]
+    w.write_plan(plan_text(purpose=tuple(sentences)))
+
+    w.script = Script(findings={"forward1": [_trend_p1(sentences[0], 1)]})
+    assert w.submit(1).row["status"] == "not_converged"
+    assert w.submit(1).row["status"] == "not_converged"
+
+    # 第 3 轮：审核期间把计划文件改了 → 这一轮的条数算不出来（这一轮本身没有挡着的问题）。
+    def _change(cur: Any) -> None:
+        w.write_plan(
+            plan_text(purpose=tuple(sentences + ["第 6 句话写的是这一步要做什么。"]))
+        )
+
+    w.script = Script(on_lane_reply=_change)
+    r3 = w.submit(1)
+    assert r3.row["round_no"] == 3, r3.row
+    assert r3.row["status"] == "needs_user", (r3.row["status"], r3.row["reason"])
+    assert "计划文件在审核期间改过" in str(r3.row["reason"])
+
+
 def test_s11_same_place_reuses_decision_without_recheck(world: World) -> None:
     """已成立的 P0、P1 同一处换个说法再报：程序直接沿用原决定并写通知；
     「一处」含所在小节：同一句在别的小节算另一处。"""

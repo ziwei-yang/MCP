@@ -24,13 +24,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import signal
 import subprocess
 import sys
 import time
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from agent_broker import plan_lanes as pl
 from agent_broker import plan_review as pr
@@ -1170,7 +1169,8 @@ def open_findings(service: Any, review_id: int, judgment: pl.RoundJudgment) -> l
 
 # 收敛趋势（P33）：这一轮没通过的条数就是通知里已经在数的那个数
 # （「还有必须改的问题没改（N 条）」那一类），别处不再另数一套。
-_COUNT_IN_REASON = re.compile(r"（(\d+) 条）")
+# 前后两轮用同一种数法比：上一轮的条数也从库里存的意见按同一数法重算，
+# 不读旧理由里的总数（旧理由里那个数是按行数写的，两种数法混着比会判错趋势）。
 
 
 def failing_count(judgment: pl.RoundJudgment | None) -> int:
@@ -1182,15 +1182,17 @@ def failing_count(judgment: pl.RoundJudgment | None) -> int:
     return sum(1 for item in judgment.items if item.blocks)
 
 
-def failing_count_from_reason(reason: str | None) -> int | None:
-    """从这一轮记下的理由里数出没通过的条数；数不出来就返回 None（看不出来）。"""
-    text = str(reason or "")
-    if not text.startswith("没通过"):
+def round_failing_count(judgment: pl.RoundJudgment | None) -> int | None:
+    """这一轮挡着的条数；条数算不出来就返回 None（第十二节：算不出来就照停下找使用者）。
+
+    算不出来的两种：这一轮没判出结果（必跑的路没凑齐、计划文件在审核期间改过），
+    或者这一轮挡着的东西里有不带条数的两种（有一路没通过核对、计划文件在审核期间改过）。
+    """
+    if judgment is None:
         return None
-    counts = [int(m) for m in _COUNT_IN_REASON.findall(text)]
-    if not counts:
+    if pl.BLOCK_CODE_LANE in judgment.codes or pl.BLOCK_CODE_FILE in judgment.codes:
         return None
-    return sum(counts)
+    return failing_count(judgment)
 
 
 @dataclass(frozen=True)
@@ -1216,25 +1218,56 @@ class RoundTrend:
         return "、".join(parts)
 
 
-def trend_from_rows(
-    rows: Any,
+def trend_from_counts(
+    history: Sequence[tuple[int, int | None]],
     *,
     round_no: int | None,
-    current_count: int,
+    current_count: int | None,
 ) -> RoundTrend:
-    """按前面各轮记下的条数，算这一轮的收敛趋势。
+    """按前面各轮的条数，算这一轮的收敛趋势。
 
-    rows 是这次送审之前计入轮次的各轮（通过以后又送审的，轮次重新算）。
-    每一轮的条数从那一轮记下的理由里数（和通知里的是同一个数）；数不出来就留空。
+    history 是这次送审之前计入轮次的各轮和它们的条数（通过以后又送审的，轮次重新算）；
+    条数都按 4.9 的口径数（同一个问题只算一条），数不出来就留空。
     """
-    history: list[tuple[int, int | None]] = []
-    previous: int | None = None
+    entries = [(int(no), count) for no, count in history]
+    previous = entries[-1][1] if entries else None
+    entries.append((int(round_no or 0), current_count))
+    return RoundTrend(current=current_count, previous=previous, history=tuple(entries))
+
+
+def counted_round_rows(service: Any, review_id: int) -> list[Any]:
+    """这次送审之前计入轮次的各轮（通过以后又送审的，轮次重新算）。"""
+    with service.db.readonly() as conn:
+        row = conn.execute("SELECT * FROM plan_reviews WHERE id=?", (int(review_id),)).fetchone()
+        if row is None:
+            return []
+        return list(service.db.counted_triple_rounds(conn, row))
+
+
+def recomputed_round_counts(service: Any, rows: Any) -> list[tuple[int, int | None]]:
+    """前面各轮挡着的条数：照同一数法从库里存的意见重算。
+
+    每一轮按「那一轮的行算本轮新报」重判一次，判出来挡着的意见再按 4.9 的口径归并去重，
+    和这一轮用的是同一个数法。旧记录里那些按行数写的总数不拿来比。
+    那一轮的理由里若有不带条数的挡（有一路没通过核对、计划文件在审核期间改过），
+    条数算不出来，留空；留空就是「算不出来」，照停下找使用者处理。
+    """
+    book = _load_rule_book(service)
+    out: list[tuple[int, int | None]] = []
     for row in rows:
-        count = failing_count_from_reason(row["reason"])
-        history.append((int(row["round_no"] or 0), count))
-        previous = count
-    history.append((int(round_no or 0), current_count))
-    return RoundTrend(current=current_count, previous=previous, history=tuple(history))
+        round_no = int(row["round_no"] or 0)
+        count: int | None = None
+        try:
+            judgment = judge_review(service, int(row["id"]), book=book)
+        except Exception:
+            judgment = None
+        if judgment is not None:
+            count = round_failing_count(judgment)
+        reason = str(row["reason"] or "")
+        if pl.BLOCK_REASON_LANE in reason or pl.BLOCK_REASON_FILE in reason:
+            count = None
+        out.append((round_no, count))
+    return out
 
 
 def user_notice_for(
@@ -1257,13 +1290,13 @@ def user_notice_for(
         return lanes_notice or STATUS_EXPLAIN_ZH[status]
     note = "（本轮正向只跑了一路）" if single_fwd else ""
     if status == "needs_user":
-        if trend is not None and trend.previous is not None:
+        if trend is not None and trend.current is not None and trend.previous is not None:
             trend_line = (
                 f"这一轮没通过的有 {trend.current} 条，上一轮 {trend.previous} 条，"
                 + ("比上一轮少。" if trend.converging else "没有变少，收敛趋势没了。")
             )
         else:
-            trend_line = "这一轮没通过，而且没法比出收敛趋势（上一轮的条数看不出来）。"
+            trend_line = "这一轮没通过，而且没法比出收敛趋势（条数算不出来）。"
         history = trend.history_zh() if trend is not None else "看不出来"
         return (
             f"第 {part} 部分审到第 {round_no} 轮还没通过{note}。{trend_line}"
@@ -1469,13 +1502,11 @@ def trend_for_review(
     review_id: int,
     *,
     round_no: int,
-    current_count: int,
+    current_count: int | None,
 ) -> RoundTrend:
-    """某一轮的收敛趋势：前面各轮记下的条数，加上这一轮的条数（重算时用）。"""
-    with service.db.readonly() as conn:
-        row = conn.execute("SELECT * FROM plan_reviews WHERE id=?", (int(review_id),)).fetchone()
-        rows = service.db.counted_triple_rounds(conn, row) if row is not None else []
-    return trend_from_rows(rows, round_no=round_no, current_count=current_count)
+    """某一轮的收敛趋势：前面各轮的条数（照同一数法重算），加上这一轮的条数（重算时用）。"""
+    history = recomputed_round_counts(service, counted_round_rows(service, review_id))
+    return trend_from_counts(history, round_no=round_no, current_count=current_count)
 
 
 def rejudge_latest_round(
@@ -1524,7 +1555,9 @@ def rejudge_latest_round(
     round_no = review.get("round_no")
     # 重算不加工轮次：这一轮停不停照原来判的来，条数按重算后的来。
     trend = (
-        trend_for_review(service, int(review["id"]), round_no=int(round_no or 0), current_count=failing_count(judgment))
+        trend_for_review(
+            service, int(review["id"]), round_no=int(round_no or 0), current_count=round_failing_count(judgment)
+        )
         if round_no is not None
         else None
     )
@@ -1545,7 +1578,7 @@ def rejudge_latest_round(
         plan_scale=str(review.get("plan_scale") or PLAN_SCALE_NORMAL),
         user_notice=notice,
         opened=opened,
-        failing=failing_count(judgment),
+        failing=round_failing_count(judgment),
         trend=trend,
     )
     summary["plan_review"] = {**stored, **patch}
@@ -1968,17 +2001,18 @@ def run_triple_turn(
         completed_sha, completed_marker = None, None
 
     fwd_count = _forward_count_in(done) if complete else None
-    current_failing = failing_count(judgment)
+    current_failing = round_failing_count(judgment)
+    # 前面各轮的条数：照同一数法从库里存的意见重算（在写事务外面算，不在事务里读库）。
+    counted_history = recomputed_round_counts(service, counted_round_rows(service, ctx.review_id))
 
     def _decide(conn: Any, round_no: int) -> tuple[str, dict[str, Any]]:
         """这一轮停不停（P33）：第 3 轮起看「没通过的条数」有没有比上一轮少。
 
         第 1、2 轮没通过照常；第 3 轮起每一轮判完：条数比上一轮少就是还在收敛，
         直接接着审，不用使用者说继续；没有变少（持平或变多）就停下找使用者。
+        这一轮的条数算不出来（缺一路、计划文件在审核期间改过）也照停下找使用者。
         """
-        row = conn.execute("SELECT * FROM plan_reviews WHERE id=?", (ctx.review_id,)).fetchone()
-        rows = service.db.counted_triple_rounds(conn, row) if row is not None else []
-        trend = trend_from_rows(rows, round_no=round_no, current_count=current_failing)
+        trend = trend_from_counts(counted_history, round_no=round_no, current_count=current_failing)
         if int(round_no or 0) < TREND_FROM_ROUND:
             status = "not_converged"
         else:
