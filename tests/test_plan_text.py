@@ -1016,3 +1016,65 @@ def test_extract_logical_steps_matches_step2_direction_template() -> None:
     tight = template_plan.replace("完成落盘。\n\n### 2.2 收尾验收线", "完成落盘。\n### 2.2 收尾验收线")
     assert pt.logical_step_sha256(tight, "2") == h2
     assert pt.logical_step_sha256(tight, "3") == h3
+    assert pt.uses_subsection_step_ids(template_plan) is False
+
+
+def test_extract_logical_steps_template_per_subsection_restarted_numbering() -> None:
+    """模板结构下多个带编号小节各自从 1. 起编号时，每步编号为「小节号.序号」，小节本身不算一步。"""
+    template_plan = (
+        "# 示例模块：方向与逻辑步骤（第 1 部分完整版）\n\n"
+        "状态：第 1 部分起草中。\n\n"
+        "## 0 目的与行为（从 `01_purpose.md` 原文抄入）\n\n"
+        "### 目的\n\n"
+        "目标。\n\n"
+        "## 1 方向\n\n"
+        "### 1.1 放哪、分几层\n\n"
+        "分两层。\n\n"
+        "## 2 逻辑步骤（一行一个环节）\n\n"
+        "（每条线一节；每步写明输入和输出，写清做什么、何时部署、怎么验收；末步为「对照计划三问自查」。）\n\n"
+        "### 2.1 数据处理线\n\n"
+        "1. **读取输入**：输入：原始报文；输出：校验后的记录；做什么 / 何时部署 / 怎么验收：完成解析。\n"
+        "2. **写入存储**：输入：校验后的记录；输出：持久化结果；做什么 / 何时部署 / 怎么验收：完成落盘。\n\n"
+        "### 2.2 收尾验收线\n\n"
+        "1. **补齐测试**：输入：实现代码；输出：测试报告；做什么 / 何时部署 / 怎么验收：全绿。\n"
+        "2. **对照计划三问自查**：输入：已实现改动；输出：三问自查记录；做什么 / 何时部署 / 怎么验收：不漏不多不偏。\n\n"
+        "## 3 对照表（双向）\n\n"
+        "| 行为 | 支撑的目的 | 实现它的步骤 |\n"
+        "|---|---|---|\n"
+        "| B1 | P1 | 2.1.1, 2.1.2 |\n\n"
+        f"{pt.SNAPSHOT_HEADING_EXAMPLE}\n\n"
+        "- P1：测试口径。\n\n"
+        f"{pt.PART1_END_MARKER}\n\n"
+        f"{pt.PLAN_BODY_END_MARKER}\n"
+    )
+    steps = pt.extract_logical_steps(template_plan)
+    assert list(steps.keys()) == ["2.1.1", "2.1.2", "2.2.1", "2.2.2"]
+    assert steps["2.1.1"] == "1. **读取输入**：输入：原始报文；输出：校验后的记录；做什么 / 何时部署 / 怎么验收：完成解析。"
+    assert steps["2.1.2"] == "2. **写入存储**：输入：校验后的记录；输出：持久化结果；做什么 / 何时部署 / 怎么验收：完成落盘。"
+    assert steps["2.2.1"] == "1. **补齐测试**：输入：实现代码；输出：测试报告；做什么 / 何时部署 / 怎么验收：全绿。"
+    assert steps["2.2.2"] == "2. **对照计划三问自查**：输入：已实现改动；输出：三问自查记录；做什么 / 何时部署 / 怎么验收：不漏不多不偏。"
+    assert "2.1" not in steps and "2.2" not in steps and "1" not in steps and "2" not in steps
+    assert pt.uses_subsection_step_ids(template_plan) is True
+
+    # 单步细节文件头写法 `逻辑步骤：2.1.1` 可正常解析并算指纹；只改 2.1.1 不改变其他步指纹。
+    hdr = pt.parse_step_detail_header("主计划：wip/demo/02_direction.md\n逻辑步骤：2.1.1\n\n正文。\n")
+    assert hdr == pt.StepDetailHeader(main_plan_rel_path="wip/demo/02_direction.md", step_id="2.1.1")
+    hashes = {sid: pt.logical_step_sha256(template_plan, sid) for sid in ("2.1.1", "2.1.2", "2.2.1", "2.2.2")}
+    assert all(h is not None for h in hashes.values()) and len(set(hashes.values())) == 4
+    assert pt.logical_step_sha256(template_plan, "1") is None
+    assert pt.logical_step_sha256(template_plan, "2.1") is None
+
+    edited = template_plan.replace("完成解析", "完成字段解析")
+    assert pt.logical_step_sha256(edited, "2.1.1") != hashes["2.1.1"]
+    for sid in ("2.1.2", "2.2.1", "2.2.2"):
+        assert pt.logical_step_sha256(edited, sid) == hashes[sid]
+
+    # 只有一个小节时编号不重复，仍保持原编号。
+    single_sub = make_plan(
+        "## 2 逻辑步骤（一行一个环节）\n\n"
+        "### 2.1 数据处理线\n\n"
+        "1. 第一步。\n"
+        "2. 第二步。\n"
+    )
+    assert list(pt.extract_logical_steps(single_sub).keys()) == ["1", "2"]
+    assert pt.uses_subsection_step_ids(single_sub) is False

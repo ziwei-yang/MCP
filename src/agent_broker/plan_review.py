@@ -380,9 +380,14 @@ def resolve_step_detail(
 
     step_sha = plan_text.logical_step_sha256(main_text, header.step_id)
     if step_sha is None:
+        hint = (
+            "该主计划按多小节各自编号，编号要写成「小节号.序号」。"
+            if plan_text.uses_subsection_step_ids(main_text)
+            else ""
+        )
         raise StepDetailError(
             f"在主计划 `{main_ident.plan_rel_path}` 第 1 部分「逻辑步骤」节找不到唯一对应的步骤 "
-            f"`{header.step_id}`。{plan_text.STEP_DETAIL_HEADER_USAGE_ZH}"
+            f"`{header.step_id}`。{hint}{plan_text.STEP_DETAIL_HEADER_USAGE_ZH}"
         )
 
     return StepDetailBinding(

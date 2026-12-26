@@ -1742,3 +1742,56 @@ def test_t35b_prompt_section_for_step_detail_and_whole_plan_regression(tmp_path:
     assert "多做=<有|没有>" in whole_sec
     assert "Q7：确认边界输入如何处理" in whole_sec
     assert "不属于本步的问题" not in whole_sec
+
+
+def test_t35b_step_detail_multisubsection_binding_and_error_hint(tmp_path: Path) -> None:
+    """Multi-subsection plans bind via 小节号.序号; missing step hints 小节号.序号 only for such plans."""
+    from agent_broker import plan_text
+    from agent_broker.plan_review import StepDetailError, resolve_step_detail
+
+    repo = _init_git_repo(tmp_path / "repo")
+    multi_body = (
+        "# 模块方向\n\n"
+        "## 2 逻辑步骤（一行一个环节）\n\n"
+        "### 2.1 数据处理线\n\n"
+        "1. 读取输入。\n"
+        "2. 写入存储。\n\n"
+        "### 2.2 收尾验收线\n\n"
+        "1. 补齐测试。\n"
+        "2. 对照计划三问自查。\n\n"
+        f"{plan_text.SNAPSHOT_HEADING_EXAMPLE}\n\n"
+        "- P1：测试。\n\n"
+        f"{plan_text.PART1_END_MARKER}\n"
+    )
+    main_multi = _write_plan(repo / "wip" / "demo" / "02_direction.md", body=multi_body, with_marker=True)
+    ok_step = _write_t35b_step_file(
+        repo / "wip" / "demo" / "steps" / "step_2_1_1.md",
+        main_rel="wip/demo/02_direction.md",
+        step_id="2.1.1",
+    )
+    binding = resolve_step_detail(ok_step, plan_repo_root=str(repo), plan_part=2)
+    assert binding is not None
+    assert binding.step_id == "2.1.1"
+    assert binding.step_sha256 == plan_text.logical_step_sha256(main_multi.read_text(encoding="utf-8"), "2.1.1")
+
+    # Wrong step IDs (`1`, `2.1`) on a multi-subsection plan include the `小节号.序号` hint.
+    for wrong_id in ("1", "2.1"):
+        bad_step = _write_t35b_step_file(
+            repo / "wip" / "demo" / "steps" / f"bad_{wrong_id}.md",
+            main_rel="wip/demo/02_direction.md",
+            step_id=wrong_id,
+        )
+        with pytest.raises(StepDetailError) as exc_info:
+            resolve_step_detail(bad_step, plan_repo_root=str(repo), plan_part=2)
+        assert "小节号.序号" in str(exc_info.value)
+
+    # Non-multi-subsection plan does NOT include the `小节号.序号` hint.
+    _write_plan(repo / "wip" / "demo" / "plan.md", body=_T35B_MAIN_PLAN_BODY, with_marker=True)
+    bad_flat = _write_t35b_step_file(
+        repo / "wip" / "demo" / "steps" / "bad_flat.md",
+        main_rel="wip/demo/plan.md",
+        step_id="99",
+    )
+    with pytest.raises(StepDetailError) as exc_info:
+        resolve_step_detail(bad_flat, plan_repo_root=str(repo), plan_part=2)
+    assert "小节号.序号" not in str(exc_info.value)

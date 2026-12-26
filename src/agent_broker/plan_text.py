@@ -794,6 +794,7 @@ _STEP_BOLD_HEADER_RE = re.compile(
     rf"^\*\*(?:步骤\s*|第\s*)({_STEP_ID_TOKEN})(?:\s*步)?(?:[\s：:.、)）—\-*].*)?$"
 )
 _STEP_NUMBERED_ITEM_RE = re.compile(r"^(\d+[A-Za-z]?)[.)、]\s+")
+_SUBSECTION_NUMBER_RE = re.compile(r"^(\d+(?:\.\d+)*[A-Za-z]?)(?=$|[\s：:.、)）—\-])")
 _TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*(?::?-{3,}:?\s*)?\|?\s*$")
 _TABLE_CELL_STEP_PREFIX_RE = re.compile(rf"^(?:步骤\s*|第\s*)({_STEP_ID_TOKEN})(?:\s*步)?$")
 
@@ -1042,32 +1043,84 @@ def _extract_steps_from_table(
     return pairs
 
 
+def _extract_steps_from_numbered_list_with_subsections(
+    lay: _Layout, sec_start: int, sec_end: int, sub_level: int
+) -> tuple[list[tuple[str, str]], bool]:
+    """提取编号列表步骤；带编号小节之间列表编号有重复时，每步编号记为「小节号.序号」。"""
+    sub_indices = [
+        i for i in sorted(lay.headings) if sec_start <= i < sec_end and lay.headings[i] == sub_level
+    ]
+    if len(sub_indices) >= 2:
+        spans: list[tuple[str | None, list[tuple[str, str]]]] = []
+        if sub_indices[0] > sec_start:
+            lead_items = _extract_steps_from_numbered_list(lay, sec_start, sub_indices[0])
+            if lead_items:
+                spans.append((None, lead_items))
+        for pos, idx in enumerate(sub_indices):
+            title = re.sub(r"^#{2,6}\s+", "", _content(lay.lines[idx])).strip().lstrip("*").strip()
+            m = _SUBSECTION_NUMBER_RE.match(title)
+            sub_id = m.group(1) if m else None
+            stop = sub_indices[pos + 1] if pos + 1 < len(sub_indices) else sec_end
+            items = _extract_steps_from_numbered_list(lay, idx + 1, stop)
+            spans.append((sub_id, items))
+
+        sub_id_counts: dict[str, int] = {}
+        for sub_id, items in spans:
+            if sub_id is None or not items:
+                continue
+            for item_id in {iid for iid, _ in items}:
+                sub_id_counts[item_id] = sub_id_counts.get(item_id, 0) + 1
+
+        if any(count >= 2 for count in sub_id_counts.values()):
+            pairs: list[tuple[str, str]] = []
+            for sub_id, items in spans:
+                for item_id, body in items:
+                    sid = f"{sub_id}.{item_id}" if sub_id is not None else item_id
+                    pairs.append((sid, body))
+            return pairs, True
+
+    return _extract_steps_from_numbered_list(lay, sec_start, sec_end), False
+
+
+def _extract_logical_steps_info(text: str) -> tuple[dict[str, str], bool]:
+    _parts, lay, (front_end, *_rest), _status = _split(text)
+    section = _find_logical_steps_section(lay, front_end)
+    if section is None:
+        return {}, False
+    sec_start, sec_end, sec_level = section
+    sub_pairs, sub_explicit = _extract_steps_from_subheadings(lay, sec_start, sec_end, sec_level + 1)
+    if sub_pairs and sub_explicit:
+        return _unique_steps(sub_pairs), False
+    bold_pairs = _extract_steps_from_bold_headers(lay, sec_start, sec_end)
+    if bold_pairs:
+        return _unique_steps(bold_pairs), False
+    numbered_pairs, uses_subsection_prefix = _extract_steps_from_numbered_list_with_subsections(
+        lay, sec_start, sec_end, sec_level + 1
+    )
+    if numbered_pairs:
+        return _unique_steps(numbered_pairs), uses_subsection_prefix
+    table_pairs = _extract_steps_from_table(lay, sec_start, sec_end)
+    if table_pairs:
+        return _unique_steps(table_pairs), False
+    if sub_pairs:
+        return _unique_steps(sub_pairs), False
+    return {}, False
+
+
 def extract_logical_steps(text: str) -> dict[str, str]:
     """从主计划第 1 部分「逻辑步骤」节提取各步骤原文，返回 ``{步骤编号: 原文}``。
 
     只在原则快照之前（或第 1 部分结束标记 / 第 2 部分标题之前）找唯一的「逻辑步骤」小节标题，
     不把「第 1 部分：目的、方向、逻辑步骤」这类总标题当成逻辑步骤节。
-    缺失或重复出现「逻辑步骤」节时返回空字典；同一编号重复出现时不计入结果。
+    逻辑步骤节下有带编号的小节且小节之间编号列表有重复时，每步编号用「小节号.序号」，小节本身不算一步；
+    编号不重复时保持原编号。缺失或重复出现「逻辑步骤」节时返回空字典；同一编号重复出现时不计入结果。
     """
-    _parts, lay, (front_end, *_rest), _status = _split(text)
-    section = _find_logical_steps_section(lay, front_end)
-    if section is None:
-        return {}
-    sec_start, sec_end, sec_level = section
-    sub_pairs, sub_explicit = _extract_steps_from_subheadings(lay, sec_start, sec_end, sec_level + 1)
-    if sub_pairs and sub_explicit:
-        return _unique_steps(sub_pairs)
-    for extractor in (
-        lambda: _extract_steps_from_bold_headers(lay, sec_start, sec_end),
-        lambda: _extract_steps_from_numbered_list(lay, sec_start, sec_end),
-        lambda: _extract_steps_from_table(lay, sec_start, sec_end),
-    ):
-        pairs = extractor()
-        if pairs:
-            return _unique_steps(pairs)
-    if sub_pairs:
-        return _unique_steps(sub_pairs)
-    return {}
+    return _extract_logical_steps_info(text)[0]
+
+
+def uses_subsection_step_ids(text: str) -> bool:
+    """主计划第 1 部分「逻辑步骤」节是否按多小节「小节号.序号」编号。"""
+    return _extract_logical_steps_info(text)[1]
 
 
 def logical_step_sha256(text: str, step_id: str) -> str | None:
