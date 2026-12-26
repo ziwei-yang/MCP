@@ -964,3 +964,55 @@ def test_logical_step_sha256_isolates_edits_per_step() -> None:
     dup_plan = make_plan("### 逻辑步骤\n\n1. 甲\n1. 乙\n2. 丙\n")
     assert pt.logical_step_sha256(dup_plan, "1") is None
     assert pt.logical_step_sha256(dup_plan, "2") is not None
+
+
+def test_extract_logical_steps_matches_step2_direction_template() -> None:
+    """照现行 plan-cycle 模板 step2_direction.md 写的主计划（`## 2 逻辑步骤（一行一个环节）` + `### 2.1 …` + `1.`/`2.`）能认出各逻辑步骤。"""
+    template_plan = (
+        "# 示例模块：方向与逻辑步骤（第 1 部分完整版）\n\n"
+        "状态：第 1 部分起草中。\n\n"
+        "## 0 目的与行为（从 `01_purpose.md` 原文抄入）\n\n"
+        "### 目的\n\n"
+        "目标。\n\n"
+        "## 1 方向\n\n"
+        "### 1.1 放哪、分几层\n\n"
+        "分两层。\n\n"
+        "## 2 逻辑步骤（一行一个环节）\n\n"
+        "（每条线一节；每步写明输入和输出，写清做什么、何时部署、怎么验收；末步为「对照计划三问自查」。）\n\n"
+        "### 2.1 数据处理线\n\n"
+        "1. **读取输入**：输入：原始报文；输出：校验后的记录；做什么 / 何时部署 / 怎么验收：完成解析。\n"
+        "2. **写入存储**：输入：校验后的记录；输出：持久化结果；做什么 / 何时部署 / 怎么验收：完成落盘。\n\n"
+        "### 2.2 收尾验收线\n\n"
+        "3. **对照计划三问自查**：输入：已实现改动；输出：三问自查记录；做什么 / 何时部署 / 怎么验收：不漏不多不偏。\n\n"
+        "## 3 对照表（双向）\n\n"
+        "| 行为 | 支撑的目的 | 实现它的步骤 |\n"
+        "|---|---|---|\n"
+        "| B1 | P1 | 1, 2 |\n\n"
+        f"{pt.SNAPSHOT_HEADING_EXAMPLE}\n\n"
+        "- P1：测试口径。\n\n"
+        f"{pt.PART1_END_MARKER}\n\n"
+        f"{pt.PLAN_BODY_END_MARKER}\n"
+    )
+    steps = pt.extract_logical_steps(template_plan)
+    assert list(steps.keys()) == ["1", "2", "3"]
+    assert steps["1"].startswith("1. **读取输入**")
+    assert "### 2.1" not in steps["1"]
+    assert steps["2"].startswith("2. **写入存储**")
+    assert "### 2.2" not in steps["2"]
+    assert steps["3"].startswith("3. **对照计划三问自查**")
+    assert "对照表" not in steps["3"]
+
+    h1 = pt.logical_step_sha256(template_plan, "1")
+    h2 = pt.logical_step_sha256(template_plan, "2")
+    h3 = pt.logical_step_sha256(template_plan, "3")
+    assert h1 is not None and h2 is not None and h3 is not None and len({h1, h2, h3}) == 3
+
+    edited_step1 = template_plan.replace("完成解析", "完成字段解析")
+    assert pt.logical_step_sha256(edited_step1, "1") != h1
+    assert pt.logical_step_sha256(edited_step1, "2") == h2
+    assert pt.logical_step_sha256(edited_step1, "3") == h3
+
+    # 紧挨着下一个分组小标题（中间无空行）也不把小标题吞进上一步。
+    tight = template_plan.replace("完成落盘。\n\n### 2.2 收尾验收线", "完成落盘。\n### 2.2 收尾验收线")
+    assert pt.logical_step_sha256(tight, "2") == h2
+    assert pt.logical_step_sha256(tight, "3") == h3

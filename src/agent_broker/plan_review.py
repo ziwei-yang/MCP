@@ -819,9 +819,14 @@ def evaluate_plan_review_round(
     )
 
 
-def _impl_questions_section(impl_questions: Sequence[tuple[str, str]]) -> str:
+def _impl_questions_section(
+    impl_questions: Sequence[tuple[str, str]],
+    *,
+    single_step: bool = False,
+) -> str:
     """第 1 部分留给第 2 部分核对的实现问题清单，和没解决的怎么举证、怎么定轻重（计划 4.8）。"""
     listed = "\n".join(f"- {qid}：{' '.join(str(text).split())}" for qid, text in impl_questions)
+    step_note = "\n- 不属于本步的问题，写明归别的步骤即可，不挡本步。" if single_step else ""
     return (
         "\n\n### 第 1 部分留给第 2 部分核对的实现问题\n"
         "下面是审第 1 部分时记下、留给第 2 部分解决的实现问题。请逐条核对第 2 部分有没有解决，每一条都写到：\n"
@@ -832,6 +837,7 @@ def _impl_questions_section(impl_questions: Sequence[tuple[str, str]]) -> str:
         "  - ② 照第 2 部分现在的写法做出来，在什么输入、什么状态、什么先后次序下，会一步步走到这一条说的那个问题。\n"
         "  - ③ 实际后果是什么。\n"
         "- 三样都写得出的，按后果报 P0 或 P1；写不出第②样的，不许报成 P0、P1，降为 P2，并写明缺哪一步。"
+        f"{step_note}"
     )
 
 
@@ -890,7 +896,11 @@ def build_plan_review_prompt_section(
             f"```\n"
             f"示例：`PLAN_REVIEW_RESULT P0=0 P1=0 P2=1 同类问题=有 根源消灭=不适用`"
         )
-    return section + _impl_questions_section(impl_questions) if impl_questions else section
+    return (
+        section + _impl_questions_section(impl_questions, single_step=step_detail is not None)
+        if impl_questions
+        else section
+    )
 
 
 def validate_apply_plan_args(

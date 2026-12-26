@@ -1731,7 +1731,14 @@ def test_t35b_prompt_section_for_step_detail_and_whole_plan_regression(tmp_path:
     assert "同类问题" in step_sec and "根源消灭" in step_sec and "多做" in step_sec
     assert "PLAN_REVIEW_RESULT" in step_sec and "多做=<有|没有>" in step_sec
     assert "Q7：确认边界输入如何处理" in step_sec
+    assert "不属于本步的问题，写明归别的步骤即可，不挡本步。" in step_sec
 
-    whole_sec = build_plan_review_prompt_section(str(tmp_path / "wip/demo/plan.md"), 2)
+    whole_sec = build_plan_review_prompt_section(
+        str(tmp_path / "wip/demo/plan.md"),
+        2,
+        impl_questions=[("Q7", "确认边界输入如何处理")],
+    )
     assert "只审本步" not in whole_sec
     assert "多做=<有|没有>" in whole_sec
+    assert "Q7：确认边界输入如何处理" in whole_sec
+    assert "不属于本步的问题" not in whole_sec

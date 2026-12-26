@@ -1587,6 +1587,7 @@ def test_t35b_dual_step_detail_review_converges_with_impl_questions_and_reply(
         assert "原则快照" in p
         assert "多做=<有|没有>" in p
         assert "确认解析失败时的错误提示是否包含正确写法" in p
+        assert "不属于本步的问题，写明归别的步骤即可，不挡本步。" in p
     pr1 = svc.db.get_plan_review(tid, 1)
     assert pr1 is not None and pr1["status"] == "not_converged" and not is_plan_review_converged(pr1)
     assert "多做=有" in str(pr1["reason"])

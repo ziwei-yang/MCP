@@ -776,7 +776,7 @@ _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 _LOGICAL_STEPS_HEADING_RE = re.compile(
     r"^(#{2,6})\s+"
-    r"(?:(?:\d+|[一二三四五六七八九十]+)\s*[.、)）]\s*|[（(](?:\d+|[一二三四五六七八九十]+)[）)]\s*)?"
+    r"(?:(?:\d+(?:\.\d+)*|[一二三四五六七八九十]+)(?:\s*[.、)）]\s*|\s+)|[（(](?:\d+|[一二三四五六七八九十]+)[）)]\s*)?"
     r"逻辑步骤"
     r"(?:\s*(?:[（(：:—\-].*)?)?$"
 )
@@ -927,26 +927,28 @@ def _strip_inline_emphasis(token: str) -> str:
 
 def _extract_steps_from_subheadings(
     lay: _Layout, sec_start: int, sec_end: int, sub_level: int
-) -> list[tuple[str, str]]:
+) -> tuple[list[tuple[str, str]], bool]:
     sub_indices = [i for i in sorted(lay.headings) if sec_start <= i < sec_end and lay.headings[i] == sub_level]
     if not sub_indices:
-        return []
-    parsed: list[tuple[int, str | None]] = []
+        return [], False
+    parsed: list[tuple[int, str | None, bool]] = []
     for idx in sub_indices:
         title = re.sub(r"^#{2,6}\s+", "", _content(lay.lines[idx])).strip().lstrip("*").strip()
         m = _STEP_SUBHEADING_ID_RE.match(title)
+        explicit = bool(m and m.group(1))
         sid = (m.group(1) or m.group(2)) if m else None
-        parsed.append((idx, sid))
-    if not any(sid is not None for _, sid in parsed):
-        return []
+        parsed.append((idx, sid, explicit))
+    if not any(sid is not None for _, sid, _ in parsed):
+        return [], False
     pairs: list[tuple[str, str]] = []
-    for pos, (idx, sid) in enumerate(parsed):
+    for pos, (idx, sid, _explicit) in enumerate(parsed):
         if sid is None:
             continue
         stop = parsed[pos + 1][0] if pos + 1 < len(parsed) else sec_end
         body = _trim_step_lines([_content(lay.lines[j]) for j in range(idx, stop)])
         pairs.append((sid, body))
-    return pairs
+    has_explicit = any(explicit for _, _, explicit in parsed)
+    return pairs, has_explicit
 
 
 def _extract_steps_from_bold_headers(
@@ -1004,7 +1006,7 @@ def _extract_steps_from_numbered_list(
         if not line.strip():
             pending_blanks.append(line)
             continue
-        if _HRULE_RE.match(line) or (pending_blanks and not line[0].isspace()):
+        if i in lay.headings or _HRULE_RE.match(line) or (pending_blanks and not line[0].isspace()):
             flush()
             continue
         current_lines.extend(pending_blanks)
@@ -1052,8 +1054,10 @@ def extract_logical_steps(text: str) -> dict[str, str]:
     if section is None:
         return {}
     sec_start, sec_end, sec_level = section
+    sub_pairs, sub_explicit = _extract_steps_from_subheadings(lay, sec_start, sec_end, sec_level + 1)
+    if sub_pairs and sub_explicit:
+        return _unique_steps(sub_pairs)
     for extractor in (
-        lambda: _extract_steps_from_subheadings(lay, sec_start, sec_end, sec_level + 1),
         lambda: _extract_steps_from_bold_headers(lay, sec_start, sec_end),
         lambda: _extract_steps_from_numbered_list(lay, sec_start, sec_end),
         lambda: _extract_steps_from_table(lay, sec_start, sec_end),
@@ -1061,6 +1065,8 @@ def extract_logical_steps(text: str) -> dict[str, str]:
         pairs = extractor()
         if pairs:
             return _unique_steps(pairs)
+    if sub_pairs:
+        return _unique_steps(sub_pairs)
     return {}
 
 
