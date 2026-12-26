@@ -290,6 +290,7 @@ class Hit:
     line_no: int  # 1-based line in the whole file
     token: str
     paragraph_hash: str  # SHA-256 of the paragraph / list item / table row containing the hit
+    raw_text: str = ""  # 实际命中的完整原文（代码块为整段含围栏，其余为命中所在整行）
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -540,9 +541,10 @@ def check_part1(text: str) -> list[Hit]:
         raw_line = _content(lay.lines[i])
         if i in lay.fence_blocks:
             u = unit_of[i]
-            body = [_content(lay.lines[k]).strip() for k in range(u[0] + 1, u[1])]
+            block_lines = [_content(lay.lines[k]) for k in range(*u)]
+            body = [ln.strip() for ln in block_lines[1:]]
             first = next((b for b in body if b and not _FENCE_RE.match(b)), raw_line.strip())
-            hits.append(Hit("code_block", i + 1, first[:80], _unit_hash(lay, u)))
+            hits.append(Hit("code_block", i + 1, first[:80], _unit_hash(lay, u), "\n".join(block_lines)))
             i = u[1]
             continue
         line = unicodedata.normalize("NFKC", raw_line)
@@ -557,7 +559,7 @@ def check_part1(text: str) -> list[Hit]:
                     continue
                 taken.append((s, e))
                 hit_kind = "inline_code" if kind == "_sql_stmt" else kind
-                hits.append(Hit(hit_kind, i + 1, token, _unit_hash(lay, unit_of[i])))
+                hits.append(Hit(hit_kind, i + 1, token, _unit_hash(lay, unit_of[i]), raw_line))
         i += 1
     hits.sort(key=lambda h: (h.line_no, HIT_KINDS.index(h.kind)))
     return hits
@@ -635,7 +637,9 @@ def evaluate_part1(text: str, *, limit: int | None = None) -> Part1Report:
 # ---------------------------------------------------------------------------
 # 同一处的定位（计划 4.10）
 #
-# 送审入口检查（T9）和判定（T12）认「是不是同一处」都用这里的 same_place，只有这一份。
+# 这里的 same_place 仅用于趋势计数与分项去重（plan_lanes.same_problem）；
+# 送审入口检查（T9）走 plan_submission.exact_program_spot，判定与改状态／异议拒收／
+# 沿用决定不调用 same_place。
 #
 # 定位串有三种：
 # - 引了计划原句的：规则编号 + 被引的那一句规范化后的文本 + 这一句所在的最近一级小节标题；
@@ -690,7 +694,7 @@ def parse_place(locator: Any) -> dict[str, str] | None:
 
 
 def same_place(a: Any, b: Any) -> bool:
-    """两条意见是不是同一处（4.10）。
+    """两条意见是不是同一处（4.10；仅用于趋势计数与分项去重）。
 
     规则编号一样、所在小节一样、引的那一句规范化后一样才是同一处；同一个违规这一轮引
     半句、下一轮引整句时，一句包含另一句只在同一小节里算同一处。同一句在别的小节出现、

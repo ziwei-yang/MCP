@@ -1258,3 +1258,48 @@ def test_submission_gate_does_not_skip_hit_when_rule_book_unreadable(tmp_path: P
     # 没放行过的命中照常退回，不带这一句。
     plan.write_text(_plan_text(front="这里提到了 other.md:9 这个位置。\n\n"), encoding="utf-8")
     assert "没法确认" not in gate(None).reason
+
+
+def test_precheck_code_block_waiver_requires_exact_full_text(tmp_path: Path) -> None:
+    """代码块放行后：原文一字未改照旧不退回；只改第二行仍退回；旧记录缺完整原文指纹也照常退回。"""
+    db = BrokerDB(tmp_path / "state.db")
+    _enable_new_review(db)
+    repo = _init_git_repo(tmp_path / "repo")
+    repo_root = str(repo.resolve())
+
+    block_v1 = "```python\nalpha = 1\nbeta = 2\n```"
+    block_v2 = "```python\nalpha = 1\nbeta = 999\n```"
+    plan = _write_plan(repo, _plan_text(front=f"说明如下：\n\n{block_v1}\n\n"))
+
+    # 1. 首次送审被程序退回，detail_json 记下完整原文指纹。
+    pr1 = _insert_review(db, repo_root=repo_root, part=1, submitted_path=str(plan))
+    res1 = _gate(db, pr1)
+    assert res1.ok is False and res1.status == "precheck_rejected"
+    findings = _findings(db, int(pr1["id"]))
+    assert len(findings) == 1
+    detail = json.loads(findings[0]["detail_json"])
+    assert detail["check"] == ps.CHECK_NO_CODE_TOKENS
+    assert detail["matched_text_sha256"] == ps.program_spot_sha256(block_v1)
+
+    # 2. 放行这一处；原文一字未改再送审，照旧不退回。
+    _set_finding_status(db, int(pr1["id"]), ps.FINDING_STATUS_WAIVED)
+    pr2 = _insert_review(db, repo_root=repo_root, part=1, submitted_path=str(plan))
+    res2 = _gate(db, pr2)
+    assert res2.ok is True and res2.status == ""
+
+    # 3. 只改代码块第二行（开栏标记与第一行非空内容都不变），再送审仍被退回。
+    plan.write_text(_plan_text(front=f"说明如下：\n\n{block_v2}\n\n"), encoding="utf-8")
+    pr3 = _insert_review(db, repo_root=repo_root, part=1, submitted_path=str(plan))
+    res3 = _gate(db, pr3)
+    assert res3.ok is False and res3.status == "precheck_rejected"
+
+    # 4. 改回原文，且把已放行记录改成旧格式（detail_json 里没有完整原文指纹）：按不一致处理，照常退回。
+    plan.write_text(_plan_text(front=f"说明如下：\n\n{block_v1}\n\n"), encoding="utf-8")
+    with db.immediate() as conn:
+        conn.execute(
+            "UPDATE plan_findings SET detail_json=? WHERE id=?",
+            (json.dumps({"check": ps.CHECK_NO_CODE_TOKENS}), int(findings[0]["id"])),
+        )
+    pr4 = _insert_review(db, repo_root=repo_root, part=1, submitted_path=str(plan))
+    res4 = _gate(db, pr4)
+    assert res4.ok is False and res4.status == "precheck_rejected"

@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -95,6 +96,7 @@ class ProgramHit:
     rule_ids: tuple[int, ...] = ()
     rule_quotes: tuple[str, ...] = ()
     must_fix: bool = True
+    matched_text: str = ""  # 实际命中的完整原文（代码块含整段原文，用于放行精确比对）
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -175,6 +177,7 @@ def _hit_with_rules(hit: ProgramHit, book: rb.RuleBook | None, part: int) -> Pro
         rule_ids=tuple(r.id for r in rules),
         rule_quotes=tuple(r.body for r in rules),
         must_fix=must_fix,
+        matched_text=hit.matched_text,
     )
 
 
@@ -194,6 +197,7 @@ def program_hits(path: Path, *, limit: int, book: rb.RuleBook | None = None) -> 
     hits: list[ProgramHit] = []
 
     for problem in report.problems:
+        locator = f"结构不对｜{problem}"
         hits.append(
             _hit_with_rules(
                 ProgramHit(
@@ -202,7 +206,8 @@ def program_hits(path: Path, *, limit: int, book: rb.RuleBook | None = None) -> 
                     line_no=0,
                     token=problem,
                     sentence="",
-                    locator=f"结构不对｜{problem}",
+                    locator=locator,
+                    matched_text=locator,
                 ),
                 book,
                 1,
@@ -210,6 +215,7 @@ def program_hits(path: Path, *, limit: int, book: rb.RuleBook | None = None) -> 
         )
 
     if report.over_limit:
+        locator = "字数超限｜原则快照之前"
         hits.append(
             _hit_with_rules(
                 ProgramHit(
@@ -218,7 +224,8 @@ def program_hits(path: Path, *, limit: int, book: rb.RuleBook | None = None) -> 
                     line_no=0,
                     token=f"{report.count} 字",
                     sentence="原则快照之前的正文",
-                    locator="字数超限｜原则快照之前",
+                    locator=locator,
+                    matched_text=locator,
                 ),
                 book,
                 1,
@@ -228,6 +235,8 @@ def program_hits(path: Path, *, limit: int, book: rb.RuleBook | None = None) -> 
     for hit in report.hits:
         raw = lines[hit.line_no - 1] if 0 < hit.line_no <= len(lines) else ""
         sentence = _normalize_sentence(raw)
+        raw_match = hit.raw_text if hit.raw_text else raw
+        matched_text = raw_match if hit.kind == "code_block" else f"{hit.token}｜{raw_match}"
         hits.append(
             _hit_with_rules(
                 ProgramHit(
@@ -237,6 +246,7 @@ def program_hits(path: Path, *, limit: int, book: rb.RuleBook | None = None) -> 
                     token=hit.token,
                     sentence=sentence,
                     locator=f"{hit.token}｜{sentence}",
+                    matched_text=matched_text,
                 ),
                 book,
                 1,
@@ -268,14 +278,54 @@ def _hit_char_count(hit: "ProgramHit") -> int | None:
     return int(match.group(1)) if match else None
 
 
-def exact_program_spot(a: Any, b: Any) -> bool:
-    """程序检查命中是不是同一处：非空、非审方引文定位、且命中的原文整串一字不差（包含关系不算）。"""
+def program_spot_sha256(text: Any) -> str:
+    """程序检查命中完整原文的 SHA-256 指纹；空串返回空串。"""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _stored_spot_sha256(detail_json: Any) -> str:
+    """从 detail_json 读命中完整原文指纹；旧记录里没有完整原文的返回空串（按不一致处理）。"""
+    try:
+        data = json.loads(detail_json or "{}")
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    digest = data.get("matched_text_sha256")
+    if isinstance(digest, str) and digest:
+        return digest
+    raw = data.get("matched_text")
+    if isinstance(raw, str) and raw:
+        return program_spot_sha256(raw)
+    return ""
+
+
+def exact_program_spot(
+    a: Any,
+    b: Any,
+    *,
+    a_sha256: Any = None,
+    b_sha256: Any = None,
+) -> bool:
+    """程序检查命中是不是同一处：非空、非审方引文定位、且定位串与完整原文一字不差（包含关系不算）。
+
+    给了 a_sha256 或 b_sha256 时，两边都必须有非空指纹且完全一致（旧记录缺完整原文指纹按不一致处理）。
+    """
     sa, sb = str(a or ""), str(b or "")
     if not sa or not sb:
         return False
     if plan_text.parse_place(sa) is not None or plan_text.parse_place(sb) is not None:
         return False
-    return sa == sb
+    if sa != sb:
+        return False
+    if a_sha256 is not None or b_sha256 is not None:
+        ha, hb = str(a_sha256 or ""), str(b_sha256 or "")
+        if not ha or not hb or ha != hb:
+            return False
+    return True
 
 
 def _program_check_of(locator: Any, detail_json: Any) -> str:
@@ -301,6 +351,7 @@ def prior_spot_status(
     locator: str,
     *,
     check: str | None = None,
+    matched_text: str | None = None,
     exclude_review_id: int | None = None,
     rule_hashes: Any = None,
     char_count: int | None = None,
@@ -311,10 +362,11 @@ def prior_spot_status(
     返回 (不再退回, 说明)。
 
     只比程序检查记下的同类违反记录（source='program'、kind='violation'），给 must_fix 时要求
-    同为必须改或同为不必改；只有同一种程序检查（check 一致）、命中的定位原文一字不差
-    （exact_program_spot，包含关系不算）才算同一处。已定、已放行的结论还算不算数（规则正文
-    改了、还没重新确认的不算）用 plan_text.decision_binding_holds。rule_hashes 是现在规则库里
-    每一号规则正文的指纹（或者一个用到时才去读的函数）；不给就不比。
+    同为必须改或同为不必改；只有同一种程序检查（check 一致）、定位串与实际命中的完整原文
+    一字不差（exact_program_spot + detail_json 里的完整原文指纹，包含关系不算；旧记录缺完整
+    原文按不一致处理）才算同一处。已定、已放行的结论还算不算数（规则正文改了、还没重新确认的
+    不算）用 plan_text.decision_binding_holds。rule_hashes 是现在规则库里每一号规则正文的指纹
+    （或者一个用到时才去读的函数）；不给就不比。
     """
     sql = (
         "SELECT f.status AS fstatus, f.source AS source, f.kind AS kind, f.must_fix AS must_fix, "
@@ -329,6 +381,7 @@ def prior_spot_status(
     if exclude_review_id is not None:
         sql += " AND f.review_id <> ?"
         params.append(int(exclude_review_id))
+    target_sha = program_spot_sha256(locator if matched_text is None else matched_text)
     hashes: Any = None
     hashes_loaded = False
     for row in conn.execute(sql, tuple(params)).fetchall():
@@ -340,7 +393,12 @@ def prior_spot_status(
             continue
         if check is not None and _program_check_of(row["locator"], row["detail_json"]) != str(check):
             continue
-        if not exact_program_spot(row["locator"], locator):
+        if not exact_program_spot(
+            row["locator"],
+            locator,
+            a_sha256=_stored_spot_sha256(row["detail_json"]),
+            b_sha256=target_sha,
+        ):
             continue
         status = str(row["fstatus"] or "")
         if status in (FINDING_STATUS_WAIVED, FINDING_STATUS_SETTLED):
@@ -474,6 +532,10 @@ def _record_rejection(
             (status, reason, now, review_id),
         )
         for hit in hits:
+            detail: dict[str, Any] = {"check": hit.check}
+            spot_sha = program_spot_sha256(hit.matched_text or hit.locator)
+            if spot_sha:
+                detail["matched_text_sha256"] = spot_sha
             conn.execute(
                 "INSERT INTO plan_findings("
                 "review_id, source, kind, rule_id, rule_quote, plan_quote, checked_places, "
@@ -492,7 +554,7 @@ def _record_rejection(
                     1 if hit.must_fix else 0,
                     hit.locator,
                     FINDING_STATUS_OPEN,
-                    json.dumps({"check": hit.check}, ensure_ascii=False),
+                    json.dumps(detail, ensure_ascii=False),
                     now,
                 ),
             )
@@ -745,6 +807,7 @@ def gate_submission(
                 rel_path,
                 hit.locator,
                 check=hit.check,
+                matched_text=hit.matched_text,
                 exclude_review_id=int(pr.get("id") or 0) or None,
                 rule_hashes=rule_hashes,
                 char_count=_hit_char_count(hit),

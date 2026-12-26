@@ -354,6 +354,7 @@ def test_code_block_flagged_once_and_contents_not_scanned() -> None:
     hits = pt.check_part1(text)
     assert [h.kind for h in hits] == ["code_block"]
     assert hits[0].line_no == text.split("\n").index("```python") + 1
+    assert hits[0].raw_text == "```python\nfoo_bar = splitPlan(x)\nprint(1)\n```"
     tilde = make_plan("~~~\nanything\n~~~")
     assert [h.kind for h in pt.check_part1(tilde)] == ["code_block"]
 
