@@ -903,7 +903,11 @@ def test_part2_prompt_and_result_line_require_overdo_check(tmp_path: Path) -> No
     s1 = build_plan_review_prompt_section("wip/p34.md", 1)
     s2 = build_plan_review_prompt_section("wip/p34.md", 2)
     assert "多做" not in s1
-    assert "三条必答项" in s2 and "多做" in s2 and "比原话多做" in s2 and "按 P1 报" in s2
+    assert "三条必答项" in s2 and "多做" in s2 and "比原话多做" in s2
+    assert "算引入了第 1 部分没写的决定，必须改" in s2
+    assert "实现细节不算" in s2
+    assert "原则快照没引使用者原话时答 `没有`" in s2
+    assert "按 P1 报" not in s2
 
     # Part 2: 多做=没有 -> converged
     ok2 = parse_plan_review_result_line(
