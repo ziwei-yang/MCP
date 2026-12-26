@@ -91,8 +91,8 @@ RULE_TABLE = (
     "| 201 | 两者 | 否 | 是 | 否 | 是 | 是 |\n"
 )
 
-LEGACY_OK = "看起来没问题。\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用"
-LEGACY_P1 = "有一处 P1。\nPLAN_REVIEW_RESULT P0=0 P1=1 P2=0 同类问题=有 根源消灭=不适用"
+LEGACY_OK = "看起来没问题。\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用 多做=没有"
+LEGACY_P1 = "有一处 P1。\nPLAN_REVIEW_RESULT P0=0 P1=1 P2=0 同类问题=有 根源消灭=不适用 多做=没有"
 END_LINE = "<!-- plan-part1-end -->\n"
 
 # 记进能用名单的模型家族：正向三家（多一家备着换），反方三家；核对题谁都没考（不影响核对池）。
@@ -2889,6 +2889,79 @@ def test_p33_round_with_file_changed_stops_instead_of_counting_zero(world: World
     assert r3.row["round_no"] == 3, r3.row
     assert r3.row["status"] == "needs_user", (r3.row["status"], r3.row["reason"])
     assert "计划文件在审核期间改过" in str(r3.row["reason"])
+
+
+def test_p33_stop_notice_includes_rule_469_per_round_breakdown(world: World) -> None:
+    """规则第 469 条：第 3 轮起停审时，入库通知与 user_notice 带每轮 P0/P1/P2 和必须改的违反分项。"""
+    w = world
+    w.enable_triple(with_checkers=True)
+    sentences = [f"第 {i} 句话写的是这一步要做什么。" for i in range(1, 6)]
+    w.write_plan(plan_text(purpose=tuple(sentences)))
+
+    p0_item = {
+        "level": "P0",
+        "plan_quotes": [sentences[0]],
+        "what": "第 1 句存在结构性缺口",
+        "effect": "流程无法闭环",
+        "trigger": "按当前步骤执行会在第一步中断。",
+    }
+    p1_item = _trend_p1(sentences[1], 2)
+    p2_a = {
+        "level": "P2",
+        "plan_quotes": [sentences[2]],
+        "what": "措辞建议一",
+        "effect": "可读性略差",
+        "trigger": "",
+    }
+    p2_b = {
+        "level": "P2",
+        "plan_quotes": [sentences[3]],
+        "what": "措辞建议二",
+        "effect": "略微冗长",
+        "trigger": "",
+    }
+
+    # 第 1 轮：1 个 P0 + 1 个 P1 + 1 个 P2 + 1 条必须改的违反（规则 57）→ 挡着 3 条。
+    w.script = Script(
+        findings={"forward1": [p0_item, p1_item, p2_a]},
+        adv_violations={"57": sentences[4]},
+    )
+    r1 = w.submit(1)
+    assert (r1.row["status"], r1.row["round_no"]) == ("not_converged", 1)
+
+    # 第 2 轮：0 个 P0 + 1 个 P1 + 2 个 P2 + 1 条必须改的违反 → 挡着 2 条。
+    w.script = Script(
+        findings={"forward1": [p1_item, p2_a, p2_b]},
+        adv_violations={"57": sentences[4]},
+    )
+    r2 = w.submit(1)
+    assert (r2.row["status"], r2.row["round_no"]) == ("not_converged", 2)
+
+    # 第 3 轮：0 个 P0 + 1 个 P1 + 0 个 P2 + 1 条必须改的违反 → 挡着 2 条（持平 → 停审）。
+    w.script = Script(
+        findings={"forward1": [p1_item]},
+        adv_violations={"57": sentences[4]},
+    )
+    r3 = w.submit(1)
+    assert (r3.row["status"], r3.row["round_no"]) == ("needs_user", 3)
+
+    stop_notices = w.notices(uq.NOTICE_KIND_ROUND_CAP)
+    assert stop_notices
+    body = str(stop_notices[-1]["body"])
+    for expected in (
+        "第 1 轮 3 条（P0 1、P1 1、P2 1、必须改的违反 1）",
+        "第 2 轮 2 条（P0 0、P1 1、P2 2、必须改的违反 1）",
+        "第 3 轮 2 条（P0 0、P1 1、P2 0、必须改的违反 1）",
+    ):
+        assert expected in body, body
+        assert expected in str(r3.row["user_notice"])
+
+    breakdowns = r3.summary["plan_review"]["trend"]["breakdowns"]
+    assert breakdowns == [
+        {"round_no": 1, "p0": 1, "p1": 1, "p2": 1, "must_fix_violations": 1},
+        {"round_no": 2, "p0": 0, "p1": 1, "p2": 2, "must_fix_violations": 1},
+        {"round_no": 3, "p0": 0, "p1": 1, "p2": 0, "must_fix_violations": 1},
+    ]
 
 
 def test_s11_same_place_reuses_decision_without_recheck(world: World) -> None:

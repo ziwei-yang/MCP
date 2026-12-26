@@ -692,7 +692,8 @@ def _part2_rig(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, impl: bool
 ) -> tuple[BrokerService, Path, Path, list[tuple[str, str]], list[str], str]:
     """开着新审核、第 1 部分三路通过，按需要留下一条实现问题。返回里最后一项是它的编号。"""
-    svc, repo, plan, _ = _setup(tmp_path, monkeypatch, behavior=ALL_OK)
+    behavior = dict(ALL_OK)
+    svc, repo, plan, _ = _setup(tmp_path, monkeypatch, behavior=behavior)
     spawned: list[tuple[str, str]] = []
     _fake_child_runner(svc, monkeypatch, spawned)
     prompts = _capture_prompts(monkeypatch)
@@ -712,6 +713,10 @@ def _part2_rig(
         with svc.db.readonly() as conn:
             fid = conn.execute("SELECT MAX(id) FROM plan_findings").fetchone()[0]
         qid = f"Q{int(fid)}"
+    # 第 2 部分审完回复需带「多做=没有」（P34 / T34）。
+    part2_reply = OK_REPLY + " 多做=没有"
+    for wid in list(behavior):
+        behavior[wid] = {"ok": True, "reply": part2_reply}
     spawned.clear()
     prompts.clear()
     return svc, repo, plan, spawned, prompts, qid
@@ -791,15 +796,19 @@ def test_part2_dual_prompt_receives_part1_impl_questions(
 def test_part2_dual_prompt_unchanged_when_no_impl_questions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """清单为空时，附加段和 T28 之前逐字节相同（指纹取自改之前的代码）。"""
+    """第 1 部分附加段与 T28 之前逐字节相同；第 2 部分多固定必答项「多做」，清单为空时不追加工实现问题小节。"""
     from agent_broker.plan_review import build_plan_review_prompt_section
 
-    before = {1: "e7df2f59ad8c932159956a3f47268fabc22cc62838c519a13b928bd1d098891a", 2: "07cb437546c4be70a9b2767b276367ac4fec34c79fb613587e79cf227bddbda4"}
-    for part, sha in before.items():
-        assert hashlib.sha256(build_plan_review_prompt_section("/r/p.md", part).encode()).hexdigest() == sha
+    assert (
+        hashlib.sha256(build_plan_review_prompt_section("/r/p.md", 1).encode()).hexdigest()
+        == "e7df2f59ad8c932159956a3f47268fabc22cc62838c519a13b928bd1d098891a"
+    )
+    for part in (1, 2):
         assert build_plan_review_prompt_section("/r/p.md", part, impl_questions=()) == (
             build_plan_review_prompt_section("/r/p.md", part)
         )
+    assert "多做" not in build_plan_review_prompt_section("/r/p.md", 1)
+    assert "多做=<有|没有>" in build_plan_review_prompt_section("/r/p.md", 2)
     svc, repo, plan, _spawned, prompts, _qid = _part2_rig(tmp_path, monkeypatch, impl=False)
     _submit_part2(svc, repo)
     section = build_plan_review_prompt_section(str(plan.resolve()), 2)
@@ -2000,5 +2009,65 @@ def test_failing_count_counts_one_problem_without_a_place_by_reason() -> None:
     judgment = pl.judge_round(pl.JudgeInput(review_id=9, lanes=lanes, findings=views))
     assert judgment.failing == 1
     assert ptr.failing_count(judgment) == 1
+
+
+def test_round_breakdown_counts_p0_p1_p2_and_must_fix_violations() -> None:
+    """规则第 469 条每轮分项：同一问题去重后分别计 P0、P1、P2 和必须改的违反，不含不必改违反与实现问题。"""
+    from agent_broker import plan_lanes as pl
+    from agent_broker import plan_text as pt
+    from agent_broker import plan_triple as ptr
+
+    p1_loc = pt.quote_place("", "同一个逻辑漏洞", "逻辑步骤")
+    v_loc = pt.quote_place("168", "第 1 部分写了命令", "逻辑步骤")
+    views = (
+        pl.FindingView(
+            id=1, review_id=9, source="forward1", kind=pl.KIND_P0,
+            must_fix=True, locator=pt.quote_place("", "结构性缺口", "方向"), reason="结构性缺口",
+        ),
+        pl.FindingView(
+            id=2, review_id=9, source="forward1", kind=pl.KIND_P1,
+            must_fix=True, locator=p1_loc, reason="逻辑漏洞",
+        ),
+        pl.FindingView(
+            id=3, review_id=9, source="forward2", kind=pl.KIND_P1,
+            must_fix=True, locator=p1_loc, reason="逻辑漏洞",
+        ),
+        pl.FindingView(
+            id=4, review_id=9, source="forward1", kind=pl.KIND_P2,
+            must_fix=False, locator=pt.quote_place("", "措辞小建议", "目的"), reason="措辞小建议",
+        ),
+        pl.FindingView(
+            id=5, review_id=9, source="forward2", kind=pl.KIND_P2,
+            must_fix=False, locator=pt.quote_place("", "措辞小建议", "目的"), reason="措辞小建议",
+        ),
+        pl.FindingView(
+            id=6, review_id=9, source="adversary", kind=pl.KIND_VIOLATION, rule_id=168,
+            must_fix=True, locator=v_loc, reason="写了命令",
+        ),
+        pl.FindingView(
+            id=7, review_id=9, source="adversary", kind=pl.KIND_VIOLATION, rule_id=131,
+            must_fix=False, locator=pt.quote_place("131", "不必改的措辞", "目的"), reason="不必改",
+        ),
+        pl.FindingView(
+            id=8, review_id=9, source="forward1", kind=pl.KIND_IMPL_QUESTION,
+            must_fix=False, locator="", reason="留给第 2 部分的实现问题",
+        ),
+    )
+    lanes = {"forward1": (True, ""), "forward2": (True, ""), "adversary": (True, "")}
+    judgment = pl.judge_round(pl.JudgeInput(review_id=9, lanes=lanes, findings=views))
+    assert judgment.failing == 3
+    bd = ptr.round_breakdown(judgment)
+    assert bd == pl.RoundBreakdown(p0=1, p1=1, p2=1, must_fix_violations=1)
+    trend = ptr.trend_from_counts(
+        [(1, 3)],
+        round_no=2,
+        current_count=3,
+        breakdowns=[(1, bd)],
+        current_breakdown=bd,
+    )
+    assert (
+        trend.history_zh()
+        == "第 1 轮 3 条（P0 1、P1 1、P2 1、必须改的违反 1）、第 2 轮 3 条（P0 1、P1 1、P2 1、必须改的违反 1）"
+    )
 
 

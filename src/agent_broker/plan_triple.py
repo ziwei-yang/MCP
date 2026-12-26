@@ -1195,13 +1195,21 @@ def round_failing_count(judgment: pl.RoundJudgment | None) -> int | None:
     return failing_count(judgment)
 
 
+def round_breakdown(judgment: pl.RoundJudgment | None) -> pl.RoundBreakdown | None:
+    """这一轮的分项计数（规则第 469 条）；条数算不出来时一并返回 None。"""
+    if round_failing_count(judgment) is None or judgment is None:
+        return None
+    return judgment.breakdown
+
+
 @dataclass(frozen=True)
 class RoundTrend:
-    """一轮的收敛趋势：这一轮和上一轮没通过的条数，以及各轮的条数。"""
+    """一轮的收敛趋势：这一轮和上一轮没通过的条数，以及各轮的条数与分项（规则第 469 条）。"""
 
     current: int | None = None
     previous: int | None = None
     history: tuple[tuple[int, int | None], ...] = ()
+    breakdowns: tuple[tuple[int, pl.RoundBreakdown | None], ...] = ()
 
     @property
     def converging(self) -> bool:
@@ -1211,10 +1219,18 @@ class RoundTrend:
         return self.current < self.previous
 
     def history_zh(self) -> str:
-        """各轮没通过的条数，一句能直接给使用者看的话。"""
+        """各轮没通过的条数（有分项时带每轮 P0/P1/P2/必须改的违反，照规则第 469 条）。"""
         parts = []
-        for no, count in self.history:
-            parts.append(f"第 {no} 轮 {count} 条" if count is not None else f"第 {no} 轮 看不出来")
+        for idx, (no, count) in enumerate(self.history):
+            bd = self.breakdowns[idx][1] if idx < len(self.breakdowns) else None
+            if count is None:
+                parts.append(f"第 {no} 轮 看不出来")
+            elif bd is not None:
+                parts.append(
+                    f"第 {no} 轮 {count} 条（P0 {bd.p0}、P1 {bd.p1}、P2 {bd.p2}、必须改的违反 {bd.must_fix_violations}）"
+                )
+            else:
+                parts.append(f"第 {no} 轮 {count} 条")
         return "、".join(parts)
 
 
@@ -1223,16 +1239,32 @@ def trend_from_counts(
     *,
     round_no: int | None,
     current_count: int | None,
+    breakdowns: Sequence[tuple[int, pl.RoundBreakdown | None]] = (),
+    current_breakdown: pl.RoundBreakdown | None = None,
 ) -> RoundTrend:
-    """按前面各轮的条数，算这一轮的收敛趋势。
+    """按前面各轮的条数（与可选分项），算这一轮的收敛趋势。
 
     history 是这次送审之前计入轮次的各轮和它们的条数（通过以后又送审的，轮次重新算）；
     条数都按 4.9 的口径数（同一个问题只算一条），数不出来就留空。
     """
     entries = [(int(no), count) for no, count in history]
     previous = entries[-1][1] if entries else None
-    entries.append((int(round_no or 0), current_count))
-    return RoundTrend(current=current_count, previous=previous, history=tuple(entries))
+    cur_no = int(round_no or 0)
+    entries.append((cur_no, current_count))
+    bd_entries: tuple[tuple[int, pl.RoundBreakdown | None], ...] = ()
+    if breakdowns or current_breakdown is not None:
+        bd_list: list[tuple[int, pl.RoundBreakdown | None]] = []
+        for idx, (no, _cnt) in enumerate(history):
+            bd = breakdowns[idx][1] if idx < len(breakdowns) else None
+            bd_list.append((int(no), bd))
+        bd_list.append((cur_no, current_breakdown if current_count is not None else None))
+        bd_entries = tuple(bd_list)
+    return RoundTrend(
+        current=current_count,
+        previous=previous,
+        history=tuple(entries),
+        breakdowns=bd_entries,
+    )
 
 
 def counted_round_rows(service: Any, review_id: int) -> list[Any]:
@@ -1244,30 +1276,40 @@ def counted_round_rows(service: Any, review_id: int) -> list[Any]:
         return list(service.db.counted_triple_rounds(conn, row))
 
 
-def recomputed_round_counts(service: Any, rows: Any) -> list[tuple[int, int | None]]:
-    """前面各轮挡着的条数：照同一数法从库里存的意见重算。
+def recomputed_round_stats(
+    service: Any, rows: Any
+) -> list[tuple[int, int | None, pl.RoundBreakdown | None]]:
+    """前面各轮挡着的条数与规则第 469 条分项：照同一数法从库里存的意见重算。
 
     每一轮按「那一轮的行算本轮新报」重判一次，判出来挡着的意见再按 4.9 的口径归并去重，
     和这一轮用的是同一个数法。旧记录里那些按行数写的总数不拿来比。
     那一轮的理由里若有不带条数的挡（有一路没通过核对、计划文件在审核期间改过），
-    条数算不出来，留空；留空就是「算不出来」，照停下找使用者处理。
+    条数与分项都算不出来，留空；留空就是「算不出来」，照停下找使用者处理。
     """
     book = _load_rule_book(service)
-    out: list[tuple[int, int | None]] = []
+    out: list[tuple[int, int | None, pl.RoundBreakdown | None]] = []
     for row in rows:
         round_no = int(row["round_no"] or 0)
         count: int | None = None
+        bd: pl.RoundBreakdown | None = None
         try:
             judgment = judge_review(service, int(row["id"]), book=book)
         except Exception:
             judgment = None
         if judgment is not None:
             count = round_failing_count(judgment)
+            bd = round_breakdown(judgment)
         reason = str(row["reason"] or "")
         if pl.BLOCK_REASON_LANE in reason or pl.BLOCK_REASON_FILE in reason:
             count = None
-        out.append((round_no, count))
+            bd = None
+        out.append((round_no, count, bd))
     return out
+
+
+def recomputed_round_counts(service: Any, rows: Any) -> list[tuple[int, int | None]]:
+    """前面各轮挡着的条数（recomputed_round_stats 的精简视图）。"""
+    return [(no, count) for no, count, _bd in recomputed_round_stats(service, rows)]
 
 
 def user_notice_for(
@@ -1429,12 +1471,24 @@ def _plan_review_summary_patch(
     if failing is not None:
         patch["failing_count"] = failing
     if trend is not None:
-        patch["trend"] = {
+        trend_payload: dict[str, Any] = {
             "current": trend.current,
             "previous": trend.previous,
             "converging": trend.converging,
             "history": [list(item) for item in trend.history],
         }
+        if trend.breakdowns:
+            trend_payload["breakdowns"] = [
+                {
+                    "round_no": no,
+                    "p0": bd.p0 if bd is not None else None,
+                    "p1": bd.p1 if bd is not None else None,
+                    "p2": bd.p2 if bd is not None else None,
+                    "must_fix_violations": bd.must_fix_violations if bd is not None else None,
+                }
+                for no, bd in trend.breakdowns
+            ]
+        patch["trend"] = trend_payload
     return patch
 
 
@@ -1503,10 +1557,19 @@ def trend_for_review(
     *,
     round_no: int,
     current_count: int | None,
+    current_breakdown: pl.RoundBreakdown | None = None,
 ) -> RoundTrend:
-    """某一轮的收敛趋势：前面各轮的条数（照同一数法重算），加上这一轮的条数（重算时用）。"""
-    history = recomputed_round_counts(service, counted_round_rows(service, review_id))
-    return trend_from_counts(history, round_no=round_no, current_count=current_count)
+    """某一轮的收敛趋势：前面各轮的条数与分项（照同一数法重算），加上这一轮的（重算时用）。"""
+    stats = recomputed_round_stats(service, counted_round_rows(service, review_id))
+    history = [(no, count) for no, count, _bd in stats]
+    breakdowns = [(no, bd) for no, _count, bd in stats]
+    return trend_from_counts(
+        history,
+        round_no=round_no,
+        current_count=current_count,
+        breakdowns=breakdowns,
+        current_breakdown=current_breakdown,
+    )
 
 
 def rejudge_latest_round(
@@ -1556,7 +1619,11 @@ def rejudge_latest_round(
     # 重算不加工轮次：这一轮停不停照原来判的来，条数按重算后的来。
     trend = (
         trend_for_review(
-            service, int(review["id"]), round_no=int(round_no or 0), current_count=round_failing_count(judgment)
+            service,
+            int(review["id"]),
+            round_no=int(round_no or 0),
+            current_count=round_failing_count(judgment),
+            current_breakdown=round_breakdown(judgment),
         )
         if round_no is not None
         else None
@@ -2002,8 +2069,11 @@ def run_triple_turn(
 
     fwd_count = _forward_count_in(done) if complete else None
     current_failing = round_failing_count(judgment)
-    # 前面各轮的条数：照同一数法从库里存的意见重算（在写事务外面算，不在事务里读库）。
-    counted_history = recomputed_round_counts(service, counted_round_rows(service, ctx.review_id))
+    current_breakdown = round_breakdown(judgment)
+    # 前面各轮的条数与分项：照同一数法从库里存的意见重算（在写事务外面算，不在事务里读库）。
+    counted_stats = recomputed_round_stats(service, counted_round_rows(service, ctx.review_id))
+    counted_history = [(no, count) for no, count, _bd in counted_stats]
+    counted_breakdowns = [(no, bd) for no, _count, bd in counted_stats]
 
     def _decide(conn: Any, round_no: int) -> tuple[str, dict[str, Any]]:
         """这一轮停不停（P33）：第 3 轮起看「没通过的条数」有没有比上一轮少。
@@ -2012,7 +2082,13 @@ def run_triple_turn(
         直接接着审，不用使用者说继续；没有变少（持平或变多）就停下找使用者。
         这一轮的条数算不出来（缺一路、计划文件在审核期间改过）也照停下找使用者。
         """
-        trend = trend_from_counts(counted_history, round_no=round_no, current_count=current_failing)
+        trend = trend_from_counts(
+            counted_history,
+            round_no=round_no,
+            current_count=current_failing,
+            breakdowns=counted_breakdowns,
+            current_breakdown=current_breakdown,
+        )
         if int(round_no or 0) < TREND_FROM_ROUND:
             status = "not_converged"
         else:

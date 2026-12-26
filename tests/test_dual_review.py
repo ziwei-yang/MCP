@@ -568,8 +568,8 @@ def test_dual_plan_review_child_prompts_reply_convergence_partial_failure_and_si
     monkeypatch.setattr("agent_broker.runner.subprocess.Popen", _dispatch_popen)
 
     # --- Case 1: Dual review turn 1 (one 0/0, one P1=1 -> not converged), then real reply_task turn 2 (both 0/0 -> converged) ---
-    ok_reply = "Looks clean.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用"
-    p1_reply = "Found 1 P1.\nPLAN_REVIEW_RESULT P0=0 P1=1 P2=0 同类问题=有 根源消灭=有"
+    ok_reply = "Looks clean.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用 多做=没有"
+    p1_reply = "Found 1 P1.\nPLAN_REVIEW_RESULT P0=0 P1=1 P2=0 同类问题=有 根源消灭=有 多做=没有"
     lane_behavior["codex_acc01"] = {"ok": True, "reply": ok_reply, "session_id": "cx-s1"}
     lane_behavior["minimax_acc01"] = {"ok": True, "reply": p1_reply, "session_id": "mm-s1"}
 
@@ -767,7 +767,7 @@ def test_t11_dual_review_turn2_first_declaration_followup_invalid_and_legacy_no_
     monkeypatch.setattr(svc, "refresh_quotas", lambda *a, **kw: {"refreshed": [], "skipped": True})
 
     captured_prompts: list[tuple[str, str]] = []
-    ok_reply = "Looks clean.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用"
+    ok_reply = "Looks clean.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用 多做=没有"
     lane_reply: dict[str, str] = {"codex_acc01": ok_reply, "minimax_acc01": ok_reply}
 
     class _MockAdapter:
@@ -943,6 +943,184 @@ def test_t11_dual_review_turn2_first_declaration_followup_invalid_and_legacy_no_
     assert res_bad1["summary"]["plan_review"]["status"] == "invalid_declaration"
     assert res_bad1["summary"]["plan_review"]["converged"] is False
     assert res_bad1["summary"]["plan_review_notice"] == res_bad1["summary"]["plan_review"]["reason"]
+
+
+def test_dual_part2_review_blocks_when_overdo_is_yes_or_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P34 / T34：两路审第 2 部分时，任一路答 多做=有 或漏答 多做，本轮不收敛；两路都答 多做=没有 才收敛。"""
+    import sys
+
+    from agent_broker.adapters.base import LaunchPlan, ParsedTurnResult
+    from agent_broker.plan_review import PLAN_BODY_END_MARKER, is_plan_review_converged
+    from agent_broker.proc import compute_cred_fingerprint
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    plan = repo / "wip" / "p34_dual" / "plan.md"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(f"# P34 Dual Plan\n\n{PLAN_BODY_END_MARKER}\n", encoding="utf-8")
+    subprocess.run(["git", "add", "wip/p34_dual/plan.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add plan"], cwd=repo, check=True)
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump(_build_review_cfg(tmp_path)), encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+    (tmp_path / "review_policy.yaml").write_text("fanout: 2\n", encoding="utf-8")
+    monkeypatch.delenv("AGENT_BROKER_REVIEW_POLICY", raising=False)
+
+    svc = BrokerService(config_path=cfg_path, state_dir=tmp_path / "state")
+    cfg_loaded, _ = svc.load_config()
+    now = time.time()
+    for aid, drv, sub in (
+        ("codex_acc01", "codex", "codex@example.com"),
+        ("minimax_acc01", "minimax", "minimax:abc@api.minimaxi.com"),
+    ):
+        sh = compute_subject_hash(sub)
+        sc = make_quota_scope_id(drv, sh, "default")
+        svc.db.commit_probe_snapshot(
+            cfg_loaded,
+            aid,
+            sub,
+            None,
+            probe_seq=1,
+            probe_started_at=now - 2,
+            snapshots=[
+                QuotaSnapshot(
+                    quota_scope_id=sc,
+                    driver=drv,
+                    bucket="default",
+                    windows={"7d": WindowUsage("7d", 10.0, now + 5 * 86400, required=True)},
+                    ordinary_usage_allowed=True,
+                    probe_started_at=now - 2,
+                    observed_at=now - 1,
+                    source="test",
+                )
+            ],
+            now=now,
+        )
+    monkeypatch.setattr(svc, "refresh_quotas", lambda *a, **kw: {"refreshed": [], "skipped": True})
+
+    ok_p2 = "No overdoing.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用 多做=没有"
+    overdo_yes = "Added extra step.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用 多做=有"
+    missing_overdo = "Old format.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用"
+    lane_reply: dict[str, str] = {"codex_acc01": ok_p2, "minimax_acc01": overdo_yes}
+    captured: list[tuple[str, str]] = []
+
+    class _MockAdapter:
+        def __init__(self, driver_id: str) -> None:
+            self.driver_id = driver_id
+            self.declared_buckets = frozenset({"default"})
+
+        def probe_quota(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        def prepare_pinned_execution(
+            self,
+            driver: Any,
+            account: Any,
+            worker: Any,
+            role_mode: Any,
+            workdir: Path,
+            prompt: str,
+            attempt_id: str,
+            pin_dir: Path,
+            *,
+            session_id: str | None = None,
+            repo_root: Path | None = None,
+        ) -> LaunchPlan:
+            captured.append((worker.worker_id, prompt))
+            payload = json.dumps({"reply": lane_reply[worker.worker_id]}, ensure_ascii=False)
+            env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": os.environ.get("PYTHONPATH", "")}
+            return LaunchPlan(
+                cmd=[sys.executable, "-c", f"import sys; sys.stdout.write({payload!r})"],
+                cwd=str(workdir),
+                env=env,
+                cred_paths=[],
+                expected_cred_fingerprint=compute_cred_fingerprint([]),
+                pinned_dir=str(pin_dir),
+            )
+
+        def parse_turn_output(
+            self,
+            stdout_text: str,
+            stderr_text: str,
+            exit_code: int,
+            expected_model: str,
+            extra_forbidden: tuple[str, ...] = (),
+            *,
+            is_code_review: bool = False,
+            allow_fable: bool = False,
+        ) -> ParsedTurnResult:
+            reply = json.loads(stdout_text)["reply"]
+            return ParsedTurnResult(
+                ok=True,
+                summary_text=reply[:4000],
+                session_id=None,
+                resolved_model=expected_model,
+                final_reply_text=reply,
+            )
+
+    svc.registry.register(_MockAdapter("codex"))
+    svc.registry.register(_MockAdapter("minimax"))
+
+    orig_popen = subprocess.Popen
+
+    class _InProcessChildRunner:
+        def __init__(self, cmd: list[str]) -> None:
+            self.pid = os.getpid()
+            child_tid = cmd[cmd.index("run") + 1]
+            wid = cmd[cmd.index("--worker") + 1]
+            svc.run_turn(child_tid, 1, worker=wid)
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def _dispatch_popen(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and "agent_broker.cli" in cmd and "run" in cmd:
+            return _InProcessChildRunner(cmd)
+        return orig_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr("agent_broker.runner.subprocess.Popen", _dispatch_popen)
+
+    t = svc.create_task(
+        role="plan_review",
+        prompt="审第 2 部分",
+        workdir=str(repo),
+        plan_path="wip/p34_dual/plan.md",
+        plan_part=2,
+    )
+    tid = t["task_id"]
+
+    # Turn 1: one lane answers 多做=有 -> NOT converged
+    res1 = svc.run_turn(tid, 1)
+    assert res1["status"] == "completed"
+    assert len(captured) == 2 and all("多做=<有|没有>" in p for _w, p in captured)
+    pr1 = svc.db.get_plan_review(tid, 1)
+    assert pr1 is not None and pr1["status"] == "not_converged" and not is_plan_review_converged(pr1)
+    assert "多做=有" in str(pr1["reason"])
+
+    # Turn 2: one lane omits 多做 -> NOT converged (invalid_result_format)
+    lane_reply["minimax_acc01"] = missing_overdo
+    svc.reply_task(tid, expected_turn_id=1, prompt="第 2 轮复审")
+    res2 = svc.run_turn(tid, 2)
+    assert res2["status"] == "completed"
+    pr2 = svc.db.get_plan_review(tid, 2)
+    assert pr2 is not None and pr2["status"] == "not_converged" and not is_plan_review_converged(pr2)
+    assert "多做" in str(pr2["reason"])
+
+    # Turn 3: both lanes answer 多做=没有 -> converged
+    lane_reply["minimax_acc01"] = ok_p2
+    svc.reply_task(tid, expected_turn_id=2, prompt="第 3 轮复审")
+    res3 = svc.run_turn(tid, 3)
+    assert res3["status"] == "completed"
+    pr3 = svc.db.get_plan_review(tid, 3)
+    assert pr3 is not None and pr3["status"] == "converged" and is_plan_review_converged(pr3)
+    lanes = res3["summary"]["plan_review"]["lanes"]
+    assert len(lanes) == 2 and all(ln.get("overdo") == "没有" for ln in lanes)
 
 
 def _run_cli_with_result(

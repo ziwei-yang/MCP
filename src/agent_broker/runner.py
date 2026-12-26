@@ -2478,7 +2478,10 @@ class BrokerService:
                     parent_pr = self._get_parent_current_plan_review(str(task["parent_task_id"]))
                     if parent_pr is not None and str(parent_pr.get("status") or "") == "pending":
                         if final_status == AttemptStatus.COMPLETED:
-                            lane_parsed = parse_plan_review_result_line(parsed.final_reply_text)
+                            lane_parsed = parse_plan_review_result_line(
+                                parsed.final_reply_text,
+                                plan_part=int(parent_pr["plan_part"]),
+                            )
                             summary_obj["plan_review_lane"] = lane_parsed.to_lane_dict(
                                 worker_id=str(att["worker_id"]),
                                 model_id=str(resolved_model),
@@ -2503,7 +2506,10 @@ class BrokerService:
                         pr_status = str(cur_pr.get("status") or "")
                         if pr_status == "pending":
                             if final_status == AttemptStatus.COMPLETED:
-                                lane_parsed = parse_plan_review_result_line(parsed.final_reply_text)
+                                lane_parsed = parse_plan_review_result_line(
+                                    parsed.final_reply_text,
+                                    plan_part=int(cur_pr["plan_part"]),
+                                )
                                 single_lane_dict = lane_parsed.to_lane_dict(
                                     worker_id=str(att["worker_id"]),
                                     model_id=str(resolved_model),

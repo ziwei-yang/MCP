@@ -56,6 +56,7 @@ SINGLE_LANE_EXPLICIT_WORKER = "explicit_worker"
 SINGLE_LANE_CONFIG_SINGLE = "config_single"
 
 VALID_MANDATORY_ANSWERS: frozenset[str] = frozenset({"有", "没有", "不适用"})
+VALID_OVERDO_ANSWERS: frozenset[str] = frozenset({"有", "没有"})
 PLAN_REVIEW_RESULT_PREFIX = "PLAN_REVIEW_RESULT"
 
 MALFORMED_PLAN_DECLARATION_CODE = "malformed_plan_declaration"
@@ -87,7 +88,8 @@ _RESULT_LINE_RE = re.compile(
     r"P1=(?P<p1>\S+)\s+"
     r"P2=(?P<p2>\S+)\s+"
     r"同类问题=(?P<same_class>\S+)\s+"
-    r"根源消灭=(?P<root_cause>\S+)$"
+    r"根源消灭=(?P<root_cause>\S+)"
+    r"(?:\s+多做=(?P<overdo>\S+))?$"
 )
 _NONNEG_INT_RE = re.compile(r"^[0-9]+$")
 
@@ -355,6 +357,7 @@ class ParsedPlanReviewLaneResult:
     p2: int | None = None
     same_class: str | None = None
     root_cause: str | None = None
+    overdo: str | None = None
     error_code: str | None = None
     reason: str = ""
 
@@ -381,6 +384,8 @@ class ParsedPlanReviewLaneResult:
             "error_code": self.error_code,
             "reason": self.reason,
         }
+        if self.overdo is not None:
+            out["overdo"] = self.overdo
         if child_task_id is not None:
             out["child_task_id"] = child_task_id
         if route_index is not None:
@@ -418,11 +423,19 @@ class PlanReviewSettlement:
         }
 
 
-def parse_plan_review_result_line(final_reply_text: str | None) -> ParsedPlanReviewLaneResult:
+def parse_plan_review_result_line(
+    final_reply_text: str | None,
+    *,
+    plan_part: int | None = None,
+) -> ParsedPlanReviewLaneResult:
     """Parse the standalone ``PLAN_REVIEW_RESULT`` line from a lane's untruncated final reply.
 
     Requires exactly ONE standalone line starting with ``PLAN_REVIEW_RESULT``:
-    ``PLAN_REVIEW_RESULT P0=<n> P1=<n> P2=<n> 同类问题=<有|没有|不适用> 根源消灭=<有|没有|不适用>``
+    - Part 1 / legacy: ``PLAN_REVIEW_RESULT P0=<n> P1=<n> P2=<n> 同类问题=<有|没有|不适用> 根源消灭=<有|没有|不适用>``
+    - Part 2 (P34): adds required ``多做=<有|没有>`` at the end (``多做=有`` blocks convergence;
+      missing ``多做`` fails with ``invalid_result_format``).
+    When ``plan_part`` is ``None`` (legacy callers), ``多做`` is accepted if present and
+    not required when absent so old and new callers stay compatible.
     """
     if not final_reply_text or not final_reply_text.strip():
         return ParsedPlanReviewLaneResult(
@@ -481,6 +494,7 @@ def parse_plan_review_result_line(final_reply_text: str | None) -> ParsedPlanRev
     p0, p1, p2 = int(raw_counts[0]), int(raw_counts[1]), int(raw_counts[2])
     same_class = m.group("same_class")
     root_cause = m.group("root_cause")
+    overdo = m.group("overdo")
 
     if same_class not in VALID_MANDATORY_ANSWERS:
         return ParsedPlanReviewLaneResult(
@@ -496,6 +510,20 @@ def parse_plan_review_result_line(final_reply_text: str | None) -> ParsedPlanRev
             error_code="invalid_result_format",
             reason=f"Invalid 根源消灭 answer {root_cause!r} (must be 有/没有/不适用)",
         )
+    if plan_part == 2 and overdo is None:
+        return ParsedPlanReviewLaneResult(
+            valid=False,
+            converged=False,
+            error_code="invalid_result_format",
+            reason="Missing required 多做 answer in PLAN_REVIEW_RESULT line (must be 有/没有)",
+        )
+    if overdo is not None and overdo not in VALID_OVERDO_ANSWERS:
+        return ParsedPlanReviewLaneResult(
+            valid=False,
+            converged=False,
+            error_code="invalid_result_format",
+            reason=f"Invalid 多做 answer {overdo!r} (must be 有/没有)",
+        )
 
     reasons: list[str] = []
     if p0 > 0 or p1 > 0:
@@ -504,6 +532,8 @@ def parse_plan_review_result_line(final_reply_text: str | None) -> ParsedPlanRev
         reasons.append("同类问题=没有")
     if root_cause == "没有":
         reasons.append("根源消灭=没有")
+    if overdo == "有":
+        reasons.append("多做=有")
 
     if reasons:
         return ParsedPlanReviewLaneResult(
@@ -514,6 +544,7 @@ def parse_plan_review_result_line(final_reply_text: str | None) -> ParsedPlanRev
             p2=p2,
             same_class=same_class,
             root_cause=root_cause,
+            overdo=overdo,
             reason="; ".join(reasons),
         )
 
@@ -525,6 +556,7 @@ def parse_plan_review_result_line(final_reply_text: str | None) -> ParsedPlanRev
         p2=p2,
         same_class=same_class,
         root_cause=root_cause,
+        overdo=overdo,
         reason="converged",
     )
 
@@ -680,25 +712,44 @@ def build_plan_review_prompt_section(
     *,
     impl_questions: Sequence[tuple[str, str]] = (),
 ) -> str:
-    """Build the mandatory plan-review target, two questions, and standalone result line instructions.
+    """Build the mandatory plan-review target, mandatory questions, and standalone result line instructions.
 
-    ``impl_questions`` (id, text) are the questions Part 1 left for Part 2; without any,
-    the section is byte for byte what it always was.
+    Part 1 keeps the original two mandatory questions (``同类问题``, ``根源消灭``).
+    Part 2 adds the fixed third mandatory check (``多做`` — checking whether Part 2 or the
+    program it describes does more than the user's words quoted in the Principle Snapshot; P34).
+    ``impl_questions`` (id, text) are the questions Part 1 left for Part 2.
     """
-    section = (
-        f"### Plan Review Target & Mandatory Result Format\n"
-        f"- **Plan file to review**: `{submitted_path}`\n"
-        f"- **Plan part being reviewed**: 第 {plan_part} 部分 (`plan_part={plan_part}`)\n\n"
-        f"**两条必答项（独立于 P0/P1 举证要求，无需举证生产触发链）**：\n"
-        f"1. **同类问题**：计划有没有交代同类问题在别处会不会出现？（答 `有` / `没有` / `不适用`；答 `没有` 本轮不算收敛）\n"
-        f"2. **根源消灭**：计划有没有交代这个问题能不能从根源消灭？审问题修复/排障类计划时，须先核对第 1 部分「原因验证与逻辑推演」一节及推演是否成立，缺这一节或推演站不住脚同样答 `没有`。（答 `有` / `没有` / `不适用`；答 `没有` 本轮不算收敛）\n"
-        f"- 新功能类的计划（不是为了解决某个已有问题）可在对应必答项答 `不适用`。\n\n"
-        f"**最终回复中必须独占一行输出以下固定格式结果（位置不限，全文恰有一行）**：\n"
-        f"```text\n"
-        f"PLAN_REVIEW_RESULT P0=<非负整数> P1=<非负整数> P2=<非负整数> 同类问题=<有|没有|不适用> 根源消灭=<有|没有|不适用>\n"
-        f"```\n"
-        f"示例：`PLAN_REVIEW_RESULT P0=0 P1=0 P2=1 同类问题=有 根源消灭=不适用`"
-    )
+    if int(plan_part) == 2:
+        section = (
+            f"### Plan Review Target & Mandatory Result Format\n"
+            f"- **Plan file to review**: `{submitted_path}`\n"
+            f"- **Plan part being reviewed**: 第 {plan_part} 部分 (`plan_part={plan_part}`)\n\n"
+            f"**三条必答项（独立于 P0/P1 举证要求，无需举证生产触发链）**：\n"
+            f"1. **同类问题**：计划有没有交代同类问题在别处会不会出现？（答 `有` / `没有` / `不适用`；答 `没有` 本轮不算收敛）\n"
+            f"2. **根源消灭**：计划有没有交代这个问题能不能从根源消灭？审问题修复/排障类计划时，须先核对第 1 部分「原因验证与逻辑推演」一节及推演是否成立，缺这一节或推演站不住脚同样答 `没有`。（答 `有` / `没有` / `不适用`；答 `没有` 本轮不算收敛）\n"
+            f"3. **多做**：对照计划原则快照里引的使用者原话，查第 2 部分和它描述的程序有没有比原话多做（多出来的门槛、清单、机制、例外、步骤），多做的按 P1 报、必须改。（答 `有` / `没有`；答 `有` 本轮不算收敛）\n"
+            f"- 新功能类的计划（不是为了解决某个已有问题）可在前两条必答项答 `不适用`；`多做` 只答 `有` 或 `没有`。\n\n"
+            f"**最终回复中必须独占一行输出以下固定格式结果（位置不限，全文恰有一行）**：\n"
+            f"```text\n"
+            f"PLAN_REVIEW_RESULT P0=<非负整数> P1=<非负整数> P2=<非负整数> 同类问题=<有|没有|不适用> 根源消灭=<有|没有|不适用> 多做=<有|没有>\n"
+            f"```\n"
+            f"示例：`PLAN_REVIEW_RESULT P0=0 P1=0 P2=1 同类问题=有 根源消灭=不适用 多做=没有`"
+        )
+    else:
+        section = (
+            f"### Plan Review Target & Mandatory Result Format\n"
+            f"- **Plan file to review**: `{submitted_path}`\n"
+            f"- **Plan part being reviewed**: 第 {plan_part} 部分 (`plan_part={plan_part}`)\n\n"
+            f"**两条必答项（独立于 P0/P1 举证要求，无需举证生产触发链）**：\n"
+            f"1. **同类问题**：计划有没有交代同类问题在别处会不会出现？（答 `有` / `没有` / `不适用`；答 `没有` 本轮不算收敛）\n"
+            f"2. **根源消灭**：计划有没有交代这个问题能不能从根源消灭？审问题修复/排障类计划时，须先核对第 1 部分「原因验证与逻辑推演」一节及推演是否成立，缺这一节或推演站不住脚同样答 `没有`。（答 `有` / `没有` / `不适用`；答 `没有` 本轮不算收敛）\n"
+            f"- 新功能类的计划（不是为了解决某个已有问题）可在对应必答项答 `不适用`。\n\n"
+            f"**最终回复中必须独占一行输出以下固定格式结果（位置不限，全文恰有一行）**：\n"
+            f"```text\n"
+            f"PLAN_REVIEW_RESULT P0=<非负整数> P1=<非负整数> P2=<非负整数> 同类问题=<有|没有|不适用> 根源消灭=<有|没有|不适用>\n"
+            f"```\n"
+            f"示例：`PLAN_REVIEW_RESULT P0=0 P1=0 P2=1 同类问题=有 根源消灭=不适用`"
+        )
     return section + _impl_questions_section(impl_questions) if impl_questions else section
 
 

@@ -1577,6 +1577,16 @@ class FindingJudgment:
 
 
 @dataclass(frozen=True)
+class RoundBreakdown:
+    """一轮的分项计数（规则第 469 条）：P0、P1、P2 和必须改的违反各多少。"""
+
+    p0: int = 0
+    p1: int = 0
+    p2: int = 0
+    must_fix_violations: int = 0
+
+
+@dataclass(frozen=True)
 class RoundJudgment:
     """一轮判下来的结果。"""
 
@@ -1586,6 +1596,8 @@ class RoundJudgment:
     items: tuple[FindingJudgment, ...] = ()
     # 这一轮没通过的条数：同一个问题被几路或几行重复报的只算一条（4.9 的条数口径）。
     failing: int | None = None
+    # 规则第 469 条要求的每轮分项（P0 / P1 / P2 / 必须改的违反），按同一归并口径算。
+    breakdown: RoundBreakdown | None = None
 
     @property
     def only_table_blocks(self) -> bool:
@@ -1814,6 +1826,16 @@ def _same_problem(view: FindingView, other_view: FindingView) -> bool:
     return text == norm(other_view.reason)
 
 
+def _distinct_views(views: Sequence[FindingView]) -> tuple[FindingView, ...]:
+    """一组意见里，同一个问题只留一条（先留下的那条算数）。"""
+    kept: list[FindingView] = []
+    for view in views:
+        if any(_same_problem(view, other) for other in kept):
+            continue
+        kept.append(view)
+    return tuple(kept)
+
+
 def _distinct_blocking(
     views: Sequence[FindingView],
     items: Sequence[FindingJudgment],
@@ -1845,6 +1867,18 @@ def judge_round(inp: JudgeInput) -> RoundJudgment:
     # 条数口径：同一个问题被几路或几行重复报的只算一条。认得出「同一处」（4.10 的定位串）
     # 的按同一处归并，认不出的按同一条理由归并。只改条数怎么数，挡不挡照每一行原样算。
     distinct = _distinct_blocking(inp.findings, items)
+    # 规则第 469 条的每轮分项：P0 / P1 / 必须改的违反取自同一组去重后的挡着意见（三项之和即 failing）；
+    # P2 取本轮新报的 P2 意见（按同一归并口径去重）。
+    breakdown = RoundBreakdown(
+        p0=sum(1 for view, _item in distinct if view.kind == KIND_P0),
+        p1=sum(1 for view, _item in distinct if view.kind == KIND_P1),
+        p2=len(
+            _distinct_views(
+                [v for v in inp.findings if v.review_id == inp.review_id and v.kind == KIND_P2]
+            )
+        ),
+        must_fix_violations=sum(1 for view, _item in distinct if view.kind == KIND_VIOLATION),
+    )
 
     counts: dict[str, int] = {}
     if any(not ok for ok, _why in inp.lanes.values()):
@@ -1863,10 +1897,20 @@ def judge_round(inp: JudgeInput) -> RoundJudgment:
         has_adv = "adversary" in inp.lanes and inp.lanes["adversary"][0]
         if valid_fwds == 1 and has_adv:
             return RoundJudgment(
-                True, (), "多路正反审核跑完（正向一路、反方一路），没有必须改的问题挡着", items, failing=len(distinct)
+                True,
+                (),
+                "多路正反审核跑完（正向一路、反方一路），没有必须改的问题挡着",
+                items,
+                failing=len(distinct),
+                breakdown=breakdown,
             )
         return RoundJudgment(
-            True, (), "多路正反审核都跑完，没有必须改的问题挡着", items, failing=len(distinct)
+            True,
+            (),
+            "多路正反审核都跑完，没有必须改的问题挡着",
+            items,
+            failing=len(distinct),
+            breakdown=breakdown,
         )
     parts = []
     for code in codes:
@@ -1874,4 +1918,11 @@ def judge_round(inp: JudgeInput) -> RoundJudgment:
         if code not in (BLOCK_CODE_FILE,):
             text += f"（{counts[code]} 条）" if code != BLOCK_CODE_LANE else f"（{counts[code]} 路）"
         parts.append(text)
-    return RoundJudgment(False, codes, "没通过：" + "；".join(parts), items, failing=len(distinct))
+    return RoundJudgment(
+        False,
+        codes,
+        "没通过：" + "；".join(parts),
+        items,
+        failing=len(distinct),
+        breakdown=breakdown,
+    )

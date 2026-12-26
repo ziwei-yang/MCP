@@ -847,15 +847,25 @@ def test_build_plan_review_prompt_section_root_cause_deduction() -> None:
         parse_plan_review_result_line,
     )
 
-    expected_template = (
+    part1_template = (
         "PLAN_REVIEW_RESULT P0=<非负整数> P1=<非负整数> P2=<非负整数> "
         "同类问题=<有|没有|不适用> 根源消灭=<有|没有|不适用>"
     )
-    expected_example = (
+    part1_example = (
         "示例：`PLAN_REVIEW_RESULT P0=0 P1=0 P2=1 同类问题=有 根源消灭=不适用`"
     )
+    part2_template = (
+        "PLAN_REVIEW_RESULT P0=<非负整数> P1=<非负整数> P2=<非负整数> "
+        "同类问题=<有|没有|不适用> 根源消灭=<有|没有|不适用> 多做=<有|没有>"
+    )
+    part2_example = (
+        "示例：`PLAN_REVIEW_RESULT P0=0 P1=0 P2=1 同类问题=有 根源消灭=不适用 多做=没有`"
+    )
 
-    for plan_part in (1, 2):
+    for plan_part, expected_template, expected_example in (
+        (1, part1_template, part1_example),
+        (2, part2_template, part2_example),
+    ):
         section = build_plan_review_prompt_section("wip/example.md", plan_part)
         assert "`wip/example.md`" in section
         assert f"第 {plan_part} 部分 (`plan_part={plan_part}`)" in section
@@ -870,9 +880,119 @@ def test_build_plan_review_prompt_section_root_cause_deduction() -> None:
         ]
 
     parsed = parse_plan_review_result_line(
-        "PLAN_REVIEW_RESULT P0=0 P1=0 P2=1 同类问题=有 根源消灭=不适用"
+        "PLAN_REVIEW_RESULT P0=0 P1=0 P2=1 同类问题=有 根源消灭=不适用",
+        plan_part=1,
     )
     assert parsed.valid is True and parsed.converged is True
+    parsed_p2 = parse_plan_review_result_line(
+        "PLAN_REVIEW_RESULT P0=0 P1=0 P2=1 同类问题=有 根源消灭=不适用 多做=没有",
+        plan_part=2,
+    )
+    assert parsed_p2.valid is True and parsed_p2.converged is True and parsed_p2.overdo == "没有"
+
+
+def test_part2_prompt_and_result_line_require_overdo_check(tmp_path: Path) -> None:
+    """P34 / T34：审第 2 部分固定必查「多做」，结果行必填 多做=有|没有；第 1 部分不加；旧记录兼容。"""
+    from agent_broker.plan_review import (
+        SINGLE_LANE_CONFIG_SINGLE,
+        build_plan_review_prompt_section,
+        evaluate_plan_review_round,
+        parse_plan_review_result_line,
+    )
+
+    s1 = build_plan_review_prompt_section("wip/p34.md", 1)
+    s2 = build_plan_review_prompt_section("wip/p34.md", 2)
+    assert "多做" not in s1
+    assert "三条必答项" in s2 and "多做" in s2 and "比原话多做" in s2 and "按 P1 报" in s2
+
+    # Part 2: 多做=没有 -> converged
+    ok2 = parse_plan_review_result_line(
+        "PLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用 多做=没有",
+        plan_part=2,
+    )
+    assert ok2.valid is True and ok2.converged is True and ok2.overdo == "没有"
+    assert ok2.to_lane_dict()["overdo"] == "没有"
+
+    # Part 2: 多做=有 -> valid parse, NOT converged even when P0=0 P1=0
+    bad2 = parse_plan_review_result_line(
+        "PLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=有 多做=有",
+        plan_part=2,
+    )
+    assert bad2.valid is True and bad2.converged is False and bad2.overdo == "有"
+    assert "多做=有" in bad2.reason
+
+    # Part 2: missing 多做 -> invalid_result_format (same handling as missing mandatory answer)
+    miss2 = parse_plan_review_result_line(
+        "PLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=有",
+        plan_part=2,
+    )
+    assert miss2.valid is False and miss2.converged is False and miss2.error_code == "invalid_result_format"
+    assert "多做" in miss2.reason
+
+    # Part 2: invalid 多做 value (e.g. 不适用 / 无) -> invalid_result_format
+    for bad_line in (
+        "PLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=有 多做=不适用",
+        "PLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=有 多做=无",
+    ):
+        inv = parse_plan_review_result_line(bad_line, plan_part=2)
+        assert inv.valid is False and inv.converged is False and inv.error_code == "invalid_result_format"
+
+    # Part 1: no 多做 required, and to_lane_dict omits overdo key
+    ok1 = parse_plan_review_result_line(
+        "PLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=有",
+        plan_part=1,
+    )
+    assert ok1.valid is True and ok1.converged is True and ok1.overdo is None
+    assert "overdo" not in ok1.to_lane_dict()
+
+    # Old/new coexistence: legacy lane dict without overdo key still settles cleanly
+    repo = _init_git_repo(tmp_path / "repo")
+    plan = _write_plan(repo / "wip" / "compat" / "plan.md", body="# Body\n", with_marker=True)
+    fp = compute_plan_body_fingerprint(plan)
+    legacy_lane = {
+        "worker_id": "codex_acc01",
+        "model_id": "gpt-6.2-sol",
+        "status": "completed",
+        "valid": True,
+        "converged": True,
+        "p0": 0,
+        "p1": 0,
+        "p2": 0,
+        "same_class": "有",
+        "root_cause": "不适用",
+        "error_code": None,
+        "reason": "converged",
+    }
+    settlement = evaluate_plan_review_round(
+        review_mode="single",
+        single_lane_reason=SINGLE_LANE_CONFIG_SINGLE,
+        lanes=[legacy_lane],
+        submitted_path=plan,
+        submitted_body_sha256=fp.sha256,
+        submitted_has_marker=fp.has_marker,
+        turn_status=AttemptStatus.COMPLETED,
+    )
+    assert settlement.status == "converged" and settlement.converged is True
+
+
+def test_code_review_does_not_add_overdo_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """代码评审不注入计划审核任务书，也不加「多做」必答项（P34）。"""
+    svc, repo, captured_prompts, mock_spec = _setup_single_lane_runner(tmp_path, monkeypatch)
+    mock_spec["reply"] = "Code review looks good. P0=0 P1=0."
+    c = svc.create_task(
+        role="code_review",
+        prompt="请做代码评审，检查本次改动。",
+        workdir=str(repo),
+        worker="codex_acc01",
+    )
+    res = svc.run_turn(c["task_id"], 1)
+    assert res["status"] == "completed"
+    assert len(captured_prompts) == 1
+    assert "Plan Review Target & Mandatory Result Format" not in captured_prompts[0]
+    assert "多做=" not in captured_prompts[0]
+    assert "plan_review" not in res["summary"]
 
 
 def test_mid_review_body_edit_vs_tail_append_and_out_of_order_completion(tmp_path: Path) -> None:
@@ -1128,7 +1248,7 @@ def test_t11_fixed_line_binding_before_run_and_turn1_invalid_declaration(
     """Old session fixed lines bind before run and converge; turn 1 malformed declaration runs cleanly but marks invalid_declaration."""
     svc, repo, captured_prompts, mock_spec = _setup_single_lane_runner(tmp_path, monkeypatch)
     plan = _write_plan(repo / "wip" / "t11" / "plan.md", body="# T11 Plan\n\nBody.\n", with_marker=True)
-    ok_reply = "Looks good.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用"
+    ok_reply = "Looks good.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用 多做=没有"
     mock_spec["reply"] = ok_reply
 
     # 1) Valid fixed-line prompt created without formal params -> no row at create, bound & converged on run
@@ -1183,7 +1303,7 @@ def test_t11_followup_invalid_declaration_and_missing_file_single_lane(
 
     svc, repo, captured_prompts, mock_spec = _setup_single_lane_runner(tmp_path, monkeypatch)
     plan = _write_plan(repo / "wip" / "t11_fu" / "plan.md", body="# Followup Plan\n", with_marker=True)
-    ok_reply = "All clear.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=有"
+    ok_reply = "All clear.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=有 多做=没有"
     mock_spec["reply"] = ok_reply
 
     # Turn 1 converges
@@ -1263,7 +1383,7 @@ def test_t11_latest_plan_review_tracks_actual_turns_and_newer_converged_task(
 
     svc, repo, _, mock_spec = _setup_single_lane_runner(tmp_path, monkeypatch)
     _write_plan(repo / "wip" / "t11_turns" / "plan.md", body="# Actual Turns Plan\n", with_marker=True)
-    mock_spec["reply"] = "Converged.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用"
+    mock_spec["reply"] = "Converged.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用 多做=没有"
 
     # Task A turn 1 converges
     ta = svc.create_task(
