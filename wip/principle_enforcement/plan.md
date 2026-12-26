@@ -432,7 +432,7 @@ def quote_found(quote: str, source: str) -> bool:
 `rules/rule_registry.json`（只在 `01_shared_headers`，不同步到兄弟仓）：
 
 ```json
-{"version": 1, "next_id": 501,
+{"version": 1, "next_id": 504,
  "rules": {
    "7":   {"status": "active", "file": "backbone.md", "origin_text": "分到这个号时的原文",
            "split_from": null, "split_into": [436, 437]},
@@ -441,9 +441,9 @@ def quote_found(quote: str, source: str) -> bool:
  "single_ref_ok": [{"file": "…", "id": 51, "why": "这里只指原来那一条"}]}
 ```
 
-注册表里只存编号、正文出处、分到这个号时的原文（`origin_text`，给换号检测用）、拆分关系和 `void` 标记，不存旧标题，旧标题写进注册表的任何一处都会报错。`dropped_clauses` 记旧文件里有、新正文里不再原样出现的整句，一句写一个原因：挪出规则文件的，写挪到哪里；从句中拆开的，或「以下」「下表」这类指代换成编号的，写见第几条。句数以规则仓最后一个提交实测为准，现在 `ff5857e` 上是 145 句（`f51e016` 上是 139 句，`e00a04c` 改第 472、477、484 条时增 6 句）。`single_ref_ok` 现有 1 条，是 `02_execution_and_git.md` 里第 307 条只指第 51 条的那一处。作废的号写成 `void`，写明原因，留空不重用；现在 `ff5857e` 上作废 323 条。被并掉的号，原因写「并入第 N 条」，`rule_ids.py` 照它和第 N 条合起来比，不报换号；没写或写错号的仍然报。去掉的标题只在拆分对照表里，旧标题到编号的对照只放在 `wip/rule_numbers/split_map.md`（T3 产出，在 `01_shared_headers` 的功能分支上），`rule_ids.py find` 读它；对照表不进 `rules/`，也不发给审核方。
+注册表里只存编号、正文出处、分到这个号时的原文（`origin_text`，给换号检测用）、拆分关系和 `void` 标记，不存旧标题，旧标题写进注册表的任何一处都会报错。`dropped_clauses` 记旧文件里有、新正文里不再原样出现的整句，一句写一个原因：挪出规则文件的，写挪到哪里；从句中拆开的，或「以下」「下表」这类指代换成编号的，写见第几条。句数以规则仓最后一个提交实测为准，初次上线 `ff5857e` 时是 145 句（`f51e016` 上是 139 句，`e00a04c` 改第 472、477、484 条时增 6 句）。`single_ref_ok` 现有 1 条，是 `02_execution_and_git.md` 里第 307 条只指第 51 条的那一处。作废的号写成 `void`，写明原因，留空不重用；初次上线 `ff5857e` 时作废 323 条（后续以当时实测为准）。被并掉的号，原因写「并入第 N 条」，`rule_ids.py` 照它和第 N 条合起来比，不报换号；没写或写错号的仍然报。去掉的标题只在拆分对照表里，旧标题到编号的对照只放在 `wip/rule_numbers/split_map.md`（T3 产出，在 `01_shared_headers` 的功能分支上），`rule_ids.py find` 读它；对照表不进 `rules/`，也不发给审核方。
 
-全库一个号码序列。T4 做完是 461 条（1–461）；T6 加了 462–489，补做加 490–495，补做二加 496–499，规则仓收口提交里新加第 500 条，发出去的号一共 500 个，下一个新号是 501。**有效条数、作废的号、审第 1 部分反方要查几条，都以规则仓最后一个提交实测为准**（使用者还会接着看，规则再改这些数就跟着变）。现在 `ff5857e` 上实测有效 177 条、作废 323 条、审第 1 部分反方 31 条，按文件分：
+全库一个号码序列。T4 做完是 461 条（1–461）；T6 加了 462–489，补做加 490–495，补做二加 496–499，规则仓初次收口（`ff5857e`）加到第 500 条，后续主分支与增量分支继续顺延发号。**发出的最大编号、下一个新号（`next_id`）、有效条数、作废的号、审第 1 部分反方要查几条，均不写死，以规则仓功能分支当时尖端实测为准**（使用者还会接着看，规则再改这些数就跟着变）。下表保留初次上线 `ff5857e` 时有效 177 条、作废 323 条、审第 1 部分反方 31 条的分布存档：
 
 | 文件 | 有效条数 | 号码 |
 |---|---|---|
@@ -507,7 +507,7 @@ T3–T7 写的是当时怎么做，里面提到的旧号照当时写，查现在
   - **`AGENTS.md` 手写部分（规则仓那份已在 `feat/rule-numbers` 更新）**：同一口径，也分开写，随 `feat/rule-numbers` 快进合进 `main`。宿主和兄弟仓那四处手写段落对着实际合入的最后一个规则提交更新（见 T32i）。
   - **第 53 条**：讲停下以后怎么跟使用者说，只把分歧写成逻辑步骤这一层的话。
   - **不改的**：代码评审的 3 轮、6 轮上限（有测试 `test_code_review_is_never_let_past_the_cap` 固定）；审第 2 部分时发现第 1 部分要改，回使用者（第 41 条、第 10 条第二项，P15）；「只改写法的作者直接改」在第 465 条，只管审第 1 部分。
-- **规则仓增量分支 `feat/rule-numbers`（T32i）**：规则仓功能分支 `feat/rule-numbers` 备齐了 T32（收回 13 处放大、把第 68 条从审第 1 部分移出）、P33（第 1 部分按收敛趋势判停）和 P34（第 503 条，第 2 部分固定查有没有比使用者原话多做）的规则、检查表、skill 与测试改动。**不写死提交号、有效条数、作废条数和下一个编号**：T32i 上线时把规则仓 `main` 快进到 `feat/rule-numbers` 当时的尖端，合入前当场 `git log --oneline main..feat/rule-numbers` 记下全部提交，并以当时实跑 `rule_ids.py check` 和读 `rule_checks.md` 数出来的为准。
+- **规则仓增量分支 `feat/rule-numbers`（T32i）**：规则仓功能分支 `feat/rule-numbers` 包含 T32（收回 13 处放大、把第 68 条从审第 1 部分移出）、P33（第 1 部分按收敛趋势判停）和 P34（第 503 条，第 2 部分固定查有没有比使用者原话多做）的规则、检查表、skill 与测试改动；其中 `/plan-review` 技能里 `object`、`decide` 的命令示例（去掉已删参数、补齐必填 `--decision` 与 `--quote`）和第 2 部分通过标准（以 `get_result` 的计划审核判定为准，含 `多做=有` 必须改）也在该规则分支同步更新，随规则一起上线。**不写死提交号、有效条数、作废条数和下一个编号**：T32i 上线时把规则仓 `main` 快进到 `feat/rule-numbers` 当时的尖端，合入前当场 `git log --oneline main..feat/rule-numbers` 记下全部提交，并以当时实跑 `rule_ids.py check` 和读 `rule_checks.md` 数出来的为准。
 - **状态行与检查名**：
   - 第一行只认两种写法：`状态：待使用者定`、`状态：使用者已定`。使用者定表后改成后一种（U2），程序只认这一种算定稿，其他写法一律当没定；「状态」行不是 `状态：使用者已定` 时不能启用多路正反审核。
   - 「程序查」一栏写检查名或「否」。现有检查名：`one_page`（第 152 条）、`no_code_tokens`（第 168 条，反方也查；T32a 收窄为只硬退回带行号文件位置、代码、命令、正则四类）、`snapshot_present`（第 169 条，反方也查）。写了没有的检查名，检查工具报错；程序运行时遇到，按「审核查」处理并提示。
@@ -1761,7 +1761,7 @@ def export_copy(book, dest: Path) -> None: ...
 
 #### T32 收回过度放大、对齐使用者原话口径（T32a–T32h 已在集成分支完成；T32i 还没做）
 
-- **现状与目标**：U0–U5 上线后（`mcp` 主分支 `2f8d44b`，线上 `plan-gate status` 为 `enabled=true, scheme=triple`），独立对账（`/Users/hft/Proj/mcp/wip/principle_enforcement/reviews/audit_amplify_t-bb4fcb33f2.md`）查出 13 处把使用者原话放大或自行加机制的地方。规则仓功能分支 `feat/rule-numbers` 已备齐 T32、P33、P34 对应规则改动（提交列表、有效条数和反方条数以合入前对分支尖端实测为准）。**T32a–T32h、T33、T34 的代码、测试和文档已在集成分支 `feat/t32-integration`（工作区 `/Users/hft/Proj/mcp_wt_t32`，代码取该分支当时的尖端，合入前当场记下）实现并修完**，逐项消掉第 1 部分快照全部旧代码冲突；默认模型配置与价格表更新不在 T32 范围内（已拆出另做）。**T32i（同步上线与三仓规则同步）还没做**，待本计划第 2 部分正式审核通过和使用者批准后执行。
+- **现状与目标**：U0–U5 上线后（`mcp` 主分支 `2f8d44b`，线上 `plan-gate status` 为 `enabled=true, scheme=triple`），独立对账（`/Users/hft/Proj/mcp/wip/principle_enforcement/reviews/audit_amplify_t-bb4fcb33f2.md`）查出 13 处把使用者原话放大或自行加机制的地方。规则仓功能分支 `feat/rule-numbers` 包含 T32、P33、P34 对应规则改动（`/plan-review` 技能里 `object`、`decide` 的命令示例和第 2 部分通过标准（含 `多做=有` 必须改）也在该规则分支同步更新，随规则一起上线；提交列表、有效条数和反方条数以合入前对分支尖端实测为准）。**T32a–T32h、T33、T34 的代码、测试和文档已在集成分支 `feat/t32-integration`（工作区 `/Users/hft/Proj/mcp_wt_t32`，代码取该分支当时的尖端，合入前当场记下）实现并修完**，逐项消掉第 1 部分快照全部旧代码冲突；默认模型配置与价格表更新不在 T32 范围内（已拆出另做）。**T32i（同步上线与三仓规则同步）还没做**，待本计划第 2 部分正式审核通过和使用者批准后执行。
 - **整套实测结果（最新实测见下方「T34 与第 5 轮返修实测记录」；合入前须对待合入尖端复跑）**：
   - T32j 完成时的参考实测（当时 HEAD，代码提交 `2bfbcd6`）：`mcp` 全量回归 1700 通过、19 跳过、2 失败（2 个失败是子代理环境不许嵌套 `agent-broker` 命令行造成的无关失败）；对着规则仓 `feat/rule-numbers` 尖端的 20 份程序题 20/20 全过；本计划 `plan-check` 通过（原则快照之前 2999 字，上限 3000，0 命中）。
 - **硬约束**：
@@ -1893,7 +1893,7 @@ def export_copy(book, dest: Path) -> None: ...
 ##### T32e：考试不再是常设关卡，删定期再考与核对题，`plan-exam` 只留 `program` 和 `status`（已完成，提交 `aa6c3cc` + `b4b12ac`）
 
 - **改动的文件与函数**：
-  - `src/agent_broker/plan_review.py`：删 `exam_lane_status` 及无生产调用方的旧首行查询辅助函数；`check_triple_enable_preconditions`（`:2253-2279`）只查规则库完整可读与检查表已定稿两项，返回 `exam={}`。
+  - `src/agent_broker/plan_review.py`：删 `exam_lane_status` 及无生产调用方的旧首行查询辅助函数；`check_triple_enable_preconditions`（`:2397-2423`）只查规则库完整可读与检查表已定稿两项，返回 `exam={}`。
   - `src/agent_broker/cli.py`：`_add_plan_exam_parser`（`:891-904`）与 `_cmd_plan_exam`（`:926-967`）删除 `approve`、`revoke`、`run`、`import` 四个子命令，**只保留 `program` 和 `status`**；`program` 的 `--rules-ref` 设为**可选**（不传时纯本地跑 20 份程序题，不读规则仓；传了才校验对应提交的规则库）。
   - `src/agent_broker/plan_exam.py`：保留 `program_status`（`:514`）、`run_program_exam`（`:566`，不按规则指纹跳过题）、`exam_status`（`:630`，不再输出「还没有两个不同家族确认的题」）、`format_status`（`:670`）、`load_papers`、`_load_answer_file`、`load_exam_book` 及历史成绩只读查询（旧库里已有的 `lane='checker'` 等历史成绩行在 `status` 中照常只读展示不报错）；删掉全部能用名单、`approve`/`revoke`、`run`/`import`、发题与考期推进代码，以及全部无生产调用方的旧反方/正向判分、指纹重核与格式辅助函数。
   - `src/agent_broker/exam_data/`：删掉 `questions/checker/`、`answers/checker/`、`quote_samples/`，以及 32 份旧虚构零售背景的 `answers/adversary/`（11 份）、`questions/adversary/`（7 份）、`answers/forward/`（7 份）、`questions/forward/`（4 份）、`questions/plans/`（3 份）；保留 20 份 `program/` 程序题（`answers/program/prog-01..20.json`、`questions/program/` 18 份与 `questions/previous_draft_round6.md`、`previous_draft_round7.md`）和 `hft_issues/`（17 个文件：10 份题面、6 份答案、1 份 README）。
@@ -1919,7 +1919,7 @@ def export_copy(book, dest: Path) -> None: ...
 
 - **改动的文件与函数**：
   - `src/agent_broker/router.py`：`route_lanes`（`:1324-1525`）。
-  - `src/agent_broker/plan_triple.py`：删 `exam_passed_families`，改 `run_triple_turn`（`:1757` 补传 `subs=load_subscriptions_best_effort()`，调用 `route_lanes` 时不再传 `passed`）。
+  - `src/agent_broker/plan_triple.py`：删 `exam_passed_families`，改 `run_triple_turn`（`:1966` 补传 `subs=load_subscriptions_best_effort()`，调用 `route_lanes` 时不再传 `passed`）。
 - **现行行为**：
   1. `route_lanes` 删除 `passed` 参数及 `_allowed_for_lane` / `in_passed` 过滤分支，审核池里所有非 Fable 的 enabled worker 自动进入候选（Fable 仍硬排除）。
   2. 保留三分支失败原因：(a) 审核池无非 Fable worker → 返回 `error_code=None` 与明确提示；(b) 非 Fable worker 全部因 broker 条件不可用 → 调 `pick_highest_priority_error` 透传错误码与详情；(c) 存在可用 worker 但全被 `used_forward_families`、`tried` 或 `tried_workers` 排除 → 返回 `error_code=None` 与「当前可用的模型均已在本轮试过或已占满正向路，无法再排」（避免空列表误报 `config_error`）。
@@ -1937,8 +1937,8 @@ def export_copy(book, dest: Path) -> None: ...
 ##### T32g：启用前已经在做的旧计划照旧放行（恢复 1A）（已完成，提交 `0eede3d` + `b4b12ac`；条件 3 由 T32j 补上）
 
 - **改动的文件与函数**：
-  - `src/agent_broker/db.py`：`set_plan_gate_scheme`（`:3482-3500`）与 `set_plan_gate_settings`（`:3502-3543`）。
-  - `src/agent_broker/plan_review.py`：新增 `triple_enabled_at`（`:1996-2010`）与 `is_pre_enable_in_flight_plan`（`:2013-2099`）；修改 `_evaluate_part1_for_apply`（`:919-942`）；删除 `backfill_part1_baseline`。
+  - `src/agent_broker/db.py`：`set_plan_gate_scheme`（`:3532-3551`）与 `set_plan_gate_settings`（`:3553-3595`）。
+  - `src/agent_broker/plan_review.py`：新增 `triple_enabled_at`（`:2048-2062`）与 `is_pre_enable_in_flight_plan`（`:2088-2186`）；修改 `_evaluate_part1_for_apply`（`:971-1042`）；删除 `backfill_part1_baseline`。
   - `src/agent_broker/cli.py`：删除 `_part1_baseline_payload` 及其在 `enable` / `set-scheme` 输出中的调用。
   - `src/agent_broker/plan_submission.py`：第 2 部分送审入口检查（`:578-615`）接入 `is_pre_enable_in_flight_plan`。
   - `src/agent_broker/user_quotes.py`：`status_overview`（`:720-822`）对启用前已在途的老计划在 `plan-review status` 显示「启用前已在做，照旧放行」。
@@ -2025,7 +2025,7 @@ print(f'OK ({mode}): {len(allowed)}/{len(known)} allowed, {len(blocked)} blocked
 ##### T32h：收尾（连续缺路合并沿用、旧称清理、文档全口径对齐、回归补强）（已完成，提交 `d56c060` + `b4b12ac`）
 
 - **实际做的收尾内容**（注：默认模型配置与价格表更新不在 T32 范围内，已拆出另做，本步未改 `subscriptions.py` 或默认模型配置）：
-  1. **修复连续两次 `lanes_incomplete` 漏沿用一路正向**（`src/agent_broker/db.py:3122-3177` `find_reusable_lanes`）：扫描全部匹配 `content_sha256`、`rules_commit`、`taskbook_version` 且未被后续完整轮次截断的 `lanes_incomplete` 行（按 `id DESC`），用 `by_lane` 按路名合并保留每路最新一条有效记录，避免第 1 轮 `forward1` 有效、第 2 轮沿用 `forward1` 并跑出 `forward2` 但反方又败时，第 3 轮丢掉 `forward1`。
+  1. **修复连续两次 `lanes_incomplete` 漏沿用一路正向**（`src/agent_broker/db.py:3126-3182` `find_reusable_lanes`）：扫描全部匹配 `content_sha256`、`rules_commit`、`taskbook_version` 且未被后续完整轮次截断的 `lanes_incomplete` 行（按 `id DESC`），用 `by_lane` 按路名合并保留每路最新一条有效记录，避免第 1 轮 `forward1` 有效、第 2 轮沿用 `forward1` 并跑出 `forward2` 但反方又败时，第 3 轮丢掉 `forward1`。
   2. **清理残留旧称与旧文案**：将 `src/agent_broker/{analytics,cli,db,plan_lanes,plan_review,plan_submission,plan_triple,runner}.py` 注释与 docstring 里的「三路」/`three-lane` 改为「多路正反审核」/`multi-lane forward/adversary review`（不改任何英文标识符）；`b4b12ac` 另清完 `plan_lanes.py` `TABLE_ROWS_ZH` 残留的「核对通过／核对没通过」。
   3. **说明文档全口径对齐并去掉点名审核模型**：更新 `README.md` 与 `PLANNER_GUIDE.md`——审核角色与计划审核章节不再点名具体审核模型，全篇对齐 T32a–T32g（及后续 T33、T34）新行为（规则有效条数和下一个编号不写死、以规则仓当前主分支为准）。
   4. **测试补强与清理**：
@@ -2064,12 +2064,12 @@ print(f'OK ({mode}): {len(allowed)}/{len(known)} allowed, {len(blocked)} blocked
 - **前置条件**：
   1. **代码与规则均已备齐（不写死提交号与条数）**：
      - `mcp` 代码取集成分支 `feat/t32-integration`（工作区 `/Users/hft/Proj/mcp_wt_t32`）当时的尖端：合入前当场用 `git -C /Users/hft/Proj/mcp_wt_t32 rev-parse feat/t32-integration` 记进上线记录，并对待合入尖端复跑全量回归、20 份程序题与 `plan-check`。
-     - 规则仓取 `01_shared_headers` 的 `feat/rule-numbers` 当时的尖端：合入前当场用 `git -C /Users/hft/Proj/01_shared_headers log --oneline main..feat/rule-numbers` 记下本次全部待合入提交，并确认 `rule_ids.py check`、`split-audit`、`rules/tests` 及 `tests/test_plan_triple_e2e.py::test_real_rule_library_pasting_measurement`（17 项贴正文字节）全过；有效条数、作废条数、反方条数和下一个编号以当时实际数出来的为准。
+     - 规则仓取 `01_shared_headers` 的 `feat/rule-numbers` 当时的尖端：合入前当场用 `git -C /Users/hft/Proj/01_shared_headers log --oneline main..feat/rule-numbers` 记下本次全部待合入提交，确认 `/plan-review` 技能里 `object`、`decide` 的命令示例和第 2 部分通过标准（含 `多做=有` 必须改）已在规则分支同步更新、随规则一起上线，并确认 `rule_ids.py check`、`split-audit`、`rules/tests` 及 `tests/test_plan_triple_e2e.py::test_real_rule_library_pasting_measurement`（17 项贴正文字节）全过；有效条数、作废条数、反方条数和下一个编号以当时实际数出来的为准。
   2. **本计划两段均已通过正式审核**：第 1 部分通过记录以合入前 `MAINCLI plan-review status --plan wip/principle_enforcement/plan.md` 的最新一条为准（确认状态通过且与磁盘指纹一致），且本计划第 2 部分正式两路审核通过。
-  3. **使用者看过并批准本次全部改动与对外行为变化（P9、P20、规则第 11、244 条）**：把 `git -C /Users/hft/Proj/01_shared_headers log --oneline main..feat/rule-numbers` 列出的全部规则改动、四处手写段落（`hft_zwy/AGENTS.md`、`websocket_pb/AGENTS.md`、`~/.claude/CLAUDE.md`、`~/.gemini/config/GEMINI.md`，对着实际合入的最后一个规则提交生成 diff）、第九节「T32 增量变化总览」和 `wip/principle_enforcement/enable_checklist.md` 第十节逐条交使用者过目，拿到对内容与合入／提交／推送的明确批准。
+  3. **使用者看过并批准本次全部改动与对外行为变化（P9、P20、规则第 11、244 条）**：把当时记下的代码尖端及待合入提交（`git -C /Users/hft/Proj/mcp_wt_t32 rev-parse feat/t32-integration`、`git -C /Users/hft/Proj/mcp log --oneline master..feat/t32-integration`）、`git -C /Users/hft/Proj/01_shared_headers log --oneline main..feat/rule-numbers` 列出的全部规则改动、四处手写段落（`hft_zwy/AGENTS.md`、`websocket_pb/AGENTS.md`、`~/.claude/CLAUDE.md`、`~/.gemini/config/GEMINI.md`，草稿在副本上做、对着实际合入的最后一个规则提交生成 diff）、第九节「T32 增量变化总览」和 `wip/principle_enforcement/enable_checklist.md` 第十节逐条交使用者过目，拿到对内容与合入／提交／推送的明确批准。
   4. **只读核验**：复跑 T32g 的 51 份老计划与全库路径只读核对命令；跑下方「核对 3」把「启用前派过活、库里无绑定凭据」的近期旧计划清单交使用者定（使用者认定仍在做的，本计划不加新机制，按 4.9 补送一次第 1 部分，验收直接看门禁对该路径的实际判定）。
 
-- **规则同步说明**：仓里旧的三处补丁（`manual.patch`、`sync.patch`）已作废，不再套用或刷新；规则仓快进合入后跑 `sync_rules.sh` 同步两个兄弟仓的 `rules/` 副本与 `AGENTS.md` 主线区块。`sync_rules.sh` 不改四处手写段落，四处手写段落对着**实际合入的最后一个规则提交**单独生成 diff，获批后一并更新并随兄弟仓提交推送。
+- **规则同步说明**：仓里旧的三处补丁（`manual.patch`、`sync.patch`）已作废，不再套用或刷新；规则仓快进合入后跑 `sync_rules.sh` 同步两个兄弟仓的 `rules/` 副本与 `AGENTS.md` 主线区块。`sync_rules.sh` 不改四处手写段落，四处手写段落对着**实际合入的最后一个规则提交**处理：草稿先在副本上做，不动原文件；把 diff 交使用者，获批后再改原文件；改完逐个核对里面引用的规则编号（对照规则仓编号记录确认号存在、没作废、拆开过的带齐新号）并复跑同步脚本的检查（`sync_rules.sh --check`），随后随兄弟仓提交推送。
 
 - **线上不停摆上线顺序（全程保持 `plan-gate` 为 `enabled=true, scheme=triple`；上线窗口内禁新发第 1 部分审核及写库管理命令，只读命令照常）**：
   1. **第一步：排空在途第 1 部分审核与写库管理进程，快进合入 `mcp` 代码**。
@@ -2154,19 +2154,24 @@ for idx in (1, 2):
 print('OK: 连续两次 mode=ro 确认无在途第 1 部分审核（含排队、存活子轮、存活父进程）')
 "
 ```
-     - **核对 2（无正在跑的写库管理命令）**：查本机无正在跑的 `plan-review`／`plan-gate`／`plan-exam` 进程；退出码非 `0` 或 `1` 报错停下。
+     - **核对 2（无正在跑的写库管理命令）**：查本机无正在跑的 `plan-review`／`plan-gate`／`plan-exam` 进程；只有查不到匹配进程时返回退出码 `0`，等待（退出码 `1`）和查询失败（退出码 `2`）均返回非零退出码停下。
 ```bash
+(
 pgrep -l -f 'agent_broker\.cli.*(plan-review|plan-gate|plan-exam)|agent-broker.*(plan-review|plan-gate|plan-exam)'
 rc=$?
 if [ "$rc" -eq 1 ]; then
   echo 'OK: no running plan-review/plan-gate/plan-exam process'
+  exit 0
 elif [ "$rc" -eq 0 ]; then
   echo 'WAIT: above process(es) still running'
+  exit 1
 else
   echo "ERROR: pgrep failed (exit=$rc), cannot verify running processes" >&2
+  exit 2
 fi
+)
 ```
-     - **核对 3（近期无库内凭据的旧计划清单，交使用者定）**：排掉 `reviews/`、`brief_*`、`*_report*`、`*_review*`、`part[12]_r*` 等非计划噪音，按文件修改时间倒序列出最近 14 天改过且文件仍存在的路径；`mode=ro` 打不开或首条查询报错时退回 `immutable=1` 快照并注明。
+     - **核对 3（近期无库内凭据的旧计划清单，交使用者定）**：只扫 `wip/` 与 `issues/`（不含 `doc/` 下文档），排掉 `mcp_wt_*` 工作区路径及 `reviews/`、`brief_*`、`*_report*`、`*_review*`、`part[12]_r*` 等非计划噪音，按文件修改时间倒序列出最近 14 天改过且文件仍存在的路径；`mode=ro` 打不开或首条查询报错时退回 `immutable=1` 快照并注明。
 ```bash
 PYTHONDONTWRITEBYTECODE=1 /Users/hft/Proj/mcp/.venv/bin/python -B -c "
 import json, os, re, sqlite3, time
@@ -2189,7 +2194,7 @@ for table, col in (('apply_journals', 'plan_paths_json'), ('plan_apply_rejection
         for e in json.loads(r['j'] or '[]'):
             if isinstance(e, dict):
                 known.add((e.get('plan_repo_root') or '', e.get('plan_rel_path') or ''))
-pat = re.compile(r'(/Users/hft/Proj/[A-Za-z0-9_.-]+/)?((?:wip|issues|doc)/[A-Za-z0-9_./-]+' + DOT + '.md)')
+pat = re.compile(r'(/Users/hft/Proj/[A-Za-z0-9_.-]+/)?((?:wip|issues)/[A-Za-z0-9_./-]+' + DOT + '.md)')
 planish = re.compile(r'plan|part[12]|purpose|0[1-9]_')
 noise_dir = re.compile(r'(^|/)reviews/')
 noise_name = re.compile(r'^(brief_|review_|part[12]_r\d|r\d+_)|(_report|_review|_audit|_brief|_summary)(\.|_)')
@@ -2199,7 +2204,7 @@ for r in rows:
     for prefix, rel in set(pat.findall(r['prompt'] or '')):
         root = prefix.rstrip('/') if prefix else str(r['repo_root'] or '')
         hits.setdefault((root, rel), set()).add(r['task_id'])
-in_proj = {k: v for k, v in hits.items() if k[0].startswith('/Users/hft/Proj/')}
+in_proj = {k: v for k, v in hits.items() if k[0].startswith('/Users/hft/Proj/') and not k[0].startswith('/Users/hft/Proj/mcp_wt_')}
 planish_hits = {
     k: v for k, v in in_proj.items()
     if planish.search(k[1].rsplit('/', 1)[-1])
@@ -2220,17 +2225,19 @@ for mtime, full, n, tids in recent:
     print(' ', time.strftime('%Y-%m-%d', time.localtime(mtime)), full, '任务', n, tids)
 "
 ```
-     - **比对清理主仓工作树并快进合入**（两份未提交文件与集成分支一致则先丢弃本地改动，再快进；快进不了就停下来修，不走备用路径）：
+     - **比对清理主仓工作树并快进合入**（两份未提交文件与集成分支一致则先丢弃本地改动，再快进；快进不了就停下来修，不走备用路径）：**快进前当场核对提交列表，确认与使用者批准时看到的那一份一致，不一致就停下重新给使用者看**：
 ```bash
+git -C /Users/hft/Proj/mcp rev-parse feat/t32-integration
+git -C /Users/hft/Proj/mcp log --oneline master..feat/t32-integration
 git -C /Users/hft/Proj/mcp status -sb
 git -C /Users/hft/Proj/mcp diff --no-index -- wip/principle_enforcement/plan.md /Users/hft/Proj/mcp_wt_t32/wip/principle_enforcement/plan.md
 git -C /Users/hft/Proj/mcp diff --no-index -- wip/principle_enforcement/enable_checklist.md /Users/hft/Proj/mcp_wt_t32/wip/principle_enforcement/enable_checklist.md
 git -C /Users/hft/Proj/mcp checkout -- wip/principle_enforcement/plan.md wip/principle_enforcement/enable_checklist.md
 git -C /Users/hft/Proj/mcp merge --ff-only feat/t32-integration
 ```
-     - 合入后立即复跑「核对 1」，确认切换空档无新起跑的第 1 部分审核（若撞上，该轮结果不作准，按新规则重送一次）；代码合入与规则合入之间不新发第 1 部分审核。
+     - 合入后立即复跑「核对 1」，确认切换空档无新起跑的第 1 部分审核；若查到在途轮次，按审核记录的建单时间（`plan_reviews.created_at`）早于还是晚于代码合入时刻区分——早于合入时刻的是合入前旧代码起跑，该轮结果不作准、按新规则重送一次；晚于合入时刻的是合入后新代码起跑（若规则尚未合入，仍等规则合入后按新规则重送；已在新规则下起跑的照常跑完）。代码合入与规则合入之间不新发第 1 部分审核。
   2. **第二步：规则仓 `main` 快进到 `feat/rule-numbers` 当时的尖端**：
-     - 先当场记下合入前 `main` 和待合入提交列表，再快进；**快进不了就停下来修，不写「挑哪几条」的备用路径**：
+     - 先当场记下合入前 `main` 和待合入提交列表，**核对当场列出的提交与使用者批准时看到的那一份一致，不一致就停下重新给使用者看**；一致后再快进，**快进不了就停下来修，不写「挑哪几条」的备用路径**：
 ```bash
 OLD_MAIN=$(git -C /Users/hft/Proj/01_shared_headers rev-parse main)
 git -C /Users/hft/Proj/01_shared_headers log --oneline main..feat/rule-numbers
@@ -2246,8 +2253,15 @@ PYTHONDONTWRITEBYTECODE=1 /Users/hft/Proj/01_shared_headers/rules/sync_rules.sh
 PYTHONDONTWRITEBYTECODE=1 /Users/hft/Proj/01_shared_headers/rules/sync_rules.sh --check
 ```
      - Mac 上 `hft_zwy` 镜像留脚本写出的新版本（不还原、不提交、不推送）。
-     - 对着实际合入的最后一个规则提交，按已获批 diff 更新四处手写段落（`hft_zwy/AGENTS.md`、`websocket_pb/AGENTS.md`、`~/.claude/CLAUDE.md`、`~/.gemini/config/GEMINI.md`）。
-  4. **第四步：按批准提交推送**：提交并推送 `01_shared_headers` 与 `mcp`；`websocket_pb` 只暂存 `rules/` 和 `AGENTS.md`（含手写段落）提交推送；`hft_zwy` 在 NUC 临时工作区对着主分支同步 `rules/` 与 `AGENTS.md`（含手写段落）提交推送。
+     - 对着实际合入的最后一个规则提交处理四处手写段落（`hft_zwy/AGENTS.md`、`websocket_pb/AGENTS.md`、`~/.claude/CLAUDE.md`、`~/.gemini/config/GEMINI.md`）：草稿先在副本上做，不动原文件；把 diff 交使用者，获批后再改原文件；改完逐个核对里面引用的规则编号（对着规则仓编号记录确认号存在、没作废、拆开过的带齐新号）并复跑同步脚本的检查（`PYTHONDONTWRITEBYTECODE=1 /Users/hft/Proj/01_shared_headers/rules/sync_rules.sh --check`）确认通过。
+  4. **第四步：按批准提交推送**：
+     - 提交并推送 `01_shared_headers` 与 `mcp`；`websocket_pb` 只暂存 `rules/` 和 `AGENTS.md`（含已获批的手写段落）提交推送。
+     - `hft_zwy` 在 NUC 上用临时工作区对着远端主分支提交推送（**不在 NUC 的 `/home/hft/Proj/hft_zwy` 主目录里提交**）：
+       1. 在 NUC 开临时工作区：`git -C /home/hft/Proj/hft_zwy fetch origin && git -C /home/hft/Proj/hft_zwy worktree add --detach /tmp/hft_zwy_rules_sync origin/main`；
+       2. 拷入同步后的 `rules/` 与已更新手写段落的 `AGENTS.md`，检查 `git -C /tmp/hft_zwy_rules_sync status --short` 和 `git -C /tmp/hft_zwy_rules_sync diff` 只含预期规则文件与 `AGENTS.md`；
+       3. 用身份 `ziwei yang <yangziwei@me.com>` 提交（`git -C /tmp/hft_zwy_rules_sync -c user.name='ziwei yang' -c user.email='yangziwei@me.com' commit -m "..."`），再推送：`git -C /tmp/hft_zwy_rules_sync push origin HEAD:main`；
+       4. 删临时工作区：`git -C /home/hft/Proj/hft_zwy worktree remove /tmp/hft_zwy_rules_sync`，确认 `git -C /home/hft/Proj/hft_zwy worktree list` 已无该临时工作区且 `/home/hft/Proj/hft_zwy` 主目录没有新增提交；
+       5. 回到 Mac 跑 `nucsync pull` 和 `git align`，确认 `git -C /Users/hft/Proj/hft_zwy log -1` 看到刚推送的提交且与远端 `main` 对齐。
   5. **第五步：上线后只读验收与记录（不改已通过的计划正文）**：
      - `MAINCLI plan-gate status`（确认 `enabled: true`、`scheme: "triple"`）、`MAINCLI plan-check wip/principle_enforcement/plan.md`（退出码 0）、`MAINCLI plan-review status`（无报错）。
      - 旧题库历史只读核对（不跑会初始化数据库的 `plan-exam status`；`mode=ro` 失败时退回 `immutable=1` 快照并注明）：
@@ -2299,7 +2313,7 @@ print(f'[{mode}] 最近一次成绩的规则提交:', row[0] if row else '（没
 - **验证命令与实测结果**：
   - `PYTEST tests/test_plan_triple.py tests/test_plan_triple_e2e.py tests/test_plan_settle.py tests/test_plan_submission.py tests/test_user_quotes.py`
   - 全量测试按文件分组并行跑（结果见本节末尾的实测记录）。
-  - `MAINCLI plan-check wip/principle_enforcement/plan.md` → 通过。
+  - `PYCLI plan-check wip/principle_enforcement/plan.md` → 通过（合入主分支后验收改用 `MAINCLI`）。
   - 实测：见下方「T33 收尾实测记录」。
 
 ##### T34：审第 2 部分固定查有没有比使用者原话多做（P34；2026-12-26 做完）
@@ -2548,7 +2562,7 @@ MAINCLI plan-exam status
 | 42 | 让审核方看到这一版和上一版的差别 | 2666、72f4 | T11 | 第 2 轮起任务书附逐行差异 |
 | 43 | 两组规则生效时间不同，怎么界定适用范围 | 2666、72f4、884 | T6、T28 | 不按日期、也不按新旧计划分两套：第 152、168 条没有日期半句，规则仓的提交在 U1 一次取齐，和 U5 在同一个切换窗口里上线，启用后所有计划第 1 部分下一次送审都走多路正反审核 |
 | 44 | 说明文档和规则怎么保持一致 | 2666 | T20、T29、T31 | T29 统一写为单一新口径，T31 同步改名「多路正反审核」与 P30 分路口径（审第 1 部分多路正反审核，第 2 部分和代码评审两路），不再按开关分两段 |
-| 45 | 快照里哪些逐条核对，哪些只查夹带 | 2666 | T11 | 全部条目 P1–P33 逐条列进清单，不按来源筛 |
+| 45 | 快照里哪些逐条核对，哪些只查夹带 | 2666 | T11 | 全部条目 P1–P35 逐条列进清单，不按来源筛 |
 | 46 | 程序退回被放行后，下一轮怎么不再退 | 2666 | T9、T14 | 按「命中的词 + 所在那一句」记放行；异议成立、记成已定的同一处命中也照这样不再退回 |
 | 47 | 合格的考题要由考试以外的一方确认 | 72f4 | T17、T25 | 审核模型改用真实已结案的问题考，答案取自当时真实的结果，由两个家族匿名判分；虚构题库不作资格依据，不再派人确认 |
 | 48 | `backbone.md` 的 1–11 号和「按第 2、3 条走」怎么办 | 884 | T2、T4 | 原号保留，全库一个序列；拆出新号时引用处补上 |
@@ -2725,6 +2739,7 @@ MAINCLI plan-exam status
   - **使用者说继续以后跟谁比**：跟**最近一条计入轮次的记录**比（就是停下那一轮），不是从 0 重新数；`continue` 登记以后再送一轮，比较对象不变。
   - **正向一路变两路（或反过来）**：条数会跟着正向路数变，程序不按路数调整比较口径（例如第 2 轮正向两路各报 1 项不同问题共 2 条，第 3 轮正文未改、正向只跑成一路重报其中 1 项，去重后的 `2→1` 会被判为继续；下一轮恢复两路重报两项，`1→2` 又会叫停）。本计划不另加按路数折算的机制，主会话结合各轮正向路数和通知里的条数与分项自己看。
 - **启用前派过活、但库里没留下绑定凭据的老计划，程序认不出来**：条件 3 认的是库里的三处绑定记录（`plan_reviews` 行、`apply_journals` 合入记录、`plan_apply_rejections` 合入被拒记录）。写码任务若从没走过合入路径、也没送过审，库里就不留这份计划的任何行，程序按新门禁把它当新计划拦下，要按 4.9 补审一次第 1 部分（本计划不另加识别提示文字的机制）。审核方报的那约 18 条就是这一类（写码任务与计划的关联只在任务提示文字里）。这类路径的上线前近期清单见 T32i 前置条件 4 与「核对 3」，交使用者定。
+- 规则第 503 条和第 175 条对「回滚步骤」的说法相反（第 503 条援引第 175 条要求多出来的步骤必须改，而第 175 条仍把回滚步骤列为第 2 部分要写齐的内容）：这是规则条文之间的事，不改规则，交使用者定；本计划靠原则快照 P35 的使用者原话（不考虑回滚、只修复）。
 - `resolve_conflict(applied)` 和不经 `agent-broker` 直接改主仓，仍是现状，不在本计划范围。
 - `cancel_task` 停不了正在跑的多路正反审核，和现在的两路审核一样（1.1 `db.py:2310-2315`），不在本计划范围。
 - 父进程中途没了，父轮会一直停在 `running`。多路正反审核由 `plan-review status` 标出来，重新送审即可；现有两路审核里同样的残留不在本计划里修。T32i 上线前排空按 P8 只看第 1 部分的排队轮次、存活子轮和存活父进程，已退出的历史父轮不阻塞排空（见 T32i 核对 1）。
