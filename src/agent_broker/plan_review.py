@@ -2334,10 +2334,28 @@ def latest_part_verdict_row(
     if int(plan_part) == 1:
         wanted = f"({wanted} OR ((scheme IS NULL OR scheme=?) AND status IN ('converged', 'not_converged')))"
         params.append(REVIEW_SCHEME_LEGACY)
+    # 停下以后被送审入口直接退回的重复送审（status='needs_user' 且 counts_round=0）不盖住前面真正判过的一轮，
+    # 免得前面那一轮经放行或判异议重算解除拦停（或通过）以后，仍被那条退回记录盖着。
     row = conn.execute(
         "SELECT * FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
-        f"AND {wanted} ORDER BY id DESC LIMIT 1",
-        (plan_repo_root, plan_rel_path, int(plan_part), *params),
+        f"AND {wanted} "
+        "AND NOT (scheme=? AND status='needs_user' AND COALESCE(counts_round, 0)=0 "
+        "AND EXISTS ("
+        "SELECT 1 FROM plan_reviews prev "
+        "WHERE prev.plan_repo_root=plan_reviews.plan_repo_root "
+        "AND prev.plan_rel_path=plan_reviews.plan_rel_path "
+        "AND prev.plan_part=plan_reviews.plan_part "
+        "AND prev.scheme=? AND (prev.counts_round=1 OR prev.status='converged') "
+        "AND prev.id < plan_reviews.id)) "
+        "ORDER BY id DESC LIMIT 1",
+        (
+            plan_repo_root,
+            plan_rel_path,
+            int(plan_part),
+            *params,
+            REVIEW_SCHEME_TRIPLE,
+            REVIEW_SCHEME_TRIPLE,
+        ),
     ).fetchone()
     return dict(row) if row is not None else None
 

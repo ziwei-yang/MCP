@@ -1901,37 +1901,37 @@ def test_round_failing_count_is_none_when_the_count_cannot_be_told() -> None:
 
 
 def test_trend_from_counts_compares_with_the_previous_round() -> None:
-    """第 3 轮起：这一轮的条数比最近算得出来的那一轮少就是还在收敛；没有变少就停下。"""
+    """第 3 轮起：还在收敛就接着审，条数持平或变多才停；这一轮或前面算不出来都不停。"""
     from agent_broker import plan_triple as ptr
 
     # 线上已有记录：38、11、3、1 → 一路接着审；下一轮 7 → 停下。
     history = [(1, 38), (2, 11), (3, 3), (4, 1)]
     trend = ptr.trend_from_counts(history, round_no=5, current_count=7)
     assert trend.previous == 1 and trend.previous_round_no == 4 and trend.current == 7
-    assert trend.converging is False
+    assert trend.converging is False and trend.stopped is True
     assert trend.history_zh() == "第 1 轮 38 条、第 2 轮 11 条、第 3 轮 3 条、第 4 轮 1 条、第 5 轮 7 条"
 
     trend_ok = ptr.trend_from_counts(history[:3], round_no=4, current_count=1)
-    assert trend_ok.converging is True
+    assert trend_ok.converging is True and trend_ok.stopped is False
 
     # 紧邻上一轮算不出来（例如审核期间改了计划文件）：跟最近一轮算得出来的比。
     trend_skip_one = ptr.trend_from_counts([(1, 5), (2, 4), (3, None)], round_no=4, current_count=1)
     assert trend_skip_one.previous == 4 and trend_skip_one.previous_round_no == 2
-    assert trend_skip_one.converging is True
+    assert trend_skip_one.converging is True and trend_skip_one.stopped is False
 
     trend_skip_flat = ptr.trend_from_counts([(1, 5), (2, 4), (3, None)], round_no=4, current_count=4)
     assert trend_skip_flat.previous == 4 and trend_skip_flat.previous_round_no == 2
-    assert trend_skip_flat.converging is False
+    assert trend_skip_flat.converging is False and trend_skip_flat.stopped is True
 
-    # 前面一轮都算不出来 → 没法比出趋势，才停下找使用者。
+    # 前面一轮都算不出来 → 没法比出趋势，不是趋势没了，不停。
     trend_all_unknown = ptr.trend_from_counts([(1, None), (2, None)], round_no=3, current_count=1)
     assert trend_all_unknown.previous is None and trend_all_unknown.previous_round_no is None
-    assert trend_all_unknown.converging is False
+    assert trend_all_unknown.converging is False and trend_all_unknown.stopped is False
 
-    # 这一轮的条数算不出来（例如只因为文件在审核期间变了而失败）→ 也照停下找使用者。
+    # 这一轮的条数算不出来（例如只因为文件在审核期间变了而失败）→ 不是趋势没了，不停，下一轮跳过它。
     trend_no_current = ptr.trend_from_counts([(2, 3)], round_no=3, current_count=None)
     assert trend_no_current.current is None
-    assert trend_no_current.converging is False
+    assert trend_no_current.converging is False and trend_no_current.stopped is False
 
 
 def test_failing_count_counts_the_blocking_items() -> None:
@@ -2078,5 +2078,82 @@ def test_round_breakdown_counts_p0_p1_p2_and_must_fix_violations() -> None:
         trend.history_zh()
         == "第 1 轮 3 条（P0 1、P1 1、P2 1、必须改的违反 1）、第 2 轮 3 条（P0 1、P1 1、P2 1、必须改的违反 1）"
     )
+
+
+def test_failing_count_groups_multi_quote_forward_finding_before_cross_lane_dedup() -> None:
+    """同一条正向意见引了多处原文被拆成多行时，先归成一条再做跨路去重；各处证据照常保留。"""
+    from agent_broker import plan_lanes as pl
+    from agent_broker import plan_text as pt
+    from agent_broker import plan_triple as ptr
+
+    q_steps = "第 3 步括号里写着问题一轮比一轮少。"
+    q_snap = "原则快照写明审第 2 部分不按个数死公式数。"
+    loc_steps = pt.quote_place("", q_steps, "逻辑步骤")
+    loc_snap = pt.quote_place("", q_snap, "原则快照")
+    p2_loc1 = pt.quote_place("", "目的段第一句偏长", "目的")
+    p2_loc2 = pt.quote_place("", "方向段第二句偏长", "方向")
+
+    # 模拟线上第 640 轮：forward1 和 forward2 各报一条跨小节的逻辑矛盾 P1（各自引了两处原文、拆成两行），
+    # 理由措辞不同；另附一条跨两处引文的 P2。
+    views = (
+        pl.FindingView(
+            id=65, review_id=640, source="forward1", kind=pl.KIND_P1,
+            plan_quote=q_steps, must_fix=True, locator=loc_steps, reason="第 3 步括号和原则快照相撞",
+        ),
+        pl.FindingView(
+            id=66, review_id=640, source="forward1", kind=pl.KIND_P1,
+            plan_quote=q_snap, must_fix=True, locator=loc_snap, reason="第 3 步括号和原则快照相撞",
+        ),
+        pl.FindingView(
+            id=77, review_id=640, source="forward2", kind=pl.KIND_P1,
+            plan_quote=q_steps, must_fix=True, locator=loc_steps, reason="逻辑步骤与原则快照口径冲突",
+        ),
+        pl.FindingView(
+            id=78, review_id=640, source="forward2", kind=pl.KIND_P1,
+            plan_quote=q_snap, must_fix=True, locator=loc_snap, reason="逻辑步骤与原则快照口径冲突",
+        ),
+        pl.FindingView(
+            id=79, review_id=640, source="forward1", kind=pl.KIND_P2,
+            plan_quote="目的段第一句偏长", must_fix=False, locator=p2_loc1, reason="两处措辞可精简",
+        ),
+        pl.FindingView(
+            id=80, review_id=640, source="forward1", kind=pl.KIND_P2,
+            plan_quote="方向段第二句偏长", must_fix=False, locator=p2_loc2, reason="两处措辞可精简",
+        ),
+        pl.FindingView(
+            id=81, review_id=640, source="forward2", kind=pl.KIND_P2,
+            plan_quote="方向段第二句偏长", must_fix=False, locator=p2_loc2, reason="文字略显冗长",
+        ),
+    )
+    lanes = {"forward1": (True, ""), "forward2": (True, ""), "adversary": (True, "")}
+    judgment = pl.judge_round(pl.JudgeInput(review_id=640, lanes=lanes, findings=views))
+    assert not judgment.passed
+    # 四行 P1 证据与三行 P2 证据全部保留，但计数归并成 1 个 P1、1 个 P2。
+    assert len(judgment.items) == 7
+    assert sum(1 for item in judgment.items if item.blocks) == 4
+    assert judgment.failing == 1
+    assert ptr.failing_count(judgment) == 1
+    assert "（1 条）" in judgment.reason
+    assert ptr.round_breakdown(judgment) == pl.RoundBreakdown(p0=0, p1=1, p2=1, must_fix_violations=0)
+
+    # 端到端验证 finding_rows_from_check 拆出多行证据后，judge_round 同样只计 1 条。
+    sample_plan = f"### 逻辑步骤\n{q_steps}\n\n### 原则快照\n{q_snap}\n"
+    f = pl.Finding(
+        level="P1",
+        plan_quotes=(q_steps, q_snap),
+        what="第 3 步括号和原则快照相撞",
+        trigger="送审第 2 部分时按两个相反口径判。",
+        effect="审核结论前后打架。",
+        raw={"level": "P1", "plan_quotes": [q_steps, q_snap], "what": "第 3 步括号和原则快照相撞"},
+    )
+    check = pl.LaneCheck(lane="forward1", state=pl.LaneState(lane="forward1"), findings={f.key: f})
+    rows = ptr.finding_rows_from_check("forward1", check, plan_text=sample_plan, book=None)
+    assert len(rows) == 2
+    built_views = [
+        pl.FindingView.from_row({**row, "id": idx, "review_id": 641, "source": "forward1"})
+        for idx, row in enumerate(rows, 1)
+    ]
+    j2 = pl.judge_round(pl.JudgeInput(review_id=641, lanes=lanes, findings=built_views))
+    assert j2.failing == 1 and len(j2.items) == 2
 
 

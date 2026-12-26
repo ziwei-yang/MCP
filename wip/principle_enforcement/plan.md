@@ -648,7 +648,7 @@ PLAN_REVIEW_RESULT P0=… P1=… P2=… 同类问题=… 根源消灭=…
 
 表后面只有四条规则：
 
-1. 什么时候重算已有的一轮：最新一轮没通过的理由只有表里说「挡」的那几种（「还有必须改的问题没改」「还有异议没定」「那条被驳回的还没改」；记成停下等使用者说继续的那一轮也算），并且计划文件的指纹和那一轮送审时一样，并且这之后没有再送过审——这三条都满足时，使用者定完或者原话放行以后，用库里存的意见重算最新那一轮，不重跑多路正反审核、不加轮次；通过了就把这一行改成通过；原本停在 `needs_user`、重算后没通过的条数已经比前面少（还在收敛）的，改回 `not_converged`、下次送审不再拦；其余情况只更新理由。有一条不满足就不重算，结论在下一轮生效。「这之后没有再送过审」不看点名单模型的、没跑成的、取消的记录（4.7：这些记录不论成败都看不到）；送审入口在停下以后的退回算送过审。
+1. 什么时候重算已有的一轮：最新一轮没通过的理由只有表里说「挡」的那几种（「还有必须改的问题没改」「还有异议没定」「那条被驳回的还没改」；记成停下等使用者说继续的那一轮也算），并且计划文件的指纹和那一轮送审时一样，并且这之后没有再送过审——这三条都满足时，使用者定完或者原话放行以后，用库里存的意见重算最新那一轮，不重跑多路正反审核、不加轮次；通过了就把这一行改成通过；原本停在 `needs_user`、重算后没通过的条数已经比前面少（还在收敛）的，改回 `not_converged`、下次送审不再拦；其余情况只更新理由。有一条不满足就不重算，结论在下一轮生效。「这之后没有再送过审」不看点名单模型的、没跑成的、取消的记录（4.7：这些记录不论成败都看不到），也不看停下以后被送审入口直接退回的那条重复送审记录（`status='needs_user'` 且 `counts_round=0`）。
 2. 同一处的行一并标：定为作者一边或者放行时，此前各轮里和同一轮里同一处（4.10）的行一并标成同样的状态：作者一边记「已定」，放行记「已放行」；这些行上挂着的待定异议（待核对、待使用者定）一并收成「已定」。
 3. 轮次照常计，不拦送审，不设新状态：提异议不改这一轮的状态和轮次，也不另算一轮；异议等不等使用者定记在 `plan_objections` 的状态上；`plan_reviews` 那一行的状态值照 4.3，状态查询返回的四种（通过、没通过、没审过、内容变过）照旧。
 4. 表里没有对应行的情况一律挡：一条必须改的意见落不到表里任何一行时，照最保守的算，不放过（这一条是第 2 部分的技术定义）。现在认得出的有 4 种：
@@ -657,13 +657,13 @@ PLAN_REVIEW_RESULT P0=… P1=… P2=… 同类问题=… 根源消灭=…
    3. 结算时读不到规则库：绑了规则编号的已定、已放行没法确认还算不算数，一律不算已定，照表里「规则正文改了、结论还没重新确认」那一行算（绑 `meaning` 的照上一种那一行）。
    4. 被驳回、回到未处理的「计划里没写该写的」那一类，程序看不出作者把内容补上了没有，认法是：第 1 部分的正文和报这条意见那一轮送审时一样（内容指纹相同），算没改，接着挡；正文变了，就不再凭这一行挡，按这一轮新报的行算。
 
-- 「判出结果的记录」（查第 1 部分状态、数轮次、取差异基准用）指：必跑的路跑完判定的（反方加一路或两路正向：通过、没通过、停下等使用者说继续的 `needs_user`）、程序判的（`precheck_rejected`、`part1_not_passed`，以及送审入口在停下以后退回时记的 `needs_user`），以及**启用前两路判出结果的第 1 部分记录**（`scheme` 为空或 `legacy`，`status` 是 `converged` 或 `not_converged`）。最后这一种只在查第 1 部分状态时算：几种记录放在一起，看最新一条，它是收敛的才算通过（4.2、T28、6.2）；数多路正反审核的轮次、取差异基准时不算它，只看多路正反审核自己的记录。等待中、失败、取消、`lanes_incomplete`、`advisory` 和点名单模型的记录一律跳过，不管排在哪里。异议等不等使用者不记在审核记录的状态里：它在 `plan_objections` 里，不影响 `plan_reviews` 那一行的状态，也不影响数轮次。提一条异议不能用来把轮次计数退回上一轮再开新一轮——这一轮已经计过了，计数不会比提异议之前更少。这份计划第 1 部分在等使用者定异议时，送审入口照常收新的第 1 部分送审（T9），合入检查照旧按这一轮的状态判（T15）：这一轮是「没通过」，第 2 部分就送不进去，合入也拦，这和有没有人在等使用者定无关。第 2 部分的审核状态照现有两路的 `query_latest_plan_review_for_plan` 查，只多跳过一种记录：送审入口因第 1 部分没通过而退回的 `part1_not_passed`（T28）。
+- 「判出结果的记录」（查第 1 部分状态、数轮次、取差异基准用）指：必跑的路跑完判定的（反方加一路或两路正向：通过、没通过、停下等使用者说继续的 `needs_user`）、程序判的（`precheck_rejected`、`part1_not_passed`；停下以后被送审入口直接退回的重复送审不盖住前面原本停下那一轮的结果，免得原本那一轮经放行或判异议重算解除拦停或通过后还被退回记录挡着），以及**启用前两路判出结果的第 1 部分记录**（`scheme` 为空或 `legacy`，`status` 是 `converged` 或 `not_converged`）。最后这一种只在查第 1 部分状态时算：几种记录放在一起，看最新一条，它是收敛的才算通过（4.2、T28、6.2）；数多路正反审核的轮次、取差异基准时不算它，只看多路正反审核自己的记录。等待中、失败、取消、`lanes_incomplete`、`advisory` 和点名单模型的记录一律跳过，不管排在哪里。异议等不等使用者不记在审核记录的状态里：它在 `plan_objections` 里，不影响 `plan_reviews` 那一行的状态，也不影响数轮次。提一条异议不能用来把轮次计数退回上一轮再开新一轮——这一轮已经计过了，计数不会比提异议之前更少。这份计划第 1 部分在等使用者定异议时，送审入口照常收新的第 1 部分送审（T9），合入检查照旧按这一轮的状态判（T15）：这一轮是「没通过」，第 2 部分就送不进去，合入也拦，这和有没有人在等使用者定无关。第 2 部分的审核状态照现有两路的 `query_latest_plan_review_for_plan` 查，只多跳过一种记录：送审入口因第 1 部分没通过而退回的 `part1_not_passed`（T28）。
 - 轮次（只管第 1 部分多路正反审核）：只有必跑的路都有效（反方有效、正向至少一路有效，T31）、判为没通过的一轮才加 1。缺必跑的路、作废、程序退回都不加。收敛过一次就清零；通过以后又改再送审的，轮次重新算。第 2 部分走现有两路，程序不数轮次、不判断、不拦（已核实 `plan_review.py`、`plan_submission.py`、`plan_triple.py`、`runner.py` 均无对第 2 部分数轮次或按 P0/P1 递减判停的代码），由主会话照规则第 51、307 条判断：每一轮还在收敛、看得出趋势就接着审，不找使用者，到了 3 轮、6 轮也一样；不收敛或看不出趋势才停下找使用者（P21，T32d 已同步撤掉「每轮剩下的 P0、P1 个数严格递减、持平算看不出趋势」的死公式）。代码评审的 3 轮、6 轮上限不变，照旧由主会话照规则数。第 2 部分不看条数，也不按「持平算趋势没了」判，程序不替主会话判（第 2 部分由主会话看趋势是使用者定的 P21；第 1 部分由程序硬判是本计划第 2 部分实现选定的办法，理由见下面「什么时候停」那一条）。
-- 什么时候停（P33；不再有轮次上限，也不分常规／大规模；口径只有一条：**还在收敛就接着审，趋势没了才停**）：审第 1 部分不再分常规 3 轮、大规模 6 轮，程序也没有硬上限（`ROUND_CAP_NORMAL`、`ROUND_CAP_LARGE` 已删，`plan_reviews.plan_scale` 这一列只留着不改）。第 1、2 轮没通过照常，状态 `not_converged`。**第 3 轮起，每一轮判完看「没通过的条数」有没有比前面少**：这个数就是通知里已经在数的那个数——「还有必须改的问题没改（N 条）」那一类，也就是照 4.9 那张表判下来还挡着的条数（`plan_triple.failing_count`）。比前面少就是还在收敛：状态照 `not_converged`，直接接着送下一轮，不用使用者说继续。没有变少（持平或变多）就停下：这一轮记 `needs_user`，写一条 `plan_notices`（种类沿用 `plan_round_cap`，旧库里已经写下的通知还要认），**停审通知里写明各轮没通过的条数，并按规则第 469 条带每轮分项（每轮 P0、P1、P2 和必须改的违反各多少，`plan_lanes.RoundBreakdown` / `RoundTrend.history_zh()`；条数算不出来时那一轮写「看不出来」）**，请使用者定。比较基线按三条口径对齐「还在收敛就接着审，趋势没了才停」，不新增别的停下条件：
-  - **上一轮条数算不出来时，跟最近一轮算得出来的比**：若紧邻上一轮因为审核期间改过计划文件或有一路没通过核对而算不出条数，跳过它、跟最近一轮算得出来的比；前面一轮都算不出来，或者这一轮本身的条数算不出来（同样这两种原因，不当成 0 条）才停下找使用者。
+- 什么时候停（P33；不再有轮次上限，也不分常规／大规模；口径只有一条：**还在收敛就接着审，条数持平或变多才停**）：审第 1 部分不再分常规 3 轮、大规模 6 轮，程序也没有硬上限（`ROUND_CAP_NORMAL`、`ROUND_CAP_LARGE` 已删，`plan_reviews.plan_scale` 这一列只留着不改）。第 1、2 轮没通过照常，状态 `not_converged`。**第 3 轮起，每一轮判完看「没通过的条数」有没有比前面少**：这个数就是通知里已经在数的那个数——「还有必须改的问题没改（N 条）」那一类，也就是照 4.9 那张表判下来还挡着的条数（`plan_triple.failing_count`）。还在收敛（比前面少）就接着审，状态照 `not_converged`，不用使用者说继续；**只有条数持平或变多（趋势没了）才停**：这一轮记 `needs_user`，写一条 `plan_notices`（种类沿用 `plan_round_cap`，旧库里已经写下的通知还要认），**停审通知里写明各轮没通过的条数，并按规则第 469 条带每轮分项（每轮 P0、P1、P2 和必须改的违反各多少，`plan_lanes.RoundBreakdown` / `RoundTrend.history_zh()`；条数算不出来时那一轮写「看不出来」）**，请使用者定。比较基线按三条口径对齐「还在收敛就接着审，条数持平或变多才停」，不新增别的停下条件：
+  - **条数算不出来时不停，下一轮跳过它比**：算不出来不是趋势没了。无论这一轮本身还是紧邻上一轮因为审核期间改过计划文件或有一路没通过核对而算不出条数（`round_failing_count` 返回空，不当成 0 条），都不停下找使用者——算不出来的一轮照常记 `not_converged`，下一轮比的时候跳过它、跟最近一轮算得出来的比；前面一轮都算不出来时也不停，等本轮记下条数后供下一轮比。只有能比出条数且持平或变多才停下找使用者。
   - **基线用那一轮结算时记下的条数**：每一轮结算时把去重后的条数与分项固定记进 `turns.summary_json["plan_review"]`（`settled_failing_count`、`settled_breakdown`），不跟着后来使用者的放行、异议决定或重算变小；只对没有结算快照的更早旧记录才从库里存的意见按同一去重口径重算（不读旧理由里按行数写的总数）。
-  - **停下后经放行或判异议重算变少的，送审不再拦**：因持平或变多停在 `needs_user` 后，使用者放行或判了其中几条、重算后本轮条数已经比前面少的，状态改回 `not_converged`，下次送审不再拦；停下后没变少或没重算的，再送审由送审入口退回并记 `needs_user`（T9），使用者说继续（`plan-review continue --part 1`）就再送一轮，之后每一轮照同一条判。一次停下只写一条通知。提异议不改已有轮次，停下时异议还没定的照「停下找使用者」处理。
-  - **条数怎么数（只改这一处）**：同一个问题被几路或几行重复报的只算一条。认得出「同一处」（4.10 的定位串：规则编号 + 被引的那一句 + 所在小节）的按同一处归并；认不出的（没有定位串）按同一条理由归并。实现落在 `plan_lanes.judge_round` 判完之后的那一步计数上，`plan_triple.failing_count` 读的是同一个数；挡不挡照每一行原样算，不受这条归并影响。规则第 469 条的每轮分项（`RoundBreakdown`）用同一组去重结果算 `P0`、`P1` 和必须改的违反（三项之和即挡着的条数），本轮 `P2` 按同一归并口径去重计数。**前后两轮用同一种数法比**：前面各轮优先取结算时记下的去重条数与分项（`settled_failing_count`／`settled_breakdown`），仅对没有该快照的更早旧记录从库里存的意见按同一去重口径重算（`plan_triple.recomputed_round_stats` / `recomputed_round_counts`），不读旧理由里按行数写的总数。补测试：`tests/test_plan_triple.py::test_failing_count_counts_one_problem_reported_by_two_lanes`、`::test_failing_count_counts_one_problem_without_a_place_by_reason`、`::test_round_failing_count_is_none_when_the_count_cannot_be_told`、`::test_trend_from_counts_compares_with_the_previous_round`、`::test_round_breakdown_counts_p0_p1_p2_and_must_fix_violations`；`tests/test_plan_triple_e2e.py::test_p33_stop_notice_includes_rule_469_per_round_breakdown`、`::test_p33_skips_uncountable_previous_round_and_compares_with_latest_countable`、`::test_p33_previous_round_baseline_stays_at_settlement_count_after_waive_and_decide`、`::test_p33_rejudge_after_flat_stop_unblocks_next_submission_when_converging`。
+  - **停下后经放行或判异议重算变少的，送审不再拦**：因持平或变多停在 `needs_user` 后，使用者放行或判了其中几条、重算后本轮条数已经比前面少的，状态改回 `not_converged`，下次送审不再拦（停下后作者若误又送过一次审被入口退回，该退回记录不算「又送过审」，也不盖住重算后的状态，放行或判异议后照常重算并解除拦停）；停下后没变少或没重算的，再送审由送审入口退回并记 `needs_user`（T9），使用者说继续（`plan-review continue --part 1`）就再送一轮，之后每一轮照同一条判。一次停下只写一条通知。提异议不改已有轮次，停下时异议还没定的照「停下找使用者」处理。
+  - **条数怎么数（只改这一处）**：同一个问题被几路或几行重复报的只算一条。**同一条正向意见引了多处原文被拆成多行时，计数前先把同一条意见的多处引文归成一条，再做跨路去重**（认得出「同一处」（4.10 的定位串：规则编号 + 被引的那一句 + 所在小节）的按同一处归并；认不出的按同一条理由归并）。实现落在 `plan_lanes.judge_round` 判完之后的那一步计数上（`_distinct_blocking` / `_distinct_views`），`plan_triple.failing_count` 读的是同一个数；各处证据与每一行挡不挡照原样保留，不受这条归并影响。规则第 469 条的每轮分项（`RoundBreakdown`）用同一组去重结果算 `P0`、`P1` 和必须改的违反（三项之和即挡着的条数），本轮 `P2` 按同一归并口径去重计数。**前后两轮用同一种数法比**：前面各轮优先取结算时记下的去重条数与分项（`settled_failing_count`／`settled_breakdown`），仅对没有该快照的更早旧记录从库里存的意见按同一去重口径重算（`plan_triple.recomputed_round_stats` / `recomputed_round_counts`），不读旧理由里按行数写的总数。补测试：`tests/test_plan_triple.py::test_failing_count_counts_one_problem_reported_by_two_lanes`、`::test_failing_count_counts_one_problem_without_a_place_by_reason`、`::test_failing_count_groups_multi_quote_forward_finding_before_cross_lane_dedup`、`::test_round_failing_count_is_none_when_the_count_cannot_be_told`、`::test_trend_from_counts_compares_with_the_previous_round`、`::test_round_breakdown_counts_p0_p1_p2_and_must_fix_violations`；`tests/test_plan_triple_e2e.py::test_p33_stop_notice_includes_rule_469_per_round_breakdown`、`::test_p33_round_with_file_changed_does_not_stop_and_is_skipped_next_round`、`::test_p33_skips_uncountable_previous_round_and_compares_with_latest_countable`、`::test_p33_previous_round_baseline_stays_at_settlement_count_after_waive_and_decide`、`::test_p33_rejudge_after_flat_stop_unblocks_next_submission_when_converging`、`::test_p33_rejudge_after_gate_rejected_resubmit_still_unblocks_and_passes`。
   - **持平为什么算趋势没了**：使用者 2026-12-26 的原话是「趨勢沒有了之後，要立刻停下來」。趋势看的是条数有没有变少；持平就是没有变少，没有变少就是没在收敛，所以持平算趋势没了，那一轮立刻停下找使用者。第 2 部分仍由主会话照规则看趋势，程序不拦、不数轮次、不判（P21、P34、4.9 表后）；两部分判法不同：第 2 部分不交给程序判是使用者定的，第 1 部分由程序按去重后条数硬判停不停是本计划第 2 部分实现选定的办法（判错只多停一轮、多请一次使用者；正向路数变化等边界见第十二节，不另加机制）。
   - **别的边界不加机制**：条数下降但新增了更重的 P0／P1、只剩待定异议、使用者说继续以后跟谁比，这几条不另加机制，行为照现在的样子写进第十二节「已知边界」。
 - 必跑的路没凑齐（反方重跑不成或排不出、正向一路都没有、没有可用模型，或规则库不可读；T31）：状态 `lanes_incomplete`，结果里写清缺哪一路、试过哪些模型、各自为什么不行（含 `agent-broker` 选路报错原因）。不自动接着审；模型恢复后重新送审同一内容，从同内容、同规则提交、同任务书版本的**最近连续几条** `lanes_incomplete` 记录里按路名合并、每路取最新一条沿用已经有效的路，只跑缺的（沿用的三项指纹检查不变）；这些记录后面已经有一轮判出结果的，就不再从它们沿用。缺路的这一轮不写 `plan_findings`，沿用过来的路在补齐的那一轮按当时的回答写入。已经判过「没通过」的完整轮次（含仅跑一路正向加反方判出的轮次）不沿用：不改内容重新送审，就是要重新看一遍，沿用旧结果只会复制出同样的结论。正向重跑不成、还剩一路的照常判，不落 `lanes_incomplete`。
@@ -687,7 +687,7 @@ plan-review notice   --id <通知 ID> [--json] [--state-dir <目录>]
 
 **`status`**：带 `--plan` 时显示这份计划第 1 部分的多路正反审核状态、未处理的问题和待定异议（对启用前已在途、照旧放行的老计划写清「启用前已在做，照旧放行」；兼容展示升级前旧进程遗留的「待核对」行，提示直接用 `plan-review decide` 登记），以及第 2 部分的两路收敛状态；只跑过两路、一条多路正反审核记录都没有的计划也一样显示；不带时列出全部正在跑的第 1 部分多路正反审核。每一轮下面列出各路的情况：哪一路、现在怎样、第几个模型、模型和家族、子任务号、补答几次或者是不是沿用上一次没跑完的那一轮，再加这一轮被换下几路（已结案且本轮正向只跑了一路时，未派的那一路正向显示「未派（本轮正向只跑了一路）」）。`--json` 输出结构化结果，`--state-dir` 指到别的状态目录；命令只读打开库。父进程中途没了、超过 10 分钟无子任务在跑的父轮标明「父进程已不在」，直接重新送审即可。`status` 只显示，不改库。
 
-**异议（T32c 简化后）**：作者认为第 1 部分某条必须改的意见判错了，写理由文件并调 `plan-review object` 提异议。程序不再派另一个模型复核，也不再用 `strip_code_tokens` 拦截第一行或删词成 `（略）`，也不再查「驳回过不能再提」或派 `same_place` 复核。`plan_objections` 直接写入 `status='待使用者定'`、`plan_findings.status='to_user'`，并写一条 `plan_notices`（`objection_ask`）把原判和作者理由交使用者定。
+**异议（T32c 简化后）**：作者认为第 1 部分某条意见判错了（不论是否必须改，包括 P2 与标了不必改的违反），写理由文件并调 `plan-review object` 提异议。程序不再按「不必改」拒收，不再派另一个模型复核，也不再用 `strip_code_tokens` 拦截第一行或删词成 `（略）`，也不再查「驳回过不能再提」或派 `same_place` 复核。`plan_objections` 直接写入 `status='待使用者定'`、`plan_findings.status='to_user'`，并写一条 `plan_notices`（`objection_ask`）把原判和作者理由交使用者定；意见挡不挡通过仍照 4.9 轻重表不变。
 
 **使用者怎么定（T32c 简化后）**：使用者对每条给结论（作者对或审核对，无默认值；若看出规则没管到或没写清另加可选标记 `--rule-gap`），主会话直接用 `plan-review decide --finding <ID> --decision <author|reviewer> --quote "<原话>" [--source "<出处>"] [--rule-gap]` 登记（不再派第三模型读回复；同时兼容接收升级前旧进程遗留停在「待核对」状态的异议，避免新旧版本切换期间卡死）。程序验证原话非空且非 AI 整句转述后，统一走 `plan_objection.record_user_decision` 在**同一个写事务**里写入 `user_quotes` 原话行并更新异议与问题状态（决定没写成时整笔回滚，不留孤立原话行；作者一边将同一处一并标为「已定」，审核一边回到「未处理」并按「还有必须改的问题没改」计；带 `--rule-gap` 时记录标记并提示规则库改动另走规则库流程），随后调 `plan_triple.rejudge_latest_round` 重算最新一轮。
 
@@ -1272,7 +1272,7 @@ def export_copy(book, dest: Path) -> None: ...
 - **先写的失败测试**：`test_checker_family_differs_from_original`、`test_rule_type_recheck_uses_approved_model`、`test_logic_type_recheck_uses_approved_model_with_repo_access`、`test_part1_objection_always_goes_to_user`（复核同意原判也交使用者）、`test_part1_objection_without_checker_goes_to_user`（排不出复核模型照样交，写明没有复核结论）、`test_part2_objection_agree_keeps_violation`（审第 2 部分复核和原判一样，照原判改）、`test_part2_objection_disagree_is_upheld`（复核明确说和原判相反才算成立）、`test_part2_objection_unsure_keeps_original_judgment`（复核答拿不准，照原判改，不算成立）、`test_part2_objection_without_checker_keeps_original_judgment`（排不出复核模型，照原判改，不算成立）、`test_part2_objection_not_checked_can_be_repeated`（没核对过的那条以后可以再提）、`test_recheck_not_run_keeps_objection_pending`（复核派出去但没跑成：额度、登录、异常退出。这条异议停在「待核对」，仍挡着通过；`plan_objections` 里「复核有没有跑成」那一列记没跑成；重跑跑成以后按重跑那条的结论结算）、`test_part2_objection_reported_to_user_afterwards`（事后报带原判怎样发生、作者理由、核对结论，规则缺口单独标出）、`test_user_decision_three_values`（审核对、作者对、规则没管到或没写清三种都存得下）、`test_rule_gap_counted_as_reviewer_side`（使用者选「规则没管到或没写清」并且定了这次按审核一边算：回到未处理、一直挡到作者改掉它引的那一句，理由写「还有必须改的问题没改」，不算驳回过，作者还可以再提）、`test_rule_gap_records_rule_change_and_effective_round`、`test_multiple_objections_merged`、`test_objection_does_not_change_round_status_or_count`（提异议不改这一轮的状态，也不回退轮次）、`test_other_findings_still_editable_while_waiting`、`test_waiting_does_not_add_round_or_change_round_status`（等使用者定期间不产生新的一轮，也不改已有的轮次）、`test_upheld_objection_rejudges_round_only_if_blocking_reason_file_unchanged_and_no_later_round`（异议定为作者对、或者核对完成、或者原话放行以后，最新一轮没通过的理由只有 4.9 的表里说「挡」的那几种，并且文件没改过、后面没有新一轮时，用库里存的各路意见重新判定同一轮，不重跑三路、不加轮次，通过了就把这一行改成通过）、`test_upheld_objection_with_changed_file_takes_effect_next_round`（文件改过，或者后面已经有新一轮，就不重算，结论在下一轮生效）、`test_part1_objection_asks_plain_words`（询问里作者和审核方各一句大白话，不带实现细节）、`test_rejected_objection_cannot_be_repeated`（使用者或核对模型驳回过，内容没改不能再提）、`test_reworded_rejected_objection_blocked`（驳回过的异议换个说法再提：同一处就不许再提，不用问复核；不是同一处才问复核，复核明确说「不是同一处」才当新问题，复核拿不准或排不出复核模型按「同一处、内容没改」处理，不许再提，并写一条 `plan_notices`）、`test_unsure_checker_counts_as_rejected`（审第 2 部分时复核跑成了但答「拿不准」的，按驳回过处理，内容没改不能再提；没核对过的那条不受这条限制，以后可以再提）、`test_settled_finding_not_reopened_by_reworded_report`（没有编号的 P0、P1 换个说法再报：同一处（那一句 + 所在小节）就沿用原决定，不计入，也不问复核，并写一条 `plan_notices`；不是同一处才问复核，排不出复核模型、复核没跑成、复核拿不准的一律按新问题计入（挡），并写一条 `plan_notices`）、`test_settled_p0_without_rule_id_same_quote_and_section_not_counted`（没有编号的 P0、P1 按「那一句 + 所在小节」认同一处：同一处再报就沿用原决定，不计入，也不问复核，并写一条 `plan_notices`）、`test_settled_p0_without_rule_id_moved_to_other_section_counts_as_new`（没有编号的 P0、P1 引的那一句挪到别的小节以后，原来的已定不再适用，再报按新问题算）、`test_same_rule_other_place_counts_as_new_finding`（有规则编号的违反，引的那一句和已定那条不一样就是另一处，直接当新问题计入，不沿用、不问复核；排不出复核模型时也一样计入）、`test_other_sentence_in_same_paragraph_is_new_finding`（同一段里另一句的同号违反是另一处，是新问题，照常计入，不按已定处理）、`test_same_place_when_quote_is_substring`（同一个违规，这一轮引半句、下一轮引整句，一句包含另一句（规范化后是子串）只在同一小节内算同一处，按已定处理）、`test_same_quote_in_two_sections_is_two_places`（同一句在两个小节各出现一次算两处：使用者只放过一处以后，另一处报同一个编号照样当新问题计入）、`test_impl_question_objection_template`（实现问题核对结果也有复核模板，复核明确说解决了才解除「没解决」）、`test_part1_checker_agreement_is_not_a_rejection`（审第 1 部分核对模型答「同意原判」，这条异议仍然交到使用者；之后作者内容没改再提同一条，程序不以「核对驳回过」拦下，只有使用者驳回过才拦）、`test_reworded_reason_counts_as_unchanged_content`（作者只把理由换个说法重提，引的那一句没变，就算「内容没改」，按同一处处理）、`test_checker_pool_requires_approved_model`（不在能用名单里的模型不当复核模型；排不出来按「排不出复核模型」处理，审第 2 部分照原判改、审第 1 部分照样交使用者）、`test_rule_text_change_requires_reconfirmation`（规则正文改了，结论默认要重新确认）、`test_meaning_binding_survives_text_change`（认规则的意思的结论，正文改清楚之后继续有效）、`test_rejected_objection_still_counted`、`test_upheld_objection_not_rejudged_until_text_changes`、`test_reworded_same_finding_carries_decision`（没有编号的 P0、P1 换说法，复核判定是同一处，沿用原决定）、`test_unrelated_edit_keeps_exemption`、`test_rule_text_change_voids_exemption`、`test_word_count_waiver_not_exceeded`、`test_resettle_same_round_without_rerun`。以上计划点名的都有；另加 15 个：决定只能经核对过的原话写入、审第 2 部分从不等使用者、审第 1 部分复核没跑成先停在待核对、通过时附异议条数、真实派发器建只读任务、后来的规则缺口让认规则意思的结论要重新确认、「是不是实现问题」的分歧、命令和旧库迁移、非新审核的记录不收，其余 5 个是上面括号里「另有…一条」的那些。
 - **实现**：见 4.10。复核按问题种类用三种模板：违反类给规则正文和计划段落，P0、P1 逻辑类给计划段落和（审第 2 部分时）计划所在仓的只读工作目录，实现问题核对结果类给这一条实现问题、作者的回应和 4.9 里「没解决」这个状态。复核的回答照 4.8 里 `RULE_ANSWER` 的写法，一行结论加引用的原句，引的原句用 4.5 的 `quote_found` 核对，对不上按「拿不准」处理。审第 1 部分的异议把复核结论附在询问里交给使用者；审第 2 部分的异议按复核结论自己走，只有复核明确说和原判相反才算成立，记下来连同原判怎样发生、作者理由、核对结论事后报给使用者，并写一条 `plan_notices`（事后报在每批复核结算完当场写，不等到这一轮之后再合并）。复核是一个单独的只读子任务：任务书由 T11 的 `plan_lanes.py` 生成，整份放进子任务的提示里发出（`recheck` 在 `plan_lanes.PROMPT_CARRIED_LANES` 里，`runner.py` 原样发，不当成一路结算），回答整份读回（`plan_exam.full_reply_text`）；有父审核任务时子任务用 `db.add_check_child` 建在它下面，没有时回退 `db.create_recheck_task`。结论和原话各存一栏绑定方式，认规则的意思的和绑正文指纹的分开记（4.10）。默认按 4.10 写的那样：有规则编号的违反按处算（不是同一处就是新问题，直接当新问题计入，不沿用、不问复核）；没有编号的 P0、P1，程序比得出同一处的直接沿用、不计入，也写一条 `plan_notices` 报给使用者；比不出的才问复核，复核明确说是同一处才沿用（写一条通知），排不出复核模型、复核没跑成、复核拿不准的一律按新问题计入（挡），各写一条通知。驳回过的换个说法再提也不许再提。
 - **验证**：`PYTEST tests/test_plan_objections.py`（67 条全过），加 `test_plan_settle.py`；全量分四份同时跑，只剩两个已知的固定失败。真实的复核没有调过真实模型（只测到「建出只读复核任务、子进程没跑成时报没跑成」），上线后第一次有人提异议时核。
-- **验收**：审第 1 部分的异议没有一条在使用者没看过的情况下结案；审第 2 部分的异议没有一条让流程停下等使用者，也没有一条因为核对模型答拿不准或排不出来就算成立；驳回过、内容没改的不能再提。计划没写到、照保守做法处理的几种：同一处已经有一条异议在等时不另记一条，定了以后一并算；合成一次的复核里漏答某一条，那条算没跑成、停在待核对；查不到原判是哪个家族的按排不出复核模型处理；审第 1 部分复核没跑成先停在待核对、重跑后再交使用者；不必改的意见（P2、标了不必改的违反）提异议不收，程序退回的和「是不是实现问题」的分歧可以提。
+- **验收**：审第 1 部分的异议没有一条在使用者没看过的情况下结案；审第 2 部分的异议没有一条让流程停下等使用者，也没有一条因为核对模型答拿不准或排不出来就算成立；驳回过、内容没改的不能再提。计划没写到、照保守做法处理的几种：同一处已经有一条异议在等时不另记一条，定了以后一并算；合成一次的复核里漏答某一条，那条算没跑成、停在待核对；查不到原判是哪个家族的按排不出复核模型处理；审第 1 部分复核没跑成先停在待核对、重跑后再交使用者；不必改的意见（P2、标了不必改的违反）提异议不收，程序退回的和「是不是实现问题」的分歧可以提（T13 当时记录；T32c 后续已按第 1 部分第 9 步和 P21 去掉按「不必改」拒收的门槛，不必改的意见也照常收下交使用者定，挡不挡通过仍照轻重表不变）。
 
 #### T14 使用者原话放行
 
@@ -1422,7 +1422,7 @@ def export_copy(book, dest: Path) -> None: ...
   7. 审第 1 部分的异议：复核同意原判也交使用者；使用者选「审核对」这条回到未处理，选「作者对」异议成立，选「规则没管到或没写清」记下规则库改动（保持原号还是拿新号）、这一条按哪边算、规则改动从哪一轮送审起管，正在审的这一轮不重跑。等使用者期间等待本身不另算一轮，也不改已有的轮次，同一轮别的没有异议的问题作者可以照改。
   8. 审第 2 部分不走异议自动处理：第 2 部分送审走两路，`plan-review object`、`waive`、`decide` 对第 2 部分问题直接拒收，`plan-review continue --part 2` 直接拒收。
   9. 审第 1 部分的异议等使用者定：这一轮的状态和轮次都不变：状态是「没通过」，轮次是原来那一轮，新的第 1 部分送审照常收、照常算一轮，第 2 部分按第 1 部分这一轮的状态判（没通过就不收）。挡不挡、为什么挡、什么时候不再挡，逐条照 4.9 的表走；表后第 1 条的重算也在这个场景里走一遍：使用者定了以后，这一轮没通过的理由只有表里说「挡」的那几种、文件指纹没变、后面也没有再送审时，用库里存的各路意见重新判定这一轮，不重跑三路、不加轮次；有一条不满足，或者文件改过、后面已经有新的一轮，就不重算，结论在下一轮生效。等待期间又送审过的那一轮里记下的同一处违反，按表后第 2 条一并标成已定，不再留在未处理清单里。
-  10. 提一条异议不能绕过停下来的那一步：作者提异议 → 这一轮的状态和轮次都不变：状态是「没通过」，轮次照计 1 轮；使用者判「审核对」时这一轮本来就是没通过，什么都不用改；停不停照 P33 的收敛趋势（第 3 轮起条数没有比上一轮少就停下找使用者）。另有三个用例固定停下以后的 `continue`：`test_continue_after_rejected_resubmit_respects_stop_notice`、`test_continue_refused_before_stop`、`test_continue_rejects_old_quote_from_previous_stop`。
+  10. 提一条异议不能绕过停下来的那一步：作者提异议 → 这一轮的状态和轮次都不变：状态是「没通过」，轮次照计 1 轮；使用者判「审核对」时这一轮本来就是没通过，什么都不用改；停不停照 P33 的收敛趋势（第 3 轮起条数没有比上一轮少就停下找使用者）。另有三个用例固定停下以后的 `continue`：`test_continue_after_rejected_resubmit_respects_stop_notice`、`test_continue_refused_before_round_cap`、`test_continue_rejects_old_quote_from_previous_stop`。
   11. 已成立的 P0、P1 和驳回过的异议：换个说法再报、再提，同一处时程序直接沿用原决定、或者不许再提，不问复核。有规则编号的违反按处算：不是同一处就是新问题，直接当新问题计入，不沿用、不问复核，排不出复核模型时也一样计入。没有编号的 P0、P1：不是同一处才问复核，复核明确说是同一处才沿用原决定、不计入（写一条通知）；排不出复核模型、复核没跑成、复核拿不准的一律按新问题计入（挡），各写一条通知。定位相同直接沿用原决定时也写一条通知。「一处」含所在小节，同一句在别的小节算另一处（4.10）。
   12. 复核模型从能用名单里选：不在名单里的不当复核模型；没有核对题成绩，启用照样通过（程序题全过、三路排得出来就行）；排不出复核模型时，审第 1 部分的异议照样交使用者并注明没有复核结论；作者只把理由换个说法重提，仍按「内容没改」处理。
   13. 复核派出去没跑成以后的重跑（4.10）：`plan-review status --plan` 把停在「待核对」的异议列出来；程序不自动重跑复核；主会话照同一条再派一次复核，`plan_objections` 里还是原来那一行，不多出一条异议，跑成以后按这一次的结论走交使用者流程。
@@ -1823,8 +1823,8 @@ def export_copy(book, dest: Path) -> None: ...
 ##### T32b：使用者当面同意——附上原话就放行（撤日志取证与第三模型 `quote_check`）（已完成，提交 `14647c4` + `b4b12ac`）
 
 - **改动的文件与函数**：
-  - `src/agent_broker/user_quotes.py`：新增 `is_ai_paraphrase`（`:133-144`）、`_AI_PARAPHRASE_PHRASES`（`:78-115`）、`_normalize_source`；重写 `waive`（`:388-461`）、`continue_round`（`:464-509`）、`decide`（`:512-646`）、`ask_user`、`status_overview`（`:720-822`，对启用前已在途老计划写清「启用前已在做，照旧放行」）、`build_env`、`outcome_lines`（`:871-888`）；保留精简后的 `QuoteEnv`、`QuoteOutcome`、`clean_text`、`_binding_of`；删除无生产调用方的辅助函数。
-  - `src/agent_broker/plan_lanes.py`：删 `QUOTE_CHECK_EXPECTED`、`quote_check_passed`、`build_quote_check_brief` 及 `build_brief` 的 `quote_check` 分支；`TABLE_ROWS_ZH`（`:1407-1408`）把旧文案「原话放行，核对通过／核对没通过」改为「原话放行，已登记／原话放行，未通过」。
+  - `src/agent_broker/user_quotes.py`：新增 `is_ai_paraphrase`、`_AI_PARAPHRASE_PHRASES`、`_normalize_source`；重写 `waive`、`continue_round`、`decide`、`ask_user`、`status_overview`（对启用前已在途老计划写清「启用前已在做，照旧放行」）、`build_env`、`outcome_lines`；保留精简后的 `QuoteEnv`、`QuoteOutcome`、`clean_text`、`_binding_of`；删除无生产调用方的辅助函数。
+  - `src/agent_broker/plan_lanes.py`：删 `QUOTE_CHECK_EXPECTED`、`quote_check_passed`、`build_quote_check_brief` 及 `build_brief` 的 `quote_check` 分支；`TABLE_ROWS_ZH` 把旧文案「原话放行，核对通过／核对没通过」改为「原话放行，已登记／原话放行，未通过」。
   - `src/agent_broker/plan_exam.py` 与 `src/agent_broker/exam_data/quote_samples/`：删 5 份原话样题文件及 `load_quote_samples`、`quote_sample_brief`、`run_quote_samples`、`append_quote_samples`。
   - `src/agent_broker/cli.py`、`plan_triple.py`、`plan_submission.py`、`plan_objection.py`：去掉 `--author-family`、`--with-quote-samples` 与主对话打字提示，新增可选 `--source`。
 - **现行行为**：
@@ -1846,15 +1846,15 @@ def export_copy(book, dest: Path) -> None: ...
 ##### T32c：异议简化——作者提异议 → 每条直接交使用者定（已完成，提交 `0ed40ea` + `b4b12ac`）
 
 - **改动的文件与函数**：
-  - `src/agent_broker/plan_objection.py`：`_refusal`（`:202-235`）、`file_objections`（`:238-328`）、`ASK_HEAD`（`:361-364`）、`format_pending`（`:453-461`）、`record_user_decision`（`:566-687`，新增可选回调 `insert_quote`）。
-  - `src/agent_broker/user_quotes.py`：`record_user_decision` 透传 `insert_quote`（`:334,356`）；`decide`（`:512-646`）。
+  - `src/agent_broker/plan_objection.py`：`_refusal`、`file_objections`、`ASK_HEAD`、`format_pending`、`record_user_decision`（新增可选回调 `insert_quote`）、`_LOGIC_KINDS`（纳入 `P2` 使 P2 异议询问正常展示原判）。
+  - `src/agent_broker/user_quotes.py`：`record_user_decision` 透传 `insert_quote`；`decide`。
   - `src/agent_broker/plan_lanes.py`：删 `build_recheck_brief`、`PROMPT_CARRIED_LANES` 及 `build_brief` 的 `recheck` 分支；`_objection_outcome` 判「审核对」改走 `BLOCK_CODE_MUST_FIX`。
   - `src/agent_broker/plan_triple.py`：删 `carry_reworded_decisions` 延迟导入和调用。
   - `src/agent_broker/runner.py`：删两处引用 `plan_lanes.PROMPT_CARRIED_LANES` 的分支。
-  - `src/agent_broker/cli.py`：`_plan_review_object`（`:718-750`）、`_cmd_plan_review_write`（`:770-853`）与 `plan-review` 参数定义（删 `--rerun`/`--author-family`/`--counted-side`/`--rule-change`，新增 `--decision author|reviewer` 与 `--rule-gap`）。
+  - `src/agent_broker/cli.py`：`_plan_review_object`、`_cmd_plan_review_write` 与 `plan-review` 参数定义（删 `--rerun`/`--author-family`/`--counted-side`/`--rule-change`，新增 `--decision author|reviewer` 与 `--rule-gap`）。
   - `src/agent_broker/db.py`：删 `create_recheck_task`、`add_check_child`。
 - **现行行为**：
-  1. **`plan-review object --finding <问题 ID> --reason-file <文件>`**：支持多个 `--finding`/`--reason-file`；`_refusal` 只检六样：①属第 1 部分且 `scheme='triple'`；②理由非空；③问题未定且未放行；④不必改的问题（`must_fix=0` 且非程序命中、非实现问题）不收异议（`plan_objection.py:225-226`）；⑤规则库完整（带规则编号时）；⑥该问题及同一处当前无待使用者定的异议。不查「驳回过不能再提」，不派复核模型也不调 `ask_same_place`；直接往 `plan_objections` 写 `status='待使用者定'`、`plan_findings.status='to_user'` 与 `plan_notices`（`objection_ask`）。
+  1. **`plan-review object --finding <问题 ID> --reason-file <文件>`**：支持多个 `--finding`/`--reason-file`；`_refusal` 只检五样：①属第 1 部分且 `scheme='triple'`；②理由非空；③问题未定且未放行；④规则库完整（带规则编号时）；⑤该问题及同一处当前无待使用者定的异议。**不按「不必改」拒收异议**——P2 和标了不必改的违反也照常收下交使用者定，意见挡不挡通过仍照 4.9 轻重表不变。不查「驳回过不能再提」，不派复核模型也不调 `ask_same_place`；直接往 `plan_objections` 写 `status='待使用者定'`、`plan_findings.status='to_user'` 与 `plan_notices`（`objection_ask`）。
   2. **`plan-review decide --finding <问题 ID> --decision <author|reviewer> --quote "<使用者原话>" [--source "<出处>"] [--rule-gap]`**：
      - `--decision` 必填且只能取 `author`（作者对）或 `reviewer`（审核对），**没有默认值**，缺省或非法值退出码 2；`--rule-gap` 为可选布尔开关，只记录标记并提醒规则库改动另走规则库流程，不改变选边。
      - **写原话和写决定在同一个事务里**：默认路径下 `user_quotes.decide` 通过 `insert_quote` 回调交给 `plan_objection.record_user_decision`，在同一个 `db.immediate()` 事务里先插入 `user_quotes` 行再更新 `plan_objections`（CAS `WHERE id=? AND status IN ('待使用者定', '待核对')`）与 `plan_findings`；若决定没写成（例如异议刚被别处定过抛出 `_AlreadyDecidedError`），整笔事务回滚，库里不留孤立原话行。
@@ -1863,7 +1863,7 @@ def export_copy(book, dest: Path) -> None: ...
   3. **判「审核对」走「必须改」且不禁止再提**：`plan_lanes.py` 的 `_objection_outcome` 对 `USER_DECISION_REVIEWER` 返回 `(ROW_USER_REVIEWER, BLOCK_CODE_MUST_FIX, False)`，记录里写「还有必须改的问题没改」，不再禁止重新提异议；`BLOCK_CODE_REJECTED`（`rejected_not_fixed`）/ `BLOCK_REASON_REJECTED` 仅保留用于读取升级前旧库 `summary_json` 的兼容。
 - **已删代码**：`plan_objection.py` 的全部复核、`same_place`、驳回禁重提、三问读取与 `register_user_decision` / `carry_reworded_decisions`；`plan_lanes.py` 的 `build_recheck_brief`、`PROMPT_CARRIED_LANES`；`db.py` 的 `create_recheck_task`、`add_check_child`。
 - **测试**：
-  - `tests/test_plan_objections.py`：`test_object_goes_straight_to_user_without_recheck`、`test_decide_requires_explicit_author_or_reviewer`、`test_decide_author_and_reviewer_with_optional_rule_gap_flag`、`test_decide_accepts_legacy_pending_recheck_objection`、`test_reviewer_decision_does_not_forbid_reobjecting`、`test_rule_text_change_and_meaning_binding`、`test_cli_object_and_decide_end_to_end` 等。
+  - `tests/test_plan_objections.py`：`test_object_goes_straight_to_user_without_recheck`、`test_non_must_fix_p2_and_violation_objections_go_to_user_without_blocking`、`test_decide_requires_explicit_author_or_reviewer`、`test_decide_author_and_reviewer_with_optional_rule_gap_flag`、`test_decide_accepts_legacy_pending_recheck_objection`、`test_reviewer_decision_does_not_forbid_reobjecting`、`test_rule_text_change_and_meaning_binding`、`test_cli_object_and_decide_end_to_end` 等。
   - `tests/test_user_quotes.py`：`test_decide_direct_without_log_scan_or_checker`、`test_decide_rollback_leaves_no_orphan_quote_when_already_decided`。
   - `tests/test_plan_lanes.py`、`tests/test_plan_settle.py`、`tests/test_plan_triple_e2e.py` 同步更新。
 - **验证命令与实测结果**：
@@ -1876,8 +1876,8 @@ def export_copy(book, dest: Path) -> None: ...
 ##### T32d：轮次简化——撤掉 `计划规模：大规模` 声明行，程序只在第 6 轮硬停、第 3 轮提醒（已完成，提交 `0eae062`；**「第 6 轮硬停、第 3 轮提醒」这两条已被 T33 按 P33 收口取代**：程序不再有轮次上限，改看收敛趋势，见 T33）
 
 - **改动的文件与函数**：
-  - `src/agent_broker/plan_triple.py`：删 `PLAN_SCALE_LARGE`、`_PLAN_SCALE_LARGE_RE` 及 `run_triple_turn` 里的 `set_plan_review_scale` 调用；保留 `ROUND_CAP_NORMAL = 3`、`ROUND_CAP_LARGE = 6`、`PLAN_SCALE_NORMAL = "normal"`（`:75-77`）；`user_notice_for`（`:1171-1204`）在第 1 部分第 3 轮 `not_converged` 时带提醒；`rejudge_latest_round`（`:1378`）与 `run_triple_turn` 统一以第 6 轮为硬停上限。（**这一行已被 T33 按 P33 取代**：程序里 `ROUND_CAP_NORMAL`、`ROUND_CAP_LARGE` 两个常量已删，`user_notice_for` 改成按收敛趋势写通知，不再有第 3 轮提醒和第 6 轮硬停。）
-  - `src/agent_broker/db.py`：删 `set_plan_review_scale`，`finalize_triple_round`（`:3280`）改为 `round_cap: int = 6`（`plan_reviews.plan_scale` 列留着不删）。（**这一行已被 T33 按 P33 取代**：`finalize_triple_round` 不再收 `round_cap` 参数，改成由调用方给的 `decide=` 回调定这一轮停不停。）
+  - `src/agent_broker/plan_triple.py`：删 `PLAN_SCALE_LARGE`、`_PLAN_SCALE_LARGE_RE` 及 `run_triple_turn` 里的 `set_plan_review_scale` 调用；保留 `ROUND_CAP_NORMAL = 3`、`ROUND_CAP_LARGE = 6`、`PLAN_SCALE_NORMAL = "normal"`；`user_notice_for` 在第 1 部分第 3 轮 `not_converged` 时带提醒；`rejudge_latest_round` 与 `run_triple_turn` 统一以第 6 轮为硬停上限。（**这一行已被 T33 按 P33 取代**：程序里 `ROUND_CAP_NORMAL`、`ROUND_CAP_LARGE` 两个常量已删，`user_notice_for` 改成按收敛趋势写通知，不再有第 3 轮提醒和第 6 轮硬停。）
+  - `src/agent_broker/db.py`：删 `set_plan_review_scale`，`finalize_triple_round` 改为 `round_cap: int = 6`（`plan_reviews.plan_scale` 列留着不删）。（**这一行已被 T33 按 P33 取代**：`finalize_triple_round` 不再收 `round_cap` 参数，改成由调用方给的 `decide=` 回调定这一轮停不停。）
   - `README.md` 与 `PLANNER_GUIDE.md`：删掉 `计划规模：大规模` 声明行要求和第 2 部分按 P0/P1 个数递减的死公式。
 - **现行行为**：
   1. 程序不再解析 `计划规模：大规模`，不新增任何声明格式或参数；审第 1 部分只在第 6 轮硬停（`round_no >= 6` 记 `needs_user`，之后走 `plan-review continue --part 1` 加一轮）。**（这条已被 T33 按 P33 取代：程序不再有轮次上限，改看收敛趋势）**
@@ -1896,12 +1896,12 @@ def export_copy(book, dest: Path) -> None: ...
 ##### T32e：考试不再是常设关卡，删定期再考与核对题，`plan-exam` 只留 `program` 和 `status`（已完成，提交 `aa6c3cc` + `b4b12ac`）
 
 - **改动的文件与函数**：
-  - `src/agent_broker/plan_review.py`：删 `exam_lane_status` 及无生产调用方的旧首行查询辅助函数；`check_triple_enable_preconditions`（`:2397-2423`）只查规则库完整可读与检查表已定稿两项，返回 `exam={}`。
-  - `src/agent_broker/cli.py`：`_add_plan_exam_parser`（`:891-904`）与 `_cmd_plan_exam`（`:926-967`）删除 `approve`、`revoke`、`run`、`import` 四个子命令，**只保留 `program` 和 `status`**；`program` 的 `--rules-ref` 设为**可选**（不传时纯本地跑 20 份程序题，不读规则仓；传了才校验对应提交的规则库）。
-  - `src/agent_broker/plan_exam.py`：保留 `program_status`（`:514`）、`run_program_exam`（`:566`，不按规则指纹跳过题）、`exam_status`（`:630`，不再输出「还没有两个不同家族确认的题」）、`format_status`（`:670`）、`load_papers`、`_load_answer_file`、`load_exam_book` 及历史成绩只读查询（旧库里已有的 `lane='checker'` 等历史成绩行在 `status` 中照常只读展示不报错）；删掉全部能用名单、`approve`/`revoke`、`run`/`import`、发题与考期推进代码，以及全部无生产调用方的旧反方/正向判分、指纹重核与格式辅助函数。
+  - `src/agent_broker/plan_review.py`：删 `exam_lane_status` 及无生产调用方的旧首行查询辅助函数；`check_triple_enable_preconditions` 只查规则库完整可读与检查表已定稿两项，返回 `exam={}`。
+  - `src/agent_broker/cli.py`：`_add_plan_exam_parser` 与 `_cmd_plan_exam` 删除 `approve`、`revoke`、`run`、`import` 四个子命令，**只保留 `program` 和 `status`**；`program` 的 `--rules-ref` 设为**可选**（不传时纯本地跑 20 份程序题，不读规则仓；传了才校验对应提交的规则库）。
+  - `src/agent_broker/plan_exam.py`：保留 `program_status`、`run_program_exam`（不按规则指纹跳过题）、`exam_status`（不再输出「还没有两个不同家族确认的题」）、`format_status`、`load_papers`、`_load_answer_file`、`load_exam_book` 及历史成绩只读查询（旧库里已有的 `lane='checker'` 等历史成绩行在 `status` 中照常只读展示不报错）；删掉全部能用名单、`approve`/`revoke`、`run`/`import`、发题与考期推进代码，以及全部无生产调用方的旧反方/正向判分、指纹重核与格式辅助函数。
   - `src/agent_broker/exam_data/`：删掉 `questions/checker/`、`answers/checker/`、`quote_samples/`，以及 32 份旧虚构零售背景的 `answers/adversary/`（11 份）、`questions/adversary/`（7 份）、`answers/forward/`（7 份）、`questions/forward/`（4 份）、`questions/plans/`（3 份）；保留 20 份 `program/` 程序题（`answers/program/prog-01..20.json`、`questions/program/` 18 份与 `questions/previous_draft_round6.md`、`previous_draft_round7.md`）和 `hft_issues/`（17 个文件：10 份题面、6 份答案、1 份 README）。
   - `src/agent_broker/runner.py`：删任务收尾处调用 `periodic_exam.maybe_start_periodic_exam`。
-  - `src/agent_broker/config.py`：`PlanReviewSettings`（`:1615-1639`）与 `load_plan_review_settings`（`:1659`）撤掉 `periodic_exam_enabled`、`exam_repeats_enable`、`exam_repeats_periodic`、`exam_interval_days`、`exam_recent_start_minutes`、`exam_max_failed_starts`、`quote_lookback_days` 共 7 个旧配置键，旧 `plan_review.yaml` 写了这些键静默忽略、不报错不出警告。
+  - `src/agent_broker/config.py`：`PlanReviewSettings` 与 `load_plan_review_settings` 撤掉 `periodic_exam_enabled`、`exam_repeats_enable`、`exam_repeats_periodic`、`exam_interval_days`、`exam_recent_start_minutes`、`exam_max_failed_starts`、`quote_lookback_days` 共 7 个旧配置键，旧 `plan_review.yaml` 写了这些键静默忽略、不报错不出警告。
   - `src/agent_broker/db.py`：删 `create_exam_task` 及无调用方的周期轮次查询函数（`plan_exam_results` 与 `plan_exam_due` 表保留不删）。
   - 整文件删除：`src/agent_broker/periodic_exam.py`、`tests/test_periodic_exam.py`；`tests/conftest.py` 删 `_no_real_periodic_exam`。
 - **现行行为**：
@@ -1921,8 +1921,8 @@ def export_copy(book, dest: Path) -> None: ...
 ##### T32f：哪些模型参加审核由派活的程序管（撤能用名单 + 补传 `subs`）（已完成，提交 `faa4b4d`）
 
 - **改动的文件与函数**：
-  - `src/agent_broker/router.py`：`route_lanes`（`:1324-1525`）。
-  - `src/agent_broker/plan_triple.py`：删 `exam_passed_families`，改 `run_triple_turn`（`:1966` 补传 `subs=load_subscriptions_best_effort()`，调用 `route_lanes` 时不再传 `passed`）。
+  - `src/agent_broker/router.py`：`route_lanes`。
+  - `src/agent_broker/plan_triple.py`：删 `exam_passed_families`，改 `run_triple_turn`（补传 `subs=load_subscriptions_best_effort()`，调用 `route_lanes` 时不再传 `passed`）。
 - **现行行为**：
   1. `route_lanes` 删除 `passed` 参数及 `_allowed_for_lane` / `in_passed` 过滤分支，审核池里所有非 Fable 的 enabled worker 自动进入候选（Fable 仍硬排除）。
   2. 保留三分支失败原因：(a) 审核池无非 Fable worker → 返回 `error_code=None` 与明确提示；(b) 非 Fable worker 全部因 broker 条件不可用 → 调 `pick_highest_priority_error` 透传错误码与详情；(c) 存在可用 worker 但全被 `used_forward_families`、`tried` 或 `tried_workers` 排除 → 返回 `error_code=None` 与「当前可用的模型均已在本轮试过或已占满正向路，无法再排」（避免空列表误报 `config_error`）。
@@ -1940,12 +1940,12 @@ def export_copy(book, dest: Path) -> None: ...
 ##### T32g：启用前已经在做的旧计划照旧放行（恢复 1A）（已完成，提交 `0eede3d` + `b4b12ac`；条件 3 由 T32j 补上）
 
 - **改动的文件与函数**：
-  - `src/agent_broker/db.py`：`set_plan_gate_scheme`（`:3532-3551`）与 `set_plan_gate_settings`（`:3553-3595`）。
-  - `src/agent_broker/plan_review.py`：新增 `triple_enabled_at`（`:2048-2062`）与 `is_pre_enable_in_flight_plan`（`:2088-2186`）；修改 `_evaluate_part1_for_apply`（`:971-1042`）；删除 `backfill_part1_baseline`。
+  - `src/agent_broker/db.py`：`set_plan_gate_scheme` 与 `set_plan_gate_settings`。
+  - `src/agent_broker/plan_review.py`：新增 `triple_enabled_at` 与 `is_pre_enable_in_flight_plan`；修改 `_evaluate_part1_for_apply`；删除 `backfill_part1_baseline`。
   - `src/agent_broker/cli.py`：删除 `_part1_baseline_payload` 及其在 `enable` / `set-scheme` 输出中的调用。
-  - `src/agent_broker/plan_submission.py`：第 2 部分送审入口检查（`:578-615`）接入 `is_pre_enable_in_flight_plan`。
-  - `src/agent_broker/user_quotes.py`：`status_overview`（`:720-822`）对启用前已在途的老计划在 `plan-review status` 显示「启用前已在做，照旧放行」。
-  - `README.md`（`:293`）：写清重复执行启用命令与先退回旧方案再打开对启用时间的影响。
+  - `src/agent_broker/plan_submission.py`：第 2 部分送审入口检查（`gate_submission`）接入 `is_pre_enable_in_flight_plan`。
+  - `src/agent_broker/user_quotes.py`：`status_overview` 对启用前已在途的老计划在 `plan-review status` 显示「启用前已在做，照旧放行」。
+  - `README.md`（第 7 节「启用多路正反审核和整套退回」）：写清重复执行启用命令与先退回旧方案再打开对启用时间的影响。
 - **现行行为（如何认「启用前已在途」）**：
   - 启用时间点 `enabled_at` 取 `runtime_flags` 表中 `key='plan_gate.review_scheme'` 且 `value='triple'` 那一行的 `updated_at`（线上实测为 `1798184798.939937`）。
   - `is_pre_enable_in_flight_plan(conn, root, rel)` 返回真，当且仅当该计划**尚未在 `scheme='triple'` 下审出第 1 部分真实结果**（只认 `status IN ('converged', 'not_converged', 'needs_user')`，和下面认定在途同一个口径；被程序当场退回、没派出任何模型的 `precheck_rejected` 等记录不算），且满足以下任一条（零新表、零新列）：
@@ -2028,7 +2028,7 @@ print(f'OK ({mode}): {len(allowed)}/{len(known)} allowed, {len(blocked)} blocked
 ##### T32h：收尾（连续缺路合并沿用、旧称清理、文档全口径对齐、回归补强）（已完成，提交 `d56c060` + `b4b12ac`）
 
 - **实际做的收尾内容**（注：默认模型配置与价格表更新不在 T32 范围内，已拆出另做，本步未改 `subscriptions.py` 或默认模型配置）：
-  1. **修复连续两次 `lanes_incomplete` 漏沿用一路正向**（`src/agent_broker/db.py:3126-3182` `find_reusable_lanes`）：扫描全部匹配 `content_sha256`、`rules_commit`、`taskbook_version` 且未被后续完整轮次截断的 `lanes_incomplete` 行（按 `id DESC`），用 `by_lane` 按路名合并保留每路最新一条有效记录，避免第 1 轮 `forward1` 有效、第 2 轮沿用 `forward1` 并跑出 `forward2` 但反方又败时，第 3 轮丢掉 `forward1`。
+  1. **修复连续两次 `lanes_incomplete` 漏沿用一路正向**（`src/agent_broker/db.py` `find_reusable_lanes`）：扫描全部匹配 `content_sha256`、`rules_commit`、`taskbook_version` 且未被后续完整轮次截断的 `lanes_incomplete` 行（按 `id DESC`），用 `by_lane` 按路名合并保留每路最新一条有效记录，避免第 1 轮 `forward1` 有效、第 2 轮沿用 `forward1` 并跑出 `forward2` 但反方又败时，第 3 轮丢掉 `forward1`。
   2. **清理残留旧称与旧文案**：将 `src/agent_broker/{analytics,cli,db,plan_lanes,plan_review,plan_submission,plan_triple,runner}.py` 注释与 docstring 里的「三路」/`three-lane` 改为「多路正反审核」/`multi-lane forward/adversary review`（不改任何英文标识符）；`b4b12ac` 另清完 `plan_lanes.py` `TABLE_ROWS_ZH` 残留的「核对通过／核对没通过」。
   3. **说明文档全口径对齐并去掉点名审核模型**：更新 `README.md` 与 `PLANNER_GUIDE.md`——审核角色与计划审核章节不再点名具体审核模型，全篇对齐 T32a–T32g（及后续 T33、T34）新行为（规则有效条数和下一个编号不写死、以规则仓当前主分支为准）。
   4. **测试补强与清理**：
@@ -2228,15 +2228,22 @@ for mtime, full, n, tids in recent:
     print(' ', time.strftime('%Y-%m-%d', time.localtime(mtime)), full, '任务', n, tids)
 "
 ```
-     - **比对清理主仓工作树并快进合入**（两份未提交文件与集成分支一致则先丢弃本地改动，再快进；快进不了就停下来修，不走备用路径）：**快进前当场核对提交列表，确认与使用者批准时看到的那一份一致，不一致就停下重新给使用者看**：
+     - **比对清理主仓工作树并快进合入**（两份未提交文件与集成分支一致才丢弃本地改动，再快进；快进不了就停下来修，不走备用路径）：先当场查看并核对提交列表，确认与前置条件 1、3 给使用者看过并获批的那一份一致，不一致就停下重新给使用者看：
 ```bash
 git -C /Users/hft/Proj/mcp rev-parse feat/t32-integration
 git -C /Users/hft/Proj/mcp log --oneline master..feat/t32-integration
 git -C /Users/hft/Proj/mcp status -sb
-git -C /Users/hft/Proj/mcp diff --no-index -- wip/principle_enforcement/plan.md /Users/hft/Proj/mcp_wt_t32/wip/principle_enforcement/plan.md
-git -C /Users/hft/Proj/mcp diff --no-index -- wip/principle_enforcement/enable_checklist.md /Users/hft/Proj/mcp_wt_t32/wip/principle_enforcement/enable_checklist.md
-git -C /Users/hft/Proj/mcp checkout -- wip/principle_enforcement/plan.md wip/principle_enforcement/enable_checklist.md
-git -C /Users/hft/Proj/mcp merge --ff-only feat/t32-integration
+```
+       核对一致后，把前置条件 1 记下的提交号填进 `EXPECTED_MCP`，同一次 shell 调用里用 `&&` 串起比对（`--quiet`，不一致立即退出、不动本地文件）、丢弃本地两份一致副本、快进合并与合并后提交号核对：
+```bash
+EXPECTED_MCP=<前置条件 1 记下的提交号> && \
+test "$(git -C /Users/hft/Proj/mcp rev-parse feat/t32-integration)" = "$EXPECTED_MCP" && \
+git -C /Users/hft/Proj/mcp diff --no-index --quiet -- wip/principle_enforcement/plan.md /Users/hft/Proj/mcp_wt_t32/wip/principle_enforcement/plan.md && \
+git -C /Users/hft/Proj/mcp diff --no-index --quiet -- wip/principle_enforcement/enable_checklist.md /Users/hft/Proj/mcp_wt_t32/wip/principle_enforcement/enable_checklist.md && \
+git -C /Users/hft/Proj/mcp checkout -- wip/principle_enforcement/plan.md wip/principle_enforcement/enable_checklist.md && \
+git -C /Users/hft/Proj/mcp merge --ff-only "$EXPECTED_MCP" && \
+test "$(git -C /Users/hft/Proj/mcp rev-parse HEAD)" = "$EXPECTED_MCP" && \
+echo "MCP_MERGED_OK=$EXPECTED_MCP"
 ```
      - 合入后立即复跑「核对 1」，确认切换空档无新起跑的第 1 部分审核；若查到在途轮次，按实际起跑的进程和当轮读取的规则版本判断，**拿不准的那一轮单独核对**（确认是旧代码或旧规则下起跑的，该轮结果不作准、等规则合入后按新规则重送一次；确认已在新代码和新规则下起跑的照常跑完）。代码合入与规则合入之间不新发第 1 部分审核。
   2. **第二步：规则仓 `main` 快进到 `feat/rule-numbers` 当时的尖端**：
@@ -2256,12 +2263,12 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B -I /Users/hft/Proj/01_shared_headers/rules/
 PYTHONDONTWRITEBYTECODE=1 /Users/hft/Proj/01_shared_headers/rules/sync_rules.sh
 PYTHONDONTWRITEBYTECODE=1 /Users/hft/Proj/01_shared_headers/rules/sync_rules.sh --check
 ```
-     - Mac 上 `hft_zwy` 镜像留脚本写出的新版本（不还原、不提交、不推送）；保存会触发 `nucsync` 把新写入的规则文件推到 NUC 的正本工作目录 `/home/hft/Proj/hft_zwy`。
-     - 对着实际合入的最后一个规则提交处理四处手写段落（`hft_zwy/AGENTS.md`、`websocket_pb/AGENTS.md`、`~/.claude/CLAUDE.md`、`~/.gemini/config/GEMINI.md`）：草稿先在副本上做，不动原文件；把 diff 交使用者，获批后再改原文件（`hft_zwy/AGENTS.md` 在 Mac 镜像修改保存后同样由 `nucsync` 推到 NUC 正本）；改完逐个核对里面引用的规则编号（对着规则仓编号记录确认号存在、没作废、拆开过的带齐新号）并复跑同步脚本的检查（`PYTHONDONTWRITEBYTECODE=1 /Users/hft/Proj/01_shared_headers/rules/sync_rules.sh --check`）确认通过。
+     - Mac 上 `hft_zwy` 镜像留脚本写出的新版本（不还原、不提交、不推送）；改完四处手写段落并通过 `sync_rules.sh --check` 后，在第四步显式跑 `nucsync push` 推到 NUC 正本工作目录 `/home/hft/Proj/hft_zwy`（不靠后台定时同步）。
+     - 对着实际合入的最后一个规则提交处理四处手写段落（`hft_zwy/AGENTS.md`、`websocket_pb/AGENTS.md`、`~/.claude/CLAUDE.md`、`~/.gemini/config/GEMINI.md`）：草稿先在副本上做，不动原文件；把 diff 交使用者，获批后再改原文件（`hft_zwy/AGENTS.md` 改在 Mac 镜像里，随第四步的 `nucsync push` 一起推到 NUC 正本）；改完逐个核对里面引用的规则编号（对着规则仓编号记录确认号存在、没作废、拆开过的带齐新号）并复跑同步脚本的检查（`PYTHONDONTWRITEBYTECODE=1 /Users/hft/Proj/01_shared_headers/rules/sync_rules.sh --check`）确认通过。
   4. **第四步：按批准提交推送**：
      - 提交并推送 `01_shared_headers`（连同本地 `main` 已多出的 `15963d7` 一并推送，已在前置条件 3 交使用者批准）与 `mcp`；`websocket_pb` 只暂存 `rules/` 和 `AGENTS.md`（含已获批的手写段落）提交推送。
      - `hft_zwy` 的规则同步与提交推送（**照 12-25 做成的那一次**，见 `PROGRESS.md` 里 `rules_sync_058fdcf` 记录；**NUC 的 `/home/hft/Proj/hft_zwy` 主目录停在生产用分支，不在那里提交**）：
-       1. **NUC 正本工作目录的规则文件由第三步到位（不靠 git）**：规则仓的 `sync_rules.sh` 先把规则文件写进 Mac 的 `hft_zwy` 镜像（获批后的 `hft_zwy/AGENTS.md` 手写段落也写在 Mac 镜像），保存会触发 `nucsync` 把这些文件推到 NUC 的 `/home/hft/Proj/hft_zwy` 正本工作目录（必要时先确认 `nucsync` 已推达、无未解决冲突）。
+       1. **拷贝前必经：先在 Mac 显式执行 `nucsync push`，并核对 NUC 正本工作目录的规则文件和 `AGENTS.md` 已经是新内容**：第三步里 `sync_rules.sh` 和已获批的手写段落只改了 Mac 镜像，开临时工作区拷贝前**必须先跑 `nucsync push`** 把 `rules/`（6 个文件）和 `AGENTS.md` 推到 NUC 的 `/home/hft/Proj/hft_zwy`（如有未解决冲突先处理完再继续）；推完当场核对 NUC 正本 `/home/hft/Proj/hft_zwy` 里的 `rules/` 和 `AGENTS.md` 已经与 Mac 镜像一致（核对各文件 sha256 或内容），确认新内容到位后才往下走。
        2. **在 NUC 开临时工作区**：`git -C /home/hft/Proj/hft_zwy fetch origin && git -C /home/hft/Proj/hft_zwy worktree add --detach /home/hft/work/rules_sync_<规则提交短号> origin/main`（路径可按当时规则提交短号命名）。
        3. **把规则文件和入口文件拷进临时工作区，并保留 `origin/main` 上 `AGENTS.md` 路由表的行**：从 NUC 正本工作目录 `/home/hft/Proj/hft_zwy` 把已到位的 `rules/` 和 `AGENTS.md` 拷进临时工作区；若 `AGENTS.md` 路由表里存在 `origin/main` 已更新而正本工作副本偏旧的行（12-25 那次即 `live_test.sh` 所在行），保留 `origin/main` 的那一行并同步回正本工作副本，不让旧副本把 `main` 的行盖回去。
        4. **只暂存这些文件并核对暂存区**：在临时工作区跑 `git -C <临时目录> add rules AGENTS.md`，再用 `git -C <临时目录> status --short`、`git -C <临时目录> diff --cached --stat` 和 `git -C <临时目录> diff --cached` 逐项核对，确认暂存区只含预期的规则文件与 `AGENTS.md`。
@@ -2299,23 +2306,24 @@ print(f'[{mode}] 最近一次成绩的规则提交:', row[0] if row else '（没
 
 - **口径来源**：使用者 2026-12-26 的原话（已写进第 1 部分第 8 步和原则快照 P33、P14、P21）：「審到三輪有沒有收斂的趨勢呢？有收斂的趨勢不就繼續好了嗎？」「3輪不是提醒，而是看收斂 趨勢。收斂那可以直接繼續」「但是3輪之後，趨勢沒有了之後，要立刻停下來，而不是等到第六輪」。审满 3 轮还没通过就看收敛趋势：还在收敛就直接接着审，不找使用者；哪一轮趋势没了，那一轮立刻停下找使用者，不等到第 6 轮。审第 1 部分不再分常规 3 轮、大规模 6 轮。
 - **改动的文件与函数**：
-  - `src/agent_broker/plan_lanes.py`：新增 `RoundBreakdown`（规则第 469 条要求的每轮分项：P0、P1、P2 和必须改的违反各多少），`judge_round` 用同一组去重结果算出分项挂进 `RoundJudgment.breakdown`。
-  - `src/agent_broker/plan_triple.py`：删 `ROUND_CAP_NORMAL`、`ROUND_CAP_LARGE`，加 `TREND_FROM_ROUND = 3`；加 `failing_count`（这一轮没通过的条数＝照 4.9 那张表判下来还挡着的条数）、`round_failing_count`（条数算不出来时返回空，不当成 0 条）、`round_breakdown`、`RoundTrend`（这一轮、最近算得出来的那一轮及轮号 `previous_round_no`、各轮的条数与分项；`history_zh()` 按规则第 469 条输出每轮 P0、P1、P2 和必须改的违反）、`trend_from_counts`（紧邻上一轮算不出来时跳过、跟最近一轮算得出来的比，一轮都算不出来才停）、`counted_round_rows`、`recomputed_round_stats` 与 `recomputed_round_counts`（优先读前面各轮结算时固定记下的 `settled_failing_count`／`settled_breakdown`，不跟着后来使用者的放行和异议决定变小；仅对无快照的更早旧记录才从库里存的意见按同一去重口径重算）、`trend_for_review`；`rejudge_latest_round` 重算后若原本停在 `needs_user` 且条数已比前面少（还在收敛），把状态改回 `not_converged`、下次送审不再拦，同时保留结算基线不被重算覆盖；`user_notice_for` 改成按趋势写通知（还在收敛时写明「直接接着审，不用使用者说继续」，停下时写明各轮没通过的条数及每轮 P0/P1/P2/必须改的违反分项）；`_plan_review_summary_patch` 结算时固定写下 `settled_failing_count`、`settled_breakdown` 以及 `failing_count` 和 `trend`（含 `breakdowns`，不再记 `round_cap`）；结算时用新的 `_decide` 回调定这一轮停不停。
+  - `src/agent_broker/plan_lanes.py`：新增 `RoundBreakdown`（规则第 469 条要求的每轮分项：P0、P1、P2 和必须改的违反各多少），`_forward_finding_group_key` / `_distinct_blocking` / `_distinct_views` 在计数前先把同一条正向意见的多处引文归成一条再做跨路去重（各处证据照常保留），`judge_round` 用同一组去重结果算出分项挂进 `RoundJudgment.breakdown`。
+  - `src/agent_broker/plan_triple.py`：删 `ROUND_CAP_NORMAL`、`ROUND_CAP_LARGE`，加 `TREND_FROM_ROUND = 3`；加 `failing_count`（这一轮没通过的条数＝照 4.9 那张表判下来还挡着的条数）、`round_failing_count`（条数算不出来时返回空，不当成 0 条）、`round_breakdown`、`RoundTrend`（这一轮、最近算得出来的那一轮及轮号 `previous_round_no`、各轮的条数与分项；`stopped` 只在条数持平或变多时为真，这一轮或前面算不出来都不停；`history_zh()` 按规则第 469 条输出每轮 P0、P1、P2 和必须改的违反）、`trend_from_counts`（紧邻上一轮算不出来时跳过、跟最近一轮算得出来的比，算不出来都不停）、`counted_round_rows`、`recomputed_round_stats` 与 `recomputed_round_counts`（优先读前面各轮结算时固定记下的 `settled_failing_count`／`settled_breakdown`，不跟着后来使用者的放行和异议决定变小；仅对无快照的更早旧记录才从库里存的意见按同一去重口径重算）、`trend_for_review`；`_latest_round_query` 不把停下后被入口直接退回的重复送审（`status='needs_user'` 且 `counts_round=0`）算作「又送过审」；`rejudge_latest_round` 重算后若原本停在 `needs_user` 且条数已比前面少（还在收敛），把状态改回 `not_converged`、下次送审不再拦，同时保留结算基线不被重算覆盖；`user_notice_for` 改成按趋势写通知（还在收敛时写明「直接接着审，不用使用者说继续」，停下时写明各轮没通过的条数及每轮 P0/P1/P2/必须改的违反分项）；`_plan_review_summary_patch` 结算时固定写下 `settled_failing_count`、`settled_breakdown` 以及 `failing_count` 和 `trend`（含 `breakdowns`，不再记 `round_cap`）；结算时用新的 `_decide` 回调定这一轮停不停（`needs_user if trend.stopped else not_converged`）。
+  - `src/agent_broker/plan_review.py`：`latest_part_verdict_row` 跳过停下后被入口直接退回的重复送审行（当其前已有真正判过的多路正反审核记录时），免得前面那一轮重算解除拦停或通过后仍被退回记录盖着。
   - `src/agent_broker/db.py`：`finalize_triple_round` 去掉 `round_cap` 参数和硬停判断，改成由调用方给的 `decide(conn, round_no)` 决定状态；新增 `counted_triple_rounds`（这次送审之前计入轮次的各轮，通过以后轮次重新算）。
   - `src/agent_broker/plan_submission.py`：送审入口检查从「到轮次上限」改成「上一轮是不是停下等使用者说继续」（状态还是 `needs_user`，`continue` 的登记和门槛时间照旧；若该轮经重算已恢复收敛改回 `not_converged`，送审不再拦）；通知种类 `plan_round_cap` 沿用旧值，旧库里写下的通知照认。
   - `src/agent_broker/user_quotes.py`、`src/agent_broker/cli.py`：`plan-review continue` 的说明改成「停下等使用者说继续后加一轮」；`request_rejudge` 在重算解除 `needs_user` 拦停时注明下次送审不再拦。
   - `README.md`、`PLANNER_GUIDE.md`：第 3.6 节、状态表、`plan-review continue` 的说明改成新口径；代码评审的 3 轮／6 轮上限不动。
 - **现行行为**：
-  1. 口径只有一条：**还在收敛就接着审，趋势没了才停**（不新增别的停下条件）。第 1、2 轮没通过照常（状态 `not_converged`），不拦下一轮。
-  2. 第 3 轮起每一轮判完，比的是「没通过的条数」有没有比前面少（上一轮算不出来时跟最近一轮算得出来的比，前面一轮都算不出来或本轮算不出来才停；前面各轮的基线用那一轮结算时记下的条数，不跟着后来的放行和异议决定变）：少了就是还在收敛，状态照 `not_converged`，直接接着送下一轮，**不需要使用者说继续**；没有变少（持平或变多）就停下：状态记 `needs_user`，写一条 `plan_round_cap` 通知，通知里写明各轮没通过的条数及分项，请使用者定。
-  3. 停下以后，若使用者放行或判了其中几条、重算后条数已经变少的，状态改回 `not_converged`，下次送审不再拦；否则再送审由送审入口退回并记 `needs_user`，使用者说继续（`plan-review continue --part 1`）就再送一轮，之后每一轮照同一条判（收敛就接着审，趋势没了又停）。
-  4. 「没通过的条数」用的就是通知里已经在数的那个数（「还有必须改的问题没改（N 条）」那一类），不另造一套；每轮结算时把去重条数和分项固定记下当基线，仅对没有结算快照的更早旧记录从库里存的意见按同一去重口径重算（不读旧理由里那个按行数写的总数），新旧版本同时在跑也不报错。
+  1. 口径只有一条：**还在收敛就接着审，条数持平或变多才停**（不新增别的停下条件）。第 1、2 轮没通过照常（状态 `not_converged`），不拦下一轮。
+  2. 第 3 轮起每一轮判完，比的是「没通过的条数」有没有比前面少（前面各轮的基线用那一轮结算时记下的条数，不跟着后来的放行和异议决定变；这一轮或上一轮算不出来都不是趋势没了——算不出来的一轮照常记 `not_converged`、不停下找使用者，下一轮跳过它、跟最近一轮算得出来的比）：还在收敛（比前面少）就接着审，状态照 `not_converged`，**不需要使用者说继续**；只有条数持平或变多（趋势没了）才停下：状态记 `needs_user`，写一条 `plan_round_cap` 通知，通知里写明各轮没通过的条数及分项，请使用者定。
+  3. 停下以后，若使用者放行或判了其中几条、重算后条数已经变少的，状态改回 `not_converged`，下次送审不再拦（即便停下后作者误又送审一次被入口退回，那条退回记录也不算「又送过审」，放行或判异议后仍照常重算并解除拦停）；否则再送审由送审入口退回并记 `needs_user`，使用者说继续（`plan-review continue --part 1`）就再送一轮，之后每一轮照同一条判（还在收敛就接着审，条数持平或变多才停）。
+  4. 「没通过的条数」用的就是通知里已经在数的那个数（「还有必须改的问题没改（N 条）」那一类），不另造一套；同一条正向意见引了多处原文被拆成多行时，计数前先归成一条再做跨路去重（各处证据照常保留）；每轮结算时把去重条数和分项固定记下当基线，仅对没有结算快照的更早旧记录从库里存的意见按同一去重口径重算（不读旧理由里那个按行数写的总数），新旧版本同时在跑也不报错。
   5. 轮次怎么计不变：缺席或作废重跑的、程序直接退回的不占轮次；通过之后又改而重新送审的，轮次重新算。
   6. 审第 2 部分和代码评审不动：程序不数轮次、不判断、不拦；代码评审的常规 3 轮、大规模 6 轮上限照旧由主会话照规则数。
 - **测试**：
-  - `tests/test_plan_triple_e2e.py`：`test_p33_trend_38_11_3_1_keeps_going_and_7_stops`（38、11、3、1 一路接着审，下一轮变成 7 就停）、`test_p33_round3_flat_count_stops_for_the_user`（第 3 轮持平就停）、`test_p33_after_continue_converging_keeps_going_without_asking_again`（使用者说继续后再收敛，不停）、`test_p33_skips_uncountable_previous_round_and_compares_with_latest_countable`（上一轮算不出来跟最近一轮算得出来的比，一轮都算不出来才停）、`test_p33_previous_round_baseline_stays_at_settlement_count_after_waive_and_decide`（基线用结算时条数，不随放行／异议决定变小）、`test_p33_rejudge_after_flat_stop_unblocks_next_submission_when_converging`（持平停下后放行或判异议重算变少，改回 `not_converged`、下次送审不再拦）；原来记着第 6 轮硬停的四个用例改成新口径。
+  - `tests/test_plan_triple_e2e.py`：`test_p33_trend_38_11_3_1_keeps_going_and_7_stops`（38、11、3、1 一路接着审，下一轮变成 7 就停）、`test_p33_round3_flat_count_stops_for_the_user`（第 3 轮持平就停）、`test_p33_after_continue_converging_keeps_going_without_asking_again`（使用者说继续后再收敛，不停）、`test_p33_round_with_file_changed_does_not_stop_and_is_skipped_next_round`（本轮条数算不出来不停、记 `not_converged`，下一轮跳过它比）、`test_p33_skips_uncountable_previous_round_and_compares_with_latest_countable`（上一轮或前面各轮算不出来都不停，下一轮跟最近一轮算得出来的比，持平或变多才停）、`test_p33_previous_round_baseline_stays_at_settlement_count_after_waive_and_decide`（基线用结算时条数，不随放行／异议决定变小）、`test_p33_rejudge_after_flat_stop_unblocks_next_submission_when_converging`（持平停下后放行或判异议重算变少，改回 `not_converged`、下次送审不再拦）、`test_p33_rejudge_after_gate_rejected_resubmit_still_unblocks_and_passes`（停下后误送审被入口退回不算又送过审，放行后仍重算并解除拦停或直接通过）；原来记着第 6 轮硬停的四个用例改成新口径。
   - `tests/test_plan_settle.py`：`test_part1_round3_flat_count_stops_for_the_user`、`test_part1_stops_when_trend_is_gone_and_continue_adds_round`、`test_needs_user_round_rejudged_after_objection_settled`。
-  - `tests/test_plan_triple.py`：`test_round_failing_count_is_none_when_the_count_cannot_be_told`、`test_trend_from_counts_compares_with_the_previous_round`、`test_failing_count_counts_the_blocking_items`、`test_failing_count_counts_one_problem_reported_by_two_lanes`、`test_failing_count_counts_one_problem_without_a_place_by_reason`、`test_round_breakdown_counts_p0_p1_p2_and_must_fix_violations`。
+  - `tests/test_plan_triple.py`：`test_round_failing_count_is_none_when_the_count_cannot_be_told`、`test_trend_from_counts_compares_with_the_previous_round`、`test_failing_count_counts_the_blocking_items`、`test_failing_count_counts_one_problem_reported_by_two_lanes`、`test_failing_count_counts_one_problem_without_a_place_by_reason`、`test_failing_count_groups_multi_quote_forward_finding_before_cross_lane_dedup`、`test_round_breakdown_counts_p0_p1_p2_and_must_fix_violations`。
   - `tests/test_plan_triple_e2e.py`（补规则第 469 条分项停审验收）：`test_p33_stop_notice_includes_rule_469_per_round_breakdown`。
 - **验证命令与实测结果**：
   - `PYTEST tests/test_plan_triple.py tests/test_plan_triple_e2e.py tests/test_plan_settle.py tests/test_plan_submission.py tests/test_user_quotes.py`
@@ -2620,8 +2628,8 @@ MAINCLI plan-exam status
 | 11 | 打开才生效 | 第 1 部分没审也能送第 2 部分 | 启用后新建计划和已在多路正反审核下审出第 1 部分结果的计划，第 1 部分没通过（或通过后改过）不收第 2 部分送审；启用前已在途的旧计划（1A）照旧放行 |
 | 12 | 打开才生效 | 合入只查第 2 部分 | 合入同时查第 1 部分和第 2 部分：新计划第 1 部分没通过或通过后改过拒绝合入；启用前已在途的旧计划（1A）照旧放行，不倒追补审第 1 部分。第 2 部分因为第 1 部分没通过被退回的那次送审，不盖住第 2 部分原来的收敛记录 |
 | 13 | 打开才生效 | 只改状态行，整篇指纹也变，要重审 | 按固定写法只改进度状态，不用重审 |
-| 14 | 打开才生效 | 轮次上限靠主对话自己数 | 审第 1 部分由程序数轮次；**没有轮次上限，也不分常规／大规模，口径只有一条：还在收敛就接着审，趋势没了才停**：第 1、2 轮没通过照常，第 3 轮起每一轮判完看「没通过的条数」（通知里已经在数的那个数；前面各轮用结算时的条数当基线，不跟着后来的放行和异议决定变；上一轮算不出来时跟最近一轮算得出来的比，一轮都算不出来才停）有没有比前面少——少了就还在收敛，直接接着审、不用使用者说继续；没有变少（持平或变多）就停下，状态记 `needs_user`，通知里写明各轮没通过的条数与分项；停下后经放行或判异议重算变少的，状态改回 `not_converged`、下次送审不再拦，否则要使用者的原话 `continue --part 1` 才再送一轮，之后每一轮照同一条判。审第 2 部分程序不数轮次、不判断、不拦，还在收敛、看得出趋势就接着审，不收敛或看不出趋势才停下找使用者。代码评审的上限不变 |
-| 15 | 打开才生效 | 判错了没有出口 | 审第 1 部分可以提异议，每条直接交使用者定；使用者当面同意的附上原话（`--source` 可选，不限渠道，非 AI 整句转述）即登记放行或定案。提异议不改这一轮的状态，也不回退轮次。对带规则编号的问题提异议、原话放行（`waive`）或登记决定（`decide`）时，读不到规则库或 `book.problems` 非空的直接拒收并写明原因；规则库完整、只是该号已作废时照常登记并在回执注明「第 N 条已作废」。审第 2 部分走两路，没有异议这一步，还在收敛就不找使用者 |
+| 14 | 打开才生效 | 轮次上限靠主对话自己数 | 审第 1 部分由程序数轮次；**没有轮次上限，也不分常规／大规模，口径只有一条：还在收敛就接着审，条数持平或变多才停**：第 1、2 轮没通过照常，第 3 轮起每一轮判完看「没通过的条数」（通知里已经在数的那个数，同一条正向意见的多处引文先归成一条再跨路去重；前面各轮用结算时的条数当基线，不跟着后来的放行和异议决定变；这一轮或上一轮算不出来都不停，照常记没通过、下一轮跳过它比）有没有比前面少——还在收敛就接着审、不用使用者说继续；条数持平或变多才停下，状态记 `needs_user`，通知里写明各轮没通过的条数与分项；停下后经放行或判异议重算变少的，状态改回 `not_converged`、下次送审不再拦（停下后被入口退回的重复送审不算又送过审），否则要使用者的原话 `continue --part 1` 才再送一轮，之后每一轮照同一条判。审第 2 部分程序不数轮次、不判断、不拦，还在收敛、看得出趋势就接着审，不收敛或看不出趋势才停下找使用者。代码评审的上限不变 |
+| 15 | 打开才生效 | 判错了没有出口 | 审第 1 部分可以提异议（不必改的意见也照常收下，意见挡不挡通过仍照轻重表不变），每条直接交使用者定；使用者当面同意的附上原话（`--source` 可选，不限渠道，非 AI 整句转述）即登记放行或定案。提异议不改这一轮的状态，也不回退轮次。对带规则编号的问题提异议、原话放行（`waive`）或登记决定（`decide`）时，读不到规则库或 `book.problems` 非空的直接拒收并写明原因；规则库完整、只是该号已作废时照常登记并在回执注明「第 N 条已作废」。审第 2 部分走两路，没有异议这一步，还在收敛就不找使用者 |
 | 16 | 打开才生效 | `review_policy.yaml` 设成 1 时全部审核变一路 | 审第 1 部分多路正反审核不受它影响；审第 2 部分和代码评审照旧 |
 | 17 | 打开才生效 | 没有考试 | 审核模型启用前用真实已结案的问题考一次（2026-12-24 已考完），之后不再考，没有定期再考，不设能用名单；哪些模型参加审核全由 `agent-broker` 照审核池排（排除 Fable） |
 | 18 | 打开才生效 | 计划只需要正文结束标记 | 送审第 1 部分还需要第 1 部分结束标记，并且恰好一个原则快照标题 |
@@ -2632,7 +2640,7 @@ MAINCLI plan-exam status
 | 24 | 关着也生效 | hook 提醒一次最多 4096 字节；任务开场的字典条目每条最多 2048 字节，合计最多 8192 字节 | hook 提醒一次最多 20480 字节且不超过 9500 个字符；任务开场每条最多 24576 字节，合计最多 49152 字节。每次提醒占的上下文变多，各触发点的字节数见下表。提醒的次数这样定：改代码、派活、问使用者、提交这几处，同一条目贴过之后 50 次工具调用以内不再贴；改完代码结束时的自查、被拒的命令每次都贴 |
 | 26 | 关着也生效（打开开关的那条命令执行前就查） | 启用前不查规则库 | 启用检查只查两件事：规则仓检查表已定稿；规则库完整可读、没有读不出来的文件或表／注册表错误（`book.problems` 非空也拦）。不查考试成绩和模型名单；两项里有一条不满足，启用命令报错并列出缺项 |
 | 27 | 关着也生效 | 没有 `plan-review status` 这个命令，也没有 `plan-gate set-scheme` | 新增 `plan-review status`（第 1 部分状态有四种：通过、没通过、没审过、内容变过，启用前已在途老计划标注「启用前已在做，照旧放行」；异议状态记在 `plan_objections` 里）；`plan-gate` 多一个 `set-scheme` 动作，`status` 多显示当前标记 |
-| 28 | 打开才生效 | 没有提异议这一步 | 审第 1 部分可以提异议，直接交使用者定。提异议不改这一轮的状态，也不回退轮次。意见挡不挡第 1 部分通过照 4.9 的表。使用者定完或者原话放行以后，最新一轮没通过的理由只有 4.9 的表里说「挡」的那几种，并且文件没改过、后面也没有新一轮时，用库里存的各路意见重新判定这一轮（不重跑多路正反审核、不加轮次；原本停在 `needs_user`、重算后条数已变少的改回 `not_converged`、下次送审不再拦）；否则结论在下一轮生效 |
+| 28 | 打开才生效 | 没有提异议这一步 | 审第 1 部分可以提异议（不必改的意见也照常收下，意见挡不挡通过仍照轻重表不变），直接交使用者定。提异议不改这一轮的状态，也不回退轮次。意见挡不挡第 1 部分通过照 4.9 的表。使用者定完或者原话放行以后，最新一轮没通过的理由只有 4.9 的表里说「挡」的那几种，并且文件没改过、后面也没有新一轮（停下后被入口退回的重复送审不算又送过审）时，用库里存的各路意见重新判定这一轮（不重跑多路正反审核、不加轮次；原本停在 `needs_user`、重算后条数已变少的改回 `not_converged`、下次送审不再拦）；否则结论在下一轮生效 |
 | 29 | 打开才生效 | 同一处已定结论没有程序沿用 | 程序比得出是同一处的，沿用原决定、不计入，并写 `decision_reused` 通知；不同处按新问题计入。每条异议直接交使用者定；使用者判「审核对」的，那一条回到未处理、按「还有必须改的问题没改」挡（照 4.9 的表） |
 | 31 | 关着也生效 | 没有 `plan-exam` 这个命令 | 新增 `plan-exam` 两个本地命令：`program`（本地运行 20 份程序题诊断，`--rules-ref` 可选，不拦启用）与只读 `status`（查看程序题诊断与旧库已有历史成绩，不拦启用）。每个命令第一行输出 JSON，后面是中文说明 |
 | 32 | 关着也生效（参数与无记录提示就在；各路明细要有多路正反审核记录才显示） | `plan-review status` 只有 `--plan` 一个参数 | 多两个参数 `--json`、`--state-dir`；无正在跑记录／无记录时分别输出「没有正在跑的多路正反审核。」「这份计划没有审核记录。」；第 1 部分每一轮下面列出各路的模型、状态、补答次数，和这一轮被换下几路（已结案且本轮正向只跑了一路时，未派的那一路正向显示「未派（本轮正向只跑了一路）」），启用前已在途老计划标注「启用前已在做，照旧放行」，第 2 部分显示两路收敛状态 |
@@ -2698,7 +2706,7 @@ MAINCLI plan-exam status
 | 原句最短几个字 | `min_quote_chars` | 6 个 | 太短到处都能找到，等于没引 |
 | hook 提醒和任务开场最多贴多长 | 不设配置，代码里的四个常量（T5） | 20480 字节且 9500 个字符；每条 24576、合计 49152 字节 | 按真实规则库里最大的触发点能贴全定，再留两成左右余量；字符数压在 Claude 的 10,000 以下（1.4） |
 | 一轮里各路合计最多试几次 | 不设配置，代码里的常量 | 12 次以上就停；单路的续答加补答另有上限「批数 ×（每批补答次数 + 1）+ 2」，最少 12 步 | 正常换模型用不到这么多次；只为防止换来换去停不下来，停下时正向还剩一路且反方有效照常判，否则按缺路结算（4.7、T31）。单路上限防的是反方多批且每批补答时被截断 |
-| 什么时候停（收敛趋势） | 不设配置，代码里的常量 | 从第 3 轮起看趋势：还在收敛就接着审，趋势没了才停（这一轮没通过的条数比前面少就接着审，没有变少才停下找使用者，T33、P33）；停审通知带规则第 469 条每轮分项 | 停不停由使用者原话定（「3 轮不是提醒，而是看收敛趋势」）；条数就用通知里已经在数的那个数，不另造一套。程序不再有轮次上限，也不分常规／大规模 |
+| 什么时候停（收敛趋势） | 不设配置，代码里的常量 | 从第 3 轮起看趋势：还在收敛就接着审，条数持平或变多才停（条数算不出来不停，下一轮跳过它比，T33、P33）；停审通知带规则第 469 条每轮分项 | 停不停由使用者原话定（「3 轮不是提醒，而是看收敛趋势」）；条数就用通知里已经在数的那个数，不另造一套。程序不再有轮次上限，也不分常规／大规模 |
 | 审第 2 部分必答项 `多做` | 不设配置，代码固定（T34、P34） | 仅 `plan_part == 2` 必填 `多做=有\|没有`（答 `有` 或缺该栏不收敛）；审第 1 部分和代码评审不加 | 使用者 2026-12-26 定下的固定必查项，不设开关；旧记录和升级前在途旧版子任务无该栏照常兼容 |
 
 ### 十一、文件清单
@@ -2738,10 +2746,10 @@ MAINCLI plan-exam status
 - 规则正文改了以后，使用者作出的结论和原话放行默认要重新确认（4.10）。使用者在结论里写明「认的是规则的意思」的除外，那种结论正文改清楚之后继续有效。
 - 计划按「仓 + 相对路径」认。启用后不再区分旧路径／新路径：只要是第 1 部分下一次送审就走多路正反审核。把计划文件换个名字再送，会当成另一份计划，第 1 部分多路正反审核轮次从 0 数（收敛趋势也从第 3 轮重新看起）。程序查不出换名，所以作者可以靠换名把轮次重新数一遍。本计划不做这一道查（要查就得给计划记一个跨路径的身份，和「不加锁、靠唯一键」的做法不合），写在这里给使用者看。
 - 本计划（`wip/principle_enforcement/plan.md`）的第 1 部分已在线上通过（具体记录号与指纹以合入前 `MAINCLI plan-review status --plan wip/principle_enforcement/plan.md` 的最新一条为准）；第 2 部分走两路，启用前后口径一致。
-- **审第 1 部分没有轮次上限，停不停只照收敛趋势（还在收敛就接着审，趋势没了才停）**：P33 起程序不再数到第几轮就停，也不再分常规／大规模——第 3 轮起每一轮判完，比的是「没通过的条数」有没有比前面少（这个数就是通知里已经在数的那个数，照 4.9 那张表判下来还挡着的条数；同一个问题被几路或几行重复报的只算一条，见 4.9「条数怎么数」），**还在收敛就接着审，趋势没了（持平或变多）才停下找使用者**（停审通知同时带规则第 469 条要求的每轮 P0、P1、P2 和必须改的违反分项）。这条判只看条数，不看问题轻重：条数下降时程序照旧往下走，不比较每条的严重程度，主会话要按通知里各轮的条数与分项自己看。
+- **审第 1 部分没有轮次上限，停不停只照收敛趋势（还在收敛就接着审，条数持平或变多才停）**：P33 起程序不再数到第几轮就停，也不再分常规／大规模——第 3 轮起每一轮判完，比的是「没通过的条数」有没有比前面少（这个数就是通知里已经在数的那个数，照 4.9 那张表判下来还挡着的条数；同一条正向意见引了多处原文被拆成多行时先归成一条再跨路去重，见 4.9「条数怎么数」），**还在收敛就接着审，条数持平或变多才停下找使用者**（停审通知同时带规则第 469 条要求的每轮 P0、P1、P2 和必须改的违反分项）。这条判只看条数，不看问题轻重：条数下降时程序照旧往下走，不比较每条的严重程度，主会话要按通知里各轮的条数与分项自己看。
   - **条数下降但新增了更重的 P0／P1**：照旧只看条数，继续审（程序不比较轻重，也不因为出现 P0／P1 就多停一轮）。这一条没有另加机制。
-  - **只剩待定异议**：每条仍挡着的意见各计一条；只有「必跑的路没凑齐」和「计划文件在审核期间改过」这两种理由不带条数（`plan_triple.round_failing_count` 返回空）。紧邻上一轮算不出来时，跟最近一轮算得出来的比；前面一轮都算不出来或这一轮本身算不出来才停下找使用者。
-  - **基线固定在结算时，重算变少后不再拦**：每一轮作为后续轮次比较基线时，用的是那一轮结算时记下的去重条数与分项（`settled_failing_count`／`settled_breakdown`），不跟着后来使用者的放行、异议决定或重算变小；只对没有结算快照的更早旧记录才从库里存的意见按同一去重口径重算（不读旧理由里按行数写的总数）。因持平或变多停在 `needs_user` 后，使用者放行或判异议使本轮重算条数已经比前面少的，状态改回 `not_converged`，下次送审不再拦。
+  - **只剩待定异议与条数算不出来**：每条仍挡着的意见各计一条；只有「必跑的路没凑齐」和「计划文件在审核期间改过」这两种理由不带条数（`plan_triple.round_failing_count` 返回空，不当成 0 条）。条数算不出来不是趋势没了——无论这一轮还是前面算不出来都不停、照常记 `not_converged`，下一轮比的时候跳过算不出来的轮次、跟最近一轮算得出来的比，只有条数持平或变多才停下找使用者。
+  - **基线固定在结算时，重算变少后不再拦**：每一轮作为后续轮次比较基线时，用的是那一轮结算时记下的去重条数与分项（`settled_failing_count`／`settled_breakdown`），不跟着后来使用者的放行、异议决定或重算变小；只对没有结算快照的更早旧记录才从库里存的意见按同一去重口径重算（不读旧理由里按行数写的总数）。因持平或变多停在 `needs_user` 后，使用者放行或判异议使本轮重算条数已经比前面少的，状态改回 `not_converged`，下次送审不再拦；停下后被送审入口直接退回的重复送审不算「又送过审」，也不盖住重算结果。
   - **使用者说继续以后跟谁比**：跟**最近一轮算得出来的计入轮次记录**比（通常就是停下那一轮；若那一轮条数算不出来则跟更前面最近算得出来的那一轮比），不是从 0 重新数。
   - **正向一路变两路（或反过来）**：条数会跟着正向路数变，程序不按路数调整比较口径（例如第 2 轮正向两路各报 1 项不同问题共 2 条，第 3 轮正文未改、正向只跑成一路重报其中 1 项，去重后的 `2→1` 会被判为继续；下一轮恢复两路重报两项，`1→2` 又会叫停）。本计划不另加按路数折算的机制，主会话结合各轮正向路数和通知里的条数与分项自己看。
 - **启用前派过活、但库里没留下绑定凭据的老计划，程序认不出来**：条件 3 认的是库里的三处绑定记录（`plan_reviews` 行、`apply_journals` 合入记录、`plan_apply_rejections` 合入被拒记录）。写码任务若从没走过合入路径、也没送过审，库里就不留这份计划的任何行，程序按新门禁把它当新计划拦下，要按 4.9 补审一次第 1 部分（本计划不另加识别提示文字的机制）。审核方报的那约 18 条就是这一类（写码任务与计划的关联只在任务提示文字里）。这类路径的上线前近期清单见 T32i 前置条件 4 与「核对 3」，交使用者定。

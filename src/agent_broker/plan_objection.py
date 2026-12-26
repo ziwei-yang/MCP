@@ -1,6 +1,6 @@
 """审第 1 部分的异议流程（计划 4.10，T32c 简化版）。
 
-作者认为第 1 部分某条必须改的意见判错了，可以提异议；每条异议直接交使用者定，不派另一
+作者认为第 1 部分某条意见判错了，可以提异议；每条异议直接交使用者定，不派另一
 个模型复核，不做「是不是同一处」模型复核，也不禁驳回后重提：
 
 - 只管审第 1 部分的异议（第 2 部分走两路，没有异议这一步）。
@@ -42,7 +42,7 @@ NOTICE_REUSED = "decision_reused"  # 有一条例外被沿用（和 T12 用同�
 ASK_MAX_CHARS = 3800
 
 OVER_LIMIT_PREFIX = "字数超限｜"
-_LOGIC_KINDS = (pl.KIND_P0, pl.KIND_P1)
+_LOGIC_KINDS = (pl.KIND_P0, pl.KIND_P1, pl.KIND_P2)
 _PENDING = (pr.OBJECTION_STATUS_PENDING, pr.OBJECTION_STATUS_TO_USER)
 _PART2_REFUSED = "第 2 部分走两路，没有异议这一步"
 
@@ -208,7 +208,6 @@ def _refusal(service: Any, finding: dict[str, Any], plain: str) -> str | None:
         return _PART2_REFUSED
     if str(finding.get("scheme") or "") != pr.REVIEW_SCHEME_TRIPLE:
         return "这条问题不是新审核记下的，不能提异议"
-    kind = str(finding.get("kind") or "")
     if not plain:
         return "理由文件是空的：第一行写一句大白话说清你为什么不同意，后面写详细理由"
     latest = _latest_objection(db, fid)
@@ -219,11 +218,8 @@ def _refusal(service: Any, finding: dict[str, Any], plain: str) -> str | None:
     judgment = ptr.judge_review(service, int(finding["review_id"]))
     items = {item.finding_id: item for item in judgment.items}
     mine = items.get(fid)
-    is_program = str(finding.get("source") or "") == ps.FINDING_SOURCE_PROGRAM
     if mine is not None and mine.status in pl.DECIDED_STATUSES and not mine.blocks:
         return "这条问题已经定了或者放行了，不用再提异议"
-    if not is_program and kind != pl.KIND_IMPL_QUESTION and not int(finding.get("must_fix") or 0):
-        return "这条不必改，不挡通过，不用提异议"
 
     # 同一处已经有一条异议在等：定了以后同一处的行一并算，不重复问。
     for row in rows:

@@ -861,3 +861,43 @@ def test_voided_rule_allows_decide_and_waive_without_blocking_next_round(
     done_w = uq.waive(env.db, env.qenv(), finding_id=fid, quote=tuq.QUOTE)
     assert done_w.released is True, done_w.reason
     settled(env, first, fid, done_w.reason)
+
+
+def test_non_must_fix_p2_and_violation_objections_go_to_user_without_blocking(env: Env) -> None:
+    """不必改的意见（P2、标了不必改的违反）也照常收异议交使用者定；挡不挡通过仍照轻重表不变。"""
+    p2_item = {
+        "level": "P2",
+        "plan_quotes": [S_THIRD],
+        "what": "这一句措辞略微冗长",
+        "trigger": "",
+        "effect": "阅读略慢",
+    }
+    first = env.submit(adv={60: S_BAD}, f1={"findings": [p2_item]})
+    # 不必改的意见不挡通过：本轮照常通过。
+    assert env.row(first)["status"] == "converged"
+    f_viol = env.one(first, kind="violation")
+    f_p2 = env.one(first, kind="P2")
+    assert int(f_viol["must_fix"]) == 0 and int(f_p2["must_fix"]) == 0
+
+    # 两条不必改的意见都可以提异议，直接交使用者定，不按 must_fix 拒收。
+    got = env.file(int(f_viol["id"]), int(f_p2["id"]))
+    assert got["refused"] == [], got["refused"]
+    assert {item["finding_id"] for item in got["filed"]} == {int(f_viol["id"]), int(f_p2["id"])}
+    assert all(item["status"] == prv.OBJECTION_STATUS_TO_USER for item in got["filed"])
+    assert got["notice"] is not None
+    assert "第 60 条" in got["notice"]
+    assert "P2：这一句措辞略微冗长" in got["notice"]
+    assert "判这一处违反规则" not in got["notice"]
+
+    # 提了异议、等使用者定期间，这两条不必改的意见仍不挡通过（轻重表不变）。
+    judgment = ptr.judge_review(env.svc, int(first["id"]))
+    assert judgment.passed is True
+    assert all(not item.blocks for item in judgment.items)
+
+    # 使用者照常定案（一条作者对、一条审核对）。
+    d1 = env.decide(int(f_viol["id"]), uq.SIDE_AUTHOR, quote="第 60 条这一处不算违反。")
+    d2 = env.decide(int(f_p2["id"]), uq.SIDE_REVIEWER, quote="这条 P2 审核说得对，记着顺手改。")
+    assert d1.outcome == uq.OUTCOME_DECIDED and d2.outcome == uq.OUTCOME_DECIDED
+    assert env.finding(int(f_viol["id"]))["status"] == ps.FINDING_STATUS_SETTLED
+    assert env.finding(int(f_p2["id"]))["status"] == ps.FINDING_STATUS_OPEN
+    assert ptr.judge_review(env.svc, int(first["id"])).passed is True

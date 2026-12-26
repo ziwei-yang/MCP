@@ -2864,31 +2864,34 @@ def test_p33_previous_round_count_is_recomputed_with_the_same_counting_rule(worl
     assert "第 2 轮 1 条" in str(r3.row["user_notice"])
 
 
-def test_p33_round_with_file_changed_stops_instead_of_counting_zero(world: World) -> None:
-    """这一轮只因为计划文件在审核期间改过而失败：条数算不出来，照停下找使用者。
-
-    不把它当成 0 条：0 比上一轮少，会被误判成还在收敛。
-    """
+def test_p33_round_with_file_changed_does_not_stop_and_is_skipped_next_round(world: World) -> None:
+    """这一轮只因为计划文件在审核期间改过而失败：条数算不出来（不是 0），不停、照常记没通过，下一轮跳过它比。"""
     w = world
     w.enable_triple(with_checkers=True)
-    sentences = [f"第 {i} 句话写的是这一步要做什么。" for i in range(1, 6)]
-    w.write_plan(plan_text(purpose=tuple(sentences)))
+    sentences = [f"第 {i} 句话写的是这一步要做什么。" for i in range(1, 7)]
+    w.write_plan(plan_text(purpose=tuple(sentences[:5])))
 
     w.script = Script(findings={"forward1": [_trend_p1(sentences[0], 1)]})
     assert w.submit(1).row["status"] == "not_converged"
     assert w.submit(1).row["status"] == "not_converged"
 
-    # 第 3 轮：审核期间把计划文件改了 → 这一轮的条数算不出来（这一轮本身没有挡着的问题）。
+    # 第 3 轮：审核期间把计划文件改了 → 这一轮的条数算不出来（不记成 0，也不停下找使用者）。
     def _change(cur: Any) -> None:
-        w.write_plan(
-            plan_text(purpose=tuple(sentences + ["第 6 句话写的是这一步要做什么。"]))
-        )
+        w.write_plan(plan_text(purpose=tuple(sentences[:6])))
 
     w.script = Script(on_lane_reply=_change)
     r3 = w.submit(1)
     assert r3.row["round_no"] == 3, r3.row
-    assert r3.row["status"] == "needs_user", (r3.row["status"], r3.row["reason"])
+    assert r3.row["status"] == "not_converged", (r3.row["status"], r3.row["reason"])
     assert "计划文件在审核期间改过" in str(r3.row["reason"])
+    assert r3.summary["plan_review"]["settled_failing_count"] is None
+    assert w.notices(uq.NOTICE_KIND_ROUND_CAP) == []
+
+    # 第 4 轮不用 continue，直接送审：跳过算不出来的第 3 轮，跟第 2 轮（1 条）比 → 1 == 1 持平才停。
+    w.script = Script(findings={"forward1": [_trend_p1(sentences[0], 1)]})
+    r4 = w.submit(1)
+    assert (r4.row["status"], r4.row["round_no"]) == ("needs_user", 4), r4.row
+    assert "最近算得出来的第 2 轮" in str(r4.row["user_notice"])
 
 
 def test_p33_stop_notice_includes_rule_469_per_round_breakdown(world: World) -> None:
@@ -2965,7 +2968,7 @@ def test_p33_stop_notice_includes_rule_469_per_round_breakdown(world: World) -> 
 
 
 def test_p33_skips_uncountable_previous_round_and_compares_with_latest_countable(world: World) -> None:
-    """上一轮审核期间文件改过导致条数算不出来时，跟最近一轮算得出来的比；一轮都算不出来才停。"""
+    """上一轮审核期间文件改过导致条数算不出来时，不停；下一轮跳过它、跟最近一轮算得出来的比，持平或变多才停。"""
     w = world
     w.enable_triple(with_checkers=True)
     sentences = [f"第 {i} 句话写的是这一步要做什么。" for i in range(1, 8)]
@@ -2977,26 +2980,24 @@ def test_p33_skips_uncountable_previous_round_and_compares_with_latest_countable
     w.script = Script(findings={"forward1": [_trend_p1(s, i + 1) for i, s in enumerate(sentences[:4])]})
     assert (w.submit(1).row["status"], 2) == ("not_converged", 2)
 
-    # 第 3 轮审核期间改了计划文件 → 条数算不出来 → 停下找使用者。
+    # 第 3 轮审核期间改了计划文件 → 条数算不出来 → 不停，照常记 not_converged（不用使用者说继续）。
     def _change_r3(_cur: Any) -> None:
         w.write_plan(plan_text(purpose=tuple(sentences[:7])))
 
     w.script = Script(on_lane_reply=_change_r3)
     r3 = w.submit(1)
-    assert (r3.row["status"], r3.row["round_no"]) == ("needs_user", 3)
+    assert (r3.row["status"], r3.row["round_no"]) == ("not_converged", 3)
+    assert w.notices(uq.NOTICE_KIND_ROUND_CAP) == []
 
-    # 使用者说继续。
-    time.sleep(0.05)
-    assert w.cmd_continue(1, "继续审下一轮。", as_json=True)[0] == 0
-
-    # 第 4 轮只剩 1 条：跳过算不出来的第 3 轮，跟最近算得出来的第 2 轮（4 条）比，1 < 4 → 还在收敛，不停。
+    # 第 4 轮不用 continue，直接送审只剩 1 条：跳过算不出来的第 3 轮，跟最近算得出来的第 2 轮（4 条）比，1 < 4 → 还在收敛，不停。
     w.script = Script(findings={"forward1": [_trend_p1(sentences[0], 1)]})
     r4 = w.submit(1)
     assert (r4.row["status"], r4.row["round_no"]) == ("not_converged", 4), r4.row
     assert "还在收敛" in str(r4.row["user_notice"])
     assert "最近算得出来的第 2 轮" in str(r4.row["user_notice"])
 
-    # 另开一份计划：第 1、2 轮审核期间都改了文件（前面一轮都算不出来）→ 第 3 轮虽只有 1 条仍停下。
+    # 另开一份计划：第 1、2 轮审核期间都改了文件（前面一轮都算不出来）→ 第 3 轮 1 条不是持平或变多，不停；
+    # 第 4 轮还是 1 条（跟第 3 轮 1 条持平）→ 才停下。
     rel_none = "wip/p33_all_uncountable/plan.md"
     w.write_plan(plan_text(purpose=tuple(sentences[:5])), rel=rel_none)
 
@@ -3012,8 +3013,10 @@ def test_p33_skips_uncountable_previous_round_and_compares_with_latest_countable
     assert (w.submit(1, rel=rel_none).row["status"], 2) == ("not_converged", 2)
     w.script = Script(findings={"forward1": [_trend_p1(sentences[0], 1)]})
     r3_none = w.submit(1, rel=rel_none)
-    assert (r3_none.row["status"], r3_none.row["round_no"]) == ("needs_user", 3), r3_none.row
-    assert "条数算不出来" in str(r3_none.row["user_notice"])
+    assert (r3_none.row["status"], r3_none.row["round_no"]) == ("not_converged", 3), r3_none.row
+    r4_none = w.submit(1, rel=rel_none)
+    assert (r4_none.row["status"], r4_none.row["round_no"]) == ("needs_user", 4), r4_none.row
+    assert "没有变少" in str(r4_none.row["user_notice"])
 
 
 def test_p33_previous_round_baseline_stays_at_settlement_count_after_waive_and_decide(
@@ -3126,6 +3129,58 @@ def test_p33_rejudge_after_flat_stop_unblocks_next_submission_when_converging(wo
     r4_d = w.submit(1, rel=rel_d)
     assert r4_d.row["status"] == "converged", r4_d.row
     assert {lane for lane, _wid, _turn in r4_d.spawned} == set(prv.REVIEW_LANES)
+
+
+def test_p33_rejudge_after_gate_rejected_resubmit_still_unblocks_and_passes(world: World) -> None:
+    """停下以后作者误又送了一次审被入口退回，不算「又送过审」；随后放行仍重算并解除拦停或直接通过。"""
+    w = world
+    w.enable_triple(with_checkers=True)
+    sentences = [f"第 {i} 句话写的是这一步要做什么。" for i in range(1, 6)]
+
+    # 路径一：停下 → 入口退回一次 → 放行 1 条使条数变少（2→1 < 2）→ 重算改回 not_converged、下次送审不再拦。
+    rel_unblock = "wip/p33_gate_reject_unblock/plan.md"
+    w.write_plan(plan_text(purpose=tuple(sentences)), rel=rel_unblock)
+    w.script = Script(findings={"forward1": [_trend_p1(s, i + 1) for i, s in enumerate(sentences[:3])]})
+    assert w.submit(1, rel=rel_unblock).row["status"] == "not_converged"
+    w.script = Script(findings={"forward1": [_trend_p1(s, i + 1) for i, s in enumerate(sentences[:2])]})
+    assert w.submit(1, rel=rel_unblock).row["status"] == "not_converged"
+    r3 = w.submit(1, rel=rel_unblock)
+    assert (r3.row["status"], r3.row["round_no"]) == ("needs_user", 3)
+
+    rejected = w.submit(1, rel=rel_unblock)
+    assert rejected.spawned == [] and rejected.row["status"] == "needs_user"
+    assert int(rejected.row["counts_round"] or 0) == 0
+
+    r3_findings = [f for f in w.findings(r3) if f["kind"] == "P1"]
+    rc_w, out_w, err_w = w.cmd_waive(r3_findings[0]["id"], "第一条不用改，放行。", as_json=True)
+    assert rc_w == 0, (out_w, err_w)
+    payload_w = json.loads(out_w)
+    assert payload_w["rejudge"]["called"] is True and payload_w["rejudge"]["result"]["unblocked"] is True
+    assert w.reload(r3)["status"] == "not_converged"
+
+    # 不需要 continue，再送第 4 轮不再被退回的那条记录拦住。
+    w.script = Script()
+    r4 = w.submit(1, rel=rel_unblock)
+    assert r4.row["status"] == "converged", r4.row
+    assert {lane for lane, _wid, _turn in r4.spawned} == set(prv.REVIEW_LANES)
+
+    # 路径二：停下 → 入口退回一次 → 两条全部放行 → 重算直接改成 converged，第 1 部分状态就是通过。
+    rel_pass = "wip/p33_gate_reject_pass/plan.md"
+    w.write_plan(plan_text(purpose=tuple(sentences)), rel=rel_pass)
+    w.script = Script(findings={"forward1": [_trend_p1(s, i + 1) for i, s in enumerate(sentences[:2])]})
+    assert w.submit(1, rel=rel_pass).row["status"] == "not_converged"
+    assert w.submit(1, rel=rel_pass).row["status"] == "not_converged"
+    r3_p = w.submit(1, rel=rel_pass)
+    assert (r3_p.row["status"], r3_p.row["round_no"]) == ("needs_user", 3)
+    rej_p = w.submit(1, rel=rel_pass)
+    assert rej_p.spawned == [] and rej_p.row["status"] == "needs_user"
+
+    for f in [f for f in w.findings(r3_p) if f["kind"] == "P1"]:
+        assert w.cmd_waive(f["id"], f"放行问题 {f['id']}。")[0] == 0
+    assert w.reload(r3_p)["status"] == "converged"
+    with w.db.readonly() as conn:
+        st = prv.query_plan_part_state(conn, w.root, rel_pass, 1, plan_path=w.plan_repo / rel_pass)
+    assert st.passed is True and int(st.record["id"]) == r3_p.review_id
 
 
 def test_s11_same_place_reuses_decision_without_recheck(world: World) -> None:

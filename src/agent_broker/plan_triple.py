@@ -1183,7 +1183,7 @@ def failing_count(judgment: pl.RoundJudgment | None) -> int:
 
 
 def round_failing_count(judgment: pl.RoundJudgment | None) -> int | None:
-    """这一轮挡着的条数；条数算不出来就返回 None（第十二节：算不出来就照停下找使用者）。
+    """这一轮挡着的条数；条数算不出来就返回 None（不算 0 条，不停，下一轮比时跳过）。
 
     算不出来的两种：这一轮没判出结果（必跑的路没凑齐、计划文件在审核期间改过），
     或者这一轮挡着的东西里有不带条数的两种（有一路没通过核对、计划文件在审核期间改过）。
@@ -1218,6 +1218,13 @@ class RoundTrend:
         if self.current is None or self.previous is None:
             return False
         return self.current < self.previous
+
+    @property
+    def stopped(self) -> bool:
+        """条数持平或变多（趋势没了）才停；这一轮或前面算不出来都不停。"""
+        if self.current is None or self.previous is None:
+            return False
+        return self.current >= self.previous
 
     def history_zh(self) -> str:
         """各轮没通过的条数（有分项时带每轮 P0/P1/P2/必须改的违反，照规则第 469 条）。"""
@@ -1311,7 +1318,7 @@ def trend_from_counts(
 
     history 是这次送审之前计入轮次的各轮和它们的条数（通过以后又送审的，轮次重新算）；
     条数都按 4.9 的口径数（同一个问题只算一条），数不出来就留空。
-    紧邻上一轮算不出来时，跟最近一轮算得出来的比；前面一轮都算不出来才无法比较。
+    紧邻上一轮算不出来时，跟最近一轮算得出来的比；这一轮或前面都算不出来时无法比较，不停。
     """
     entries = [(int(no), count) for no, count in history]
     previous_round_no, previous = next(
@@ -1616,11 +1623,13 @@ def _plan_review_summary_patch(
 
 
 def _latest_round_query(plan_repo_root: str, plan_rel_path: str, part: int) -> tuple[str, tuple[Any, ...]]:
-    """最新一次送审：点名单模型、没跑成、取消的记录不算送过审。"""
+    """最新一次送审：点名单模型、没跑成、取消的记录，以及停下后被送审入口直接退回的重复送审，都不算又送过审。"""
     marks = ",".join("?" for _ in _INVISIBLE_STATUSES)
     sql = (
         "SELECT * FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=? "
-        f"AND status NOT IN ({marks}) ORDER BY id DESC LIMIT 1"
+        f"AND status NOT IN ({marks}) "
+        "AND NOT (status='needs_user' AND COALESCE(counts_round, 0)=0) "
+        "ORDER BY id DESC LIMIT 1"
     )
     return sql, (str(plan_repo_root), str(plan_rel_path), int(part), *_INVISIBLE_STATUSES)
 
@@ -2221,11 +2230,11 @@ def run_triple_turn(
     counted_breakdowns = [(no, bd) for no, _count, bd in counted_stats]
 
     def _decide(conn: Any, round_no: int) -> tuple[str, dict[str, Any]]:
-        """这一轮停不停（P33）：第 3 轮起看「没通过的条数」有没有比最近算得出来的那一轮少。
+        """这一轮停不停（P33）：还在收敛就接着审，条数持平或变多才停。
 
-        第 1、2 轮没通过照常；第 3 轮起每一轮判完：条数比最近算得出来的那一轮少就是还在收敛，
-        直接接着审，不用使用者说继续；没有变少（持平或变多）就停下找使用者。
-        这一轮的条数算不出来（缺一路、计划文件在审核期间改过），或前面一轮都算不出来时，才停下找使用者。
+        第 1、2 轮没通过照常；第 3 轮起每一轮判完：条数跟最近算得出来的那一轮比，
+        持平或变多（趋势没了）才停下找使用者；还在收敛、或这一轮／前面条数算不出来
+        （例如审核期间改过计划文件）都不停，照常记没通过，下一轮比时跳过算不出来的轮次。
         """
         trend = trend_from_counts(
             counted_history,
@@ -2237,7 +2246,7 @@ def run_triple_turn(
         if int(round_no or 0) < TREND_FROM_ROUND:
             status = "not_converged"
         else:
-            status = "not_converged" if trend.converging else "needs_user"
+            status = "needs_user" if trend.stopped else "not_converged"
         return status, {"trend": trend}
 
     def _build(
