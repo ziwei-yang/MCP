@@ -1256,6 +1256,29 @@ def evaluate_plans_for_apply(
         plan_entry["current_body_sha256"] = current_fp.sha256
         plan_entry["current_has_marker"] = current_fp.has_marker
 
+        try:
+            step_detail = resolve_step_detail(
+                main_path,
+                plan_repo_root=ident.plan_repo_root,
+                plan_part=2,
+            )
+        except StepDetailError as exc:
+            msg = (
+                f"Step detail file {canon_label} at {main_path} is invalid: {exc} "
+                f"Next step: fix the step detail header or main plan logical step, "
+                f"run Part 2 plan_review until converged, then re-apply. "
+                f"{reviewed_summary}"
+            )
+            return None, ("invalid_step_detail", msg, involved)
+
+        if step_detail is not None:
+            plan_entry["step_detail"] = {
+                "main_plan_repo_root": step_detail.main_plan_repo_root,
+                "main_plan_rel_path": step_detail.main_plan_rel_path,
+                "step_id": step_detail.step_id,
+                "current_step_sha256": step_detail.step_sha256,
+            }
+
         if not current_fp.has_marker:
             msg = (
                 f"Plan {canon_label} at {main_path} is missing the standalone body-end marker line "
@@ -1265,7 +1288,7 @@ def evaluate_plans_for_apply(
             )
             return None, ("missing_body_marker", msg, involved)
 
-        # 开着新审核：先查第 1 部分，过了再照下面现有的两路检查查第 2 部分（计划 T28）。
+        # 开着新审核：先查第 1 部分（单步文件查主计划第 1 部分），过了再照下面现有的两路检查查第 2 部分（计划 T28 / T35c）。
         # 关着：第 1 部分不查，下面的检查和原来一样。
         prints: PlanFingerprints | None = None
         if scheme_for_plan(conn, ident.plan_repo_root, ident.plan_rel_path, 1) == REVIEW_SCHEME_TRIPLE:
@@ -1274,15 +1297,37 @@ def evaluate_plans_for_apply(
             except (OSError, UnicodeDecodeError):
                 prints = None
             plan_entry["scheme"] = REVIEW_SCHEME_TRIPLE
-            if prints is not None:
-                plan_entry["current_part1_sha256"] = prints.part1_sha256
-                plan_entry["current_body_norm_sha256"] = prints.body_norm_sha256
+            if step_detail is not None:
+                part1_ident = CanonicalPlanIdentity(
+                    plan_repo_root=step_detail.main_plan_repo_root,
+                    plan_rel_path=step_detail.main_plan_rel_path,
+                    submitted_path=step_detail.main_plan_path,
+                )
+                part1_main_path = main_checkout_plan_path(
+                    step_detail.main_plan_repo_root,
+                    step_detail.main_plan_rel_path,
+                )
+                try:
+                    part1_prints: PlanFingerprints | None = compute_plan_fingerprints(part1_main_path)
+                except (OSError, UnicodeDecodeError):
+                    part1_prints = None
+                if part1_prints is not None:
+                    plan_entry["current_part1_sha256"] = part1_prints.part1_sha256
+                if prints is not None:
+                    plan_entry["current_body_norm_sha256"] = prints.body_norm_sha256
+            else:
+                part1_ident = ident
+                part1_main_path = main_path
+                part1_prints = prints
+                if prints is not None:
+                    plan_entry["current_part1_sha256"] = prints.part1_sha256
+                    plan_entry["current_body_norm_sha256"] = prints.body_norm_sha256
             part1_rejection = _evaluate_part1_for_apply(
                 conn,
-                ident=ident,
-                main_path=main_path,
+                ident=part1_ident,
+                main_path=part1_main_path,
                 plan_entry=plan_entry,
-                prints=prints,
+                prints=part1_prints,
                 reviewed_summary=reviewed_summary,
             )
             if part1_rejection is not None:
@@ -1373,6 +1418,31 @@ def evaluate_plans_for_apply(
                 f"{reviewed_summary}"
             )
             return None, (reason_code, msg, involved)
+
+        if step_detail is not None:
+            stored_step_sha = str(latest_p2.get("part1_sha256") or "")
+            plan_entry["step_detail"]["reviewed_step_sha256"] = latest_p2.get("part1_sha256")
+            if not stored_step_sha or stored_step_sha != step_detail.step_sha256:
+                cause_detail = (
+                    f"Logical step `{step_detail.step_id}` in main plan `{step_detail.main_plan_rel_path}` "
+                    f"changed after step detail {canon_label} was reviewed "
+                    f"({latest_p2['review_task_id']} turn {latest_p2['review_turn_id']}). "
+                    if stored_step_sha
+                    else f"Step detail {canon_label} latest Part 2 review "
+                    f"({latest_p2['review_task_id']} turn {latest_p2['review_turn_id']}) "
+                    f"has no recorded logical step fingerprint (part1_sha256 is empty) and cannot be matched "
+                    f"against logical step `{step_detail.step_id}` in `{step_detail.main_plan_rel_path}`. "
+                )
+                msg = (
+                    f"{cause_detail}"
+                    f"Reviewed step fingerprint={stored_step_sha[:12] or 'n/a'}; "
+                    f"current step fingerprint={step_detail.step_sha256[:12]} "
+                    f"(from main plan {step_detail.main_plan_path}). "
+                    f"Next step: update if needed and re-submit step detail {main_path} "
+                    f"for Part 2 plan_review until converged, then re-apply. "
+                    f"{reviewed_summary}"
+                )
+                return None, ("part1_step_changed_after_review", msg, involved)
 
         validated.append(plan_entry)
 

@@ -1448,3 +1448,210 @@ def test_hook_and_transaction_same_verdict(tmp_path: Path, monkeypatch: pytest.M
         tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(plan)]
     )
     assert res["status"] == "applied"
+
+
+# ---------------------------------------------------------------------------
+# T35c：单步细节文件在 hook 与合入事务之间行为完全一致
+# ---------------------------------------------------------------------------
+
+
+def _t35c_hook_main_text(
+    *,
+    step1: str = "解析输入。输入：请求。输出：对象。",
+    step2: str = "写回存储。输入：对象。输出：结果。",
+) -> str:
+    return (
+        "# 计划标题\n\n"
+        "状态：审核中。\n\n"
+        "## 第 1 部分：目的、方向、逻辑步骤\n\n"
+        "### 目的\n测试单步合入与 hook 一致。\n\n"
+        "### 逻辑步骤\n"
+        f"1. **步骤一**：{step1}\n"
+        f"2. **步骤二**：{step2}\n\n"
+        "### 本计划原则快照（Principle Snapshot — AI 缓存，人可略过）\n"
+        "- **P1** 评审 ｜ 审过定住。 ｜ 例：改步一不拦步二。 ｜ 冲突：无。\n\n"
+        "<!-- plan-part1-end -->\n\n"
+        "## 第 2 部分\n细节拆分见步骤文件。\n\n"
+        f"{PLAN_BODY_END_MARKER}\n"
+        "## 评审记录\n初始。\n"
+    )
+
+
+def _write_t35c_hook_step(
+    plan_repo: Path,
+    rel_path: str,
+    *,
+    main_rel: str | None,
+    step_id: str | None,
+    body: str = "本步细节。",
+) -> Path:
+    lines: list[str] = []
+    if main_rel is not None:
+        lines.append(f"主计划：{main_rel}")
+    if step_id is not None:
+        lines.append(f"逻辑步骤：{step_id}")
+    lines.extend(["", f"# 步骤 {step_id or 'x'}", body, "", PLAN_BODY_END_MARKER, "## 评审记录", "初始。", ""])
+    p = plan_repo / rel_path
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("\n".join(lines), encoding="utf-8")
+    return p
+
+
+def test_t35c_step_detail_hook_and_apply_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """hook（claude/agy）与 git_ops.apply_task 对单步文件在各种放行/拦下场景下结论完全一致。"""
+    monkeypatch.setenv("PRINCIPLE_REMINDER_MODE", "enforce")
+    repo = _init_repo(tmp_path / "repo", with_dict=True)
+    plan_repo = _init_repo(tmp_path / "plan_repo", with_dict=False)
+    svc, state_dir = _make_service(tmp_path / "broker", enabled=True)
+    svc.db.set_plan_gate_scheme("triple")
+    cache = str(tmp_path / "cache")
+
+    main_rel = "wip/demo/plan.md"
+    main_plan = plan_repo / main_rel
+    main_plan.parent.mkdir(parents=True, exist_ok=True)
+    main_plan.write_text(_t35c_hook_main_text(), encoding="utf-8")
+
+    step1 = _write_t35c_hook_step(plan_repo, "wip/demo/plan_steps/s1.md", main_rel=main_rel, step_id="1")
+    bad_step = _write_t35c_hook_step(plan_repo, "wip/demo/plan_steps/bad.md", main_rel=main_rel, step_id=None)
+
+    tid, sha, _ = _create_completed_write_task(
+        svc,
+        repo,
+        {"src/app.py": "print('v2')\n"},
+        prompt=f"计划路径：{step1}\n实现步骤一。",
+    )
+
+    def _both_reject(expected_code: str, **call_kw: Any) -> None:
+        n_before = len(_rejections(svc.db, tid))
+        hook_out = handle_hook(
+            "claude-pre-tool",
+            _cl_apply_payload(
+                cwd=repo, task_id=tid, action="apply", expected_patch_sha256=sha, **call_kw
+            ),
+            cache_dir=cache,
+            state_dir=str(state_dir),
+        )
+        hook_reason = _claude_deny_reason(hook_out)
+        assert hook_reason is not None
+        with pytest.raises(Exception) as ei:
+            svc.worktree_action(
+                tid, "apply", expected_patch_sha256=sha, require_review_match=False, **call_kw
+            )
+        rows = _rejections(svc.db, tid)[n_before:]
+        assert len(rows) == 2
+        assert [r["reason_code"] for r in rows] == [expected_code, expected_code]
+        assert rows[0]["reason"] == rows[1]["reason"]
+        assert rows[0]["reason"] in hook_reason
+        assert rows[1]["reason"] == getattr(ei.value, "message", str(ei.value))
+
+    # 1. 非法单步头 -> 两边同报 invalid_step_detail
+    _both_reject("invalid_step_detail", plan_paths=[str(bad_step)])
+
+    # 2. 主计划第 1 部分未审过 -> 两边同报 part1_not_reviewed（经任务书 `计划路径：` 自动命中）
+    _both_reject("part1_not_reviewed")
+
+    # 3. 主计划第 1 部分通过 + 步骤一收敛（步骤二未写） -> claude/agy hook 在 plan_paths/note/计划路径：均放行
+    _record_review_row(svc, plan_path=main_plan, plan_repo=plan_repo, plan_part=1)
+    _record_review_row(svc, plan_path=step1, plan_repo=plan_repo, plan_part=2)
+
+    assert (
+        handle_hook(
+            "claude-pre-tool",
+            _cl_apply_payload(cwd=repo, task_id=tid, action="apply", expected_patch_sha256=sha),
+            cache_dir=cache,
+            state_dir=str(state_dir),
+        )
+        == ""
+    )
+    assert (
+        handle_hook(
+            "claude-pre-tool",
+            _cl_apply_payload(
+                cwd=repo, task_id=tid, action="apply", expected_patch_sha256=sha, note=f"plan={step1}"
+            ),
+            cache_dir=cache,
+            state_dir=str(state_dir),
+        )
+        == ""
+    )
+    assert (
+        handle_hook(
+            "agy-pre-tool",
+            _agy_apply_payload(
+                cwd=repo,
+                task_id=tid,
+                action="apply",
+                expected_patch_sha256=sha,
+                plan_paths=[str(step1)],
+            ),
+            cache_dir=cache,
+            state_dir=str(state_dir),
+        )
+        == AGY_PRE_ALLOW
+    )
+
+    # 4. 补写步骤二并收敛，改主计划步骤一并重过第 1 部分：
+    #    步骤一两边同报 part1_step_changed_after_review，步骤二两边放行
+    step2 = _write_t35c_hook_step(plan_repo, "wip/demo/plan_steps/s2.md", main_rel=main_rel, step_id="2")
+    rt_s2 = _record_review_row(svc, plan_path=step2, plan_repo=plan_repo, plan_part=2)
+    main_plan.write_text(
+        _t35c_hook_main_text(step1="解析并鉴权。输入：请求。输出：鉴权对象。"),
+        encoding="utf-8",
+    )
+    _record_review_row(svc, plan_path=main_plan, plan_repo=plan_repo, plan_part=1)
+
+    _both_reject("part1_step_changed_after_review", plan_paths=[str(step1)])
+
+    # 步骤二在 hook 放行
+    assert (
+        handle_hook(
+            "claude-pre-tool",
+            _cl_apply_payload(
+                cwd=repo,
+                task_id=tid,
+                action="apply",
+                expected_patch_sha256=sha,
+                plan_paths=[str(step2)],
+            ),
+            cache_dir=cache,
+            state_dir=str(state_dir),
+        )
+        == ""
+    )
+
+    # 5. 清空步骤二 part1_sha256 -> 两边同报 part1_step_changed_after_review
+    with svc.db.immediate() as conn:
+        conn.execute("UPDATE plan_reviews SET part1_sha256=NULL WHERE review_task_id=?", (rt_s2,))
+    _both_reject("part1_step_changed_after_review", plan_paths=[str(step2)])
+
+    # 6. 重审步骤一收敛，再只改步骤一正文 -> 两边同报 body_changed_after_review
+    _record_review_row(svc, plan_path=step1, plan_repo=plan_repo, plan_part=2)
+    _write_t35c_hook_step(
+        plan_repo, "wip/demo/plan_steps/s1.md", main_rel=main_rel, step_id="1", body="改过的本步细节。"
+    )
+    _both_reject("body_changed_after_review", plan_paths=[str(step1)])
+
+    # 7. 重审步骤二收敛后，hook 放行且实际 apply 成功
+    _record_review_row(svc, plan_path=step2, plan_repo=plan_repo, plan_part=2)
+    assert (
+        handle_hook(
+            "claude-pre-tool",
+            _cl_apply_payload(
+                cwd=repo,
+                task_id=tid,
+                action="apply",
+                expected_patch_sha256=sha,
+                plan_paths=[str(step2)],
+            ),
+            cache_dir=cache,
+            state_dir=str(state_dir),
+        )
+        == ""
+    )
+    res = svc.worktree_action(
+        tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(step2)]
+    )
+    assert res["status"] == "applied"
+

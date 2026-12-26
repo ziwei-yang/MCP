@@ -2741,3 +2741,245 @@ def test_pre_enable_plan_stays_allowed_after_part1_precheck_rejection_but_blocks
     assert pr_row2 is not None
     gate_block = ps.gate_submission(svc.db, task=task2, turn=turn2, pr=pr_row2, settings=PlanReviewSettings())
     assert (gate_block.ok, gate_block.status) == (False, "part1_not_passed")
+
+
+# ---------------------------------------------------------------------------
+# T35c：合入检查按步放行与按步失效
+# ---------------------------------------------------------------------------
+
+
+def _t35c_main_plan_text(
+    *,
+    step1: str = "解析请求。输入：原始请求。输出：结构化对象。",
+    step2: str = "落库写回。输入：结构化对象。输出：提交结果。",
+) -> str:
+    return (
+        "# 拆步测试计划\n\n"
+        "状态：审核中。\n\n"
+        "## 第 1 部分：目的、方向、逻辑步骤\n\n"
+        "### 目的\n验证按逻辑步骤拆开后的合入检查。\n\n"
+        "### 逻辑步骤\n"
+        f"1. **步骤一**：{step1}\n"
+        f"2. **步骤二**：{step2}\n\n"
+        "### 本计划原则快照（Principle Snapshot — AI 缓存，人可略过）\n"
+        "- **P1** 评审 ｜ 按步拆开，审过定住。 ｜ 例：改步一不动步二。 ｜ 冲突：无。\n\n"
+        "<!-- plan-part1-end -->\n\n"
+        "## 第 2 部分\n技术细节见各步骤文件。\n\n"
+        f"{PLAN_BODY_END_MARKER}\n"
+        "## 评审记录\n初始。\n"
+    )
+
+
+def _write_t35c_step(
+    plan_repo: Path,
+    rel_path: str,
+    *,
+    main_rel: str | None,
+    step_id: str | None,
+    body: str = "具体实现细节。",
+    with_marker: bool = True,
+) -> Path:
+    lines: list[str] = []
+    if main_rel is not None:
+        lines.append(f"主计划：{main_rel}")
+    if step_id is not None:
+        lines.append(f"逻辑步骤：{step_id}")
+    lines.extend(["", f"# 步骤 {step_id or 'x'} 细节", body, ""])
+    text = "\n".join(lines)
+    if with_marker:
+        text += f"{PLAN_BODY_END_MARKER}\n## 评审记录\n初始。\n"
+    p = plan_repo / rel_path
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+def test_t35c_step_detail_step1_passes_without_step2_and_step_edit_isolated(tmp_path: Path) -> None:
+    """第 1 步过审即可合入（第 2 步未写不拦）；plan_paths/note/计划路径：都一致；改某步细节只拦该步。"""
+    svc, repo, plan_repo = _triple_service(tmp_path)
+    main_rel = "wip/demo/plan.md"
+    main_plan = plan_repo / main_rel
+    main_plan.parent.mkdir(parents=True, exist_ok=True)
+    main_plan.write_text(_t35c_main_plan_text(), encoding="utf-8")
+
+    # 只写第 1 步细节，第 2 步细节文件压根不写
+    step1 = _write_t35c_step(
+        plan_repo, "wip/demo/plan_steps/s1.md", main_rel=main_rel, step_id="1", body="步骤一实现。"
+    )
+
+    # 主计划第 1 部分未审过 -> 拦 part1_not_reviewed
+    assert _verdict(svc, plan_repo, step1) == "part1_not_reviewed"
+
+    # 主计划第 1 部分通过、第 1 步未审 -> 拦 part2_not_reviewed
+    _record_review_row(svc, plan_path=main_plan, base_repo_root=plan_repo, plan_part=1)
+    assert _verdict(svc, plan_repo, step1) == "part2_not_reviewed"
+
+    # 第 1 步细节第 2 部分收敛 -> 第 2 步未写不拦，三种声明来源都直接合入放行
+    _record_review_row(svc, plan_path=step1, base_repo_root=plan_repo, plan_part=2)
+    assert _verdict(svc, plan_repo, step1) is None
+
+    # 1) formal plan_paths
+    tid1, sha1, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('s1-formal')\n"})
+    res1 = svc.worktree_action(
+        tid1, "apply", expected_patch_sha256=sha1, require_review_match=False, plan_paths=[str(step1)]
+    )
+    assert res1["status"] == "applied"
+    _commit_all(repo)
+
+    # 2) note plan=<path>
+    tid2, sha2, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('s1-note')\n"})
+    res2 = svc.worktree_action(
+        tid2, "apply", expected_patch_sha256=sha2, require_review_match=False, note=f"plan={step1}"
+    )
+    assert res2["status"] == "applied"
+    _commit_all(repo)
+
+    # 3) 任务书固定行 `计划路径：`（派 implement 活不拦，合入自动认单步文件）
+    tid3, sha3, _ = _create_completed_write_task(
+        svc,
+        repo,
+        {"src/app.py": "print('s1-prompt')\n"},
+        prompt=f"计划路径：{step1}\n按步骤一实现。",
+    )
+    res3 = svc.worktree_action(tid3, "apply", expected_patch_sha256=sha3, require_review_match=False)
+    assert res3["status"] == "applied"
+    _commit_all(repo)
+
+    # 补写第 2 步并收敛，然后只改第 1 步细节正文：只拦第 1 步，第 2 步照旧放行
+    step2 = _write_t35c_step(
+        plan_repo, "wip/demo/plan_steps/s2.md", main_rel=main_rel, step_id="2", body="步骤二实现。"
+    )
+    _record_review_row(svc, plan_path=step2, base_repo_root=plan_repo, plan_part=2)
+    _write_t35c_step(
+        plan_repo, "wip/demo/plan_steps/s1.md", main_rel=main_rel, step_id="1", body="步骤一实现（已改）。"
+    )
+    assert _verdict(svc, plan_repo, step1) == "body_changed_after_review"
+    assert _verdict(svc, plan_repo, step2) is None
+
+    tid4, sha4, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('s2-ok')\n"})
+    res4 = svc.worktree_action(
+        tid4, "apply", expected_patch_sha256=sha4, require_review_match=False, plan_paths=[str(step2)]
+    )
+    assert res4["status"] == "applied"
+
+
+def test_t35c_step_detail_part1_step_change_invalidates_only_affected_step(tmp_path: Path) -> None:
+    """改第 1 部分某步并重过第 1 部分后，只拦受影响步骤（part1_step_changed_after_review），未改步骤定住放行。"""
+    svc, repo, plan_repo = _triple_service(tmp_path)
+    main_rel = "wip/demo/plan.md"
+    main_plan = plan_repo / main_rel
+    main_plan.parent.mkdir(parents=True, exist_ok=True)
+    main_plan.write_text(_t35c_main_plan_text(), encoding="utf-8")
+
+    step1 = _write_t35c_step(plan_repo, "wip/demo/plan_steps/s1.md", main_rel=main_rel, step_id="1")
+    step2 = _write_t35c_step(plan_repo, "wip/demo/plan_steps/s2.md", main_rel=main_rel, step_id="2")
+
+    _record_review_row(svc, plan_path=main_plan, base_repo_root=plan_repo, plan_part=1)
+    _record_review_row(svc, plan_path=step1, base_repo_root=plan_repo, plan_part=2)
+    _record_review_row(svc, plan_path=step2, base_repo_root=plan_repo, plan_part=2)
+    assert _verdict(svc, plan_repo, step1) is None
+    assert _verdict(svc, plan_repo, step2) is None
+
+    # 改主计划第 1 部分的步骤一（步骤二原文不动），重审第 1 部分之前两边都拦在 part1_changed_after_review
+    main_plan.write_text(
+        _t35c_main_plan_text(step1="解析请求并校验签名。输入：原始请求。输出：已验签对象。"),
+        encoding="utf-8",
+    )
+    assert _verdict(svc, plan_repo, step1) == "part1_changed_after_review"
+    assert _verdict(svc, plan_repo, step2) == "part1_changed_after_review"
+
+    # 重过主计划第 1 部分后：只拦步骤一（part1_step_changed_after_review），步骤二照旧放行
+    _record_review_row(svc, plan_path=main_plan, base_repo_root=plan_repo, plan_part=1)
+    tid, sha, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('v2')\n"})
+    code1, msg1 = _apply_reject_code(svc, tid, sha, step1)
+    assert code1 == "part1_step_changed_after_review"
+    assert main_rel in msg1 and "1" in msg1
+
+    # 步骤二没有受影响，直接合入成功
+    res2 = svc.worktree_action(
+        tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(step2)]
+    )
+    assert res2["status"] == "applied"
+    _commit_all(repo)
+
+    # 重审步骤一第 2 部分并收敛后，步骤一重新放行
+    _record_review_row(svc, plan_path=step1, base_repo_root=plan_repo, plan_part=2)
+    tid2, sha2, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('v3')\n"})
+    res1 = svc.worktree_action(
+        tid2, "apply", expected_patch_sha256=sha2, require_review_match=False, plan_paths=[str(step1)]
+    )
+    assert res1["status"] == "applied"
+
+
+def test_t35c_step_detail_empty_part1_sha256_invalid_header_pre_enable_and_whole_plan(
+    tmp_path: Path,
+) -> None:
+    """覆盖 part1_sha256 为空拦下、单步头非法拦下、启用前在途旧主计划放行、已整份通过的旧计划原样放行。"""
+    svc, repo, plan_repo = _dual_service(tmp_path)
+    main_rel = "wip/demo/plan.md"
+    main_plan = plan_repo / main_rel
+    main_plan.parent.mkdir(parents=True, exist_ok=True)
+    main_plan.write_text(_t35c_main_plan_text(), encoding="utf-8")
+
+    # 1. 启用前已在途的旧主计划 + 已整份通过的旧计划（无两行头）
+    old_whole = _write_triple_plan(plan_repo / "wip/whole_old/plan.md")
+    _record_plan_review_round(svc, plan_path=old_whole, base_repo_root=plan_repo, plan_part=2)
+    old_main_rel = "wip/old_main/plan.md"
+    old_main = plan_repo / old_main_rel
+    old_main.parent.mkdir(parents=True, exist_ok=True)
+    old_main.write_text(_t35c_main_plan_text(), encoding="utf-8")
+    _record_plan_review_round(svc, plan_path=old_main, base_repo_root=plan_repo, plan_part=2, converged=False)
+
+    svc.db.set_plan_gate_scheme("triple")
+
+    # 已整份通过的旧计划（哪怕 part1_sha256 为空）原样放行
+    with svc.db.immediate() as conn:
+        conn.execute(
+            "UPDATE plan_reviews SET part1_sha256=NULL WHERE plan_rel_path=?",
+            ("wip/whole_old/plan.md",),
+        )
+    assert _verdict(svc, plan_repo, old_whole) is None
+
+    # 启用前已在途的旧主计划，其单步细节收敛后不倒追主计划第 1 部分，照旧放行
+    old_step1 = _write_t35c_step(
+        plan_repo, "wip/old_main/plan_steps/s1.md", main_rel=old_main_rel, step_id="1"
+    )
+    _record_review_row(svc, plan_path=old_step1, base_repo_root=plan_repo, plan_part=2)
+    assert _verdict(svc, plan_repo, old_step1) is None
+
+    # 2. 新主计划第 1 部分通过 + 单步第 2 部分收敛，但 part1_sha256 为空（NULL 或空串）-> 拦 part1_step_changed_after_review
+    _record_review_row(svc, plan_path=main_plan, base_repo_root=plan_repo, plan_part=1)
+    step1 = _write_t35c_step(plan_repo, "wip/demo/plan_steps/s1.md", main_rel=main_rel, step_id="1")
+    rt_s1, _ = _record_review_row(svc, plan_path=step1, base_repo_root=plan_repo, plan_part=2)
+    assert _verdict(svc, plan_repo, step1) is None
+    for empty_val in (None, ""):
+        with svc.db.immediate() as conn:
+            conn.execute(
+                "UPDATE plan_reviews SET part1_sha256=? WHERE review_task_id=?",
+                (empty_val, rt_s1),
+            )
+        assert _verdict(svc, plan_repo, step1) == "part1_step_changed_after_review"
+
+    # 3. 单步头非法（缺行、主计划不存在、步骤不存在）一律拦 invalid_step_detail
+    bad_no_step = _write_t35c_step(
+        plan_repo, "wip/demo/plan_steps/bad_no_step.md", main_rel=main_rel, step_id=None
+    )
+    bad_no_main = _write_t35c_step(
+        plan_repo, "wip/demo/plan_steps/bad_no_main.md", main_rel=None, step_id="1"
+    )
+    bad_missing_main = _write_t35c_step(
+        plan_repo, "wip/demo/plan_steps/bad_missing_main.md", main_rel="wip/demo/missing.md", step_id="1"
+    )
+    bad_missing_step = _write_t35c_step(
+        plan_repo, "wip/demo/plan_steps/bad_missing_step.md", main_rel=main_rel, step_id="99"
+    )
+    for bad in (bad_no_step, bad_no_main, bad_missing_main, bad_missing_step):
+        assert _verdict(svc, plan_repo, bad) == "invalid_step_detail"
+
+    # 4. 真合入一次已整份通过的旧计划，确认端到端通过
+    tid, sha, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('whole')\n"})
+    res = svc.worktree_action(
+        tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(old_whole)]
+    )
+    assert res["status"] == "applied"
+
