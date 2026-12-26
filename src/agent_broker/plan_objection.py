@@ -214,25 +214,13 @@ def _refusal(service: Any, finding: dict[str, Any], plain: str) -> str | None:
     if latest is not None and str(latest["status"]) in _PENDING:
         return f"这条问题已经有一条异议在等（{latest['status']}），不另记一条"
 
-    rows = db.list_plan_findings_for_plan(str(finding["plan_repo_root"]), str(finding["plan_rel_path"]), part)
     judgment = ptr.judge_review(service, int(finding["review_id"]))
     items = {item.finding_id: item for item in judgment.items}
     mine = items.get(fid)
     if mine is not None and mine.status in pl.DECIDED_STATUSES and not mine.blocks:
         return "这条问题已经定了或者放行了，不用再提异议"
 
-    # 同一条意见已经有一条异议在等（复用 plan_lanes.same_problem_ids）：定了以后同一条意见的行一并算，
-    # 不重复问；同一位置上说别的事的意见（例如同句 P2 与 P1、或 P1 与实现问题）互不拦。
-    matched_ids = pl.same_problem_ids([pl.FindingView.from_row(r) for r in rows], fid)
-    for row in rows:
-        if int(row["id"]) == fid or str(row.get("objection_status") or "") not in _PENDING:
-            continue
-        if int(row["id"]) in matched_ids:
-            return (
-                f"同一条意见（同一处）已经有一条异议在等"
-                f"（问题 F{int(row['id'])}，{row['objection_status']}），定了以后这一条一并算"
-            )
-
+    # 只拦同一个问题 ID 上已有待定异议；别的问题 ID 一律照收，不连带拒收。
     return None
 
 
@@ -538,19 +526,15 @@ def record_decided_char_count(
     except (OSError, UnicodeDecodeError):
         return None
     count = int(plan_text.evaluate_part1(text, limit=limit).count)
+    fid = finding.get("id")
+    if fid is None:
+        return None
     with db.immediate() as conn:
-        rows = conn.execute(
-            "SELECT f.id, f.detail_json FROM plan_findings f JOIN plan_reviews r ON r.id=f.review_id "
-            "WHERE r.plan_repo_root=? AND r.plan_rel_path=? AND f.locator=? AND f.status IN (?, ?)",
-            (
-                str(root),
-                str(rel),
-                str(finding["locator"]),
-                ps.FINDING_STATUS_SETTLED,
-                ps.FINDING_STATUS_WAIVED,
-            ),
-        ).fetchall()
-        for row in rows:
+        row = conn.execute(
+            "SELECT id, detail_json FROM plan_findings WHERE id=? AND status IN (?, ?)",
+            (int(fid), ps.FINDING_STATUS_SETTLED, ps.FINDING_STATUS_WAIVED),
+        ).fetchone()
+        if row is not None:
             detail = _detail(dict(row))
             detail["decided_char_count"] = count
             conn.execute(
@@ -587,9 +571,9 @@ def record_user_decision(
     require_to_user: bool = False,
     insert_quote: Callable[[Any], int] | None = None,
 ) -> list[int]:
-    """全仓唯一一处把使用者对异议的决定写进库（一个事务）：更新异议、结算意见、标同一处。
+    """全仓唯一一处把使用者对异议的决定写进库（一个事务）：更新异议、只更新这一条问题的状态（不连带别的行）。
 
-    返回一并标成已定的问题 ID（审核一边时返回空列表）。
+    返回标成已定的问题 ID 列表（作者一边只含被点名的那一个 finding_id；审核一边返回空列表）。
     取值只收 plan_lanes 的常量：user_decision 是 USER_DECISION_*；counted_side 只在
     「规则没管到或没写清」时填 COUNTED_SIDE_*；binding 是 BINDING_*。rule_note 是这一号规则
     已作废时要写进记录的那句话。require_to_user=True 时兼容接收「待使用者定」与升级前遗留

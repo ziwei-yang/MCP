@@ -596,10 +596,13 @@ def test_user_upheld_author_side_does_not_block(flow: Flow) -> None:
     )
     flow.settle_author_side(finding["id"])
     assert flow.finding(finding["id"])["status"] == ps.FINDING_STATUS_SETTLED
-    second = flow.submit(adv={57: S_BAD})
-    assert _passed(second), second["reason"]
-    item = flow.verdict(second, finding["id"])
+    assert flow.rejudge()["passed"] is True
+    item = flow.verdict(first, finding["id"])
     assert item.row == pl.ROW_USER_AUTHOR and not item.blocks
+    # 下一轮如果再报，是新的一条，不自动沿用，照常挡。
+    second = flow.submit(adv={57: S_BAD})
+    assert second["status"] == "not_converged"
+    assert flow.verdict(second, flow.one(second, kind="violation")["id"]).row == pl.ROW_NEW_REPORT
 
 
 def test_rule_gap_counted_as_author_side_does_not_block(flow: Flow) -> None:
@@ -612,9 +615,11 @@ def test_rule_gap_counted_as_author_side_does_not_block(flow: Flow) -> None:
         counted_side=pl.COUNTED_SIDE_AUTHOR,
     )
     flow.settle_author_side(finding["id"])
+    assert flow.rejudge()["passed"] is True
+    assert flow.verdict(first, finding["id"]).row == pl.ROW_GAP_AUTHOR
     second = flow.submit(adv={57: S_BAD})
-    assert _passed(second), second["reason"]
-    assert flow.verdict(second, finding["id"]).row == pl.ROW_GAP_AUTHOR
+    assert second["status"] == "not_converged"
+    assert flow.verdict(second, flow.one(second, kind="violation")["id"]).row == pl.ROW_NEW_REPORT
 
 
 def test_rule_gap_counted_as_reviewer_side_blocks_until_fixed(flow: Flow) -> None:
@@ -650,12 +655,14 @@ def test_waive_confirmed_released_does_not_block(flow: Flow) -> None:
     flow.waive_attempt(finding["id"], "通过")
     ptr.mark_same_place(flow.db, finding["id"], ps.FINDING_STATUS_WAIVED)
     assert flow.finding(finding["id"])["status"] == ps.FINDING_STATUS_WAIVED
-    # 它上面还挂着的待定异议收成「已定」。
+    # 它自己上面还挂着的待定异议收成「已定」。
     assert flow.objection(oid)["status"] == prv.OBJECTION_STATUS_SETTLED
+    assert flow.rejudge()["passed"] is True
+    assert flow.verdict(first, finding["id"]).row == pl.ROW_WAIVED
+    # 下一轮再报是新的一条，不自动沿用。
     second = flow.submit(adv={57: S_BAD})
-    assert _passed(second), second["reason"]
-    assert flow.verdict(second, finding["id"]).row == pl.ROW_WAIVED
-    assert flow.one(second, kind="violation")["status"] == ps.FINDING_STATUS_WAIVED
+    assert second["status"] == "not_converged"
+    assert flow.one(second, kind="violation")["status"] == ps.FINDING_STATUS_OPEN
 
 
 def test_waive_not_confirmed_keeps_blocking(flow: Flow) -> None:
@@ -753,29 +760,29 @@ def test_settled_p0_without_rule_id_moved_to_other_section_counts_as_new(flow: F
     assert flow.one(second, kind="P0")["status"] == ps.FINDING_STATUS_OPEN
 
 
-def test_settled_finding_requoted_same_quote_not_counted(flow: Flow) -> None:
+def test_settled_finding_requoted_same_quote_counts_as_new(flow: Flow) -> None:
     finding = _settled_violation(flow)
     second = flow.submit(adv={57: S_BAD}, f1={"rules": {57: S_BAD}})
-    assert _passed(second), second["reason"]
+    assert second["status"] == "not_converged"
     again = flow.findings(second, kind="violation")
     assert len(again) == 2
     for row in again:
-        assert row["status"] == ps.FINDING_STATUS_SETTLED
+        assert row["status"] == ps.FINDING_STATUS_OPEN
         item = flow.verdict(second, row["id"])
-        assert item.row == pl.ROW_REQUOTED and not item.blocks
+        assert item.row == pl.ROW_NEW_REPORT and item.blocks
     assert flow.finding(finding["id"])["status"] == ps.FINDING_STATUS_SETTLED
 
 
-def test_same_place_when_quote_is_substring_in_same_section(flow: Flow) -> None:
-    """这一轮引半句、下一轮引整句：一句包含另一句，只在同一小节里算同一处。"""
+def test_same_place_substring_in_next_round_counts_as_new(flow: Flow) -> None:
+    """下一轮就算引的是原句的子串，也不自动沿用，按新的一条照常挡。"""
     _settled_violation(flow)
     second = flow.submit(adv={57: S_BAD[:12]})
-    assert _passed(second), second["reason"]
-    assert flow.one(second, kind="violation")["status"] == ps.FINDING_STATUS_SETTLED
+    assert second["status"] == "not_converged"
+    assert flow.one(second, kind="violation")["status"] == ps.FINDING_STATUS_OPEN
 
 
-def test_rule_68_finding_treated_as_settled(flow: Flow) -> None:
-    """使用者认的是第 68 条的意思：规则正文照这个意思改清楚以后，再报还是按已定处理。"""
+def test_rule_68_meaning_binding_stays_valid_on_decided_finding(flow: Flow) -> None:
+    """使用者认的是第 68 条的意思：规则正文改清楚以后，原来定过的那一条本身仍然有效；下一轮新报则按新的一条算。"""
     first = flow.submit(adv={68: S_BAD})
     finding = flow.one(first, kind="violation")
     flow.object(
@@ -783,37 +790,35 @@ def test_rule_68_finding_treated_as_settled(flow: Flow) -> None:
     )
     flow.settle_author_side(finding["id"], binding=pl.BINDING_MEANING)
     flow.book = _book({**RULES, 68: RULES[68] + "这一条只管代码里出错之后怎么处理。"}, commit="c2")
+    assert ptr.judge_review(flow.svc, int(first["id"])).passed is True
+    assert flow.verdict(first, finding["id"]).row == pl.ROW_USER_AUTHOR
+    # 下一轮新报是新的一条，不自动沿用。
     second = flow.submit(adv={68: S_BAD})
-    assert _passed(second), second["reason"]
-    assert flow.one(second, kind="violation")["status"] == ps.FINDING_STATUS_SETTLED
-    # 认规则的意思的：计划这一段的文字改了也一样继续有效（同一小节里再报）。
-    flow.write(_plan_text(purpose=(S_BAD_CHANGED, S_THIRD)))
-    third = flow.submit(adv={68: S_BAD_CHANGED})
-    assert _passed(third), third["reason"]
+    assert second["status"] == "not_converged"
+    assert flow.one(second, kind="violation")["status"] == ps.FINDING_STATUS_OPEN
 
 
-def test_settled_p0_without_rule_id_same_quote_and_section_not_counted(flow: Flow) -> None:
+def test_settled_p0_without_rule_id_next_round_counts_as_new(flow: Flow) -> None:
     _settled_p0(flow)
     before = len(flow.db.list_plan_notices())
     second = flow.submit(f2={"findings": [dict(_p1(S_BAD, what="换了个说法的同一个问题"), level="P0")]})
-    assert _passed(second), second["reason"]
+    assert second["status"] == "not_converged"
     again = flow.one(second, kind="P0")
-    assert again["status"] == ps.FINDING_STATUS_SETTLED
-    assert flow.verdict(second, again["id"]).row == pl.ROW_REQUOTED
-    notices = flow.db.list_plan_notices()
-    assert len(notices) == before + 1
-    assert "沿用" in notices[0]["body"] and str(again["id"]) in notices[0]["body"]
+    assert again["status"] == ps.FINDING_STATUS_OPEN
+    assert flow.verdict(second, again["id"]).row == pl.ROW_NEW_REPORT
+    assert len(flow.db.list_plan_notices()) == before
 
 
-def test_settled_p1_not_counted_as_blocking(flow: Flow) -> None:
+def test_settled_p1_not_counted_as_blocking_in_same_round_but_new_next_round(flow: Flow) -> None:
     first = flow.submit(f1={"findings": [_p1(S_BAD)]})
     finding = flow.one(first, kind="P1")
     flow.object(
         finding["id"], status=prv.OBJECTION_STATUS_SETTLED, user_decision=pl.USER_DECISION_AUTHOR
     )
     flow.settle_author_side(finding["id"])
+    assert flow.rejudge()["passed"] is True
     second = flow.submit(f1={"findings": [_p1(S_BAD)]})
-    assert _passed(second), second["reason"]
+    assert second["status"] == "not_converged"
 
 
 # ---------------------------------------------------------------------------
@@ -822,9 +827,16 @@ def test_settled_p1_not_counted_as_blocking(flow: Flow) -> None:
 
 
 def test_rule_text_changed_requires_reconfirmation_blocks_as_new(flow: Flow) -> None:
-    finding = _settled_violation(flow)
+    first = flow.submit(adv={57: S_BAD})
+    finding = flow.one(first, kind="violation")
+    flow.object(
+        finding["id"], status=prv.OBJECTION_STATUS_SETTLED, user_decision=pl.USER_DECISION_AUTHOR
+    )
+    flow.settle_author_side(finding["id"])
     assert flow.finding(finding["id"])["rule_body_hash"] == flow.book.rules[57].body_hash
     flow.book = _book({**RULES, 57: RULES[57] + "数字和单位也要写清楚。"}, commit="c2")
+    assert ptr.judge_review(flow.svc, int(first["id"])).passed is False
+    assert flow.verdict(first, finding["id"]).row == pl.ROW_RULE_TEXT_CHANGED
     second = flow.submit(adv={57: S_BAD})
     assert second["status"] == "not_converged"
     assert pl.BLOCK_REASON_MUST_FIX in second["reason"]
@@ -834,15 +846,15 @@ def test_rule_text_changed_requires_reconfirmation_blocks_as_new(flow: Flow) -> 
     # 这一轮没人重新报出来就不挡。
     third = flow.submit()
     assert _passed(third), third["reason"]
-    # 重新确认（把结论绑到现在的正文上）以后，又按已定算。
+    # 重新确认（把结论绑到现在的正文上）以后，原来那一条本身又按已定算。
     ptr.mark_same_place(
         flow.db,
         finding["id"],
         ps.FINDING_STATUS_SETTLED,
         rule_body_hash=flow.book.rules[57].body_hash,
     )
-    fourth = flow.submit(adv={57: S_BAD})
-    assert _passed(fourth), fourth["reason"]
+    assert ptr.judge_review(flow.svc, int(first["id"])).passed is True
+    assert flow.verdict(first, finding["id"]).row == pl.ROW_USER_AUTHOR
 
 
 def test_meaning_binding_voided_by_rule_renumber(flow: Flow) -> None:
@@ -951,11 +963,11 @@ def test_needs_user_round_rejudged_after_objection_settled(flow: Flow) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 表后第 2 条：同一处的行一并标
+# 表后第 2 条：只改被点名的那一个问题 ID，不连带任何别的行
 # ---------------------------------------------------------------------------
 
 
-def test_settled_finding_covers_earlier_rounds_same_place(flow: Flow) -> None:
+def test_settled_finding_does_not_cover_other_rounds(flow: Flow) -> None:
     first = flow.submit(adv={57: S_BAD})
     v1 = flow.one(first, kind="violation")
     oid = flow.object(v1["id"], status=prv.OBJECTION_STATUS_TO_USER)
@@ -968,15 +980,14 @@ def test_settled_finding_covers_earlier_rounds_same_place(flow: Flow) -> None:
             (prv.OBJECTION_STATUS_SETTLED, pl.USER_DECISION_AUTHOR, oid),
         )
     marked = flow.settle_author_side(v1["id"])
-    assert set(marked) == {v1["id"], v2["id"]}
-    assert flow.finding(v2["id"])["status"] == ps.FINDING_STATUS_SETTLED
-    third = flow.submit()
-    assert _passed(third), third["reason"]
+    assert marked == [v1["id"]]
+    assert flow.finding(v1["id"])["status"] == ps.FINDING_STATUS_SETTLED
+    assert flow.finding(v2["id"])["status"] == ps.FINDING_STATUS_OPEN
     res = flow.svc.get_result(second["task_id"], 1)
-    assert res["plan_review"]["open_findings"] == []
+    assert [item["id"] for item in res["plan_review"]["open_findings"]] == [v2["id"]]
 
 
-def test_settled_finding_covers_same_round_other_lane(flow: Flow) -> None:
+def test_settled_finding_does_not_cover_same_round_other_lane(flow: Flow) -> None:
     first = flow.submit(adv={57: S_BAD}, f1={"rules": {57: S_BAD}}, f2={"findings": [_p1(S_THIRD)]})
     a = flow.one(first, source="adversary", kind="violation")
     b = flow.one(first, source="forward1", kind="violation")
@@ -986,12 +997,13 @@ def test_settled_finding_covers_same_round_other_lane(flow: Flow) -> None:
     oid = flow.object(b["id"], status=prv.OBJECTION_STATUS_PENDING)
     flow.object(a["id"], status=prv.OBJECTION_STATUS_SETTLED, user_decision=pl.USER_DECISION_AUTHOR)
     marked = flow.settle_author_side(a["id"])
-    assert set(marked) == {a["id"], b["id"]}
-    assert flow.finding(b["id"])["status"] == ps.FINDING_STATUS_SETTLED
-    # 那一行上挂着的待定异议一并收成「已定」。
-    assert flow.objection(oid)["status"] == prv.OBJECTION_STATUS_SETTLED
+    assert marked == [a["id"]]
+    assert flow.finding(a["id"])["status"] == ps.FINDING_STATUS_SETTLED
+    assert flow.finding(b["id"])["status"] == ps.FINDING_STATUS_TO_USER
+    # 另一条上挂着的待定异议也不受影响。
+    assert flow.objection(oid)["status"] == prv.OBJECTION_STATUS_PENDING
     res = flow.svc.get_result(first["task_id"], 1)
-    assert [item["id"] for item in res["plan_review"]["open_findings"]] == [other["id"]]
+    assert {item["id"] for item in res["plan_review"]["open_findings"]} == {b["id"], other["id"]}
 
 
 # ---------------------------------------------------------------------------
@@ -1240,45 +1252,48 @@ def test_unreadable_rule_book_voids_rule_bound_decisions(flow: Flow) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 同一处：送审入口（T9）和判定用同一个函数
+# 送审入口程序检查：同一种检查且命中原文一字不差才算同一处（包含关系不算）
 # ---------------------------------------------------------------------------
 
 
-def test_same_place_function_shared_with_precheck(flow: Flow, monkeypatch: pytest.MonkeyPatch) -> None:
-    a = pt.quote_place("57", pl.norm(S_BAD), "目的")
-    assert pt.same_place(a, pt.quote_place("57", pl.norm(S_BAD), "目的"))
-    assert pt.same_place(a, pt.quote_place("57", pl.norm(S_BAD[:10]), "目的"))
-    assert not pt.same_place(a, pt.quote_place("57", pl.norm(S_BAD), "方向"))
-    assert not pt.same_place(a, pt.quote_place("68", pl.norm(S_BAD), "目的"))
-    assert not pt.same_place(a, pt.quote_place("57", pl.norm(S_THIRD), "目的"))
-    assert pt.same_place(pt.missing_place("57", "没写验收"), pt.missing_place("57", "没写 验收。"))
-    assert not pt.same_place(pt.missing_place("57", "没写验收"), a)
-    # 程序退回的按「命中的词 + 所在那一句」：整串一样才是同一处。
-    assert pt.same_place("main.py｜这一句", "main.py｜这一句")
-    assert not pt.same_place("main.py｜这一句", "main.py｜另一句")
+def test_precheck_prior_spot_requires_same_check_and_exact_text_no_substring(flow: Flow) -> None:
+    assert ps.exact_program_spot("main.py:12｜这一句", "main.py:12｜这一句")
+    # 包含关系不算同一处，审方 place: 定位串也不算。
+    assert not ps.exact_program_spot("main.py:12｜这一句", "main.py:12｜这一句和别的")
+    assert not ps.exact_program_spot("main.py:12｜这一句和别的", "main.py:12｜这一句")
+    place_loc = pt.quote_place("57", pl.norm(S_BAD), "目的")
+    assert not ps.exact_program_spot(place_loc, place_loc)
 
-    calls: list[tuple[str, str]] = []
-    real = pt.same_place
-
-    def _spy(x: str, y: str) -> bool:
-        calls.append((x, y))
-        return real(x, y)
-
-    monkeypatch.setattr(pt, "same_place", _spy)
-    flow.write(_plan_text(purpose=(S_BAD, "这一句里夹了一个带行号的位置 `main.py:12` 进来。")))
+    base_sentence = "这一句里夹了一个带行号的位置 `main.py:12` 进来。"
+    flow.write(_plan_text(purpose=(S_BAD, base_sentence)))
     rejected = flow.submit()
     assert rejected["status"] == "precheck_rejected"
     hit = flow.one(rejected)
     with flow.db.immediate() as conn:
         conn.execute("UPDATE plan_findings SET status=? WHERE id=?", (ps.FINDING_STATUS_WAIVED, hit["id"]))
-    calls.clear()
+
     with flow.db.readonly() as conn:
-        done, why = ps.prior_spot_status(conn, str(flow.repo.resolve()), REL, hit["locator"])
-    assert done and why == "已放行"
-    assert calls, "送审入口没有用公共的同一处判断"
-    calls.clear()
+        # 同一种检查且命中原文一字不差 → 不再退回。
+        done, why = ps.prior_spot_status(
+            conn, str(flow.repo.resolve()), REL, hit["locator"], check=ps.CHECK_NO_CODE_TOKENS
+        )
+        assert done and why == "已放行"
+        # 检查种类不同 → 不匹配。
+        diff_check, _ = ps.prior_spot_status(
+            conn, str(flow.repo.resolve()), REL, hit["locator"], check=ps.CHECK_ONE_PAGE
+        )
+        assert not diff_check
+        # 命中原文存在包含关系但不是一字不差 → 不匹配。
+        longer, _ = ps.prior_spot_status(
+            conn, str(flow.repo.resolve()), REL, hit["locator"] + "多几个字", check=ps.CHECK_NO_CODE_TOKENS
+        )
+        assert not longer
+
+    # 同一句原封不动再送审：不再退回，直接通过。
     assert flow.submit()["status"] == "converged"
-    assert calls
+    # 把这句扩长（包含原句但不再一字不差）：照常退回。
+    flow.write(_plan_text(purpose=(S_BAD, base_sentence + "这里还多写了一段补充说明。")))
+    assert flow.submit()["status"] == "precheck_rejected"
 
 
 def test_precheck_decision_void_when_rule_text_changed(flow: Flow) -> None:

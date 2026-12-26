@@ -178,10 +178,14 @@ def test_object_goes_straight_to_user_without_recheck(env: Env) -> None:
     assert f"F{finding['id']}" in body
     assert "作者对" in body and "审核对" in body
     assert "复核结论" not in body and "直接打字" not in body and "哪一轮送审起管" not in body
-    # 同一处已经有一条异议在等：下一轮再报不另记一条。
+    # 同一个问题 ID 已经有一条异议在等：再次对同一个 ID 提异议拒收；下一轮新报的问题是新 ID，照收。
+    dup_same = env.file(finding["id"])
+    assert dup_same["filed"] == [] and "已经有一条异议在等" in dup_same["refused"][0]["reason"]
     second = env.submit(adv={57: S_BAD})
-    dup = env.file(env.one(second, kind="violation")["id"])
-    assert dup["filed"] == [] and "同一处" in dup["refused"][0]["reason"]
+    second_finding = env.one(second, kind="violation")
+    other_id = env.file(second_finding["id"])
+    assert len(other_id["filed"]) == 1 and other_id["refused"] == []
+    assert other_id["filed"][0]["finding_id"] == int(second_finding["id"])
 
 
 def test_decide_requires_explicit_author_or_reviewer(
@@ -448,15 +452,22 @@ def test_upheld_objection_rejudges_round_without_rerun(env: Env) -> None:
     assert int(row["round_no"]) == int(first["round_no"])
 
 
-def test_upheld_objection_with_changed_file_takes_effect_next_round(env: Env) -> None:
+def test_upheld_objection_with_changed_file_does_not_rejudge_and_next_round_is_new(env: Env) -> None:
     first, finding = env.part1_violation()
     env.file(finding["id"])
     env.write(_plan_text(purpose=(S_BAD, S_THIRD, "后来又补了一句别的内容进来。")))
     out = env.decide(finding["id"], uq.SIDE_AUTHOR)
     assert out.outcome == uq.OUTCOME_DECIDED
     assert out.rejudge and out.rejudge["called"] is False
+    assert env.finding(finding["id"])["status"] == ps.FINDING_STATUS_SETTLED
     assert env.row(first)["status"] == "not_converged"
-    assert _passed(env.submit(adv={57: S_BAD}))
+    # 下一轮再报是新的一条，不自动沿用；照常计入、照常挡，带原话对新 ID 登记后通过。
+    second = env.submit(adv={57: S_BAD})
+    assert second["status"] == "not_converged" and pl.BLOCK_REASON_MUST_FIX in second["reason"]
+    newer = env.one(second, kind="violation")
+    assert env.finding(newer["id"])["status"] == ps.FINDING_STATUS_OPEN
+    w = uq.waive(env.db, env.qenv(), finding_id=int(newer["id"]), quote="这一条不用改，放行。")
+    assert w.released is True and env.row(second)["status"] == "converged"
 
 
 def test_upheld_objection_with_later_round_rejudges_latest_only(env: Env) -> None:
@@ -487,27 +498,31 @@ def test_decide_refuses_part2(env: Env) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 已定以后：精确同一处不再重判，别处直接当新问题（不派 same_place 复核）
+# 已定以后不连带、不沿用：下一轮再报一律按新的一条计入并照常挡
 # ---------------------------------------------------------------------------
 
 
-def test_upheld_objection_not_rejudged_until_text_changes(env: Env) -> None:
+def test_upheld_objection_next_round_requote_is_new_finding(env: Env) -> None:
     _first, finding = env.part1_violation()
     _settle_author(env, finding["id"])
     second = env.submit(adv={57: S_BAD})
-    assert _passed(second)
-    assert env.one(second, kind="violation")["status"] == ps.FINDING_STATUS_SETTLED
-    env.write(_plan_text(purpose=(S_BAD_CHANGED, S_THIRD)))
-    third = env.submit(adv={57: S_BAD_CHANGED})
-    assert third["status"] == "not_converged" and pl.BLOCK_REASON_MUST_FIX in third["reason"]
+    assert second["status"] == "not_converged" and pl.BLOCK_REASON_MUST_FIX in second["reason"]
+    newer = env.one(second, kind="violation")
+    assert newer["status"] == ps.FINDING_STATUS_OPEN
+    assert env.verdict(second, newer["id"]).row == pl.ROW_NEW_REPORT
+    # 原来那一条本身仍是已定。
+    assert env.finding(finding["id"])["status"] == ps.FINDING_STATUS_SETTLED
 
 
-def test_unrelated_edit_keeps_exemption(env: Env) -> None:
+def test_unrelated_edit_keeps_original_finding_settled_but_next_round_is_new(env: Env) -> None:
     _first, finding = env.part1_violation()
     _settle_author(env, finding["id"])
     env.write(_plan_text(purpose=(S_BAD, "第三句话换成了另外一种完全不同的说法。")))
     second = env.submit(adv={57: S_BAD})
-    assert _passed(second), second["reason"]
+    # 原来那一条本身仍适用，不标成失效；但下一轮新报的是新的一条，照常挡。
+    assert env.verdict(second, finding["id"]).row == pl.ROW_USER_AUTHOR
+    assert second["status"] == "not_converged"
+    assert env.verdict(second, env.one(second, kind="violation")["id"]).row == pl.ROW_NEW_REPORT
 
 
 def test_same_rule_other_place_and_other_sentence_count_as_new(env: Env) -> None:
@@ -527,40 +542,36 @@ def test_same_place_substring_and_two_sections(env: Env) -> None:
     first = env.submit(adv={57: S_BAD[:12]})
     finding = env.one(first, kind="violation")
     _settle_author(env, finding["id"])
+    # 下一轮就算引文包含原句，也是新的一条，不沿用。
     second = env.submit(adv={57: S_BAD})
-    assert _passed(second), second["reason"]
-    assert env.verdict(second, env.one(second, kind="violation")["id"]).row == pl.ROW_REQUOTED
+    assert second["status"] == "not_converged"
+    assert env.verdict(second, env.one(second, kind="violation")["id"]).row == pl.ROW_NEW_REPORT
 
-    # 同一句在两个小节算两处。
+    # 同一句在两个小节各记一行，都是未处理。
     env.write(_plan_text(direction=(S_OTHER, S_BAD)))
     third = env.submit(adv={57: S_BAD})
     rows = env.findings(third, kind="violation")
     assert len(rows) == 2
-    in_direction = next(r for r in rows if pt.parse_place(r["locator"])["section"] == pt.norm_text("方向"))
-    assert env.finding(in_direction["id"])["status"] == ps.FINDING_STATUS_OPEN
+    assert all(env.finding(r["id"])["status"] == ps.FINDING_STATUS_OPEN for r in rows)
     assert third["status"] == "not_converged"
 
 
-def test_settled_p1_same_place_reused_and_different_place_counts_as_new(env: Env) -> None:
-    """无编号 P1：同一小节同一句直接沿用并写通知；换一句或挪小节直接当新问题，不派模型猜。"""
+def test_settled_p1_not_auto_reused_in_next_round(env: Env) -> None:
+    """无编号 P1：下一轮再报（就算同一句、同一小节）一律按新的一条计入并照常挡，不自动沿用、不写沿用通知。"""
     first = env.submit(f1={"findings": [_p1(S_THIRD)]})
     finding = env.one(first, kind="P1")
     _settle_author(env, finding["id"])
 
-    # 同一句同一小节，换个说法：直接沿用原决定。
+    # 同一句同一小节，换个说法或原样再报：不再自动沿用，照常挡，也不写 decision_reused 通知。
     second = env.submit(f1={"findings": [_p1(S_THIRD, what="换了一个说法讲同一个问题")]})
-    assert _passed(second), second["reason"]
-    assert len(env.notices(po.NOTICE_REUSED)) == 1
+    assert second["status"] == "not_converged" and pl.BLOCK_REASON_MUST_FIX in second["reason"]
+    assert env.one(second, kind="P1")["status"] == ps.FINDING_STATUS_OPEN
+    assert env.notices(po.NOTICE_REUSED) == []
 
-    # 换引另一句：直接当新问题，不再派 same_place 模型。
+    # 换引另一句：照样按新问题计入。
     third = env.submit(f1={"findings": [_p1(S_OTHER, what="换了一个说法讲同一个问题")]})
     assert third["status"] == "not_converged" and pl.BLOCK_REASON_MUST_FIX in third["reason"]
     assert env.one(third, kind="P1")["status"] == ps.FINDING_STATUS_OPEN
-
-    # 原句挪到别的小节：原来结论失效，按新问题算。
-    env.write(_plan_text(purpose=(S_BAD,), direction=(S_OTHER, S_THIRD)))
-    fourth = env.submit(f1={"findings": [_p1(S_THIRD)]})
-    assert fourth["status"] == "not_converged" and pl.BLOCK_REASON_MUST_FIX in fourth["reason"]
 
 
 # ---------------------------------------------------------------------------
@@ -581,14 +592,18 @@ def test_rule_text_change_and_meaning_binding(env: Env) -> None:
     _change_rule_57(env)
     second = env.submit(adv={57: S_BAD})
     assert second["status"] == "not_converged" and pl.BLOCK_REASON_MUST_FIX in second["reason"]
+    assert env.verdict(second, finding["id"]).row == pl.ROW_RULE_TEXT_CHANGED
     newer = env.one(second, kind="violation")
     assert env.file(newer["id"])["refused"] == []
     out = env.decide(newer["id"], uq.SIDE_AUTHOR, quote="我认的是规则的意思，这一条判作者对。")
     assert out.outcome == uq.OUTCOME_DECIDED and out.rejudge["result"]["passed"] is True
-    assert env.finding(finding["id"])["binding"] == pl.BINDING_MEANING
-    # 认的是规则的意思：正文再改仍然有效。
+    # 只改 newer 这一条的 binding，不连带改旧的 finding。
+    assert env.finding(newer["id"])["binding"] == pl.BINDING_MEANING
+    assert env.finding(finding["id"])["binding"] == pl.BINDING_TEXT
+    # 认的是规则的意思：正文再改，newer 这一条本身仍然有效（不标成 ROW_RULE_TEXT_CHANGED）。
     env.book = _book({**RULES, 57: "计划里每句话都要让非技术人员看懂。"}, commit="c3")
-    assert _passed(env.submit(adv={57: S_BAD}))
+    assert ptr.judge_review(env.svc, int(second["id"])).passed is True
+    assert env.verdict(second, newer["id"]).row == pl.ROW_USER_AUTHOR
 
 
 def test_meaning_binding_marked_for_reconfirmation_by_record_user_decision_rewrite(env: Env) -> None:
@@ -1034,8 +1049,72 @@ def test_p1_and_p2_decisions_do_not_drop_impl_question_from_part2_checklist(env:
     assert any(qid == f"Q{int(f_iq['id'])}" for qid, _text in checklist), checklist
 
 
-def test_same_issue_across_two_lanes_and_multi_quotes_settles_together(env: Env) -> None:
-    """两路把同一件事各报一遍、同一条意见拆出多处引文：定一条另一条跟着定；同句别的事不受影响。"""
+def test_real_online_f162_f166_f167_deciding_one_never_touches_others(env: Env) -> None:
+    """线上第 652 轮真实组合 F162/F166/F167（跨路同句不同实现问题）：只定或放行 F162，其余状态、核对清单与提异议都不变。"""
+    p34_quote = "第 2 部分和程序有没有比原则快照里使用者原话多做，必须逐条核对并合入规则仓最新提交。"
+    env.write(_plan_text(purpose=(p34_quote, S_OTHER)))
+
+    f162_item = {
+        "level": "实现问题",
+        "plan_quotes": [p34_quote],
+        "what": "规则仓快进合并时是否漏掉 2849806 等增量提交，以及有效条数和下一编号以实测为准",
+        "trigger": "",
+        "effect": "",
+    }
+    f166_item = {
+        "level": "实现问题",
+        "plan_quotes": [p34_quote],
+        "what": "原则快照里没有引使用者原话时，多做这一栏应该答什么，以及实现细节与多做的边界",
+        "trigger": "",
+        "effect": "",
+    }
+    f167_item = {
+        "level": "实现问题",
+        "plan_quotes": [p34_quote],
+        "what": "升级前在途旧版子任务缺少多做字段时的兼容读取路径是否完备",
+        "trigger": "",
+        "effect": "",
+    }
+
+    first = env.submit(f1={"findings": [f162_item]}, f2={"findings": [f166_item, f167_item]})
+    iq_rows = env.findings(first, kind="impl_question")
+    assert len(iq_rows) == 3
+    f162 = next(r for r in iq_rows if r["source"] == "forward1")
+    f166 = next(r for r in iq_rows if "没有引使用者原话" in str(r["reason"]))
+    f167 = next(r for r in iq_rows if "旧版子任务" in str(r["reason"]))
+    assert pt.same_place(f162["locator"], f166["locator"])
+    assert pt.same_place(f162["locator"], f167["locator"])
+
+    # 先对 F162 提异议：只拦 F162 自己重提，绝不拦 F166 或 F167 提异议。
+    assert env.file(int(f162["id"]))["refused"] == []
+    assert env.file(int(f162["id"]))["filed"] == []
+    assert po._refusal(env.svc, po._load_finding(env.db, int(f166["id"])), PLAIN) is None
+    assert po._refusal(env.svc, po._load_finding(env.db, int(f167["id"])), PLAIN) is None
+
+    # 只定 F162 作者对：只改 F162 一行；F166、F167 保持 open，且仍都在第 2 部分核对清单里。
+    done = env.decide(int(f162["id"]), uq.SIDE_AUTHOR, quote="F162 这条作者对，其余两条另看。")
+    assert done.outcome == uq.OUTCOME_DECIDED
+    assert done.marked_finding_ids == (int(f162["id"]),)
+    assert env.finding(int(f162["id"]))["status"] == ps.FINDING_STATUS_SETTLED
+    assert env.finding(int(f166["id"]))["status"] == ps.FINDING_STATUS_OPEN
+    assert env.finding(int(f167["id"]))["status"] == ps.FINDING_STATUS_OPEN
+
+    checklist = ptr.impl_questions_for_plan(env.db, str(env.repo.resolve()), REL)
+    qids = {qid for qid, _text in checklist}
+    assert f"Q{int(f162['id'])}" not in qids
+    assert f"Q{int(f166['id'])}" in qids and f"Q{int(f167['id'])}" in qids
+
+    # F166 和 F167 仍可各自独立提异议；放行 F162 也不会动 F166/F167。
+    waived = uq.waive(env.db, env.qenv(), finding_id=int(f162["id"]), quote="F162 放行。")
+    assert waived.released is True and waived.marked_finding_ids == (int(f162["id"]),)
+    assert env.finding(int(f166["id"]))["status"] == ps.FINDING_STATUS_OPEN
+    assert env.finding(int(f167["id"]))["status"] == ps.FINDING_STATUS_OPEN
+    assert env.file(int(f166["id"]))["refused"] == []
+    assert env.file(int(f167["id"]))["refused"] == []
+
+
+def test_two_lanes_same_issue_deciding_one_leaves_other_untouched(env: Env) -> None:
+    """两路把同一件事各报一遍、同一条意见拆出多处引文：定一条，另一条状态、挡不挡、能否提异议都不变；要全部时逐条带原话登记。"""
     q_step = "第 3 步括号里写着问题一轮比一轮少才算收敛。"
     q_snap1 = "原则快照写明审第 2 部分不按问题个数递减数法。"
     q_snap2 = "第51、307条还写着按数量递减和持平算看不出趋势的数法。"
@@ -1072,29 +1151,62 @@ def test_same_issue_across_two_lanes_and_multi_quotes_settles_together(env: Env)
     f2_rows = [r for r in p1_rows if r["source"] == "forward2"]
     f_p2 = env.one(first, kind="P2")
 
-    # 对 forward1 的第一处引文提异议后：同条意见拆出的第二处引文与 forward2 报的同一件事都按「同一条意见」拒重提，
-    # 但同句上的 P2 仍可以独立提异议。
+    # 只拦同一个问题 ID 重提异议；同条意见拆出的第二行、另一路报的同一件事、同句 P2 一律照收。
     assert env.file(int(f1_rows[0]["id"]))["refused"] == []
-    dup_same_lane = env.file(int(f1_rows[1]["id"]))
-    assert dup_same_lane["filed"] == [] and "同一条意见" in dup_same_lane["refused"][0]["reason"]
-    dup_other_lane = env.file(int(f2_rows[0]["id"]))
-    assert dup_other_lane["filed"] == [] and "同一条意见" in dup_other_lane["refused"][0]["reason"]
+    assert env.file(int(f1_rows[0]["id"]))["filed"] == []
+    assert env.file(int(f1_rows[1]["id"]))["refused"] == []
+    assert env.file(int(f2_rows[0]["id"]))["refused"] == []
     assert po._refusal(env.svc, po._load_finding(env.db, int(f_p2["id"])), PLAIN) is None
 
-    # 使用者判 forward1 这条作者对：两路 5 行一并标成已定并重算通过；同句 P2 原封不动。
+    # 只判 f1_rows[0] 作者对：只改这 1 个 ID，其余 4 条 P1 和 P2 全部不变，本轮仍未通过。
     done = env.decide(int(f1_rows[0]["id"]), uq.SIDE_AUTHOR, quote="这一条我判作者对。")
     assert done.outcome == uq.OUTCOME_DECIDED
-    assert set(done.marked_finding_ids) == {int(r["id"]) for r in p1_rows}
-    for r in p1_rows:
-        assert env.finding(int(r["id"]))["status"] == ps.FINDING_STATUS_SETTLED
+    assert done.marked_finding_ids == (int(f1_rows[0]["id"]),)
+    assert env.finding(int(f1_rows[0]["id"]))["status"] == ps.FINDING_STATUS_SETTLED
+    assert env.finding(int(f1_rows[1]["id"]))["status"] == ps.FINDING_STATUS_TO_USER
+    assert env.finding(int(f2_rows[0]["id"]))["status"] == ps.FINDING_STATUS_TO_USER
+    for r in f2_rows[1:]:
+        assert env.finding(int(r["id"]))["status"] == ps.FINDING_STATUS_OPEN
     assert env.finding(int(f_p2["id"]))["status"] == ps.FINDING_STATUS_OPEN
-    assert env.row(first)["status"] == "converged"
+    assert env.row(first)["status"] == "not_converged"
 
-    # 下一轮再报同一件事（哪怕带多处引文）：沿用已定直接通过。
+    # 使用者说「全部都是」时：由主会话带着原话逐个问题 ID 登记，全部登记完才通过。
+    for r in p1_rows[1:]:
+        w = uq.waive(env.db, env.qenv(), finding_id=int(r["id"]), quote="这几条全部都是，不用改。")
+        assert w.released is True and w.marked_finding_ids == (int(r["id"]),)
+    assert env.row(first)["status"] == "converged"
+    assert env.finding(int(f_p2["id"]))["status"] == ps.FINDING_STATUS_OPEN
+
+    # 下一轮再报同一件事：新的一条，不再自动沿用，照常挡。
     second = env.submit(f2={"findings": [f2_p1]})
-    assert _passed(second), second["reason"]
+    assert second["status"] == "not_converged"
     for r in env.findings(second, kind="P1"):
-        assert env.verdict(second, int(r["id"])).row == pl.ROW_REQUOTED
+        assert env.verdict(second, int(r["id"])).row == pl.ROW_NEW_REPORT
+        assert env.finding(int(r["id"]))["status"] == ps.FINDING_STATUS_OPEN
+
+
+def test_record_decided_char_count_updates_only_target_finding(env: Env) -> None:
+    """字数超限时登记决定只把 decided_char_count 记在被点名的那一个问题 ID 上，不改别的同定位行。"""
+    big1 = "字" * 3050
+    env.write(_plan_text(purpose=(big1,)))
+    r1 = env.submit()
+    assert r1["status"] == "precheck_rejected"
+    f1 = env.one(r1, source="program")
+    w1 = uq.waive(env.db, env.qenv(), finding_id=int(f1["id"]), quote="先放行 3050 字。")
+    assert w1.released is True
+    c1 = json.loads(env.finding(int(f1["id"]))["detail_json"])["decided_char_count"]
+
+    big2 = "字" * 3200
+    env.write(_plan_text(purpose=(big2,)))
+    r2 = env.submit()
+    assert r2["status"] == "precheck_rejected"
+    f2 = env.one(r2, source="program")
+    w2 = uq.waive(env.db, env.qenv(), finding_id=int(f2["id"]), quote="放行 3200 字。")
+    assert w2.released is True
+    c2 = json.loads(env.finding(int(f2["id"]))["detail_json"])["decided_char_count"]
+    assert c2 > c1
+    # 旧行 f1 的 decided_char_count 未被 f2 的放行改写。
+    assert json.loads(env.finding(int(f1["id"]))["detail_json"])["decided_char_count"] == c1
 
 
 def test_same_lane_two_distinct_p1_on_overlapping_quote_do_not_settle_each_other(env: Env) -> None:

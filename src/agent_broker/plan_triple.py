@@ -878,7 +878,7 @@ def lane_validity(
 
 
 # ---------------------------------------------------------------------------
-# 意见写库、实现问题、判定、同一处一并标、重算（T12）
+# 意见写库、实现问题、判定、单条标定、重算（T12）
 # ---------------------------------------------------------------------------
 
 
@@ -1093,43 +1093,6 @@ def judge_review(
             min_quote_chars=min_quote_chars,
         )
     )
-
-
-def apply_inherited_decisions(service: Any, review_id: int, judgment: pl.RoundJudgment) -> None:
-    """本轮新报的行和已定、已放行的是同一处：直接标成同样的状态，不再重判（4.10）。
-
-    没有编号的 P0、P1 被沿用时写一条 plan_notices，请使用者看一眼是不是新问题。
-    """
-    inherited = [
-        item
-        for item in judgment.items
-        if item.row == pl.ROW_REQUOTED and item.inherits_from is not None
-    ]
-    if not inherited:
-        return
-    notices: list[str] = []
-    ts = time.time()
-    with service.db.immediate() as conn:
-        for item in inherited:
-            row = conn.execute("SELECT * FROM plan_findings WHERE id=?", (item.finding_id,)).fetchone()
-            source = conn.execute(
-                "SELECT binding, rule_body_hash FROM plan_findings WHERE id=?", (item.inherits_from,)
-            ).fetchone()
-            if row is None or source is None or int(row["review_id"]) != int(review_id):
-                continue
-            if str(row["status"]) == item.status:
-                continue
-            conn.execute(
-                "UPDATE plan_findings SET status=?, binding=?, rule_body_hash=?, updated_at=? WHERE id=?",
-                (item.status, source["binding"], source["rule_body_hash"], ts, item.finding_id),
-            )
-            if row["rule_id"] is None and str(row["kind"]) in (pl.KIND_P0, pl.KIND_P1):
-                notices.append(
-                    f"有一条例外被沿用：问题 {item.finding_id}（{row['kind']}，引的是「{row['plan_quote'] or ''}」）"
-                    f"和以前定过的问题 {item.inherits_from} 是同一处，这一轮没有计入。请看一眼是不是新问题。"
-                )
-    for body in notices:
-        service.db.add_plan_notice("decision_reused", body)
 
 
 def open_findings(service: Any, review_id: int, judgment: pl.RoundJudgment) -> list[dict[str, Any]]:
@@ -1491,15 +1454,12 @@ def mark_same_place(
     rule_body_hash: str | None = None,
     now: float | None = None,
 ) -> list[int]:
-    """定为作者一边或者放行时，把同一条意见对应的行一并标成同样的状态（4.9 表后第 2 条）。
+    """定为作者一边或者放行时，只改被点名的这一条问题的状态（不连带改任何别的行，4.9 表后第 2 条）。
 
-    status 是「已定」（作者一边）或者「已放行」。这份计划这一部分各轮里和这一条属于
-    「同一条意见」（复用 plan_lanes.same_problem_ids：同一条意见拆出的多处引文、两路把
-    同一件事各报一遍、以及跨轮同口径重报；位置相同但说的不是一件事的、跨必须改／不必改
-    或跨实现问题的不算）的行，还没定的一并标上；这些行上挂着的待定异议（待核对、待使用者定）
-    一并收成「已定」。binding、rule_body_hash 给了就记下结论绑的是什么（绑规则正文的指纹，
-    或者认规则的意思）；规则正文改了以后重新确认，也是再调一次这个函数。
-    返回动过的问题 ID。全部在一个事务里做完。
+    status 是「已定」（作者一边）或者「已放行」。只更新这一条问题本身，并把挂在这一个
+    问题 ID 上的待定异议（待核对、待使用者定）收成「已定」；同一轮别的路报的、同一句上
+    的或以前各轮的任何别的问题行都不动。binding、rule_body_hash 给了就记下结论绑的是
+    什么（绑规则正文的指纹，或者认规则的意思）。返回被改过的问题 ID（仅这一条）。
     """
     with db.immediate() as conn:
         return mark_same_place_in(
@@ -1518,57 +1478,36 @@ def mark_same_place_in(
 ) -> list[int]:
     """mark_same_place 的本体，在调用方已经开好的写事务里做。
 
-    原话放行要把「消息 → 计划」的唯一键和标状态放进同一个事务（4.10），所以单独留这个入口；
-    「同一条意见」复用 plan_lanes.same_problem_ids，和趋势计数去重、异议防重、下一轮沿用同一套。
+    只改被点名的那一个 finding_id 及其名下的待定异议，绝不连带任何别的问题 ID。
     """
     if status not in (ps.FINDING_STATUS_SETTLED, ps.FINDING_STATUS_WAIVED):
         raise ValueError("只能标成已定或者已放行")
     ts = time.time() if now is None else now
-    touched: list[int] = []
-    target = conn.execute(
-        "SELECT f.id, r.plan_repo_root, r.plan_rel_path, r.plan_part "
-        "FROM plan_findings f JOIN plan_reviews r ON r.id=f.review_id WHERE f.id=?",
-        (int(finding_id),),
-    ).fetchone()
+    tid = int(finding_id)
+    target = conn.execute("SELECT id, status FROM plan_findings WHERE id=?", (tid,)).fetchone()
     if target is None:
         raise ValueError(f"没有这条问题：{finding_id}")
-    rows = conn.execute(
-        "SELECT f.id, f.review_id, f.source, f.kind, f.rule_id, f.plan_quote, f.must_fix, "
-        "f.locator, f.reason, f.status "
-        "FROM plan_findings f JOIN plan_reviews r ON r.id=f.review_id "
-        "WHERE r.plan_repo_root=? AND r.plan_rel_path=? AND r.plan_part=? ORDER BY f.id ASC",
-        (target["plan_repo_root"], target["plan_rel_path"], int(target["plan_part"])),
-    ).fetchall()
-    views = [pl.FindingView.from_row(dict(row)) for row in rows]
-    matched_ids = pl.same_problem_ids(views, int(target["id"]))
-    for row in rows:
-        is_target = int(row["id"]) == int(target["id"])
-        if not is_target and int(row["id"]) not in matched_ids:
-            continue
-        undecided = str(row["status"]) in (ps.FINDING_STATUS_OPEN, ps.FINDING_STATUS_TO_USER)
-        new_status = status if (is_target or undecided) else str(row["status"])
-        sets = ["status=?", "needs_reconfirm=0", "updated_at=?"]
-        params: list[Any] = [new_status, ts]
-        if binding is not None:
-            sets.append("binding=?")
-            params.append(binding)
-        if rule_body_hash is not None:
-            sets.append("rule_body_hash=?")
-            params.append(rule_body_hash)
-        params.append(int(row["id"]))
-        conn.execute(f"UPDATE plan_findings SET {', '.join(sets)} WHERE id=?", params)
-        conn.execute(
-            "UPDATE plan_objections SET status=?, updated_at=? WHERE finding_id=? AND status IN (?, ?)",
-            (
-                pr.OBJECTION_STATUS_SETTLED,
-                ts,
-                int(row["id"]),
-                pr.OBJECTION_STATUS_PENDING,
-                pr.OBJECTION_STATUS_TO_USER,
-            ),
-        )
-        touched.append(int(row["id"]))
-    return touched
+    sets = ["status=?", "needs_reconfirm=0", "updated_at=?"]
+    params: list[Any] = [status, ts]
+    if binding is not None:
+        sets.append("binding=?")
+        params.append(binding)
+    if rule_body_hash is not None:
+        sets.append("rule_body_hash=?")
+        params.append(rule_body_hash)
+    params.append(tid)
+    conn.execute(f"UPDATE plan_findings SET {', '.join(sets)} WHERE id=?", params)
+    conn.execute(
+        "UPDATE plan_objections SET status=?, updated_at=? WHERE finding_id=? AND status IN (?, ?)",
+        (
+            pr.OBJECTION_STATUS_SETTLED,
+            ts,
+            tid,
+            pr.OBJECTION_STATUS_PENDING,
+            pr.OBJECTION_STATUS_TO_USER,
+        ),
+    )
+    return [tid]
 
 
 def _plan_review_summary_patch(
@@ -1750,7 +1689,6 @@ def rejudge_latest_round(
 
     stored_lanes, forward_count = _lanes_from_review_row(review)
     judgment = judge_review(service, review_id, lanes=stored_lanes)
-    apply_inherited_decisions(service, review_id, judgment)
     opened = open_findings(service, review_id, judgment)
     round_no = review.get("round_no")
     trend = (
@@ -2192,7 +2130,6 @@ def run_triple_turn(
                 file_unchanged = False
         judge_args = {"book": book, "lanes": lane_validity(done), "file_unchanged": file_unchanged}
         judgment = judge_review(service, ctx.review_id, **judge_args)
-        apply_inherited_decisions(service, ctx.review_id, judgment)
         opened = open_findings(service, ctx.review_id, judgment)
     settlement = settle_round(
         ctx,

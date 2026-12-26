@@ -968,7 +968,7 @@ def test_s3_before_enable_both_parts_run_dual(world: World) -> None:
 
 def test_s9_part1_objection_waiting_for_user(world: World) -> None:
     """等使用者期间：这一轮的状态和轮次都不变，新的送审照常收、照常算一轮，第 2 部分不收，
-    合入照拦；使用者定了以后，等待期间那一轮里记下的同一处一并标成已定，最新一轮重算。"""
+    合入照拦；使用者只定 v1 时只改 v1，不连带改等待期间新报的 v2；对 v2 带着原话再登记后最新一轮重算通过。"""
     w = world
     w.enable_triple(with_checkers=True)
     tid, sha = w.write_task()
@@ -1004,31 +1004,38 @@ def test_s9_part1_objection_waiting_for_user(world: World) -> None:
     v2 = w.one(r2, kind=pl.KIND_VIOLATION)
     assert w.reload(r1)["round_no"] == 1  # 以前那一轮的轮次不动
 
-    # 真实命令：使用者判「作者对」。
+    # 真实命令：使用者只判 v1「作者对」——只改 v1，不连带改等待期间新报的 v2。
     ans = "这一条我看了，作者说的有道理，判作者对。"
     ran = len(w.spawned)
     rc, out_txt, err_txt = w.cmd_decide(v1["id"], ans, decision="author", as_json=True)
     assert rc == 0, (out_txt, err_txt)
     rejudge = json.loads(out_txt)["rejudge"]
     out = rejudge["result"]
-    # 表后第 2 条：等待期间又送审的那一轮里记下的同一处，一并标成已定。
     assert w.finding(v1["id"])["status"] == ps.FINDING_STATUS_SETTLED
-    assert w.finding(v2["id"])["status"] == ps.FINDING_STATUS_SETTLED
+    assert w.finding(v2["id"])["status"] == ps.FINDING_STATUS_OPEN
     assert w.objection(oid)["status"] == prv.OBJECTION_STATUS_SETTLED
-    # 表后第 1 条：重算的是最新那一轮；以前那一轮不改。不重跑三路，不加轮次。
-    assert rejudge["called"] is True and out["rejudged"] is True and out["passed"] is True and out["review_id"] == r2.review_id
+    # v2 仍是未处理，所以最新一轮重算后仍不通过。
+    assert rejudge["called"] is True and out["rejudged"] is True and out["passed"] is False and out["review_id"] == r2.review_id
     assert len(w.spawned) == ran
     assert w.reload(r1)["status"] == "not_converged"
+    assert w.reload(r2)["status"] == "not_converged"
+
+    # 主会话带着同一句原话对新的问题 ID（v2）再登记一次：最新一轮重算通过，不重跑、不加轮次。
+    rc_w, w_txt, w_err = w.cmd_waive(v2["id"], ans, as_json=True)
+    assert rc_w == 0, (w_txt, w_err)
+    w_rejudge = json.loads(w_txt)["rejudge"]
+    assert w_rejudge["called"] is True and w_rejudge["result"]["passed"] is True
+    assert len(w.spawned) == ran
     row2 = w.reload(r2)
     assert (row2["status"], row2["converged"], row2["round_no"]) == ("converged", 1, 2)
     assert w.part_state(1) == prv.PART_STATE_PASSED
-    # 未处理清单里不再有这一处。
+    # 未处理清单里不再有这一条。
     got = w.svc.get_result(r2.task_id, 1)
     assert not got.get("open_findings")
 
 
-def test_s9_no_rejudge_when_file_changed_conclusion_applies_next_round(world: World) -> None:
-    """文件在那一轮之后改过：不重算，结论在下一轮生效。"""
+def test_s9_no_rejudge_when_file_changed_and_next_round_is_new(world: World) -> None:
+    """文件在那一轮之后改过：不重算；下一轮审核方再报是新的一条，不自动沿用，需要带着原话对新 ID 再登记。"""
     w = world
     w.enable_triple(with_checkers=True)
     w.script = Script(adv_violations={"57": S_BAD})
@@ -1047,11 +1054,16 @@ def test_s9_no_rejudge_when_file_changed_conclusion_applies_next_round(world: Wo
     out = json.loads(out_txt)["rejudge"]
     assert out["called"] is False and "改过" in out["why"]
     assert w.reload(r1)["status"] == "not_converged"
+    assert w.finding(v1["id"])["status"] == ps.FINDING_STATUS_SETTLED
 
-    # 下一轮：反方又报了同一处，已定的不再重判、不计入 → 通过。
+    # 下一轮：反方又报了同一句，不自动沿用 → 仍未通过，带着原话对新 ID 登记后才通过。
     r2 = w.submit(1)
-    assert r2.row["status"] == "converged", r2.row["reason"]
-    assert w.one(r2, kind=pl.KIND_VIOLATION)["status"] == ps.FINDING_STATUS_SETTLED
+    assert r2.row["status"] == "not_converged", r2.row["reason"]
+    v2 = w.one(r2, kind=pl.KIND_VIOLATION)
+    assert v2["status"] == ps.FINDING_STATUS_OPEN
+    rc_w, w_txt, w_err = w.cmd_waive(v2["id"], ans, as_json=True)
+    assert rc_w == 0, (w_txt, w_err)
+    assert w.reload(r2)["status"] == "converged"
 
 
 # ---------------------------------------------------------------------------
@@ -2559,7 +2571,9 @@ def test_s9_table_rows_with_real_commands(world: World) -> None:
     assert rejudge["called"] is True and rejudge["review_id"] == e2.review_id and rejudge["result"]["passed"] is False
     assert w.reload(e1)["status"] == "not_converged"
     assert w.reload(e2)["status"] == "not_converged"
-    assert w.finding(w.one(e2, rule_id=57)["id"])["status"] == ps.FINDING_STATUS_SETTLED
+    assert w.finding(ef1["id"])["status"] == ps.FINDING_STATUS_SETTLED
+    # 只改 ef1，不连带改下一轮 e2 里新报的第 57 条。
+    assert w.finding(w.one(e2, rule_id=57)["id"])["status"] == ps.FINDING_STATUS_OPEN
     assert w.finding(w.one(e2, rule_id=68)["id"])["status"] == ps.FINDING_STATUS_OPEN
 
 
@@ -3183,13 +3197,12 @@ def test_p33_rejudge_after_gate_rejected_resubmit_still_unblocks_and_passes(worl
     assert st.passed is True and int(st.record["id"]) == r3_p.review_id
 
 
-def test_s11_same_place_reuses_decision_without_recheck(world: World) -> None:
-    """已成立的 P0、P1 同一处换个说法再报：程序直接沿用原决定并写通知；
-    「一处」含所在小节：同一句在别的小节算另一处。"""
+def test_s11_next_round_report_is_new_finding_never_auto_reused(world: World) -> None:
+    """下一轮再报一律按新的一条计入并照常挡，不自动沿用、不写沿用通知；要放行时由主会话对新 ID 带原话登记。"""
     w = world
     w.enable_triple(with_checkers=True)
 
-    # 1. 已成立的无编号 P1 换个说法再报（同一句、同一小节）：直接沿用并写通知。
+    # 1. 已成立的无编号 P1 下一轮再报（就算同一句、同一小节）：不自动沿用，照常挡，也不写通知。
     w.script = Script(findings={"forward1": [p1_finding(S_BAD)]})
     r1 = w.submit(1)
     p1 = w.one(r1, kind="P1")
@@ -3208,11 +3221,15 @@ def test_s11_same_place_reuses_decision_without_recheck(world: World) -> None:
     }
     w.script = Script(findings={"forward1": [reworded_p1]})
     r2 = w.submit(1)
-    assert r2.row["status"] == "converged", r2.row["reason"]
-    assert w.one(r2, kind="P1")["status"] == ps.FINDING_STATUS_SETTLED
-    assert len(w.notices(po.NOTICE_REUSED)) == notices_before + 1
+    assert r2.row["status"] == "not_converged", r2.row["reason"]
+    p1_r2 = w.one(r2, kind="P1")
+    assert p1_r2["status"] == ps.FINDING_STATUS_OPEN
+    assert len(w.notices(po.NOTICE_REUSED)) == notices_before
+    # 主会话带着同一句原话对新 ID 登记后通过。
+    assert w.cmd_waive(p1_r2["id"], ans_ok)[0] == 0
+    assert w.reload(r2)["status"] == "converged"
 
-    # 2. 同一句移到「方向」小节算另一处，按新问题计入。
+    # 2. 有编号违反换到另一小节再报同样按新问题计入、可独立提异议。
     rel_sec = "wip/s11_section/plan.md"
     w.write_plan(plan_text(purpose=(S_BAD, S_THIRD), direction=(S_OTHER,)), rel=rel_sec)
     w.script = Script(adv_violations={"57": S_BAD})

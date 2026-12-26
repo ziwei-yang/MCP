@@ -342,8 +342,8 @@ def test_continue_accepts_quote_without_log_scan(tmp_path: Path) -> None:
     assert refused.outcome == uq.OUTCOME_REFUSED and "停下等使用者说继续" in refused.reason
 
 
-def test_waive_rejudges_and_marks_same_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """waive 一并把同一处的历史/同轮问题标成 waived，调真实重算把最新一轮改通过，且记录 meaning 绑定与字数上限。"""
+def test_waive_rejudges_and_marks_only_named_finding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """waive 只把被点名的那一个问题 ID 标成 waived，不连带历史或别的行，并调真实重算把最新一轮改通过。"""
     import test_plan_triple as tpt
 
     svc, repo, plan, _ = tpt._setup(tmp_path, monkeypatch, behavior={}, triple=True)
@@ -406,14 +406,14 @@ def test_waive_rejudges_and_marks_same_place(tmp_path: Path, monkeypatch: pytest
         source="2026-12-25 agy 对话",
     )
     assert out.outcome == uq.OUTCOME_RELEASED and out.released is True
-    assert set(out.marked_finding_ids) == {f1, f2}
+    assert out.marked_finding_ids == (f2,)
     assert out.rejudge is not None and out.rejudge["called"] is True
     assert out.rejudge["result"]["rejudged"] is True and out.rejudge["result"]["passed"] is True
 
-    # 同一处的两轮都标成 waived 且 binding='meaning'；不同小节的仍保持 open。
+    # 只改被点名的 f2 为 waived 且 binding='meaning'；历史同位置的 f1 和不同小节的都保持 open。
     rows = {r["id"]: r for r in _rows(db, "SELECT id, status, binding, rule_body_hash FROM plan_findings")}
-    assert rows[f1]["status"] == ps.FINDING_STATUS_WAIVED and rows[f1]["binding"] == uq.BINDING_MEANING
     assert rows[f2]["status"] == ps.FINDING_STATUS_WAIVED and rows[f2]["binding"] == uq.BINDING_MEANING
+    assert rows[f1]["status"] == ps.FINDING_STATUS_OPEN and rows[f1]["binding"] is None
     assert rows[f_other_round1]["status"] == ps.FINDING_STATUS_OPEN
     # 最新一轮改成 converged；更早一轮不动。
     revs = {r["id"]: r for r in _rows(db, "SELECT id, status, converged FROM plan_reviews")}

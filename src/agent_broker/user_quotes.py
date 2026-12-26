@@ -1,7 +1,7 @@
 """使用者原话：记录使用者当面同意的原话与出处，用于放行、加轮次和定异议（计划 4.10，T32b 简化版）。
 
 三个命令共用这里的最小检查：
-- waive（放行某条违反）：校验非空原话、非 AI 转述与规则库完整，写入 user_quotes、标同一处已放行并重算最新一轮。
+- waive（放行某条违反）：校验非空原话、非 AI 转述与规则库完整，写入 user_quotes、仅把这一条问题标为已放行并重算最新一轮。
 - continue（停下等使用者说继续后加一轮）：校验这一部分正停在等使用者说继续、非空原话且非 AI 转述，写入 user_quotes 后立即登记。
 - decide（登记使用者对异议的决定）：校验非空原话、非 AI 转述与规则库完整，写入 user_quotes 与决定并重算最新一轮。
 
@@ -891,7 +891,7 @@ def outcome_lines(out: QuoteOutcome) -> list[str]:
     if out.finding_id is not None:
         lines.append(f"  问题 #{out.finding_id}")
     if out.marked_finding_ids:
-        lines.append("  一并标的同一条意见的行：" + "、".join(f"#{i}" for i in out.marked_finding_ids))
+        lines.append("  更新状态的问题：" + "、".join(f"#{i}" for i in out.marked_finding_ids))
     if out.rejudge is not None:
         lines.append(f"  重算最新一轮：{'调了' if out.rejudge.get('called') else '没调'}（{out.rejudge.get('why')}）")
     if out.notice_id is not None:

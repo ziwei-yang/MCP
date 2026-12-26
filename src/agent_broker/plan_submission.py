@@ -268,12 +268,39 @@ def _hit_char_count(hit: "ProgramHit") -> int | None:
     return int(match.group(1)) if match else None
 
 
+def exact_program_spot(a: Any, b: Any) -> bool:
+    """程序检查命中是不是同一处：非空、非审方引文定位、且命中的原文整串一字不差（包含关系不算）。"""
+    sa, sb = str(a or ""), str(b or "")
+    if not sa or not sb:
+        return False
+    if plan_text.parse_place(sa) is not None or plan_text.parse_place(sb) is not None:
+        return False
+    return sa == sb
+
+
+def _program_check_of(locator: Any, detail_json: Any) -> str:
+    """一条程序退回记录属于哪一种程序检查：优先读 detail_json['check']，旧记录按定位串前缀识别。"""
+    try:
+        data = json.loads(detail_json or "{}")
+    except (TypeError, ValueError):
+        data = {}
+    if isinstance(data, dict) and data.get("check"):
+        return str(data["check"])
+    loc = str(locator or "")
+    if loc.startswith("结构不对｜"):
+        return CHECK_SNAPSHOT_PRESENT
+    if loc.startswith("字数超限｜"):
+        return CHECK_ONE_PAGE
+    return CHECK_NO_CODE_TOKENS
+
+
 def prior_spot_status(
     conn: sqlite3.Connection,
     plan_repo_root: str,
     plan_rel_path: str,
     locator: str,
     *,
+    check: str | None = None,
     exclude_review_id: int | None = None,
     rule_hashes: Any = None,
     char_count: int | None = None,
@@ -283,14 +310,14 @@ def prior_spot_status(
 
     返回 (不再退回, 说明)。
 
-    只比同类违反记录（kind='violation'），给 must_fix 时也要求同为必须改或同为不必改；
-    是不是同一处用 plan_text.same_place，和判定（T12）是同一个函数。已定、已放行的结论
-    还算不算数（规则正文改了、还没重新确认的不算）用 plan_text.decision_binding_holds，
-    也和判定是同一个函数。rule_hashes 是现在规则库里每一号规则正文的指纹（或者一个
-    用到时才去读的函数）；不给就不比。
+    只比程序检查记下的同类违反记录（source='program'、kind='violation'），给 must_fix 时要求
+    同为必须改或同为不必改；只有同一种程序检查（check 一致）、命中的定位原文一字不差
+    （exact_program_spot，包含关系不算）才算同一处。已定、已放行的结论还算不算数（规则正文
+    改了、还没重新确认的不算）用 plan_text.decision_binding_holds。rule_hashes 是现在规则库里
+    每一号规则正文的指纹（或者一个用到时才去读的函数）；不给就不比。
     """
     sql = (
-        "SELECT f.status AS fstatus, f.kind AS kind, f.must_fix AS must_fix, "
+        "SELECT f.status AS fstatus, f.source AS source, f.kind AS kind, f.must_fix AS must_fix, "
         "f.locator AS locator, f.rule_id AS rule_id, "
         "f.binding AS binding, f.rule_body_hash AS rule_body_hash, "
         "f.needs_reconfirm AS needs_reconfirm, f.detail_json AS detail_json, o.id AS oid "
@@ -305,11 +332,15 @@ def prior_spot_status(
     hashes: Any = None
     hashes_loaded = False
     for row in conn.execute(sql, tuple(params)).fetchall():
+        if str(row["source"] or "") != FINDING_SOURCE_PROGRAM:
+            continue
         if str(row["kind"] or "") != FINDING_KIND_VIOLATION:
             continue
         if must_fix is not None and bool(int(row["must_fix"] or 0)) != bool(must_fix):
             continue
-        if not plan_text.same_place(row["locator"], locator):
+        if check is not None and _program_check_of(row["locator"], row["detail_json"]) != str(check):
+            continue
+        if not exact_program_spot(row["locator"], locator):
             continue
         status = str(row["fstatus"] or "")
         if status in (FINDING_STATUS_WAIVED, FINDING_STATUS_SETTLED):
@@ -446,8 +477,8 @@ def _record_rejection(
             conn.execute(
                 "INSERT INTO plan_findings("
                 "review_id, source, kind, rule_id, rule_quote, plan_quote, checked_places, "
-                "missing_content, reason, must_fix, locator, status, created_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "missing_content, reason, must_fix, locator, status, detail_json, created_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     review_id,
                     FINDING_SOURCE_PROGRAM,
@@ -461,6 +492,7 @@ def _record_rejection(
                     1 if hit.must_fix else 0,
                     hit.locator,
                     FINDING_STATUS_OPEN,
+                    json.dumps({"check": hit.check}, ensure_ascii=False),
                     now,
                 ),
             )
@@ -712,6 +744,7 @@ def gate_submission(
                 repo_root,
                 rel_path,
                 hit.locator,
+                check=hit.check,
                 exclude_review_id=int(pr.get("id") or 0) or None,
                 rule_hashes=rule_hashes,
                 char_count=_hit_char_count(hit),
