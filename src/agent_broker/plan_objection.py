@@ -5,7 +5,7 @@
 
 - 只管审第 1 部分的异议（第 2 部分走两路，没有异议这一步）。
 - 提异议直接写入 `待使用者定` 与 `plan_notices`（`objection_ask`），不改本轮状态和轮次。
-- 使用者对每条明确给出「作者对（这一条不用改）」或「审核对（这一条要改）」，可同时带
+- 使用者对每条明确给出「作者对（这一条不用改）」或「审核对（要不要改照轻重表）」，可同时带
   「规则没管到或没写清」标记；全仓写决定只走这里的 `record_user_decision`，同时兼容
   升级前遗留的 `待核对` 行。
 - 一条意见挡不挡通过只照 4.9 那张表（`plan_lanes.judge_round`），定完以后由调用方调
@@ -221,12 +221,17 @@ def _refusal(service: Any, finding: dict[str, Any], plain: str) -> str | None:
     if mine is not None and mine.status in pl.DECIDED_STATUSES and not mine.blocks:
         return "这条问题已经定了或者放行了，不用再提异议"
 
-    # 同一处已经有一条异议在等：定了以后同一处的行一并算，不重复问。
+    # 同一条意见已经有一条异议在等（复用 plan_lanes.same_problem_ids）：定了以后同一条意见的行一并算，
+    # 不重复问；同一位置上说别的事的意见（例如同句 P2 与 P1、或 P1 与实现问题）互不拦。
+    matched_ids = pl.same_problem_ids([pl.FindingView.from_row(r) for r in rows], fid)
     for row in rows:
         if int(row["id"]) == fid or str(row.get("objection_status") or "") not in _PENDING:
             continue
-        if plan_text.same_place(row.get("locator"), finding.get("locator")):
-            return f"同一处已经有一条异议在等（问题 F{int(row['id'])}，{row['objection_status']}），定了以后这一条一并算"
+        if int(row["id"]) in matched_ids:
+            return (
+                f"同一条意见（同一处）已经有一条异议在等"
+                f"（问题 F{int(row['id'])}，{row['objection_status']}），定了以后这一条一并算"
+            )
 
     return None
 
@@ -355,7 +360,7 @@ def _objection_rows(db: Any, oids: Sequence[int]) -> list[dict[str, Any]]:
 
 
 ASK_HEAD = (
-    "每条只有两个结论，请明确选一边：作者对（这一条不用改）或审核对（这一条要改）。\n"
+    "每条只有两个结论，请明确选一边：作者对（这一条不用改）或审核对（要不要改照轻重表）。\n"
     "如果看出规则没管到或没写清，请同时说明一下（只作标记，不决定这一条算谁对；规则库另走流程补或改）。"
 )
 

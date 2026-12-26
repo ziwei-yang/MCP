@@ -631,7 +631,13 @@ def decide(
     rejudge = request_rejudge(
         db, env, root=root, rel=rel, part=part, trigger=PURPOSE_DECIDE, finding_id=int(finding_id), now=now
     )
-    side_zh = "作者对（这一条不用改）" if is_author else "审核对（这一条要改）"
+    must_fix = bool(int(finding.get("must_fix") or 0))
+    if is_author:
+        side_zh = "作者对（这一条不用改）"
+    elif must_fix:
+        side_zh = "审核对（这一条要改）"
+    else:
+        side_zh = "审核对"
     reason = f"使用者定的是：{side_zh}"
     if gap:
         reason += "；已标记「规则没管到或没写清」（规则库的补充或修改另走规则库流程）"
@@ -885,7 +891,7 @@ def outcome_lines(out: QuoteOutcome) -> list[str]:
     if out.finding_id is not None:
         lines.append(f"  问题 #{out.finding_id}")
     if out.marked_finding_ids:
-        lines.append("  一并标的同一处的行：" + "、".join(f"#{i}" for i in out.marked_finding_ids))
+        lines.append("  一并标的同一条意见的行：" + "、".join(f"#{i}" for i in out.marked_finding_ids))
     if out.rejudge is not None:
         lines.append(f"  重算最新一轮：{'调了' if out.rejudge.get('called') else '没调'}（{out.rejudge.get('why')}）")
     if out.notice_id is not None:

@@ -277,18 +277,21 @@ def prior_spot_status(
     exclude_review_id: int | None = None,
     rule_hashes: Any = None,
     char_count: int | None = None,
+    must_fix: bool | None = None,
 ) -> tuple[bool, str]:
-    """同一处以前是不是已经「已定」或者「已放行」，或者还有异议没定。
+    """同一条程序退回命中以前是不是已经「已定」或者「已放行」，或者还有异议没定。
 
     返回 (不再退回, 说明)。
 
+    只比同类违反记录（kind='violation'），给 must_fix 时也要求同为必须改或同为不必改；
     是不是同一处用 plan_text.same_place，和判定（T12）是同一个函数。已定、已放行的结论
     还算不算数（规则正文改了、还没重新确认的不算）用 plan_text.decision_binding_holds，
     也和判定是同一个函数。rule_hashes 是现在规则库里每一号规则正文的指纹（或者一个
     用到时才去读的函数）；不给就不比。
     """
     sql = (
-        "SELECT f.status AS fstatus, f.locator AS locator, f.rule_id AS rule_id, "
+        "SELECT f.status AS fstatus, f.kind AS kind, f.must_fix AS must_fix, "
+        "f.locator AS locator, f.rule_id AS rule_id, "
         "f.binding AS binding, f.rule_body_hash AS rule_body_hash, "
         "f.needs_reconfirm AS needs_reconfirm, f.detail_json AS detail_json, o.id AS oid "
         "FROM plan_findings f JOIN plan_reviews r ON r.id = f.review_id "
@@ -302,6 +305,10 @@ def prior_spot_status(
     hashes: Any = None
     hashes_loaded = False
     for row in conn.execute(sql, tuple(params)).fetchall():
+        if str(row["kind"] or "") != FINDING_KIND_VIOLATION:
+            continue
+        if must_fix is not None and bool(int(row["must_fix"] or 0)) != bool(must_fix):
+            continue
         if not plan_text.same_place(row["locator"], locator):
             continue
         status = str(row["fstatus"] or "")
@@ -708,6 +715,7 @@ def gate_submission(
                 exclude_review_id=int(pr.get("id") or 0) or None,
                 rule_hashes=rule_hashes,
                 char_count=_hit_char_count(hit),
+                must_fix=hit.must_fix,
             )
 
         for hit in hits:

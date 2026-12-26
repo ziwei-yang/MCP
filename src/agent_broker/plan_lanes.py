@@ -1689,9 +1689,142 @@ def _decided_row(view: FindingView) -> str:
     return ROW_REQUOTED
 
 
+# 程序退回的来源名（与 plan_submission.FINDING_SOURCE_PROGRAM 一致，不反向导入以保持纯函数层）。
+SOURCE_PROGRAM = "program"
+
+
+def _problem_kind_group(kind: str) -> str:
+    """意见种类归类：实现问题、规则违反、P2、正向阻塞项（P0/P1）互不混算。"""
+    k = str(kind or "")
+    if k == KIND_IMPL_QUESTION:
+        return KIND_IMPL_QUESTION
+    if k == KIND_VIOLATION:
+        return KIND_VIOLATION
+    if k == KIND_P2:
+        return KIND_P2
+    if k in (KIND_P0, KIND_P1):
+        return "forward_blocking"
+    return k
+
+
+def _is_forward_finding(view: FindingView) -> bool:
+    """没有规则编号的正向意见（P0、P1、P2、实现问题）。"""
+    return view.rule_id is None and view.kind in (KIND_P0, KIND_P1, KIND_P2, KIND_IMPL_QUESTION)
+
+
+def _forward_finding_group_key(view: FindingView) -> tuple[Any, ...] | None:
+    """同一轮、同一路正向里，同一条意见引了多处原文被拆成多行时，归成同一条的键。"""
+    if not _is_forward_finding(view):
+        return None
+    reason = norm(view.reason)
+    if not view.source or not reason:
+        return None
+    return (view.review_id, view.source, view.kind, bool(view.must_fix), reason)
+
+
+def _same_lane_distinct_forward(a: FindingView, b: FindingView) -> bool:
+    """同一轮、同一路正向里，两条意见理由不同：同一审方当轮写出的两条独立意见，不算同一条。"""
+    if not (_is_forward_finding(a) and _is_forward_finding(b)):
+        return False
+    if a.review_id != b.review_id or not a.source or a.source != b.source:
+        return False
+    ra, rb = norm(a.reason), norm(b.reason)
+    return bool(ra and rb and ra != rb)
+
+
+def _compatible_problem(a: FindingView, b: FindingView) -> bool:
+    """两条意见能不能算同一条的前置口径：必须改／不必改一致、不跨种类、不是同一路当轮两条不同意见。"""
+    if bool(a.must_fix) != bool(b.must_fix):
+        return False
+    if _problem_kind_group(a.kind) != _problem_kind_group(b.kind):
+        return False
+    if _same_lane_distinct_forward(a, b):
+        return False
+    return True
+
+
+def same_problem(view: FindingView, other_view: FindingView) -> bool:
+    """两条意见是不是同一条（同一个问题）：趋势计数去重、决定沿用、一并标定、异议防重共用这一份。
+
+    - 先要求口径一致：同为必须改或同为不必改；不跨实现问题、P2、规则违反、正向阻塞项（P0/P1）；
+      同一轮同一路正向写出的两条理由不同的意见不算同一条。
+    - 同一轮同一路正向里同一条意见引多处原文拆出的多行算同一条。
+    - 其余按定位串或程序退回定位判断：程序退回按 plan_text.same_place 精确比定位串；
+      两边都认得出「同一处」（4.10 的定位串）的按 plan_text.same_place 比；认不出的按同一条理由比。
+    """
+    if not _compatible_problem(view, other_view):
+        return False
+    ka, kb = _forward_finding_group_key(view), _forward_finding_group_key(other_view)
+    if ka is not None and ka == kb:
+        return True
+    if view.source == SOURCE_PROGRAM or other_view.source == SOURCE_PROGRAM:
+        return view.source == other_view.source and plan_text.same_place(view.locator, other_view.locator)
+    if plan_text.parse_place(view.locator) is not None and plan_text.parse_place(other_view.locator) is not None:
+        return plan_text.same_place(view.locator, other_view.locator)
+    text = norm(view.reason)
+    if not text:
+        return False
+    return text == norm(other_view.reason)
+
+
+_same_problem = same_problem
+
+
+def group_same_problems(views: Sequence[FindingView]) -> list[list[FindingView]]:
+    """把一组意见按「同一条意见」归组：先合并同一条正向意见拆出的多处引文，再跨路／跨轮合并同一问题。
+
+    合并两组时除至少有一对行满足 same_problem 外，也不把同一轮同一路写出的两条不同意见误连到一起。
+    """
+    groups: list[list[FindingView]] = []
+    by_key: dict[tuple[Any, ...], int] = {}
+    for view in views:
+        key = _forward_finding_group_key(view)
+        if key is not None and key in by_key:
+            groups[by_key[key]].append(view)
+        else:
+            if key is not None:
+                by_key[key] = len(groups)
+            groups.append([view])
+
+    kept: list[list[FindingView]] = []
+    for grp in groups:
+        matches = [
+            idx
+            for idx, existing in enumerate(kept)
+            if any(same_problem(v, ev) for v in grp for ev in existing)
+            and not any(_same_lane_distinct_forward(v, ev) for v in grp for ev in existing)
+        ]
+        if not matches:
+            kept.append(list(grp))
+            continue
+        head = kept[matches[0]]
+        head.extend(grp)
+        merged_away: list[int] = []
+        for idx in matches[1:]:
+            other = kept[idx]
+            if not any(_same_lane_distinct_forward(v, ev) for v in head for ev in other):
+                head.extend(other)
+                merged_away.append(idx)
+        for idx in reversed(merged_away):
+            kept.pop(idx)
+    return kept
+
+
+def same_problem_ids(views: Sequence[FindingView], target_id: int) -> set[int]:
+    """在一组意见里找出和 target_id 属于「同一条意见」的全部问题 ID（一定包含 target_id 本身）。"""
+    tid = int(target_id)
+    for grp in group_same_problems(views):
+        ids = {v.id for v in grp}
+        if tid in ids:
+            return ids
+    return {tid}
+
+
 def _same_place_as_decision(new: FindingView, decided: FindingView) -> bool:
-    """本轮新报的这一条，和一条已定、已放行的是不是同一处。"""
-    if plan_text.same_place(new.locator, decided.locator):
+    """本轮新报的这一条，和一条已定、已放行的是不是同一条意见（同一问题）。"""
+    if not _compatible_problem(new, decided):
+        return False
+    if same_problem(new, decided):
         return True
     if decided.binding != BINDING_MEANING:
         return False
@@ -1731,6 +1864,7 @@ def _judge_base(
     view: FindingView,
     inp: JudgeInput,
     decided: Sequence[FindingView],
+    inherited_by_key: Mapping[tuple[Any, ...], FindingView] | None = None,
 ) -> FindingJudgment:
     current = view.review_id == inp.review_id
 
@@ -1781,7 +1915,12 @@ def _judge_base(
         return _free(view, ROW_OLD_NOT_REPORTED, FINDING_STATUS_OPEN)
     for other in decided:
         if other.id != view.id and _same_place_as_decision(view, other):
-            # 表：已定或已放行以后那一处没改又被重报 —— 记已定或已放行，不再重判，不计入。
+            # 表：已定或已放行以后同一条意见没改又被重报 —— 记已定或已放行，不再重判，不计入。
+            return _free(view, ROW_REQUOTED, other.status, inherits_from=other.id)
+    if inherited_by_key:
+        key = _forward_finding_group_key(view)
+        other = inherited_by_key.get(key) if key is not None else None
+        if other is not None and other.id != view.id:
             return _free(view, ROW_REQUOTED, other.status, inherits_from=other.id)
     # 表：本轮新报，作者没提异议。
     return _blocked(view, ROW_NEW_REPORT, BLOCK_CODE_MUST_FIX)
@@ -1791,12 +1930,13 @@ def judge_finding(
     view: FindingView,
     inp: JudgeInput,
     decided: Sequence[FindingView] = (),
+    inherited_by_key: Mapping[tuple[Any, ...], FindingView] | None = None,
 ) -> FindingJudgment:
     """一条意见照 4.9 那张表判：记成什么状态、挡不挡、理由写什么。
 
-    decided 是这份计划这一部分里结论还适用的已定、已放行的意见（认同一处用）。
+    decided 是这份计划这一部分里结论还适用的已定、已放行的意见（认同一条意见用）。
     """
-    base = _judge_base(view, inp, decided)
+    base = _judge_base(view, inp, decided, inherited_by_key)
     if view.waive_attempted and view.status != FINDING_STATUS_WAIVED and view.must_fix:
         # 表：原话放行未通过 —— 不放行，意见保留原来那个状态，挡不挡照原来那一行算。
         return FindingJudgment(
@@ -1813,57 +1953,9 @@ def judge_finding(
     return base
 
 
-def _same_problem(view: FindingView, other_view: FindingView) -> bool:
-    """同一个问题被几路或几行重复报的，算一条（4.9 的条数口径）。
-
-    认得出「同一处」（4.10 的定位串）的按同一处归并；认不出的按同一条理由归并。
-    """
-    if plan_text.parse_place(view.locator) is not None and plan_text.parse_place(other_view.locator) is not None:
-        return plan_text.same_place(view.locator, other_view.locator)
-    text = norm(view.reason)
-    if not text:
-        return False
-    return text == norm(other_view.reason)
-
-
-def _forward_finding_group_key(view: FindingView) -> tuple[Any, ...] | None:
-    """同一轮、同一路正向里，同一条意见引了多处原文被拆成多行时，计数前先归到一起。"""
-    if view.rule_id is not None or view.kind not in (KIND_P0, KIND_P1, KIND_P2):
-        return None
-    reason = norm(view.reason)
-    if not view.source or not reason:
-        return None
-    return (view.review_id, view.source, view.kind, reason)
-
-
 def _distinct_views(views: Sequence[FindingView]) -> tuple[FindingView, ...]:
     """一组意见里，先把同一条正向意见的多处引文归成一条，再做跨路去重（先留下的那条算数）。"""
-    groups: list[list[FindingView]] = []
-    by_key: dict[tuple[Any, ...], int] = {}
-    for view in views:
-        key = _forward_finding_group_key(view)
-        if key is not None and key in by_key:
-            groups[by_key[key]].append(view)
-        else:
-            if key is not None:
-                by_key[key] = len(groups)
-            groups.append([view])
-
-    kept: list[list[FindingView]] = []
-    for grp in groups:
-        matched = next(
-            (
-                idx
-                for idx, existing in enumerate(kept)
-                if any(_same_problem(v, ev) for v in grp for ev in existing)
-            ),
-            None,
-        )
-        if matched is not None:
-            kept[matched].extend(grp)
-        else:
-            kept.append(list(grp))
-    return tuple(grp[0] for grp in kept)
+    return tuple(grp[0] for grp in group_same_problems(views))
 
 
 def _distinct_blocking(
@@ -1871,34 +1963,10 @@ def _distinct_blocking(
     items: Sequence[FindingJudgment],
 ) -> tuple[tuple[FindingView, FindingJudgment], ...]:
     """这一轮挡着的意见里，先把同一条正向意见的多处引文归成一条，再做跨路去重（先留下的那条算数）。"""
-    groups: list[tuple[list[FindingView], FindingJudgment]] = []
-    by_key: dict[tuple[Any, ...], int] = {}
-    for view, item in zip(views, items):
-        if not item.blocks:
-            continue
-        key = _forward_finding_group_key(view)
-        if key is not None and key in by_key:
-            groups[by_key[key]][0].append(view)
-        else:
-            if key is not None:
-                by_key[key] = len(groups)
-            groups.append(([view], item))
-
-    kept: list[tuple[list[FindingView], FindingJudgment]] = []
-    for grp_views, grp_item in groups:
-        matched = next(
-            (
-                idx
-                for idx, (existing_views, _existing_item) in enumerate(kept)
-                if any(_same_problem(v, ev) for v in grp_views for ev in existing_views)
-            ),
-            None,
-        )
-        if matched is not None:
-            kept[matched][0].extend(grp_views)
-        else:
-            kept.append((list(grp_views), grp_item))
-    return tuple((grp_views[0], grp_item) for grp_views, grp_item in kept)
+    blocking = [(view, item) for view, item in zip(views, items) if item.blocks]
+    item_by_obj = {id(view): item for view, item in blocking}
+    groups = group_same_problems([view for view, _item in blocking])
+    return tuple((grp[0], item_by_obj[id(grp[0])]) for grp in groups)
 
 
 def judge_round(inp: JudgeInput) -> RoundJudgment:
@@ -1913,7 +1981,24 @@ def judge_round(inp: JudgeInput) -> RoundJudgment:
         for view in inp.findings
         if view.must_fix and view.status in DECIDED_STATUSES and decision_void_row(view, inp) is None
     ]
-    items = tuple(judge_finding(view, inp, decided) for view in inp.findings)
+    # 同一条正向意见在本轮引了多处原文被拆成多行时，只要其中一处命中已定／已放行，其余引文行一并沿用。
+    inherited_by_key: dict[tuple[Any, ...], FindingView] = {}
+    for view in inp.findings:
+        if (
+            view.review_id != inp.review_id
+            or not view.must_fix
+            or view.status in DECIDED_STATUSES
+            or view.objection is not None
+        ):
+            continue
+        key = _forward_finding_group_key(view)
+        if key is None or key in inherited_by_key:
+            continue
+        for other in decided:
+            if other.id != view.id and _same_place_as_decision(view, other):
+                inherited_by_key[key] = other
+                break
+    items = tuple(judge_finding(view, inp, decided, inherited_by_key) for view in inp.findings)
     # 条数口径：同一个问题被几路或几行重复报的只算一条。同一条正向意见引了多处原文被拆成
     # 多行时，计数前先归到一起，再做跨路去重（认得出「同一处」的按同一处归并，认不出的按
     # 同一条理由归并）。只改条数怎么数，各处证据与每一行挡不挡照原样保留。

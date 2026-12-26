@@ -1491,11 +1491,13 @@ def mark_same_place(
     rule_body_hash: str | None = None,
     now: float | None = None,
 ) -> list[int]:
-    """定为作者一边或者放行时，把同一处的行一并标成同样的状态（4.9 表后第 2 条）。
+    """定为作者一边或者放行时，把同一条意见对应的行一并标成同样的状态（4.9 表后第 2 条）。
 
-    status 是「已定」（作者一边）或者「已放行」。这份计划这一部分各轮里和这一条同一处
-    （4.10）的行，还没定的一并标上；这些行上挂着的待定异议（待核对、待使用者定）一并
-    收成「已定」。binding、rule_body_hash 给了就记下结论绑的是什么（绑规则正文的指纹，
+    status 是「已定」（作者一边）或者「已放行」。这份计划这一部分各轮里和这一条属于
+    「同一条意见」（复用 plan_lanes.same_problem_ids：同一条意见拆出的多处引文、两路把
+    同一件事各报一遍、以及跨轮同口径重报；位置相同但说的不是一件事的、跨必须改／不必改
+    或跨实现问题的不算）的行，还没定的一并标上；这些行上挂着的待定异议（待核对、待使用者定）
+    一并收成「已定」。binding、rule_body_hash 给了就记下结论绑的是什么（绑规则正文的指纹，
     或者认规则的意思）；规则正文改了以后重新确认，也是再调一次这个函数。
     返回动过的问题 ID。全部在一个事务里做完。
     """
@@ -1517,27 +1519,31 @@ def mark_same_place_in(
     """mark_same_place 的本体，在调用方已经开好的写事务里做。
 
     原话放行要把「消息 → 计划」的唯一键和标状态放进同一个事务（4.10），所以单独留这个入口；
-    「同一处」怎么认只有这里和 plan_text.same_place 一套。
+    「同一条意见」复用 plan_lanes.same_problem_ids，和趋势计数去重、异议防重、下一轮沿用同一套。
     """
     if status not in (ps.FINDING_STATUS_SETTLED, ps.FINDING_STATUS_WAIVED):
         raise ValueError("只能标成已定或者已放行")
     ts = time.time() if now is None else now
     touched: list[int] = []
     target = conn.execute(
-        "SELECT f.id, f.locator, r.plan_repo_root, r.plan_rel_path, r.plan_part "
+        "SELECT f.id, r.plan_repo_root, r.plan_rel_path, r.plan_part "
         "FROM plan_findings f JOIN plan_reviews r ON r.id=f.review_id WHERE f.id=?",
         (int(finding_id),),
     ).fetchone()
     if target is None:
         raise ValueError(f"没有这条问题：{finding_id}")
     rows = conn.execute(
-        "SELECT f.id, f.locator, f.status FROM plan_findings f JOIN plan_reviews r ON r.id=f.review_id "
+        "SELECT f.id, f.review_id, f.source, f.kind, f.rule_id, f.plan_quote, f.must_fix, "
+        "f.locator, f.reason, f.status "
+        "FROM plan_findings f JOIN plan_reviews r ON r.id=f.review_id "
         "WHERE r.plan_repo_root=? AND r.plan_rel_path=? AND r.plan_part=? ORDER BY f.id ASC",
         (target["plan_repo_root"], target["plan_rel_path"], int(target["plan_part"])),
     ).fetchall()
+    views = [pl.FindingView.from_row(dict(row)) for row in rows]
+    matched_ids = pl.same_problem_ids(views, int(target["id"]))
     for row in rows:
         is_target = int(row["id"]) == int(target["id"])
-        if not is_target and not plan_text.same_place(row["locator"], target["locator"]):
+        if not is_target and int(row["id"]) not in matched_ids:
             continue
         undecided = str(row["status"]) in (ps.FINDING_STATUS_OPEN, ps.FINDING_STATUS_TO_USER)
         new_status = status if (is_target or undecided) else str(row["status"])

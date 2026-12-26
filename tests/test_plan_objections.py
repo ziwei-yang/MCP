@@ -898,6 +898,246 @@ def test_non_must_fix_p2_and_violation_objections_go_to_user_without_blocking(en
     d1 = env.decide(int(f_viol["id"]), uq.SIDE_AUTHOR, quote="第 60 条这一处不算违反。")
     d2 = env.decide(int(f_p2["id"]), uq.SIDE_REVIEWER, quote="这条 P2 审核说得对，记着顺手改。")
     assert d1.outcome == uq.OUTCOME_DECIDED and d2.outcome == uq.OUTCOME_DECIDED
+    assert "审核对" in d2.reason and "这一条要改" not in d2.reason
     assert env.finding(int(f_viol["id"]))["status"] == ps.FINDING_STATUS_SETTLED
     assert env.finding(int(f_p2["id"]))["status"] == ps.FINDING_STATUS_OPEN
     assert ptr.judge_review(env.svc, int(first["id"])).passed is True
+
+
+def test_same_quote_p2_decision_and_waive_do_not_settle_p1_f21_f37(env: Env) -> None:
+    """线上真实组合 F21（P2）与 F37（P1）：同小节引文有包含关系，定或放行 P2 不拦也不标掉 P1。"""
+    short_q = "规则和给人看的说明里不写具体模型名"
+    long_q = f"哪些模型参加审核由派活的程序管，{short_q}，本条顶替旧名单口径。"
+    env.write(_plan_text(purpose=(long_q, S_OTHER)))
+
+    f21_item = {
+        "level": "P2",
+        "plan_quotes": [short_q],
+        "what": "第 1 部分正文原因 3 点了具体模型名，和这一句字面相撞",
+        "trigger": "",
+        "effect": "措辞与快照略不一致",
+    }
+    f37_item = _p1(long_q, what="快照里 P20、P30 仍保留旧名单口径，与本句直接冲突")
+
+    first = env.submit(f1={"findings": [f21_item]}, f2={"findings": [f37_item]})
+    assert env.row(first)["status"] == "not_converged"
+    f21 = env.one(first, source="forward1", kind="P2")
+    f37 = env.one(first, source="forward2", kind="P1")
+    assert pt.same_place(f21["locator"], f37["locator"])
+
+    # 先对 P2 提异议，不应拦住作者对同句 P1 另提异议；这里验证 P2 提异议期间 P1 未被挡。
+    obj_p2 = env.file(int(f21["id"]))
+    assert obj_p2["refused"] == []
+    obj_p1_probe = po._refusal(env.svc, po._load_finding(env.db, int(f37["id"])), PLAIN)
+    assert obj_p1_probe is None
+
+    # 使用者只判 F21「作者对」：F37 状态不变、照常挡通过。
+    done = env.decide(int(f21["id"]), uq.SIDE_AUTHOR, quote="F21 作者对，不用改。")
+    assert done.outcome == uq.OUTCOME_DECIDED
+    assert done.marked_finding_ids == (int(f21["id"]),)
+    assert env.finding(int(f21["id"]))["status"] == ps.FINDING_STATUS_SETTLED
+    assert env.finding(int(f37["id"]))["status"] == ps.FINDING_STATUS_OPEN
+    assert env.row(first)["status"] == "not_converged"
+
+    # 对 F21 做原话放行，同样不动 F37。
+    waived = uq.waive(env.db, env.qenv(), finding_id=int(f21["id"]), quote="F21 这条放行。")
+    assert waived.released is True
+    assert waived.marked_finding_ids == (int(f21["id"]),)
+    assert env.finding(int(f37["id"]))["status"] == ps.FINDING_STATUS_OPEN
+    assert env.row(first)["status"] == "not_converged"
+
+    # 下一轮再报 F37：不沿用 F21 的已定，照常挡通过。
+    second = env.submit(f2={"findings": [f37_item]})
+    assert env.row(second)["status"] == "not_converged"
+    f37_r2 = env.one(second, kind="P1")
+    assert env.verdict(second, int(f37_r2["id"])).row == pl.ROW_NEW_REPORT
+    assert env.finding(int(f37_r2["id"]))["status"] == ps.FINDING_STATUS_OPEN
+
+
+def test_same_lane_overlapping_p2_decision_does_not_settle_p1_f83_f79(env: Env) -> None:
+    """线上真实组合 F83（P2）与 F79（P1）：同一路同轮引文包含，只定 F83 时 F79 照常挡通过且第 2 部分门禁仍拦。"""
+    inner_q = "第51、307条还写着按数量递减和持平算看不出趋势的数法"
+    outer_q = f"冲突：旧程序还带着声明行检查；{inner_q}，照第2部分改。"
+    env.write(_plan_text(purpose=(outer_q, S_OTHER)))
+
+    f79_item = _p1(inner_q, what="逻辑步骤第 3 步仍保留旧的严格递减口径，与快照直接冲突")
+    f83_item = {
+        "level": "P2",
+        "plan_quotes": [outer_q],
+        "what": "冲突栏漏记了旧程序里还留着声明行检查和驳回禁重提",
+        "trigger": "",
+        "effect": "冲突栏记录略不全",
+    }
+
+    first = env.submit(f2={"findings": [f79_item, f83_item]})
+    assert env.row(first)["status"] == "not_converged"
+    f79 = env.one(first, kind="P1")
+    f83 = env.one(first, kind="P2")
+    assert pt.same_place(f79["locator"], f83["locator"])
+
+    # 作者只对 F83 提异议，使用者只判 F83 作者对：F79 不被连带标掉，本轮仍不收敛。
+    assert env.file(int(f83["id"]))["refused"] == []
+    done = env.decide(int(f83["id"]), uq.SIDE_AUTHOR, quote="F83 作者对，冲突栏这样写够了。")
+    assert done.outcome == uq.OUTCOME_DECIDED
+    assert done.marked_finding_ids == (int(f83["id"]),)
+    assert env.finding(int(f83["id"]))["status"] == ps.FINDING_STATUS_SETTLED
+    assert env.finding(int(f79["id"]))["status"] == ps.FINDING_STATUS_OPEN
+    assert env.row(first)["status"] == "not_converged"
+
+    # 下一轮再报 F79 照常按新问题挡通过。
+    second = env.submit(f2={"findings": [f79_item]})
+    assert env.row(second)["status"] == "not_converged"
+    assert env.verdict(second, int(env.one(second, kind="P1")["id"])).row == pl.ROW_NEW_REPORT
+
+
+def test_p1_and_p2_decisions_do_not_drop_impl_question_from_part2_checklist(env: Env) -> None:
+    """线上真实组合 P1（F79）与实现问题（F122）：定或放行 P1/P2，同句实现问题状态不变、仍留在第 2 部分核对清单。"""
+    inner_q = "第51、307条还写着按数量递减和持平算看不出趋势的数法"
+    outer_q = f"冲突：{inner_q}，照第2部分改。"
+    env.write(_plan_text(purpose=(outer_q, S_OTHER)))
+
+    p1_item = _p1(outer_q, what="逻辑步骤第 3 步与快照的收敛口径直接冲突")
+    iq_item = {
+        "level": "实现问题",
+        "plan_quotes": [inner_q],
+        "what": "第 2 部分需要写清程序怎么算条数以及算不出来时怎么比较",
+        "trigger": "",
+        "effect": "",
+    }
+    p2_item = {
+        "level": "P2",
+        "plan_quotes": [inner_q],
+        "what": "这一句措辞可以再精简一点",
+        "trigger": "",
+        "effect": "阅读略长",
+    }
+
+    first = env.submit(f1={"findings": [iq_item, p2_item]}, f2={"findings": [p1_item]})
+    assert env.row(first)["status"] == "not_converged"
+    f_p1 = env.one(first, kind="P1")
+    f_iq = env.one(first, kind="impl_question")
+    f_p2 = env.one(first, kind="P2")
+    assert pt.same_place(f_p1["locator"], f_iq["locator"])
+    assert pt.same_place(f_p2["locator"], f_iq["locator"])
+
+    # 对 P1 提异议不拦实现问题提异议；定 P1 作者对、放行 P2 后，实现问题仍保持 open 且留在核对清单。
+    assert env.file(int(f_p1["id"]))["refused"] == []
+    assert po._refusal(env.svc, po._load_finding(env.db, int(f_iq["id"])), PLAIN) is None
+
+    d_p1 = env.decide(int(f_p1["id"]), uq.SIDE_AUTHOR, quote="这条 P1 作者对。")
+    assert d_p1.marked_finding_ids == (int(f_p1["id"]),)
+    w_p2 = uq.waive(env.db, env.qenv(), finding_id=int(f_p2["id"]), quote="这条 P2 放行。")
+    assert w_p2.released is True and w_p2.marked_finding_ids == (int(f_p2["id"]),)
+
+    assert env.finding(int(f_iq["id"]))["status"] == ps.FINDING_STATUS_OPEN
+    checklist = ptr.impl_questions_for_plan(env.db, str(env.repo.resolve()), REL)
+    assert any(qid == f"Q{int(f_iq['id'])}" for qid, _text in checklist), checklist
+
+
+def test_same_issue_across_two_lanes_and_multi_quotes_settles_together(env: Env) -> None:
+    """两路把同一件事各报一遍、同一条意见拆出多处引文：定一条另一条跟着定；同句别的事不受影响。"""
+    q_step = "第 3 步括号里写着问题一轮比一轮少才算收敛。"
+    q_snap1 = "原则快照写明审第 2 部分不按问题个数递减数法。"
+    q_snap2 = "第51、307条还写着按数量递减和持平算看不出趋势的数法。"
+    q_p2 = f"冲突：旧程序留着声明行检查；{q_snap2}"
+    env.write(_plan_text(purpose=(q_step,), direction=(q_snap1, q_p2)))
+
+    f1_p1 = {
+        "level": "P1",
+        "plan_quotes": [q_step, q_snap1],
+        "what": "第 3 步按个数递减的写法和快照相反",
+        "trigger": "照第 3 步写规则会和快照矛盾",
+        "effect": "第 2 部分停审口径自相矛盾",
+    }
+    f2_p1 = {
+        "level": "P1",
+        "plan_quotes": [q_step, q_snap1, q_snap2],
+        "what": "逻辑步骤仍保留旧的严格递减口径，与快照冲突",
+        "trigger": "两处相反要求会让执行方不知听哪边",
+        "effect": "审第 2 部分提前停审",
+    }
+    f2_p2 = {
+        "level": "P2",
+        "plan_quotes": [q_p2],
+        "what": "冲突栏漏记了旧程序里的声明行检查",
+        "trigger": "",
+        "effect": "记录略不全",
+    }
+
+    first = env.submit(f1={"findings": [f1_p1]}, f2={"findings": [f2_p1, f2_p2]})
+    assert env.row(first)["status"] == "not_converged"
+    p1_rows = env.findings(first, kind="P1")
+    assert len(p1_rows) == 5
+    f1_rows = [r for r in p1_rows if r["source"] == "forward1"]
+    f2_rows = [r for r in p1_rows if r["source"] == "forward2"]
+    f_p2 = env.one(first, kind="P2")
+
+    # 对 forward1 的第一处引文提异议后：同条意见拆出的第二处引文与 forward2 报的同一件事都按「同一条意见」拒重提，
+    # 但同句上的 P2 仍可以独立提异议。
+    assert env.file(int(f1_rows[0]["id"]))["refused"] == []
+    dup_same_lane = env.file(int(f1_rows[1]["id"]))
+    assert dup_same_lane["filed"] == [] and "同一条意见" in dup_same_lane["refused"][0]["reason"]
+    dup_other_lane = env.file(int(f2_rows[0]["id"]))
+    assert dup_other_lane["filed"] == [] and "同一条意见" in dup_other_lane["refused"][0]["reason"]
+    assert po._refusal(env.svc, po._load_finding(env.db, int(f_p2["id"])), PLAIN) is None
+
+    # 使用者判 forward1 这条作者对：两路 5 行一并标成已定并重算通过；同句 P2 原封不动。
+    done = env.decide(int(f1_rows[0]["id"]), uq.SIDE_AUTHOR, quote="这一条我判作者对。")
+    assert done.outcome == uq.OUTCOME_DECIDED
+    assert set(done.marked_finding_ids) == {int(r["id"]) for r in p1_rows}
+    for r in p1_rows:
+        assert env.finding(int(r["id"]))["status"] == ps.FINDING_STATUS_SETTLED
+    assert env.finding(int(f_p2["id"]))["status"] == ps.FINDING_STATUS_OPEN
+    assert env.row(first)["status"] == "converged"
+
+    # 下一轮再报同一件事（哪怕带多处引文）：沿用已定直接通过。
+    second = env.submit(f2={"findings": [f2_p1]})
+    assert _passed(second), second["reason"]
+    for r in env.findings(second, kind="P1"):
+        assert env.verdict(second, int(r["id"])).row == pl.ROW_REQUOTED
+
+
+def test_same_lane_two_distinct_p1_on_overlapping_quote_do_not_settle_each_other(env: Env) -> None:
+    """同一路同轮在重叠引文上报两条理由不同的独立 P1：只定第一条，第二条不变、照常挡通过。"""
+    inner_q = "模型由派活程序排且规则里不写模型名"
+    outer_q = f"总口径：{inner_q}，同时保留旧名单例外。"
+    env.write(_plan_text(purpose=(outer_q, S_OTHER)))
+
+    p1_a = _p1(inner_q, what="模型名单口径前后相反")
+    p1_b = _p1(outer_q, what="Fable 例外是否保留未写清")
+
+    first = env.submit(f1={"findings": [p1_a, p1_b]})
+    assert env.row(first)["status"] == "not_converged"
+    p1_rows = env.findings(first, kind="P1")
+    assert len(p1_rows) == 2
+    fa, fb = p1_rows[0], p1_rows[1]
+    assert pt.same_place(fa["locator"], fb["locator"])
+
+    assert env.file(int(fa["id"]))["refused"] == []
+    assert po._refusal(env.svc, po._load_finding(env.db, int(fb["id"])), PLAIN) is None
+    done = env.decide(int(fa["id"]), uq.SIDE_AUTHOR, quote="第一条作者对，第二条另看。")
+    assert done.marked_finding_ids == (int(fa["id"]),)
+    assert env.finding(int(fa["id"]))["status"] == ps.FINDING_STATUS_SETTLED
+    assert env.finding(int(fb["id"]))["status"] == ps.FINDING_STATUS_OPEN
+    assert env.row(first)["status"] == "not_converged"
+
+
+def test_decide_reviewer_receipt_matches_must_fix(env: Env) -> None:
+    """判「审核对」的回执：必须改的写「审核对（这一条要改）」，不必改的只写「审核对」。"""
+    p2_item = {
+        "level": "P2",
+        "plan_quotes": [S_THIRD],
+        "what": "这一处表述可以再简洁一点",
+        "trigger": "",
+        "effect": "略长",
+    }
+    first = env.submit(adv={57: S_BAD}, f1={"findings": [p2_item]})
+    f_must = env.one(first, kind="violation")
+    f_p2 = env.one(first, kind="P2")
+    assert env.file(int(f_must["id"]), int(f_p2["id"]))["refused"] == []
+
+    r_must = env.decide(int(f_must["id"]), uq.SIDE_REVIEWER, quote="第 57 条审核对，改掉。")
+    r_p2 = env.decide(int(f_p2["id"]), uq.SIDE_REVIEWER, quote="这条 P2 审核对，随手改就行。")
+    assert "审核对（这一条要改）" in r_must.reason
+    assert "审核对" in r_p2.reason and "这一条要改" not in r_p2.reason
+    assert env.finding(int(f_p2["id"]))["status"] == ps.FINDING_STATUS_OPEN
