@@ -1324,3 +1324,338 @@ def test_cli_run_full_prints_complete_result(
     parsed = json.loads(out)
     assert parsed == res
     assert parsed["summary"]["conclusion"] == res["summary"]["conclusion"]
+
+
+# ---------------------------------------------------------------------------
+# T35b: Step detail dual-lane review (convergence, reply_task, impl_questions, mid-review edits)
+# ---------------------------------------------------------------------------
+
+_T35B_DUAL_MAIN_PLAN = (
+    "# 联合主计划\n\n"
+    "状态：第 1 部分已通过。\n\n"
+    "## 第 1 部分：目的、方向、逻辑步骤\n\n"
+    "### 逻辑步骤\n\n"
+    "1. 步骤一：建立解析层。输入：原始文本；输出：结构化结果。\n"
+    "2. 步骤二：接入落库层。输入：结构化结果；输出：库记录。\n\n"
+    "### 本计划原则快照（Principle Snapshot — AI 缓存，人可略过）\n\n"
+    "- **P1** 口径 ｜ 使用者原话：「一步一份细节，不要多做。」 ｜ 第 1 步。\n\n"
+    "<!-- plan-part1-end -->\n\n"
+    "## 第 2 部分\n\n"
+    "拆成独立步骤文件。\n\n"
+    "<!-- plan-body-end：这一行之前是送审的正文，之后的内容不算正文 -->\n"
+)
+
+
+def _setup_t35b_dual_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    lane_reply: dict[str, str],
+    on_prepare: Any = None,
+) -> tuple[BrokerService, Path, list[tuple[str, str]]]:
+    import sys
+    from agent_broker.adapters.base import LaunchPlan, ParsedTurnResult
+    from agent_broker.db import PLAN_GATE_ENABLED_FLAG_KEY, PLAN_GATE_REVIEW_SCHEME_FLAG_KEY
+    from agent_broker.proc import compute_cred_fingerprint
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump(_build_review_cfg(tmp_path), sort_keys=False), encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+    (tmp_path / "review_policy.yaml").write_text("fanout: 2\n", encoding="utf-8")
+    monkeypatch.delenv("AGENT_BROKER_REVIEW_POLICY", raising=False)
+
+    svc = BrokerService(config_path=cfg_path, state_dir=tmp_path / "state")
+    cfg_loaded, _ = svc.load_config()
+    now = time.time()
+    for aid, drv, sub in (
+        ("codex_acc01", "codex", "codex@example.com"),
+        ("minimax_acc01", "minimax", "minimax:abc@api.minimaxi.com"),
+    ):
+        sh = compute_subject_hash(sub)
+        sc = make_quota_scope_id(drv, sh, "default")
+        svc.db.commit_probe_snapshot(
+            cfg_loaded,
+            aid,
+            sub,
+            None,
+            probe_seq=1,
+            probe_started_at=now - 2,
+            snapshots=[
+                QuotaSnapshot(
+                    quota_scope_id=sc,
+                    driver=drv,
+                    bucket="default",
+                    windows={"7d": WindowUsage("7d", 10.0, now + 5 * 86400, required=True)},
+                    ordinary_usage_allowed=True,
+                    probe_started_at=now - 2,
+                    observed_at=now - 1,
+                    source="test",
+                )
+            ],
+            now=now,
+        )
+    monkeypatch.setattr(svc, "refresh_quotas", lambda *a, **kw: {"refreshed": [], "skipped": True})
+
+    with svc.db.immediate() as conn:
+        for key, value in (
+            (PLAN_GATE_ENABLED_FLAG_KEY, "1"),
+            (PLAN_GATE_REVIEW_SCHEME_FLAG_KEY, "triple"),
+        ):
+            conn.execute(
+                "INSERT OR REPLACE INTO runtime_flags(key, value, updated_at) VALUES (?, ?, ?)",
+                (key, value, now),
+            )
+
+    captured: list[tuple[str, str]] = []
+
+    class _MockAdapter:
+        def __init__(self, driver_id: str) -> None:
+            self.driver_id = driver_id
+            self.declared_buckets = frozenset({"default"})
+
+        def probe_quota(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        def prepare_pinned_execution(
+            self,
+            driver: Any,
+            account: Any,
+            worker: Any,
+            role_mode: Any,
+            workdir: Path,
+            prompt: str,
+            attempt_id: str,
+            pin_dir: Path,
+            *,
+            session_id: str | None = None,
+            repo_root: Path | None = None,
+        ) -> LaunchPlan:
+            captured.append((worker.worker_id, prompt))
+            if on_prepare is not None:
+                on_prepare(worker.worker_id, prompt)
+            payload = json.dumps({"reply": lane_reply[worker.worker_id]}, ensure_ascii=False)
+            env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": os.environ.get("PYTHONPATH", "")}
+            return LaunchPlan(
+                cmd=[sys.executable, "-c", f"import sys; sys.stdout.write({payload!r})"],
+                cwd=str(workdir),
+                env=env,
+                cred_paths=[],
+                expected_cred_fingerprint=compute_cred_fingerprint([]),
+                pinned_dir=str(pin_dir),
+            )
+
+        def parse_turn_output(
+            self,
+            stdout_text: str,
+            stderr_text: str,
+            exit_code: int,
+            expected_model: str,
+            extra_forbidden: tuple[str, ...] = (),
+            *,
+            is_code_review: bool = False,
+            allow_fable: bool = False,
+        ) -> ParsedTurnResult:
+            reply = json.loads(stdout_text)["reply"]
+            return ParsedTurnResult(
+                ok=True,
+                summary_text=reply[:4000],
+                session_id=None,
+                resolved_model=expected_model,
+                final_reply_text=reply,
+            )
+
+    svc.registry.register(_MockAdapter("codex"))
+    svc.registry.register(_MockAdapter("minimax"))
+
+    orig_popen = subprocess.Popen
+
+    class _InProcessChildRunner:
+        def __init__(self, cmd: list[str]) -> None:
+            self.pid = os.getpid()
+            child_tid = cmd[cmd.index("run") + 1]
+            wid = cmd[cmd.index("--worker") + 1]
+            svc.run_turn(child_tid, 1, worker=wid)
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def _dispatch_popen(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and "agent_broker.cli" in cmd and "run" in cmd:
+            return _InProcessChildRunner(cmd)
+        return orig_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr("agent_broker.runner.subprocess.Popen", _dispatch_popen)
+    return svc, repo, captured
+
+
+def _seed_main_plan_part1_passed(
+    svc: BrokerService,
+    repo: Path,
+    main_rel: str,
+    main_path: Path,
+    *,
+    impl_question: str | None = None,
+) -> None:
+    from agent_broker import plan_text
+
+    now = time.time()
+    repo_root = str(repo.resolve())
+    p1_sha = plan_text.part1_sha256(main_path.read_bytes())
+    norm_sha = plan_text.body_norm_sha256(main_path.read_bytes())
+    with svc.db.immediate() as conn:
+        conn.execute(
+            "INSERT INTO tasks(task_id, role, mode, repo_root, workdir, target_branch, base_oid, created_at, updated_at) "
+            "VALUES ('t-main-p1', 'plan_review', 'read_only', ?, ?, 'main', 'abc', ?, ?)",
+            (repo_root, repo_root, now, now),
+        )
+        conn.execute(
+            "INSERT INTO turns(task_id, turn_id, prompt, status, created_at) VALUES ('t-main-p1', 1, 'p1', 'completed', ?)",
+            (now,),
+        )
+        cur = conn.execute(
+            "INSERT INTO plan_reviews(review_task_id, review_turn_id, plan_repo_root, plan_rel_path, plan_part, "
+            "submitted_path, submitted_body_sha256, submitted_has_marker, scheme, status, converged, "
+            "part1_sha256, body_norm_sha256, created_at, completed_at) "
+            "VALUES ('t-main-p1', 1, ?, ?, 1, ?, 'p1raw', 1, 'triple', 'converged', 1, ?, ?, ?, ?)",
+            (repo_root, main_rel, str(main_path.resolve()), p1_sha, norm_sha, now, now),
+        )
+        if impl_question is not None:
+            conn.execute(
+                "INSERT INTO plan_findings(review_id, source, kind, reason, must_fix, locator, status, created_at) "
+                "VALUES (?, 'forward1', 'impl_question', ?, 0, 'impl:q1', 'open', ?)",
+                (int(cur.lastrowid), impl_question, now),
+            )
+
+
+def test_t35b_dual_step_detail_review_converges_with_impl_questions_and_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Single-step dual review passes main plan impl_questions to both lanes, checks 多做=没有, and converges via reply_task."""
+    from agent_broker import plan_text
+    from agent_broker.plan_review import PLAN_BODY_END_MARKER, is_plan_review_converged
+
+    ok_p2 = "Step looks clean.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用 多做=没有"
+    overdo_yes = "Step added extra guard.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用 多做=有"
+    lane_reply = {"codex_acc01": ok_p2, "minimax_acc01": overdo_yes}
+    svc, repo, captured = _setup_t35b_dual_env(tmp_path, monkeypatch, lane_reply=lane_reply)
+
+    main_rel = "wip/t35b_dual/plan.md"
+    step_rel = "wip/t35b_dual/plan_steps/s1.md"
+    main_path = repo / main_rel
+    main_path.parent.mkdir(parents=True, exist_ok=True)
+    main_path.write_text(_T35B_DUAL_MAIN_PLAN, encoding="utf-8")
+    _seed_main_plan_part1_passed(
+        svc, repo, main_rel, main_path, impl_question="确认解析失败时的错误提示是否包含正确写法"
+    )
+
+    step_path = repo / step_rel
+    step_path.parent.mkdir(parents=True, exist_ok=True)
+    step_path.write_text(
+        f"主计划：{main_rel}\n逻辑步骤：1\n\n## 步骤一细节\n\n完成解析层。\n{PLAN_BODY_END_MARKER}\n",
+        encoding="utf-8",
+    )
+
+    t = svc.create_task(
+        role="plan_review",
+        prompt="审步骤一细节",
+        workdir=str(repo),
+        plan_path=step_rel,
+        plan_part=2,
+    )
+    tid = t["task_id"]
+    assert t.get("plan_precheck", {}).get("ok") is True
+
+    # Turn 1: both lanes get single-step scope + main plan impl_question; 多做=有 blocks convergence
+    res1 = svc.run_turn(tid, 1)
+    assert res1["status"] == "completed"
+    assert len(captured) == 2
+    for _w, p in captured:
+        assert "只审本步" in p
+        assert main_rel in p
+        assert "原则快照" in p
+        assert "多做=<有|没有>" in p
+        assert "确认解析失败时的错误提示是否包含正确写法" in p
+    pr1 = svc.db.get_plan_review(tid, 1)
+    assert pr1 is not None and pr1["status"] == "not_converged" and not is_plan_review_converged(pr1)
+    assert "多做=有" in str(pr1["reason"])
+
+    # Turn 2 (reply_task): author updates step file, both lanes reply 多做=没有 -> converged
+    step_path.write_text(
+        f"主计划：{main_rel}\n逻辑步骤：1\n\n## 步骤一细节\n\n去掉多余检查，只做解析层。\n{PLAN_BODY_END_MARKER}\n",
+        encoding="utf-8",
+    )
+    lane_reply["minimax_acc01"] = ok_p2
+    svc.reply_task(tid, expected_turn_id=1, prompt="已去掉多做项，请复审")
+    res2 = svc.run_turn(tid, 2)
+    assert res2["status"] == "completed"
+    pr2 = svc.db.get_plan_review(tid, 2)
+    assert pr2 is not None and pr2["status"] == "converged" and is_plan_review_converged(pr2)
+    assert pr2["part1_sha256"] == plan_text.logical_step_sha256(main_path.read_text(encoding="utf-8"), "1")
+    lanes = res2["summary"]["plan_review"]["lanes"]
+    assert len(lanes) == 2 and all(ln.get("overdo") == "没有" for ln in lanes)
+
+
+def test_t35b_dual_step_detail_mid_review_edits_not_converged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Editing either step detail raw body or main plan's logical step during dual review settles as not_converged."""
+    from agent_broker.plan_review import PLAN_BODY_END_MARKER, is_plan_review_converged
+
+    ok_p2 = "All clear.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用 多做=没有"
+    lane_reply = {"codex_acc01": ok_p2, "minimax_acc01": ok_p2}
+    edit_action: dict[str, Any] = {"fn": None}
+
+    def _on_prepare(worker_id: str, _prompt: str) -> None:
+        if worker_id == "codex_acc01" and edit_action["fn"] is not None:
+            fn = edit_action["fn"]
+            edit_action["fn"] = None
+            fn()
+
+    svc, repo, _captured = _setup_t35b_dual_env(
+        tmp_path, monkeypatch, lane_reply=lane_reply, on_prepare=_on_prepare
+    )
+
+    main_rel = "wip/t35b_mid/plan.md"
+    step_rel = "wip/t35b_mid/plan_steps/s1.md"
+    main_path = repo / main_rel
+    main_path.parent.mkdir(parents=True, exist_ok=True)
+    main_path.write_text(_T35B_DUAL_MAIN_PLAN, encoding="utf-8")
+    _seed_main_plan_part1_passed(svc, repo, main_rel, main_path)
+
+    step_path = repo / step_rel
+    step_path.parent.mkdir(parents=True, exist_ok=True)
+    step_v1 = f"主计划：{main_rel}\n逻辑步骤：1\n\n## 步骤一细节\n\n初版。\n{PLAN_BODY_END_MARKER}\n"
+    step_path.write_text(step_v1, encoding="utf-8")
+
+    # Case A: step detail raw body modified mid-review -> not_converged
+    t1 = svc.create_task(role="plan_review", prompt="审步骤一", workdir=str(repo), plan_path=step_rel, plan_part=2)
+    edit_action["fn"] = lambda: step_path.write_text(step_v1.replace("初版", "审中改了"), encoding="utf-8")
+    r1 = svc.run_turn(t1["task_id"], 1)
+    assert r1["status"] == "completed"
+    pr1 = svc.db.get_plan_review(t1["task_id"], 1)
+    assert pr1 is not None and pr1["status"] == "not_converged" and not is_plan_review_converged(pr1)
+    assert "Plan body changed during review" in str(pr1["reason"])
+
+    # Case B: main plan's logical step 1 modified mid-review -> not_converged
+    step_path.write_text(step_v1, encoding="utf-8")
+    t2 = svc.create_task(role="plan_review", prompt="再审步骤一", workdir=str(repo), plan_path=step_rel, plan_part=2)
+    edit_action["fn"] = lambda: main_path.write_text(
+        _T35B_DUAL_MAIN_PLAN.replace("建立解析层", "审中改了主计划步骤一"), encoding="utf-8"
+    )
+    r2 = svc.run_turn(t2["task_id"], 1)
+    assert r2["status"] == "completed"
+    pr2 = svc.db.get_plan_review(t2["task_id"], 1)
+    assert pr2 is not None and pr2["status"] == "not_converged" and not is_plan_review_converged(pr2)
+    assert "changed during review" in str(pr2["reason"])

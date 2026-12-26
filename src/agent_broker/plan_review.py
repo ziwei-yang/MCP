@@ -138,6 +138,21 @@ class PlanReviewBinding:
         }
 
 
+class StepDetailError(ValueError):
+    """单步细节文件头非法、主计划路径无效、找不到唯一逻辑步骤，或把单步文件送审第 1 部分。"""
+
+
+@dataclass(frozen=True)
+class StepDetailBinding:
+    """解析单步细节文件两行头并核对主计划后得到的归属信息与步骤指纹（T35b）。"""
+
+    main_plan_repo_root: str
+    main_plan_rel_path: str
+    main_plan_path: str
+    step_id: str
+    step_sha256: str
+
+
 def validate_plan_part(plan_part: Any) -> int:
     """Validate that ``plan_part`` is strictly integer 1 or 2 (rejecting bools/other types)."""
     if isinstance(plan_part, bool) or not isinstance(plan_part, int) or plan_part not in VALID_PLAN_PARTS:
@@ -311,6 +326,74 @@ def compute_plan_body_fingerprint(path: Path) -> PlanBodyFingerprint:
     )
 
 
+def resolve_step_detail(
+    path: Path,
+    *,
+    plan_repo_root: str,
+    plan_part: int | None = None,
+) -> StepDetailBinding | None:
+    """识别并核对单步细节文件的两行头及主计划对应逻辑步骤。
+
+    - 无两行头（整份计划）或文件不可读/非 UTF-8 时返回 ``None``（留给原有整份路径处理）。
+    - 两行头非法、单步文件传 ``plan_part=1``、主计划路径无效、或主计划第 1 部分「逻辑步骤」节
+      找不到唯一对应步骤时抛 ``StepDetailError``（附带正确写法说明）。
+    """
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    try:
+        header = plan_text.parse_step_detail_header(text)
+    except plan_text.StepDetailHeaderError as exc:
+        raise StepDetailError(str(exc)) from exc
+    if header is None:
+        return None
+
+    if plan_part is not None and int(plan_part) == 1:
+        raise StepDetailError(
+            f"单步细节文件不能送审第 1 部分（plan_part=1），请改传 plan_part=2（或 `审核部分：2`）；"
+            f"审第 1 部分请传主计划路径 `{header.main_plan_rel_path}`。{plan_text.STEP_DETAIL_HEADER_USAGE_ZH}"
+        )
+
+    base_root = Path(plan_repo_root).resolve()
+    try:
+        main_ident = resolve_plan_identity(header.main_plan_rel_path, base_repo_root=base_root)
+    except BrokerDBError as exc:
+        raise StepDetailError(
+            f"单步细节文件的 `主计划：{header.main_plan_rel_path}` 无效：{exc.message} "
+            f"{plan_text.STEP_DETAIL_HEADER_USAGE_ZH}"
+        ) from exc
+
+    if main_ident.plan_repo_root != str(base_root):
+        raise StepDetailError(
+            f"单步细节文件的 `主计划：{header.main_plan_rel_path}` 不在本仓根目录 {base_root} 内。"
+            f"{plan_text.STEP_DETAIL_HEADER_USAGE_ZH}"
+        )
+
+    main_path = Path(main_ident.submitted_path)
+    try:
+        main_text = main_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise StepDetailError(
+            f"无法读取主计划文件 `{main_ident.plan_rel_path}`：{exc}。{plan_text.STEP_DETAIL_HEADER_USAGE_ZH}"
+        ) from exc
+
+    step_sha = plan_text.logical_step_sha256(main_text, header.step_id)
+    if step_sha is None:
+        raise StepDetailError(
+            f"在主计划 `{main_ident.plan_rel_path}` 第 1 部分「逻辑步骤」节找不到唯一对应的步骤 "
+            f"`{header.step_id}`。{plan_text.STEP_DETAIL_HEADER_USAGE_ZH}"
+        )
+
+    return StepDetailBinding(
+        main_plan_repo_root=main_ident.plan_repo_root,
+        main_plan_rel_path=main_ident.plan_rel_path,
+        main_plan_path=main_ident.submitted_path,
+        step_id=header.step_id,
+        step_sha256=step_sha,
+    )
+
+
 def build_plan_review_binding(
     raw_path: str,
     plan_part: Any,
@@ -320,8 +403,15 @@ def build_plan_review_binding(
     """Validate ``plan_part``, canonicalize ``raw_path``, and snapshot the body fingerprint."""
     part = validate_plan_part(plan_part)
     ident = resolve_plan_identity(raw_path, base_repo_root=base_repo_root)
-    fp = compute_plan_body_fingerprint(Path(ident.submitted_path))
-    part1_sha256, body_norm_sha256 = fingerprints_to_store(Path(ident.submitted_path))
+    submitted = Path(ident.submitted_path)
+    fp = compute_plan_body_fingerprint(submitted)
+    try:
+        step_detail = resolve_step_detail(submitted, plan_repo_root=ident.plan_repo_root, plan_part=part)
+    except StepDetailError as exc:
+        raise BrokerDBError(ErrorCode.CONFIG_ERROR, str(exc)) from exc
+    part1_sha256, body_norm_sha256 = fingerprints_to_store(submitted)
+    if step_detail is not None:
+        part1_sha256 = step_detail.step_sha256
     return PlanReviewBinding(
         plan_repo_root=ident.plan_repo_root,
         plan_rel_path=ident.plan_rel_path,
@@ -570,6 +660,9 @@ def evaluate_plan_review_round(
     submitted_body_sha256: str,
     submitted_has_marker: bool,
     turn_status: AttemptStatus,
+    plan_repo_root: str | None = None,
+    plan_part: int | None = None,
+    submitted_part1_sha256: str | None = None,
 ) -> PlanReviewSettlement:
     """Evaluate convergence for a completed/failed/cancelled plan review turn.
 
@@ -645,6 +738,42 @@ def evaluate_plan_review_round(
             lanes=lane_tuple,
         )
 
+    if plan_repo_root is not None:
+        try:
+            step_detail = resolve_step_detail(
+                submitted_path,
+                plan_repo_root=plan_repo_root,
+                plan_part=plan_part,
+            )
+        except StepDetailError as exc:
+            return PlanReviewSettlement(
+                review_mode=review_mode,
+                single_lane_reason=single_lane_reason,
+                status="not_converged",
+                converged=False,
+                reason=f"Step detail target invalid at review completion: {exc}",
+                completed_body_sha256=completed_sha,
+                completed_has_marker=completed_has_marker,
+                lanes=lane_tuple,
+            )
+        if step_detail is not None:
+            if not submitted_part1_sha256 or step_detail.step_sha256 != str(submitted_part1_sha256):
+                return PlanReviewSettlement(
+                    review_mode=review_mode,
+                    single_lane_reason=single_lane_reason,
+                    status="not_converged",
+                    converged=False,
+                    reason=(
+                        f"Main plan logical step `{step_detail.step_id}` in `{step_detail.main_plan_rel_path}` "
+                        f"changed during review "
+                        f"(submitted={str(submitted_part1_sha256 or 'n/a')[:12]}, "
+                        f"completed={step_detail.step_sha256[:12]})"
+                    ),
+                    completed_body_sha256=completed_sha,
+                    completed_has_marker=completed_has_marker,
+                    lanes=lane_tuple,
+                )
+
     expected_lanes = 2 if review_mode == "dual" else 1
     lane_problems: list[str] = []
     if len(lane_tuple) != expected_lanes:
@@ -711,6 +840,7 @@ def build_plan_review_prompt_section(
     plan_part: int,
     *,
     impl_questions: Sequence[tuple[str, str]] = (),
+    step_detail: StepDetailBinding | None = None,
 ) -> str:
     """Build the mandatory plan-review target, mandatory questions, and standalone result line instructions.
 
@@ -718,12 +848,22 @@ def build_plan_review_prompt_section(
     Part 2 adds the fixed third mandatory check (``多做`` — checking whether Part 2 or the
     program it describes does more than the user's words quoted in the Principle Snapshot; P34).
     ``impl_questions`` (id, text) are the questions Part 1 left for Part 2.
+    ``step_detail`` narrows a Part 2 review to a single logical step file referencing its main plan.
     """
     if int(plan_part) == 2:
+        step_scope = ""
+        if step_detail is not None:
+            step_scope = (
+                f"- **单步细节审核范围（只审本步）**：\n"
+                f"  - **主计划文件**：`{step_detail.main_plan_path}`（相对路径：`{step_detail.main_plan_rel_path}`）\n"
+                f"  - **逻辑步骤**：`{step_detail.step_id}`\n"
+                f"  - **审核准绳**：本次只审本步细节文件，不要求审其他步骤；请以主计划第 1 部分对应逻辑步骤 `{step_detail.step_id}`（及其输入输出）和原则快照为准绳，核对本步细节与输入输出衔接。\n"
+            )
         section = (
             f"### Plan Review Target & Mandatory Result Format\n"
             f"- **Plan file to review**: `{submitted_path}`\n"
-            f"- **Plan part being reviewed**: 第 {plan_part} 部分 (`plan_part={plan_part}`)\n\n"
+            f"- **Plan part being reviewed**: 第 {plan_part} 部分 (`plan_part={plan_part}`)\n"
+            f"{step_scope}\n"
             f"**三条必答项（独立于 P0/P1 举证要求，无需举证生产触发链）**：\n"
             f"1. **同类问题**：计划有没有交代同类问题在别处会不会出现？（答 `有` / `没有` / `不适用`；答 `没有` 本轮不算收敛）\n"
             f"2. **根源消灭**：计划有没有交代这个问题能不能从根源消灭？审问题修复/排障类计划时，须先核对第 1 部分「原因验证与逻辑推演」一节及推演是否成立，缺这一节或推演站不住脚同样答 `没有`。（答 `有` / `没有` / `不适用`；答 `没有` 本轮不算收敛）\n"

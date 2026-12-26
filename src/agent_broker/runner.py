@@ -65,6 +65,7 @@ from agent_broker.plan_review import (
     PlanReviewBinding,
     PlanReviewSettlement,
     REVIEW_SCHEME_TRIPLE,
+    StepDetailError,
     build_plan_review_binding,
     build_plan_review_prompt_section,
     compute_plan_body_fingerprint,
@@ -72,6 +73,7 @@ from agent_broker.plan_review import (
     fingerprints_to_store,
     parse_plan_review_result_line,
     parse_review_prompt_declaration,
+    resolve_step_detail,
     scheme_for_plan,
     validate_plan_part,
 )
@@ -1363,7 +1365,32 @@ class BrokerService:
                         completed_at=now,
                     )
                     return row, None
+                try:
+                    step_detail = resolve_step_detail(
+                        Path(decl.identity.submitted_path),
+                        plan_repo_root=decl.identity.plan_repo_root,
+                        plan_part=int(decl.plan_part),
+                    )
+                except StepDetailError as exc:
+                    row = self.db.insert_plan_review_if_absent(
+                        task_id=task_id,
+                        turn_id=turn_id,
+                        plan_repo_root=decl.identity.plan_repo_root,
+                        plan_rel_path=decl.identity.plan_rel_path,
+                        plan_part=int(decl.plan_part),
+                        submitted_path=decl.identity.submitted_path,
+                        submitted_body_sha256=fp.sha256,
+                        submitted_has_marker=fp.has_marker,
+                        status="invalid_declaration",
+                        converged=False,
+                        reason=str(exc),
+                        now=now,
+                        completed_at=now,
+                    )
+                    return row, None
                 part1_sha256, body_norm_sha256 = fingerprints_to_store(Path(decl.identity.submitted_path))
+                if step_detail is not None:
+                    part1_sha256 = step_detail.step_sha256
                 row = self.db.insert_plan_review_if_absent(
                     task_id=task_id,
                     turn_id=turn_id,
@@ -1427,7 +1454,33 @@ class BrokerService:
             )
             return row, None
 
+        try:
+            step_detail = resolve_step_detail(
+                Path(sub_path),
+                plan_repo_root=str(prev_pr["plan_repo_root"]),
+                plan_part=int(prev_pr["plan_part"]),
+            )
+        except StepDetailError as exc:
+            row = self.db.insert_plan_review_if_absent(
+                task_id=task_id,
+                turn_id=turn_id,
+                plan_repo_root=str(prev_pr["plan_repo_root"]),
+                plan_rel_path=str(prev_pr["plan_rel_path"]),
+                plan_part=int(prev_pr["plan_part"]),
+                submitted_path=sub_path,
+                submitted_body_sha256=fp.sha256,
+                submitted_has_marker=fp.has_marker,
+                status="invalid_declaration",
+                converged=False,
+                reason=str(exc),
+                now=now,
+                completed_at=now,
+            )
+            return row, None
+
         part1_sha256, body_norm_sha256 = fingerprints_to_store(Path(sub_path))
+        if step_detail is not None:
+            part1_sha256 = step_detail.step_sha256
         row = self.db.insert_plan_review_if_absent(
             task_id=task_id,
             turn_id=turn_id,
@@ -1456,17 +1509,33 @@ class BrokerService:
         if pr is None or str(pr.get("status") or "") != "pending":
             return None
         root, rel, part = str(pr["plan_repo_root"]), str(pr["plan_rel_path"]), int(pr["plan_part"])
+        step_detail = None
         impl_questions: list[tuple[str, str]] = []
         if part == 2:
+            try:
+                step_detail = resolve_step_detail(
+                    Path(str(pr["submitted_path"])),
+                    plan_repo_root=root,
+                    plan_part=part,
+                )
+            except StepDetailError:
+                step_detail = None
+            q_root = step_detail.main_plan_repo_root if step_detail is not None else root
+            q_rel = step_detail.main_plan_rel_path if step_detail is not None else rel
             with self.db.readonly() as conn:
-                triple_on = scheme_for_plan(conn, root, rel, 1) == REVIEW_SCHEME_TRIPLE
+                triple_on = scheme_for_plan(conn, q_root, q_rel, 1) == REVIEW_SCHEME_TRIPLE
             if triple_on:
                 # 第 1 部分各轮记下的实现问题，交给审第 2 部分的两路逐条核对（计划 4.8）；
                 # 开关关着时不读新表，任务书和从前一样。
                 from agent_broker.plan_triple import impl_questions_for_plan
 
-                impl_questions = impl_questions_for_plan(self.db, root, rel)
-        return build_plan_review_prompt_section(str(pr["submitted_path"]), part, impl_questions=impl_questions)
+                impl_questions = impl_questions_for_plan(self.db, q_root, q_rel)
+        return build_plan_review_prompt_section(
+            str(pr["submitted_path"]),
+            part,
+            impl_questions=impl_questions,
+            step_detail=step_detail,
+        )
 
     def _get_prior_turn_session_context(self, task_id: str, turn_id: int) -> dict[str, Any] | None:
         """Return turn ``turn_id - 1``'s persisted ``summary_json["session_context"]`` (best-effort)."""
@@ -1909,6 +1978,9 @@ class BrokerService:
                     submitted_body_sha256=str(parent_pr["submitted_body_sha256"]),
                     submitted_has_marker=bool(parent_pr["submitted_has_marker"]),
                     turn_status=final_status,
+                    plan_repo_root=str(parent_pr["plan_repo_root"]),
+                    plan_part=int(parent_pr["plan_part"]),
+                    submitted_part1_sha256=parent_pr.get("part1_sha256"),
                 )
                 summary_obj["plan_review"] = plan_settlement.to_summary_dict()
             elif pr_status in ("invalid_declaration", "plan_file_missing"):
@@ -2536,6 +2608,9 @@ class BrokerService:
                                 submitted_body_sha256=str(cur_pr["submitted_body_sha256"]),
                                 submitted_has_marker=bool(cur_pr["submitted_has_marker"]),
                                 turn_status=final_status,
+                                plan_repo_root=str(cur_pr["plan_repo_root"]),
+                                plan_part=int(cur_pr["plan_part"]),
+                                submitted_part1_sha256=cur_pr.get("part1_sha256"),
                             )
                             if (
                                 str(cur_pr.get("scheme") or "") == REVIEW_SCHEME_TRIPLE

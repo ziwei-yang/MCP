@@ -1303,3 +1303,222 @@ def test_precheck_code_block_waiver_requires_exact_full_text(tmp_path: Path) -> 
     pr4 = _insert_review(db, repo_root=repo_root, part=1, submitted_path=str(plan))
     res4 = _gate(db, pr4)
     assert res4.ok is False and res4.status == "precheck_rejected"
+
+
+# ---------------------------------------------------------------------------
+# T35b: 单步细节文件送审入口检查
+# ---------------------------------------------------------------------------
+
+_T35B_MAIN_TEXT = (
+    "# 主计划\n\n"
+    "状态：第 1 部分已通过。\n\n"
+    "## 第 1 部分：目的、方向、逻辑步骤\n\n"
+    "### 逻辑步骤\n\n"
+    "1. 步骤一：解析请求。输入：原文；输出：结构化对象。\n"
+    "2. 步骤二：保存结果。输入：结构化对象；输出：状态。\n\n"
+    "### 本计划原则快照（Principle Snapshot — AI 缓存，人可略过）\n\n"
+    "- **P1** 口径 ｜ 原话：「按步拆分。」 ｜ 第 1 步。\n\n"
+    "<!-- plan-part1-end -->\n\n"
+    "## 第 2 部分\n\n"
+    "按步骤拆分。\n\n"
+    "<!-- plan-body-end：这一行之前是送审的正文，之后的内容不算正文 -->\n"
+)
+
+
+def _insert_review_for_rel(
+    db: BrokerDB,
+    *,
+    repo_root: str,
+    rel_path: str,
+    part: int,
+    status: str = "pending",
+    converged: int = 0,
+    part1_sha256: str | None = None,
+    body_norm_sha256: str | None = None,
+    scheme: str = "triple",
+    created_at: float | None = None,
+    submitted_path: str | None = None,
+) -> dict[str, Any]:
+    ts = created_at if created_at is not None else time.time()
+    tid = f"t-step-{next(_SEQ):04d}"
+    path = submitted_path if submitted_path is not None else f"{repo_root}/{rel_path}"
+    with db.immediate() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO tasks(task_id, role, mode, repo_root, workdir, target_branch,"
+            " base_oid, created_at, updated_at) VALUES (?, 'plan_review', 'read_only', ?, ?, 'main',"
+            " 'abc', ?, ?)",
+            (tid, repo_root, repo_root, ts, ts),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO turns(task_id, turn_id, prompt, status, created_at)"
+            " VALUES (?, 1, 'p', 'queued', ?)",
+            (tid, ts),
+        )
+        conn.execute(
+            "INSERT INTO plan_reviews(review_task_id, review_turn_id, plan_repo_root, plan_rel_path,"
+            " plan_part, submitted_path, submitted_body_sha256, submitted_has_marker, scheme, status,"
+            " converged, part1_sha256, body_norm_sha256, created_at)"
+            " VALUES (?, 1, ?, ?, ?, ?, 'deadbeef', 1, ?, ?, ?, ?, ?, ?)",
+            (tid, repo_root, rel_path, part, path, scheme, status, converged, part1_sha256, body_norm_sha256, ts),
+        )
+        row = conn.execute(
+            "SELECT * FROM plan_reviews WHERE review_task_id=? AND review_turn_id=1", (tid,)
+        ).fetchone()
+    assert row is not None
+    return dict(row)
+
+
+def _write_step_file(repo: Path, rel: str, content: str) -> Path:
+    path = repo / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def test_t35b_step_detail_gate_checks_main_plan_part1_status_and_changes(tmp_path: Path) -> None:
+    """单步文件送审第 2 部分改查主计划第 1 部分状态：未过或改过退回 part1_not_passed，通过则放行。"""
+    db = BrokerDB(tmp_path / "state.db")
+    _enable_new_review(db)
+    repo = _init_git_repo(tmp_path / "repo")
+    repo_root = str(repo.resolve())
+
+    main_rel = "wip/demo/plan.md"
+    step_rel = "wip/demo/plan_steps/s1.md"
+    main_path = _write_step_file(repo, main_rel, _T35B_MAIN_TEXT)
+    step_path = _write_step_file(
+        repo,
+        step_rel,
+        f"主计划：{main_rel}\n逻辑步骤：1\n\n步骤一细节。\n{pt.PLAN_BODY_END_MARKER}\n",
+    )
+
+    # 1) 主计划第 1 部分未审过 -> part1_not_passed
+    pr1 = _insert_review_for_rel(db, repo_root=repo_root, rel_path=step_rel, part=2, scheme="legacy", submitted_path=str(step_path))
+    res1 = _gate(db, pr1)
+    assert res1.ok is False and res1.status == ps.GATE_STATUS_PART1_NOT_PASSED
+    assert main_rel in res1.reason
+
+    # 2) 主计划第 1 部分没通过 -> part1_not_passed
+    p1_sha = pt.part1_sha256(main_path.read_bytes())
+    _insert_review_for_rel(
+        db,
+        repo_root=repo_root,
+        rel_path=main_rel,
+        part=1,
+        status="not_converged",
+        converged=0,
+        part1_sha256=p1_sha,
+        scheme="triple",
+        submitted_path=str(main_path),
+    )
+    pr2 = _insert_review_for_rel(db, repo_root=repo_root, rel_path=step_rel, part=2, scheme="legacy", submitted_path=str(step_path))
+    res2 = _gate(db, pr2)
+    assert res2.ok is False and res2.status == ps.GATE_STATUS_PART1_NOT_PASSED
+
+    # 3) 主计划第 1 部分通过 -> 放行
+    _insert_review_for_rel(
+        db,
+        repo_root=repo_root,
+        rel_path=main_rel,
+        part=1,
+        status="converged",
+        converged=1,
+        part1_sha256=p1_sha,
+        scheme="triple",
+        submitted_path=str(main_path),
+    )
+    pr3 = _insert_review_for_rel(db, repo_root=repo_root, rel_path=step_rel, part=2, scheme="legacy", submitted_path=str(step_path))
+    res3 = _gate(db, pr3)
+    assert res3.ok is True and res3.applied is True
+
+    # 4) 主计划第 1 部分通过后被修改 -> part1_not_passed
+    main_path.write_text(_T35B_MAIN_TEXT.replace("解析请求", "改过请求"), encoding="utf-8")
+    pr4 = _insert_review_for_rel(db, repo_root=repo_root, rel_path=step_rel, part=2, scheme="legacy", submitted_path=str(step_path))
+    res4 = _gate(db, pr4)
+    assert res4.ok is False and res4.status == ps.GATE_STATUS_PART1_NOT_PASSED
+    assert "改过" in res4.reason
+
+
+def test_t35b_step_detail_gate_allows_pre_enable_in_flight_main_plan(tmp_path: Path) -> None:
+    """启用前已在途的旧主计划，其单步细节文件送审第 2 部分照旧放行。"""
+    db = BrokerDB(tmp_path / "state.db")
+    repo = _init_git_repo(tmp_path / "repo")
+    repo_root = str(repo.resolve())
+
+    main_rel = "wip/old/plan.md"
+    step_rel = "wip/old/plan_steps/s1.md"
+    main_path = _write_step_file(repo, main_rel, _T35B_MAIN_TEXT)
+    step_path = _write_step_file(
+        repo,
+        step_rel,
+        f"主计划：{main_rel}\n逻辑步骤：1\n\n步骤一细节。\n{pt.PLAN_BODY_END_MARKER}\n",
+    )
+
+    # 先在启用时间点之前登记一条旧两路记录（在途旧主计划），再打开新审核
+    before_ts = time.time() - 60.0
+    _insert_review_for_rel(
+        db,
+        repo_root=repo_root,
+        rel_path=main_rel,
+        part=2,
+        status="not_converged",
+        converged=0,
+        scheme="legacy",
+        created_at=before_ts,
+        submitted_path=str(main_path),
+    )
+    _enable_new_review(db)
+
+    pr = _insert_review_for_rel(db, repo_root=repo_root, rel_path=step_rel, part=2, scheme="legacy", submitted_path=str(step_path))
+    res = _gate(db, pr)
+    assert res.ok is True and res.applied is True
+    assert res.detail.get("pre_enable_in_flight") is True
+
+
+def test_t35b_step_detail_gate_rejects_invalid_header_missing_step_and_part1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """单步头非法、主计划或步骤不存在、或单步文件送 plan_part=1 一律退回 invalid_declaration 且不派模型。"""
+    svc = _make_service(tmp_path)
+    _enable_new_review(svc.db)
+    repo = _init_git_repo(tmp_path / "repo")
+    repo_root = str(repo.resolve())
+
+    main_rel = "wip/demo/plan.md"
+    main_path = _write_step_file(repo, main_rel, _T35B_MAIN_TEXT)
+    _insert_review_for_rel(
+        svc.db,
+        repo_root=repo_root,
+        rel_path=main_rel,
+        part=1,
+        status="converged",
+        converged=1,
+        part1_sha256=pt.part1_sha256(main_path.read_bytes()),
+        scheme="triple",
+        submitted_path=str(main_path),
+    )
+
+    bad_header = _write_step_file(repo, "wip/demo/plan_steps/bad_h.md", f"主计划：{main_rel}\n\n缺步骤行。\n{pt.PLAN_BODY_END_MARKER}\n")
+    bad_step = _write_step_file(repo, "wip/demo/plan_steps/bad_s.md", f"主计划：{main_rel}\n逻辑步骤：99\n\n不存在。\n{pt.PLAN_BODY_END_MARKER}\n")
+    good_step = _write_step_file(repo, "wip/demo/plan_steps/s1.md", f"主计划：{main_rel}\n逻辑步骤：1\n\n步骤一。\n{pt.PLAN_BODY_END_MARKER}\n")
+
+    for path, part in ((bad_header, 2), (bad_step, 2), (good_step, 1)):
+        rel = path.relative_to(repo).as_posix()
+        pr = _insert_review_for_rel(svc.db, repo_root=repo_root, rel_path=rel, part=part, scheme="triple" if part == 1 else "legacy", submitted_path=str(path))
+        res = _gate(svc.db, pr)
+        assert res.ok is False and res.status == "invalid_declaration"
+        assert "主计划：" in res.reason and "逻辑步骤：" in res.reason
+        row = svc.db.get_plan_review(pr["review_task_id"], 1)
+        assert row is not None and row["status"] == "invalid_declaration"
+
+    # 端到端通过固定行把单步文件送审第 1 部分或非法单步头：run_turn 直接退回，不派任何模型
+    monkeypatch.setattr(svc, "refresh_quotas", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not dispatch")))
+    for prompt in (
+        "计划路径：wip/demo/plan_steps/s1.md\n审核部分：1",
+        "计划路径：wip/demo/plan_steps/bad_h.md\n审核部分：2",
+    ):
+        created = svc.create_task(role="plan_review", prompt=prompt, workdir=str(repo))
+        out = svc.run_turn(created["task_id"], 1)
+        assert out["status"] == "completed"
+        assert out["summary"]["plan_review"]["status"] == "invalid_declaration"
+        assert out["summary"]["plan_review"]["converged"] is False
+        assert "主计划：" in out["summary"]["plan_review"]["reason"]

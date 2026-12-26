@@ -1465,3 +1465,273 @@ def test_t11_help_text_drops_required_for_plan_review() -> None:
     cli_src = Path(cli_mod.__file__).read_text(encoding="utf-8")
     assert "REQUIRES both ``plan_path`` and ``plan_part``" not in mcp_src
     assert "required for role=plan_review" not in cli_src
+
+
+# ---------------------------------------------------------------------------
+# T35b: Step detail file binding, follow-up, prompt section, and settlement
+# ---------------------------------------------------------------------------
+
+_T35B_MAIN_PLAN_BODY = (
+    "# 主计划\n\n"
+    "## 第 1 部分：目的、方向、逻辑步骤\n\n"
+    "### 逻辑步骤\n\n"
+    "1. 步骤一：解析输入并校验。输入：原始文本；输出：结构化结果。\n"
+    "2. 步骤二：落库并回报。输入：结构化结果；输出：状态记录。\n\n"
+    "### 本计划原则快照（Principle Snapshot — AI 缓存，人可略过）\n\n"
+    "- **P1** 口径 ｜ 使用者原话：「按步拆分，不要多做。」 ｜ 第 1 步。\n\n"
+    "<!-- plan-part1-end -->\n\n"
+    "## 第 2 部分\n\n"
+    "按逻辑步骤拆成独立文件。\n"
+)
+
+
+def _write_t35b_step_file(
+    path: Path,
+    *,
+    main_rel: str = "wip/demo/plan.md",
+    step_id: str = "1",
+    body: str = "## 实现细节\n\n完成步骤一。\n",
+    with_marker: bool = True,
+) -> Path:
+    header = f"主计划：{main_rel}\n逻辑步骤：{step_id}\n\n"
+    return _write_plan(path, body=header + body, with_marker=with_marker)
+
+
+def test_t35b_step_detail_binding_records_step_sha256_and_rejects_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step detail file binds part1_sha256 to main plan's logical step; malformed header/missing step/part=1 rejected."""
+    from agent_broker import plan_text
+
+    monkeypatch.delenv("AGENT_BROKER_WORKER", raising=False)
+    repo = _init_git_repo(tmp_path / "repo")
+    main_plan = _write_plan(repo / "wip" / "demo" / "plan.md", body=_T35B_MAIN_PLAN_BODY, with_marker=True)
+    step1 = _write_t35b_step_file(repo / "wip" / "demo" / "plan_steps" / "step1.md")
+    svc, _, _ = _make_service(tmp_path)
+    mcp = create_mcp_server(svc)
+
+    res = _call_mcp_tool(
+        mcp,
+        "create_task",
+        {
+            "role": "plan_review",
+            "prompt": "审单步细节",
+            "workdir": str(repo),
+            "plan_path": "wip/demo/plan_steps/step1.md",
+            "plan_part": 2,
+        },
+    )
+    assert "error_code" not in res, res
+    tid = res["task_id"]
+    expected_step_sha = plan_text.logical_step_sha256(main_plan.read_text(encoding="utf-8"), "1")
+    assert expected_step_sha is not None
+    expected_fp = compute_plan_body_fingerprint(step1)
+    expected_norm = plan_text.body_norm_sha256(step1.read_bytes())
+
+    assert res["plan_binding"]["plan_rel_path"] == "wip/demo/plan_steps/step1.md"
+    assert res["plan_binding"]["plan_part"] == 2
+    assert res["plan_binding"]["part1_sha256"] == expected_step_sha
+    assert res["plan_binding"]["body_sha256"] == expected_fp.sha256
+    assert res["plan_binding"]["body_norm_sha256"] == expected_norm
+
+    row = svc.db.get_plan_review(tid, 1)
+    assert row is not None
+    assert row["plan_rel_path"] == "wip/demo/plan_steps/step1.md"
+    assert row["plan_part"] == 2
+    assert row["part1_sha256"] == expected_step_sha
+    assert row["submitted_body_sha256"] == expected_fp.sha256
+    assert row["body_norm_sha256"] == expected_norm
+
+    # Single-step detail file submitted with plan_part=1 must be rejected with usage guidance
+    res_p1 = _call_mcp_tool(
+        mcp,
+        "create_task",
+        {
+            "role": "plan_review",
+            "prompt": "误传第 1 部分",
+            "workdir": str(repo),
+            "plan_path": "wip/demo/plan_steps/step1.md",
+            "plan_part": 1,
+        },
+    )
+    assert res_p1.get("error_code") == ErrorCode.CONFIG_ERROR.value
+    assert "plan_part=2" in res_p1.get("detail", "")
+    assert "主计划：" in res_p1.get("detail", "") and "逻辑步骤：" in res_p1.get("detail", "")
+
+    # Malformed header (missing 逻辑步骤：), invalid main plan path, missing step ID -> all rejected
+    bad_header = _write_plan(repo / "wip" / "demo" / "plan_steps" / "bad_header.md", body="主计划：wip/demo/plan.md\n\n内容。\n")
+    bad_main = _write_t35b_step_file(repo / "wip" / "demo" / "plan_steps" / "bad_main.md", main_rel="wip/demo/missing.md")
+    bad_step = _write_t35b_step_file(repo / "wip" / "demo" / "plan_steps" / "bad_step.md", step_id="99")
+    for p in (bad_header, bad_main, bad_step):
+        with pytest.raises(BrokerDBError) as exc_info:
+            svc.create_task(
+                role="plan_review",
+                prompt="审单步",
+                workdir=str(repo),
+                plan_path=str(p.relative_to(repo)),
+                plan_part=2,
+            )
+        assert exc_info.value.code == ErrorCode.CONFIG_ERROR
+        assert "主计划：" in exc_info.value.message and "逻辑步骤：" in exc_info.value.message
+
+
+def test_t35b_fixed_line_step_detail_and_followup_reply_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fixed-line prompt and reply_task follow-ups bind/refresh part1_sha256 and reject part=1 or broken header."""
+    from agent_broker import plan_text
+
+    svc, repo, captured_prompts, mock_spec = _setup_single_lane_runner(tmp_path, monkeypatch)
+    main_plan = _write_plan(repo / "wip" / "demo" / "plan.md", body=_T35B_MAIN_PLAN_BODY, with_marker=True)
+    step1 = _write_t35b_step_file(repo / "wip" / "demo" / "plan_steps" / "step1.md")
+    ok_reply = "Looks good.\nPLAN_REVIEW_RESULT P0=0 P1=0 P2=0 同类问题=有 根源消灭=不适用 多做=没有"
+    mock_spec["reply"] = ok_reply
+
+    # 1) Fixed-line prompt with 审核部分：2 binds step sha256 and converges
+    c1 = svc.create_task(
+        role="plan_review",
+        prompt="请审单步：\n计划路径：wip/demo/plan_steps/step1.md\n审核部分：2",
+        workdir=str(repo),
+        worker="codex_acc01",
+    )
+    tid = c1["task_id"]
+    r1 = svc.run_turn(tid, 1)
+    assert r1["status"] == "completed"
+    pr1 = svc.db.get_plan_review(tid, 1)
+    assert pr1 is not None and pr1["status"] == "converged"
+    sha_v1 = plan_text.logical_step_sha256(main_plan.read_text(encoding="utf-8"), "1")
+    assert pr1["part1_sha256"] == sha_v1
+    assert "只审本步" in captured_prompts[0]
+    assert "wip/demo/plan.md" in captured_prompts[0]
+
+    # 2) reply_task after editing main plan step 1 refreshes part1_sha256
+    updated_main = _T35B_MAIN_PLAN_BODY.replace("解析输入并校验", "解析输入并严格校验")
+    _write_plan(main_plan, body=updated_main, with_marker=True)
+    sha_v2 = plan_text.logical_step_sha256(main_plan.read_text(encoding="utf-8"), "1")
+    assert sha_v2 is not None and sha_v2 != sha_v1
+    svc.reply_task(tid, expected_turn_id=1, prompt="按新步骤一复审")
+    r2 = svc.run_turn(tid, 2)
+    assert r2["status"] == "completed"
+    pr2 = svc.db.get_plan_review(tid, 2)
+    assert pr2 is not None and pr2["status"] == "converged"
+    assert pr2["part1_sha256"] == sha_v2
+
+    # 3) Breaking step header before reply_task marks turn 3 invalid_declaration
+    _write_plan(step1, body="主计划：wip/demo/plan.md\n\n少了逻辑步骤行。\n", with_marker=True)
+    svc.reply_task(tid, expected_turn_id=2, prompt="继续复审")
+    r3 = svc.run_turn(tid, 3)
+    assert r3["status"] == "completed"
+    pr3 = svc.db.get_plan_review(tid, 3)
+    assert pr3 is not None and pr3["status"] == "invalid_declaration" and pr3["converged"] == 0
+
+    # 4) Fixed-line prompt submitting step detail file as 审核部分：1 -> invalid_declaration
+    _write_t35b_step_file(step1)
+    c_p1 = svc.create_task(
+        role="plan_review",
+        prompt="计划路径：wip/demo/plan_steps/step1.md\n审核部分：1",
+        workdir=str(repo),
+        worker="codex_acc01",
+    )
+    r_p1 = svc.run_turn(c_p1["task_id"], 1)
+    assert r_p1["status"] == "completed"
+    pr_p1 = svc.db.get_plan_review(c_p1["task_id"], 1)
+    assert pr_p1 is not None and pr_p1["status"] == "invalid_declaration" and pr_p1["converged"] == 0
+    assert "plan_part=2" in str(pr_p1["reason"])
+
+
+def test_t35b_evaluate_round_detects_mid_review_step_body_or_main_step_change(tmp_path: Path) -> None:
+    """Settlement verifies both step file raw body and main plan's logical step stayed unchanged during review."""
+    from agent_broker import plan_text
+    from agent_broker.plan_review import build_plan_review_binding, evaluate_plan_review_round
+
+    repo = _init_git_repo(tmp_path / "repo")
+    main_plan = _write_plan(repo / "wip" / "demo" / "plan.md", body=_T35B_MAIN_PLAN_BODY, with_marker=True)
+    step1 = _write_t35b_step_file(repo / "wip" / "demo" / "plan_steps" / "step1.md")
+
+    binding = build_plan_review_binding("wip/demo/plan_steps/step1.md", 2, base_repo_root=repo)
+    ok_lanes = [
+        {"worker_id": "w1", "status": "completed", "valid": True, "converged": True, "overdo": "没有"},
+        {"worker_id": "w2", "status": "completed", "valid": True, "converged": True, "overdo": "没有"},
+    ]
+
+    # 1) Editing an UNRELATED step (step 2) in main plan does not invalidate step 1 settlement
+    _write_plan(main_plan, body=_T35B_MAIN_PLAN_BODY.replace("落库并回报", "落库并输出摘要"), with_marker=True)
+    s_ok = evaluate_plan_review_round(
+        review_mode="dual",
+        single_lane_reason=None,
+        lanes=ok_lanes,
+        submitted_path=Path(binding.submitted_path),
+        submitted_body_sha256=binding.body_sha256,
+        submitted_has_marker=binding.has_marker,
+        turn_status=AttemptStatus.COMPLETED,
+        plan_repo_root=binding.plan_repo_root,
+        plan_part=2,
+        submitted_part1_sha256=binding.part1_sha256,
+    )
+    assert s_ok.status == "converged" and s_ok.converged is True
+
+    # 2) Editing step 1 in main plan during review -> not_converged
+    _write_plan(main_plan, body=_T35B_MAIN_PLAN_BODY.replace("解析输入并校验", "改动步骤一"), with_marker=True)
+    s_main_changed = evaluate_plan_review_round(
+        review_mode="dual",
+        single_lane_reason=None,
+        lanes=ok_lanes,
+        submitted_path=Path(binding.submitted_path),
+        submitted_body_sha256=binding.body_sha256,
+        submitted_has_marker=binding.has_marker,
+        turn_status=AttemptStatus.COMPLETED,
+        plan_repo_root=binding.plan_repo_root,
+        plan_part=2,
+        submitted_part1_sha256=binding.part1_sha256,
+    )
+    assert s_main_changed.status == "not_converged" and s_main_changed.converged is False
+    assert "changed during review" in s_main_changed.reason
+
+    # 3) Restoring main plan, editing step detail raw body during review -> not_converged
+    _write_plan(main_plan, body=_T35B_MAIN_PLAN_BODY, with_marker=True)
+    _write_t35b_step_file(step1, body="## 实现细节\n\n审中途改了正文。\n")
+    s_body_changed = evaluate_plan_review_round(
+        review_mode="dual",
+        single_lane_reason=None,
+        lanes=ok_lanes,
+        submitted_path=Path(binding.submitted_path),
+        submitted_body_sha256=binding.body_sha256,
+        submitted_has_marker=binding.has_marker,
+        turn_status=AttemptStatus.COMPLETED,
+        plan_repo_root=binding.plan_repo_root,
+        plan_part=2,
+        submitted_part1_sha256=binding.part1_sha256,
+    )
+    assert s_body_changed.status == "not_converged" and s_body_changed.converged is False
+    assert "Plan body changed during review" in s_body_changed.reason
+    assert plan_text.logical_step_sha256(main_plan.read_text(encoding="utf-8"), "1") == binding.part1_sha256
+
+
+def test_t35b_prompt_section_for_step_detail_and_whole_plan_regression(tmp_path: Path) -> None:
+    """Step detail prompt states single-step scope, main plan + snapshot reference, and keeps impl_questions & 3 checks."""
+    from agent_broker.plan_review import StepDetailBinding, build_plan_review_prompt_section
+
+    step_binding = StepDetailBinding(
+        main_plan_repo_root=str(tmp_path),
+        main_plan_rel_path="wip/demo/plan.md",
+        main_plan_path=str(tmp_path / "wip/demo/plan.md"),
+        step_id="1",
+        step_sha256="a" * 64,
+    )
+    step_sec = build_plan_review_prompt_section(
+        str(tmp_path / "wip/demo/plan_steps/step1.md"),
+        2,
+        impl_questions=[("Q7", "确认边界输入如何处理")],
+        step_detail=step_binding,
+    )
+    assert "只审本步" in step_sec
+    assert "wip/demo/plan.md" in step_sec
+    assert "逻辑步骤" in step_sec and "`1`" in step_sec
+    assert "原则快照" in step_sec
+    assert "同类问题" in step_sec and "根源消灭" in step_sec and "多做" in step_sec
+    assert "PLAN_REVIEW_RESULT" in step_sec and "多做=<有|没有>" in step_sec
+    assert "Q7：确认边界输入如何处理" in step_sec
+
+    whole_sec = build_plan_review_prompt_section(str(tmp_path / "wip/demo/plan.md"), 2)
+    assert "只审本步" not in whole_sec
+    assert "多做=<有|没有>" in whole_sec

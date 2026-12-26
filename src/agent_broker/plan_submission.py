@@ -38,17 +38,20 @@ from agent_broker.plan_review import (
     PART_STATE_NOT_REVIEWED,
     PLAN_REVIEW_ROLES,
     REVIEW_SCHEME_TRIPLE,
+    StepDetailError,
     _PROMPT_REVIEW_DECL_USAGE,
     current_scheme,
     is_pre_enable_in_flight_plan,
     plan_gate_enabled,
     query_plan_part_state,
+    resolve_step_detail,
 )
 
-# 审核记录的状态（4.3）：程序退回、第 1 部分没通过、停下等使用者说继续。
+# 审核记录的状态（4.3）：程序退回、第 1 部分没通过、停下等使用者说继续、声明/单步头非法。
 GATE_STATUS_PRECHECK_REJECTED = "precheck_rejected"
 GATE_STATUS_PART1_NOT_PASSED = "part1_not_passed"
 GATE_STATUS_NEEDS_USER = "needs_user"
+GATE_STATUS_INVALID_DECLARATION = "invalid_declaration"
 
 # 程序查的三种检查（rule_book.PROGRAM_CHECKS 里的名字）。
 CHECK_ONE_PAGE = "one_page"
@@ -569,10 +572,13 @@ def _not_pending_conclusion(status: str, reason: str, submitted_path: str) -> st
     """这一轮的审核记录不是「等着审」：退回说明写原来的原因和怎么改。"""
     head = f"退回：{reason}。这一轮没有派任何模型，也不占轮次。"
     if status == "invalid_declaration":
-        usage = "" if _PROMPT_REVIEW_DECL_USAGE in reason else _PROMPT_REVIEW_DECL_USAGE
-        fix = (
-            f"{usage}审第 1 部分写 `审核部分：1`，这两行里不要加括号注释。改好以后重新送审。"
-        )
+        if plan_text.STEP_DETAIL_HEADER_USAGE_ZH in reason:
+            fix = "改好以后重新送审。"
+        else:
+            usage = "" if _PROMPT_REVIEW_DECL_USAGE in reason else _PROMPT_REVIEW_DECL_USAGE
+            fix = (
+                f"{usage}审第 1 部分写 `审核部分：1`，这两行里不要加括号注释。改好以后重新送审。"
+            )
     elif status == "plan_file_missing":
         fix = f"请确认计划文件存在、读得出来，再重新送审：{submitted_path}"
     else:
@@ -643,7 +649,7 @@ def gate_submission(
 
     pr_status = str(pr.get("status") or "")
     if pr_status != "pending":
-        if part != 1:
+        if part != 1 and pr_status != GATE_STATUS_INVALID_DECLARATION:
             return _not_applied(f"这一轮的审核记录状态是 {pr_status}，不检查")
         if str(turn.get("status") or "queued") not in ("queued", "starting"):
             # 已经跑完的一轮又被敲了一次：没有东西可退回，后面认领不到这一轮，照旧报错。
@@ -678,17 +684,59 @@ def gate_submission(
         missing = rb.incomplete_reason(loaded)
         return f"{missing}，原来的放行没法确认" if missing else ""
 
-    # --- 送第 2 部分之前，先看第 1 部分现在的状态 ---
+    # --- 送第 2 部分之前，先看第 1 部分现在的状态（单步文件改查主计划第 1 部分与步骤存在） ---
     if part == 2:
+        try:
+            step_detail = resolve_step_detail(submitted_path, plan_repo_root=repo_root, plan_part=2)
+        except StepDetailError as exc:
+            reason = str(exc)
+            conclusion = _reject_conclusion(
+                f"退回：{reason} 这一轮没有派任何模型。",
+                (),
+                "请按上面的正确写法修好单步细节文件头或主计划逻辑步骤，再重新送审。",
+            )
+            if record:
+                _record_rejection(
+                    db, pr, status=GATE_STATUS_INVALID_DECLARATION, reason=reason, hits=(), now=ts
+                )
+            return SubmissionGateResult(
+                ok=False,
+                applied=True,
+                status=GATE_STATUS_INVALID_DECLARATION,
+                reason=reason,
+                conclusion=conclusion,
+                detail={"part": part},
+            )
+
+        if step_detail is not None:
+            part1_repo_root = step_detail.main_plan_repo_root
+            part1_rel_path = step_detail.main_plan_rel_path
+            part1_path = Path(step_detail.main_plan_path)
+            step_detail_dict: dict[str, Any] | None = {
+                "main_plan_rel_path": step_detail.main_plan_rel_path,
+                "step_id": step_detail.step_id,
+            }
+        else:
+            part1_repo_root = repo_root
+            part1_rel_path = rel_path
+            part1_path = submitted_path
+            step_detail_dict = None
+
         with db.readonly() as conn:
-            state1 = query_plan_part_state(conn, repo_root, rel_path, 1, plan_path=submitted_path)
+            state1 = query_plan_part_state(conn, part1_repo_root, part1_rel_path, 1, plan_path=part1_path)
             pre_enable = (
-                not state1.passed and is_pre_enable_in_flight_plan(conn, repo_root, rel_path)
+                not state1.passed and is_pre_enable_in_flight_plan(conn, part1_repo_root, part1_rel_path)
             )
         if not state1.passed and not pre_enable:
-            reason = _part1_reason(state1)
+            base_reason = _part1_reason(state1)
+            if step_detail is not None:
+                reason = f"主计划 {step_detail.main_plan_rel_path} 的{base_reason}"
+                head = f"退回：{reason}，不能送单步第 2 部分（逻辑步骤 {step_detail.step_id}）。这一轮没有派任何模型。"
+            else:
+                reason = base_reason
+                head = f"退回：{reason}，不能送第 2 部分。这一轮没有派任何模型。"
             conclusion = _reject_conclusion(
-                f"退回：{reason}，不能送第 2 部分。这一轮没有派任何模型。",
+                head,
                 (),
                 "两条出路：一是照着第 1 部分上一轮的意见改，改完重新送审第 1 部分；"
                 "二是这一轮先不送第 2 部分。",
@@ -697,30 +745,62 @@ def gate_submission(
                 _record_rejection(
                     db, pr, status=GATE_STATUS_PART1_NOT_PASSED, reason=reason, hits=(), now=ts
                 )
+            detail_out: dict[str, Any] = {"part": part, "part1_state": state1.to_dict()}
+            if step_detail_dict is not None:
+                detail_out["step_detail"] = step_detail_dict
             return SubmissionGateResult(
                 ok=False,
                 applied=True,
                 status=GATE_STATUS_PART1_NOT_PASSED,
                 reason=reason,
                 conclusion=conclusion,
-                detail={"part": part, "part1_state": state1.to_dict()},
+                detail=detail_out,
             )
         if pre_enable:
+            detail_out = {"part": part, "part1_state": state1.to_dict(), "pre_enable_in_flight": True}
+            if step_detail_dict is not None:
+                detail_out["step_detail"] = step_detail_dict
             return SubmissionGateResult(
                 ok=True,
                 applied=True,
                 status="",
                 reason="启用前已在途的旧计划，照旧放行送第 2 部分",
                 conclusion="",
-                detail={"part": part, "part1_state": state1.to_dict(), "pre_enable_in_flight": True},
+                detail=detail_out,
             )
+        detail_out = {"part": part, "part1_state": state1.to_dict()}
+        if step_detail_dict is not None:
+            detail_out["step_detail"] = step_detail_dict
         return SubmissionGateResult(
             ok=True,
             applied=True,
             status="",
             reason="第 1 部分通过了，可以送第 2 部分",
             conclusion="",
-            detail={"part": part, "part1_state": state1.to_dict()},
+            detail=detail_out,
+        )
+
+    # --- 单步细节文件不许送审第 1 部分 ---
+    try:
+        resolve_step_detail(submitted_path, plan_repo_root=repo_root, plan_part=part)
+    except StepDetailError as exc:
+        reason = str(exc)
+        conclusion = _reject_conclusion(
+            f"退回：{reason} 这一轮没有派任何模型。",
+            (),
+            "请按上面的正确写法送审，不要把单步细节文件当成第 1 部分送审。",
+        )
+        if record:
+            _record_rejection(
+                db, pr, status=GATE_STATUS_INVALID_DECLARATION, reason=reason, hits=(), now=ts
+            )
+        return SubmissionGateResult(
+            ok=False,
+            applied=True,
+            status=GATE_STATUS_INVALID_DECLARATION,
+            reason=reason,
+            conclusion=conclusion,
+            detail={"part": part},
         )
 
     # --- 第 1 部分停下等使用者定以后不收新的送审（只看 T8 的状态查询） ---
