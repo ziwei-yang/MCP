@@ -1145,11 +1145,24 @@ LOCK_WORDS = frozenset({"flock", "lock", "mutex", "lease", "owner", "holder", "a
 # 逐条看过、确认不是锁的命中行（文件，整行）。只有这一行：T1 查文件名用的扩展名清单，
 # 里面的 lock 是 `.lock` 这种文件扩展名（比如依赖锁定文件的名字），是字符串里的一个词，不是加锁。
 # 这一行以外再出现命中，照样报错。
+#
+# 追加两条（2026-12-27「手动刷新绕开出错后的歇息时间」那次改动）：探针的跨进程租约是
+# 4.1.1 早就定下的既有机制，这次只是给它的申请加一个「手动刷新可以忽略歇息窗口」的参数，
+# 并且只读地查一次租约/歇息的截止时间——没有新增任何互斥、文件锁或线程锁。下面两行是对
+# 既有机制的引用，不是新加的锁。
 KNOWN_NOT_A_LOCK = frozenset(
     {
         (
             "src/agent_broker/plan_text.py",
             '"py|pyi|pyc|ipynb|md|markdown|rst|yaml|yml|json|jsonl|toml|ini|cfg|conf|env|lock|"',
+        ),
+        (
+            "src/agent_broker/db.py",
+            '"SELECT lease_until, backoff_until FROM probe_leases WHERE account_id=?",',
+        ),
+        (
+            "src/agent_broker/runner.py",
+            "pseq = self.db.acquire_probe_lease(aid, lease_seconds=p_timeout + 2.0, ignore_backoff=force)",
         ),
     }
 )

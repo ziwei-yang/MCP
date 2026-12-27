@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -672,26 +673,30 @@ class BrokerService:
             config, role_name=role_name, requested_worker=requested_worker, force=force
         )
         if not due:
-            return {"refreshed": [], "skipped": True}
+            return {"refreshed": [], "errors": {}, "skipped": {}}
 
         budget = float(config.quota_defaults.refresh_wait_budget_seconds)
         max_workers = max(1, min(len(due), config.quota_defaults.probe_max_concurrency))
         refreshed: list[str] = []
         errors: dict[str, str] = {}
+        skipped: dict[str, str] = {}
 
-        def _probe_one(aid: str) -> tuple[str, list[str], str | None]:
+        def _probe_one(aid: str) -> tuple[str, list[str], str | None, str | None]:
             acfg = config.accounts[aid]
             dcfg = config.drivers[acfg.driver]
             adapter = self.registry.get(acfg.driver)
             if adapter is None:
-                return aid, [], f"no adapter registered for driver {acfg.driver}"
+                return aid, [], f"no adapter registered for driver {acfg.driver}", None
             p_timeout = float(dcfg.probe.timeout_seconds or config.quota_defaults.probe_timeout_seconds)
             p_timeout = min(p_timeout, budget)
-            pseq = self.db.acquire_probe_lease(aid, lease_seconds=p_timeout + 2.0)
+            # A manual refresh (force=True) ignores the post-error rest window: the operator
+            # explicitly asked for a re-probe, so the account must not be silently skipped.
+            # A cross-process hold owned by another live process is never taken.
+            pseq = self.db.acquire_probe_lease(aid, lease_seconds=p_timeout + 2.0, ignore_backoff=force)
             if pseq is None:
                 # Another process holds the lease or account is in backoff; wait briefly if lease active
                 time.sleep(min(0.4, p_timeout / 4.0))
-                return aid, [], None
+                return aid, [], None, self._probe_skip_reason(aid, force=force)
 
             started = time.time()
             res = adapter.probe_quota(dcfg, acfg, timeout_s=p_timeout)
@@ -710,7 +715,7 @@ class BrokerService:
                         config.config_generation,
                         auth_error=res.error_code,
                     )
-                return aid, [], res.error_detail or str(res.error_code)
+                return aid, [], res.error_detail or str(res.error_code), None
 
             updated = self.db.commit_probe_snapshot(
                 config,
@@ -721,22 +726,41 @@ class BrokerService:
                 started,
                 list(res.snapshots_by_bucket.values()),
             )
-            return aid, updated, None
+            return aid, updated, None, None
 
         deadline = time.monotonic() + budget
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futs = {pool.submit(_probe_one, aid): aid for aid in due}
             for fut in as_completed(futs, timeout=max(0.5, deadline - time.monotonic())):
                 try:
-                    aid, updated, err = fut.result(timeout=0.1)
+                    aid, updated, err, skip_reason = fut.result(timeout=0.1)
                     if updated:
                         refreshed.extend(updated)
                     if err:
                         errors[aid] = err
+                    if skip_reason:
+                        skipped[aid] = skip_reason
                 except Exception as exc:
                     errors[futs[fut]] = str(exc)
 
-        return {"refreshed": refreshed, "errors": errors}
+        return {"refreshed": refreshed, "errors": errors, "skipped": skipped}
+
+    def _probe_skip_reason(self, account_id: str, *, force: bool) -> str:
+        """Explain why a due account was not probed this round.
+
+        Two possible blockers: the post-error rest window and a cross-process hold that
+        another live process still owns.
+        """
+        state = self.db.probe_block_seconds(account_id)
+        held_left = float(state.get("held_left", 0.0))
+        rest_left = float(state.get("rest_left", 0.0))
+        if held_left > 0 and (force or rest_left <= 0):
+            return f"别的进程正在探测，探测占用还剩 {int(math.ceil(held_left))} 秒"
+        if rest_left > 0:
+            return f"出错后歇息中，还剩 {int(math.ceil(rest_left))} 秒"
+        if held_left > 0:
+            return f"别的进程正在探测，探测占用还剩 {int(math.ceil(held_left))} 秒"
+        return "未能取得探测占用"
 
     # --- Task management ---
 

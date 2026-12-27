@@ -1616,12 +1616,12 @@ def test_local_window_probe_hits_ttl_cache_and_writes_no_quota_history(
     # 2) inside the TTL: cache hit -> skipped, i.e. neither another probe nor another write transaction
     clock.now = t0 + ttl - 1
     write_txs.clear()
-    assert svc.refresh_quotas(cfg) == {"refreshed": [], "skipped": True}
+    assert svc.refresh_quotas(cfg) == {"refreshed": [], "errors": {}, "skipped": {}}
     assert probed == ["deepseek_acc01"] and write_txs == []
 
     # 3) past the TTL (the probe lease has lapsed too): re-probed and re-committed, still no history rows
     clock.now = t0 + ttl + 1
-    assert svc.refresh_quotas(cfg) == {"refreshed": [scope], "errors": {}}
+    assert svc.refresh_quotas(cfg) == {"refreshed": [scope], "errors": {}, "skipped": {}}
     assert probed == ["deepseek_acc01", "deepseek_acc01"] and write_txs
     assert _rows(svc, "quota_history") == []
 
@@ -1694,7 +1694,7 @@ def test_429_cooldown_then_local_window_probe_restores_eligibility(
 
     # 5) the next routine probe (TTL expired, lease free) is newer than the 429: it clears the stale
     #    sticky block and the account is routable again -> no permanent deadlock
-    assert svc.refresh_quotas(cfg) == {"refreshed": [scope], "errors": {}}
+    assert svc.refresh_quotas(cfg) == {"refreshed": [scope], "errors": {}, "skipped": {}}
     assert _rows(svc, "sticky_blocks") == []
     assert [r["quota_scope_id"] for r in _rows(svc, "cooldowns")] == [scope]  # the 429 record itself is kept
     assert _route().selected_worker_id == "deepseek_acc01"

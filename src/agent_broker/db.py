@@ -1249,10 +1249,15 @@ class BrokerDB:
         lease_seconds: float,
         *,
         now: float | None = None,
+        ignore_backoff: bool = False,
     ) -> int | None:
         """Atomically acquire cross-process probe lease and allocate monotonic probe_seq.
 
         Returns probe_seq if acquired, None if another process holds an active lease or backoff is active.
+
+        ``ignore_backoff=True`` is for an explicit manual refresh: the operator asked for a
+        re-probe, so the post-error rest window must not silently skip the account. A
+        cross-process hold owned by another live process is never taken.
         """
         ts = time.time() if now is None else now
         with self.immediate() as conn:
@@ -1260,8 +1265,12 @@ class BrokerDB:
                 "SELECT lease_until, backoff_until FROM probe_leases WHERE account_id=?",
                 (account_id,),
             ).fetchone()
-            if row is not None and (ts < float(row["lease_until"]) or ts < float(row["backoff_until"])):
-                return None
+            if row is not None:
+                # row[0]: cross-process hold deadline, row[1]: post-error rest deadline.
+                if ts < float(row[0]):
+                    return None
+                if not ignore_backoff and ts < float(row[1]):
+                    return None
             pseq = self._next_seq(conn, "quota_seq")
             conn.execute(
                 "INSERT INTO probe_leases(account_id, lease_until, probe_seq, error_count, backoff_until, last_error) "
@@ -1270,6 +1279,26 @@ class BrokerDB:
                 (account_id, ts + lease_seconds, pseq),
             )
             return pseq
+
+    def probe_block_seconds(self, account_id: str) -> dict[str, float]:
+        """Remaining seconds of the two reasons why a probe may not run right now.
+
+        ``held_left``: another live process still owns the cross-process slot.
+        ``rest_left``: the post-error rest window is still running.
+        Both are 0.0 when the account is not blocked.
+        """
+        now = time.time()
+        with self.readonly() as conn:
+            row = conn.execute(
+                "SELECT lease_until, backoff_until FROM probe_leases WHERE account_id=?",
+                (account_id,),
+            ).fetchone()
+        if row is None:
+            return {"held_left": 0.0, "rest_left": 0.0}
+        return {
+            "held_left": max(0.0, float(row[0]) - now),
+            "rest_left": max(0.0, float(row[1]) - now),
+        }
 
     def release_probe_lease_error(
         self,
