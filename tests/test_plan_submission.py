@@ -1522,3 +1522,223 @@ def test_t35b_step_detail_gate_rejects_invalid_header_missing_step_and_part1(
         assert out["summary"]["plan_review"]["status"] == "invalid_declaration"
         assert out["summary"]["plan_review"]["converged"] is False
         assert "主计划：" in out["summary"]["plan_review"]["reason"]
+
+
+def test_small_edit_submission_gate_whole_step_concurrent_and_round_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """步骤 2（T2.1）：small-edit 放行整份/单步/并发多步第 2 部分送审、二次改动再拦、覆写 needs_user 并重置轮次。"""
+    from agent_broker import plan_review as pr
+    from agent_broker import plan_triple as ptr
+    from agent_broker import user_quotes as uq
+
+    svc = _make_service(tmp_path)
+    _enable_new_review(svc.db)
+    repo = _init_git_repo(tmp_path / "repo")
+    repo_root = str(repo.resolve())
+
+    main_rel = "wip/demo/plan.md"
+    step1_rel = "wip/demo/plan_steps/s1.md"
+    step2_rel = "wip/demo/plan_steps/s2.md"
+    main_path = _write_step_file(repo, main_rel, _T35B_MAIN_TEXT)
+    step1_path = _write_step_file(
+        repo, step1_rel, f"主计划：{main_rel}\n逻辑步骤：1\n\n步骤一细节。\n{pt.PLAN_BODY_END_MARKER}\n"
+    )
+    step2_path = _write_step_file(
+        repo, step2_rel, f"主计划：{main_rel}\n逻辑步骤：2\n\n步骤二细节。\n{pt.PLAN_BODY_END_MARKER}\n"
+    )
+
+    # 第 1 部分先通过一次
+    p1_sha0 = pt.part1_sha256(main_path.read_bytes())
+    _insert_review_for_rel(
+        svc.db,
+        repo_root=repo_root,
+        rel_path=main_rel,
+        part=1,
+        status="converged",
+        converged=1,
+        part1_sha256=p1_sha0,
+        scheme="triple",
+        submitted_path=str(main_path),
+    )
+
+    # 修改第 1 部分 -> create_task 预检和 run_turn 均拦在 part1_not_passed，且提示带 small-edit 及「若第 1 部分曾通过审核」
+    main_path.write_text(_T35B_MAIN_TEXT.replace("解析请求", "解析微调请求"), encoding="utf-8")
+    monkeypatch.setattr(svc, "refresh_quotas", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not dispatch")))
+
+    for rel_target in (main_rel, step1_rel):
+        created = svc.create_task(
+            role="plan_review", prompt="审第 2 部分", workdir=str(repo), plan_path=rel_target, plan_part=2
+        )
+        assert created["plan_precheck"]["ok"] is False
+        assert created["plan_precheck"]["status"] == ps.GATE_STATUS_PART1_NOT_PASSED
+        assert "plan-review small-edit" in created["plan_precheck"]["conclusion"]
+        assert "若第 1 部分曾通过审核" in created["plan_precheck"]["conclusion"]
+        out = svc.run_turn(created["task_id"], 1)
+        assert out["summary"]["plan_review"]["status"] == ps.GATE_STATUS_PART1_NOT_PASSED
+        notice = str(out["summary"]["plan_review_notice"])
+        assert "plan-review small-edit" in notice and "若第 1 部分曾通过审核" in notice
+
+    # 登记 small-edit 后：整份第 2 部分 + 并发同时送审多步第 2 部分（step1 + step2 同时入队）均通过预检与 gate_submission
+    env = uq.QuoteEnv(now=time.time())
+    reg = uq.small_edit(
+        svc.db, env, plan_repo_root=repo_root, plan_rel_path=main_rel, plan_path=main_path, quote="小改动不用重审"
+    )
+    assert reg.outcome == uq.OUTCOME_REGISTERED
+
+    t_whole = svc.create_task(role="plan_review", prompt="审整份", workdir=str(repo), plan_path=main_rel, plan_part=2)
+    t_s1 = svc.create_task(role="plan_review", prompt="审步一", workdir=str(repo), plan_path=step1_rel, plan_part=2)
+    t_s2 = svc.create_task(role="plan_review", prompt="审步二", workdir=str(repo), plan_path=step2_rel, plan_part=2)
+    for created in (t_whole, t_s1, t_s2):
+        assert created["plan_precheck"]["ok"] is True
+        pr_row = svc.db.get_plan_review(created["task_id"], 1)
+        assert pr_row is not None
+        g = _gate(svc.db, pr_row)
+        assert g.ok is True and g.applied is True
+
+    # 二次改动第 1 部分 -> 预检与 run_turn 再次拦截并提示 small-edit
+    main_path.write_text(_T35B_MAIN_TEXT.replace("解析请求", "第二次微调请求"), encoding="utf-8")
+    t_again = svc.create_task(role="plan_review", prompt="审步一", workdir=str(repo), plan_path=step1_rel, plan_part=2)
+    assert t_again["plan_precheck"]["ok"] is False
+    assert t_again["plan_precheck"]["status"] == ps.GATE_STATUS_PART1_NOT_PASSED
+    out_again = svc.run_turn(t_again["task_id"], 1)
+    assert out_again["summary"]["plan_review"]["status"] == ps.GATE_STATUS_PART1_NOT_PASSED
+    assert "plan-review small-edit" in str(out_again["summary"]["plan_review_notice"])
+
+    # needs_user 被 small-edit 覆盖后：
+    # 1) rejudge_ready 拒绝重算已被覆盖旧轮；2) continue_round 拒收；
+    # 3) 再次改稿重审第 1 部分不被旧 needs_user 拦，且 counted_triple_rounds 归零（新轮从 1 起算），旧轮历史不动
+    sha_fail = pt.part1_sha256(main_path.read_bytes())
+    r2 = _insert_review_for_rel(
+        svc.db, repo_root=repo_root, rel_path=main_rel, part=1, status="not_converged",
+        part1_sha256=sha_fail, scheme="triple", submitted_path=str(main_path),
+    )
+    r3 = _insert_review_for_rel(
+        svc.db, repo_root=repo_root, rel_path=main_rel, part=1, status="not_converged",
+        part1_sha256=sha_fail, scheme="triple", submitted_path=str(main_path),
+    )
+    r4 = _insert_review_for_rel(
+        svc.db, repo_root=repo_root, rel_path=main_rel, part=1, status="needs_user",
+        part1_sha256=sha_fail, scheme="triple", submitted_path=str(main_path),
+    )
+    with svc.db.immediate() as conn:
+        for idx, r in enumerate((r2, r3, r4), start=1):
+            conn.execute("UPDATE plan_reviews SET counts_round=1, round_no=? WHERE id=?", (idx, r["id"]))
+
+    reg2 = uq.small_edit(
+        svc.db, env, plan_repo_root=repo_root, plan_rel_path=main_rel, plan_path=main_path, quote="覆盖失败轮免重审"
+    )
+    assert reg2.outcome == uq.OUTCOME_REGISTERED and reg2.after_review_id == r4["id"]
+
+    rj = ptr.rejudge_ready(svc.db, repo_root, main_rel, 1)
+    assert rj["ok"] is False and "小改动" in rj["reason"]
+
+    cont = uq.continue_round(
+        svc.db, env, plan_repo_root=repo_root, plan_rel_path=main_rel, plan_part=1, quote="再审一轮"
+    )
+    assert cont.outcome == uq.OUTCOME_REFUSED
+
+    # 改稿 H3 正常重审第 1 部分：不被旧 needs_user 拦，且新轮 counted_triple_rounds 为空（round_no 重置从 1 起算）
+    main_path.write_text(_T35B_MAIN_TEXT.replace("解析请求", "第三次改稿正式重审"), encoding="utf-8")
+    r5 = _insert_review_for_rel(
+        svc.db, repo_root=repo_root, rel_path=main_rel, part=1, status="pending",
+        part1_sha256=pt.part1_sha256(main_path.read_bytes()), scheme="triple", submitted_path=str(main_path),
+    )
+    g5 = _gate(svc.db, r5)
+    assert g5.ok is True
+    with svc.db.readonly() as conn:
+        counted = BrokerDB.counted_triple_rounds(conn, r5)
+        hist = [
+            (row["round_no"], row["counts_round"])
+            for row in conn.execute(
+                "SELECT round_no, counts_round FROM plan_reviews WHERE id IN (?, ?, ?) ORDER BY id",
+                (r2["id"], r3["id"], r4["id"]),
+            ).fetchall()
+        ]
+    assert counted == []
+    assert hist == [(1, 1), (2, 1), (3, 1)]
+    assert pr.query_plan_part_state(svc.db._connect(), repo_root, main_rel, 1, plan_path=main_path).state == pr.PART_STATE_CHANGED
+
+
+def test_regression_existing_whole_plan_and_concurrent_multistep_first_pass_apply(
+    tmp_path: Path,
+) -> None:
+    """T2.6 回归验证：既有整份第 2 部分与多步同时送审（先过先合、不等其他步骤）无退化。"""
+    from agent_broker import plan_review as pr
+
+    svc = _make_service(tmp_path)
+    _enable_new_review(svc.db)
+    repo = _init_git_repo(tmp_path / "repo")
+    repo_root = str(repo.resolve())
+
+    main_rel = "wip/reg/plan.md"
+    step1_rel = "wip/reg/plan_steps/s1.md"
+    step2_rel = "wip/reg/plan_steps/s2.md"
+    main_path = _write_step_file(repo, main_rel, _T35B_MAIN_TEXT)
+    step1_path = _write_step_file(
+        repo, step1_rel, f"主计划：{main_rel}\n逻辑步骤：1\n\n步骤一实现细节。\n{pt.PLAN_BODY_END_MARKER}\n"
+    )
+    step2_path = _write_step_file(
+        repo, step2_rel, f"主计划：{main_rel}\n逻辑步骤：2\n\n步骤二实现细节。\n{pt.PLAN_BODY_END_MARKER}\n"
+    )
+
+    # 主计划第 1 部分通过
+    p1_sha = pt.part1_sha256(main_path.read_bytes())
+    _insert_review_for_rel(
+        svc.db,
+        repo_root=repo_root,
+        rel_path=main_rel,
+        part=1,
+        status="converged",
+        converged=1,
+        part1_sha256=p1_sha,
+        scheme="triple",
+        submitted_path=str(main_path),
+    )
+
+    # 1) 多步同时送审：step1 与 step2 同时 create_task 入队，均通过预检与 gate_submission
+    t_s1 = svc.create_task(role="plan_review", prompt="审步一", workdir=str(repo), plan_path=step1_rel, plan_part=2)
+    t_s2 = svc.create_task(role="plan_review", prompt="审步二", workdir=str(repo), plan_path=step2_rel, plan_part=2)
+    assert t_s1["plan_precheck"]["ok"] is True and t_s2["plan_precheck"]["ok"] is True
+    pr_s1 = svc.db.get_plan_review(t_s1["task_id"], 1)
+    pr_s2 = svc.db.get_plan_review(t_s2["task_id"], 1)
+    assert pr_s1 is not None and pr_s2 is not None
+    assert _gate(svc.db, pr_s1).ok is True and _gate(svc.db, pr_s2).ok is True
+
+    # 2) step1 先收敛（step2 仍在 pending），step1 立即满足合入检查，不等 step2
+    b_s1 = pr.build_plan_review_binding(str(step1_path), 2, base_repo_root=repo)
+    with svc.db.immediate() as conn:
+        conn.execute(
+            "UPDATE plan_reviews SET status='converged', converged=1, completed_body_sha256=?, "
+            "completed_has_marker=1, body_norm_sha256=?, part1_sha256=? WHERE id=?",
+            (b_s1.body_sha256, b_s1.body_norm_sha256, b_s1.part1_sha256, pr_s1["id"]),
+        )
+    with svc.db.readonly() as conn:
+        val_s1, rej_s1 = pr.evaluate_plans_for_apply(
+            conn, repo_root=repo, plan_paths=[step1_rel], code_files=["src/app.py"]
+        )
+        _, rej_s2 = pr.evaluate_plans_for_apply(
+            conn, repo_root=repo, plan_paths=[step2_rel], code_files=["src/app.py"]
+        )
+    assert rej_s1 is None and val_s1 is not None
+    assert rej_s2 is not None and rej_s2[0] == "review_not_converged"
+
+    # 3) 既有整份第 2 部分送审并收敛后照常放行
+    t_whole = svc.create_task(role="plan_review", prompt="审整份", workdir=str(repo), plan_path=main_rel, plan_part=2)
+    assert t_whole["plan_precheck"]["ok"] is True
+    pr_w = svc.db.get_plan_review(t_whole["task_id"], 1)
+    assert pr_w is not None and _gate(svc.db, pr_w).ok is True
+    b_w = pr.build_plan_review_binding(str(main_path), 2, base_repo_root=repo)
+    with svc.db.immediate() as conn:
+        conn.execute(
+            "UPDATE plan_reviews SET status='converged', converged=1, completed_body_sha256=?, "
+            "completed_has_marker=1, body_norm_sha256=? WHERE id=?",
+            (b_w.body_sha256, b_w.body_norm_sha256, pr_w["id"]),
+        )
+    with svc.db.readonly() as conn:
+        val_w, rej_w = pr.evaluate_plans_for_apply(
+            conn, repo_root=repo, plan_paths=[main_rel], code_files=["src/app.py"]
+        )
+    assert rej_w is None and val_w is not None
+
+

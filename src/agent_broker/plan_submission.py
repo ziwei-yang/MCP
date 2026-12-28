@@ -735,12 +735,19 @@ def gate_submission(
             else:
                 reason = base_reason
                 head = f"退回：{reason}，不能送第 2 部分。这一轮没有派任何模型。"
-            conclusion = _reject_conclusion(
-                head,
-                (),
-                "两条出路：一是照着第 1 部分上一轮的意见改，改完重新送审第 1 部分；"
-                "二是这一轮先不送第 2 部分。",
-            )
+            if state1.state == PART_STATE_CHANGED:
+                ways = (
+                    "两条出路：一是照着第 1 部分上一轮的意见改，改完重新送审第 1 部分"
+                    "（若第 1 部分曾通过审核、且使用者明确表示是小改动免重审，可先运行 "
+                    f"`agent-broker plan-review small-edit --plan {part1_path} --quote \"<使用者原话>\"` "
+                    "登记后再送第 2 部分）；二是这一轮先不送第 2 部分。"
+                )
+            else:
+                ways = (
+                    "两条出路：一是照着第 1 部分上一轮的意见改，改完重新送审第 1 部分；"
+                    "二是这一轮先不送第 2 部分。"
+                )
+            conclusion = _reject_conclusion(head, (), ways)
             if record:
                 _record_rejection(
                     db, pr, status=GATE_STATUS_PART1_NOT_PASSED, reason=reason, hits=(), now=ts

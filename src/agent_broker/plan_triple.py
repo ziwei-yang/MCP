@@ -1603,6 +1603,7 @@ def rejudge_ready(db: Any, plan_repo_root: str, plan_rel_path: str, plan_part: i
                 "AND scheme=? AND status IN ('not_converged', 'needs_user') AND id<? LIMIT 1",
                 (str(plan_repo_root), str(plan_rel_path), part, pr.REVIEW_SCHEME_TRIPLE, int(found["id"])),
             ).fetchone()
+        se = pr.latest_part1_small_edit_row(conn, str(plan_repo_root), str(plan_rel_path)) if part == 1 else None
     if found is None:
         return _no("这份计划这一部分还没有审核记录")
     review = dict(found)
@@ -1618,6 +1619,8 @@ def rejudge_ready(db: Any, plan_repo_root: str, plan_rel_path: str, plan_part: i
         if earlier is not None:
             return _no("这之后已经有新一轮送审，不重算，结论在下一轮生效", review)
         return _no("最新一次送审不是多路正反审核判过、没通过的一轮，不重算", review)
+    if se is not None and int(se["after_review_id"] or 0) >= int(review["id"]):
+        return _no("这一轮之后已登记第 1 部分小改动，不用重算", review)
     try:
         prints = pr.compute_plan_fingerprints(Path(str(review["submitted_path"])))
     except (OSError, UnicodeDecodeError, ValueError):

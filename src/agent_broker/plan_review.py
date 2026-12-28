@@ -1162,6 +1162,8 @@ def _evaluate_part1_for_apply(
     plan_entry["part1_review_task_id"] = rec1.get("review_task_id")
     plan_entry["part1_review_turn_id"] = int(rec1.get("review_turn_id") or 0)
     plan_entry["reviewed_part1_sha256"] = rec1.get("part1_sha256")
+    if state1.small_edit is not None:
+        plan_entry["part1_small_edit_quote_id"] = state1.small_edit["quote_id"]
     review1 = f"{rec1.get('review_task_id')} turn {rec1.get('review_turn_id')}"
 
     unverifiable = state1.passed and not stored1 and rec1.get("scheme") == REVIEW_SCHEME_TRIPLE
@@ -1177,8 +1179,12 @@ def _evaluate_part1_for_apply(
             f"{cause1}"
             f"Reviewed Part 1 fingerprint={stored1[:12] or 'n/a'}; current Part 1 fingerprint={current_part1} "
             f"(from main checkout {main_path}; the status line is not counted). "
-            f"Next step: re-submit the updated plan at {main_path} for Part 1 plan_review until it passes, "
-            f"then re-run Part 2 plan_review (its basis changed), then re-apply. "
+            f"Next step: re-submit the updated plan at {main_path} for Part 1 plan_review until it passes "
+            f"(or, if Part 1 previously passed review and the user explicitly stated this is a small edit exempt from re-review / "
+            f"若第 1 部分曾通过审核且使用者明确表示是小改动免重审，first run "
+            f"`agent-broker plan-review small-edit --plan {main_path} --quote \"<使用者原话>\"`), "
+            f"then re-run Part 2 plan_review if affected (e.g. whole-plan Part 2 or a step detail whose logical step text changed / "
+            f"若受影响如整份第 2 部分或对应逻辑步骤原文被改的单步第 2 部分再重审第 2 部分), then re-apply. "
             f"{reviewed_summary}"
         )
         return "part1_changed_after_review", msg
@@ -2668,23 +2674,64 @@ class PlanPartState:
     state: str
     record: dict[str, Any] | None
     reason: str
+    small_edit: dict[str, Any] | None = None
 
     @property
     def passed(self) -> bool:
         return self.state == PART_STATE_PASSED
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "state": self.state,
             "passed": self.passed,
             "reason": self.reason,
             "record": self.record,
         }
+        if self.small_edit is not None:
+            out["small_edit"] = self.small_edit
+        return out
 
 
 def _is_pre_triple_row(record: dict[str, Any]) -> bool:
     """两路审的记录（旧库里升级上来的 ``scheme`` 是空的）。"""
     return (record.get("scheme") or REVIEW_SCHEME_LEGACY) == REVIEW_SCHEME_LEGACY
+
+
+def latest_converged_part1_row(
+    conn: sqlite3.Connection,
+    plan_repo_root: str,
+    plan_rel_path: str,
+) -> dict[str, Any] | None:
+    """该计划第 1 部分历史上最近一条真正通过（converged=1）的审核记录。"""
+    row = conn.execute(
+        "SELECT * FROM plan_reviews "
+        "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=1 "
+        "AND status='converged' AND converged=1 "
+        "AND (scheme=? OR scheme IS NULL OR scheme=?) "
+        "ORDER BY id DESC LIMIT 1",
+        (plan_repo_root, plan_rel_path, REVIEW_SCHEME_TRIPLE, REVIEW_SCHEME_LEGACY),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def latest_part1_small_edit_row(
+    conn: sqlite3.Connection,
+    plan_repo_root: str,
+    plan_rel_path: str,
+) -> dict[str, Any] | None:
+    """user_quotes 中最新一条有效的第 1 部分小改动登记；旧库缺列时返回 None。"""
+    try:
+        row = conn.execute(
+            "SELECT id, quote, source, quoted_at, created_at, part1_sha256, after_review_id "
+            "FROM user_quotes "
+            "WHERE purpose='small_edit' AND plan_repo_root=? AND plan_rel_path=? AND plan_part=1 "
+            "AND part1_sha256 IS NOT NULL AND part1_sha256 <> '' "
+            "ORDER BY id DESC LIMIT 1",
+            (plan_repo_root, plan_rel_path),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return dict(row) if row is not None else None
 
 
 def latest_part_verdict_row(
@@ -2747,6 +2794,62 @@ def query_plan_part_state(
     record = latest_part_verdict_row(conn, plan_repo_root, plan_rel_path, part)
     if record is None:
         return PlanPartState(PART_STATE_NOT_REVIEWED, None, f"第 {part} 部分没有判出结果的审核记录")
+    if part == 1:
+        se = latest_part1_small_edit_row(conn, plan_repo_root, plan_rel_path)
+        if se is not None and int(se["after_review_id"] or 0) >= int(record["id"]):
+            base_converged = latest_converged_part1_row(conn, plan_repo_root, plan_rel_path)
+            if base_converged is not None:
+                se_sha = str(se["part1_sha256"])
+                effective_record = {
+                    **base_converged,
+                    "part1_sha256": se_sha,
+                    "status": "converged",
+                    "converged": 1,
+                }
+                se_meta = {
+                    "quote_id": int(se["id"]),
+                    "part1_sha256": se_sha,
+                    "source": se["source"],
+                    "quoted_at": se["quoted_at"],
+                    "base_review_id": int(base_converged["id"]),
+                    "after_review_id": int(se["after_review_id"] or 0),
+                }
+                target = (
+                    Path(plan_path)
+                    if plan_path is not None
+                    else main_checkout_plan_path(plan_repo_root, plan_rel_path)
+                )
+                try:
+                    raw = target.read_bytes()
+                    text = raw.decode("utf-8")
+                except (OSError, UnicodeDecodeError):
+                    return PlanPartState(
+                        PART_STATE_CHANGED,
+                        effective_record,
+                        "计划文件读不出来，没法核对指纹",
+                        small_edit=se_meta,
+                    )
+                if not plan_text.has_unique_part1_end(text):
+                    return PlanPartState(
+                        PART_STATE_CHANGED,
+                        effective_record,
+                        "计划在登记小改动之后缺少唯一合法的第 1 部分结束标记",
+                        small_edit=se_meta,
+                    )
+                current = plan_text.part1_sha256(raw)
+                if current == se_sha:
+                    return PlanPartState(
+                        PART_STATE_PASSED,
+                        effective_record,
+                        f"已凭使用者原话登记第 1 部分小改动，免重审（原话 #{int(se['id'])}）",
+                        small_edit=se_meta,
+                    )
+                return PlanPartState(
+                    PART_STATE_CHANGED,
+                    effective_record,
+                    "计划在登记小改动之后又改过",
+                    small_edit=se_meta,
+                )
     passed = is_plan_review_converged(record)
     if not passed and _is_pre_triple_row(record):
         # 启用前最新一轮没收敛：就是没通过，不管文件后来改没改。

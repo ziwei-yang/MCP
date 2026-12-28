@@ -768,7 +768,7 @@ def _plan_review_overview(conn: Any, plan: str | None) -> dict[str, Any]:
 
 
 def _cmd_plan_review_write(ns: argparse.Namespace) -> int:
-    """`agent-broker plan-review waive|continue|decide`：记录使用者原话以放行、加一轮或定异议（计划 4.10）。
+    """`agent-broker plan-review waive|continue|decide|small-edit`：记录使用者原话写库（计划 4.10 / 步骤 2）。
 
     附上使用者本人原话与可选出处即可，不再扫描对话记录或派核对模型；AI 转述短句会被拒收（退出码 1）。
     """
@@ -796,10 +796,12 @@ def _cmd_plan_review_write(ns: argparse.Namespace) -> int:
         decision = getattr(ns, "decision", None)
         if decision not in (uq.SIDE_AUTHOR, uq.SIDE_REVIEWER):
             return _err("plan-review decide 必须明确带 --decision author 或 --decision reviewer（没有默认值）")
-    if action in ("waive", "continue", "decide") and not (quote or "").strip():
+    if action in ("waive", "continue", "decide", "small-edit") and not (quote or "").strip():
         return _err(f"plan-review {action} 要带 --quote \"<使用者原话>\"")
     if action == "continue" and (not getattr(ns, "plan", None) or getattr(ns, "part", None) is None):
         return _err("plan-review continue 要带 --plan <路径> --part 1")
+    if action == "small-edit" and not getattr(ns, "plan", None):
+        return _err("plan-review small-edit 要带 --plan <计划路径>")
     state_dir = _state_dir_arg(ns)
     db_path = state_dir / "state.db"
     if not db_path.is_file():
@@ -830,6 +832,20 @@ def _cmd_plan_review_write(ns: argparse.Namespace) -> int:
             quote=str(quote),
             source=source,
             rule_gap=bool(getattr(ns, "rule_gap", False)),
+        )
+    elif action == "small-edit":
+        try:
+            ident = pr.resolve_plan_identity(str(ns.plan), base_repo_root=Path.cwd())
+        except Exception as exc:
+            return _err(f"计划路径认不出来：{exc}")
+        out = uq.small_edit(
+            db,
+            env,
+            plan_repo_root=ident.plan_repo_root,
+            plan_rel_path=ident.plan_rel_path,
+            plan_path=Path(ident.submitted_path),
+            quote=str(quote),
+            source=source,
         )
     else:
         try:
@@ -1300,11 +1316,13 @@ def main(argv: list[str] | None = None) -> int:
         help=(
             "Multi-lane forward/adversary plan review (Part 1): status shows the state of each lane (read-only); "
             "notice prints one notice in full (read-only); "
-            "object, waive, continue and decide write the DB "
-            "(waive and continue record the user's own words with an optional source)"
+            "object, waive, continue, decide and small-edit write the DB "
+            "(waive, continue, decide and small-edit record the user's own words with an optional source)"
         ),
     )
-    p_prv.add_argument("action", choices=("status", "notice", "object", "decide", "waive", "continue"))
+    p_prv.add_argument(
+        "action", choices=("status", "notice", "object", "decide", "waive", "continue", "small-edit")
+    )
     p_prv.add_argument("--id", dest="notice_id", type=int, default=None, help="Notice ID (notice)")
     p_prv.add_argument(
         "--plan", dest="plan", default=None, help="Plan path; without it, list the Part 1 multi-lane reviews still running"
@@ -1339,7 +1357,7 @@ def main(argv: list[str] | None = None) -> int:
         "--json",
         dest="as_json",
         action="store_true",
-        help="Print JSON instead of text lines (status and the outcome of object, waive, continue, decide)",
+        help="Print JSON instead of text lines (status and the outcome of object, waive, continue, decide, small-edit)",
     )
     p_prv.add_argument("--state-dir", dest="state_dir", default=None, help="Override broker state dir")
 

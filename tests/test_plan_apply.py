@@ -2983,3 +2983,116 @@ def test_t35c_step_detail_empty_part1_sha256_invalid_header_pre_enable_and_whole
     )
     assert res["status"] == "applied"
 
+
+def test_small_edit_apply_step_and_whole_parity_and_analytics_clean(tmp_path: Path) -> None:
+    """步骤 2（T2.1）：small-edit 后单步/整份第 2 部分差异合入、二次改动再拦、提示更新与 analytics 无污染。"""
+    from agent_broker import analytics
+    from agent_broker import user_quotes as uq
+
+    svc, repo, plan_repo = _triple_service(tmp_path)
+    main_rel = "wip/demo/plan.md"
+    main_plan = plan_repo / main_rel
+    main_plan.parent.mkdir(parents=True, exist_ok=True)
+    main_plan.write_text(_t35c_main_plan_text(), encoding="utf-8")
+
+    step1 = _write_t35c_step(plan_repo, "wip/demo/plan_steps/s1.md", main_rel=main_rel, step_id="1")
+    step2 = _write_t35c_step(plan_repo, "wip/demo/plan_steps/s2.md", main_rel=main_rel, step_id="2")
+
+    # 主计划第 1 部分通过；单步 step1、step2 与整份主计划第 2 部分均收敛
+    _record_review_row(svc, plan_path=main_plan, base_repo_root=plan_repo, plan_part=1)
+    _record_review_row(svc, plan_path=step1, base_repo_root=plan_repo, plan_part=2)
+    _record_review_row(svc, plan_path=step2, base_repo_root=plan_repo, plan_part=2)
+    _record_review_row(svc, plan_path=main_plan, base_repo_root=plan_repo, plan_part=2)
+
+    with svc.db.readonly() as conn:
+        schema = analytics.SchemaInfo(conn)
+        triple_before = analytics.extract_triple_rounds(conn, schema)
+        gates_before = analytics.compute_plan_gates(conn, schema, since=0.0, until=time.time() + 3600.0)
+        pr_count_before = conn.execute("SELECT COUNT(*) FROM plan_reviews").fetchone()[0]
+
+    # 1) 只改主计划第 1 部分目的（不改步骤一/二原文）：未登记前 apply 拦 part1_changed_after_review 且提示带 small-edit 与条件第 2 部分提示
+    main_plan.write_text(
+        _t35c_main_plan_text().replace("验证按逻辑步骤拆开后的合入检查。", "微调目的表述。"),
+        encoding="utf-8",
+    )
+    tid1, sha1, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('se1')\n"})
+    code_pre, msg_pre = _apply_reject_code(svc, tid1, sha1, step1)
+    assert code_pre == "part1_changed_after_review"
+    assert "agent-broker plan-review small-edit" in msg_pre
+    assert "若第 1 部分曾通过审核" in msg_pre
+    assert "its basis changed" not in msg_pre
+    assert "if affected" in msg_pre or "若受影响" in msg_pre
+
+    # 2) 登记 small-edit 后：
+    #    - 单步未改步骤（step1, step2）自动恢复放行并成功合入；
+    #    - 登记前已审过的整份第 2 部分仍报 body_changed_after_review（与 status 一致）
+    env = uq.QuoteEnv(now=time.time())
+    reg1 = uq.small_edit(
+        svc.db, env,
+        plan_repo_root=str(plan_repo.resolve()),
+        plan_rel_path=main_rel,
+        plan_path=main_plan,
+        quote="目的微调免重审第 1 部分",
+    )
+    assert reg1.outcome == uq.OUTCOME_REGISTERED
+    assert _verdict(svc, plan_repo, step1) is None
+    assert _verdict(svc, plan_repo, step2) is None
+    assert _verdict(svc, plan_repo, main_plan) == "body_changed_after_review"
+
+    with svc.db.readonly() as conn:
+        ov = uq.status_overview(conn, plan=str(main_plan))
+    p1_ov = next(p for p in ov["parts"] if p["part"] == 1)
+    p2_ov = next(p for p in ov["parts"] if p["part"] == 2)
+    assert p1_ov["state"] == "passed" and p2_ov["state"] == "changed"
+
+    res1 = svc.worktree_action(
+        tid1, "apply", expected_patch_sha256=sha1, require_review_match=False, plan_paths=[str(step1)]
+    )
+    assert res1["status"] == "applied"
+    _commit_all(repo)
+
+    # 3) 登记后重审整份第 2 部分收敛 -> 整份计划合入放行
+    _record_review_row(svc, plan_path=main_plan, base_repo_root=plan_repo, plan_part=2)
+    tid2, sha2, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('se2-whole')\n"})
+    res2 = svc.worktree_action(
+        tid2, "apply", expected_patch_sha256=sha2, require_review_match=False, plan_paths=[str(main_plan)]
+    )
+    assert res2["status"] == "applied"
+    _commit_all(repo)
+
+    # 4) 改主计划第 1 部分步骤一原文（步骤二不动）并登记 small-edit：
+    #    步骤二照旧放行，步骤一仍报 part1_step_changed_after_review
+    main_plan.write_text(
+        _t35c_main_plan_text(step1="解析请求并校验签名。输入：原始请求。输出：验签对象。"),
+        encoding="utf-8",
+    )
+    assert _verdict(svc, plan_repo, step2) == "part1_changed_after_review"
+    reg2 = uq.small_edit(
+        svc.db, env,
+        plan_repo_root=str(plan_repo.resolve()),
+        plan_rel_path=main_rel,
+        plan_path=main_plan,
+        quote="步骤一加验签免重审第 1 部分",
+    )
+    assert reg2.outcome == uq.OUTCOME_REGISTERED
+    assert _verdict(svc, plan_repo, step2) is None
+    assert _verdict(svc, plan_repo, step1) == "part1_step_changed_after_review"
+
+    # 5) 二次改动第 1 部分未登记 -> apply 再报 part1_changed_after_review
+    main_plan.write_text(
+        _t35c_main_plan_text(step1="解析请求并校验签名（再次微调）。"),
+        encoding="utf-8",
+    )
+    assert _verdict(svc, plan_repo, step2) == "part1_changed_after_review"
+
+    # 6) analytics 与 plan_reviews 不受 small_edit 污染（仅多出上面显式记录的第 2 部分 1 行，无任何第 1 部分假行）
+    with svc.db.readonly() as conn:
+        schema = analytics.SchemaInfo(conn)
+        triple_after = analytics.extract_triple_rounds(conn, schema)
+        gates_after = analytics.compute_plan_gates(conn, schema, since=0.0, until=time.time() + 3600.0)
+        pr_count_after = conn.execute("SELECT COUNT(*) FROM plan_reviews").fetchone()[0]
+    assert triple_after == triple_before
+    assert gates_after["plan_reviews"]["total_rounds"] == gates_before["plan_reviews"]["total_rounds"] + 1
+    assert pr_count_after == pr_count_before + 1
+
+

@@ -621,7 +621,7 @@ def test_plan_command_help_says_what_the_commands_do() -> None:
     listed = {str(a.dest): str(a.help or "") for a in top._choices_actions}
 
     review_help = listed["plan-review"]
-    for word in ("status", "waive", "continue", "decide"):
+    for word in ("status", "waive", "continue", "decide", "small-edit"):
         assert word in review_help, word
     assert "write" in review_help  # waive, continue and decide write the DB
     assert not review_help.rstrip().endswith("(read-only)")  # only status is read-only

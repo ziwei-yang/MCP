@@ -45,6 +45,8 @@ DEFAULT_SOURCE = "user_reply"
 PURPOSE_WAIVE = "waive"
 PURPOSE_CONTINUE = "continue"
 PURPOSE_DECIDE = "decide"
+PURPOSE_SMALL_EDIT = "small_edit"
+ACTION_SMALL_EDIT = "small-edit"
 
 # 绑定方式（4.10）：默认绑规则正文指纹；使用者写明「认的是规则的意思」的记 meaning。
 # 取值和 plan_findings.binding 是同一套常量。
@@ -176,9 +178,12 @@ class QuoteOutcome:
     rule_gap: bool = False
     marked_finding_ids: tuple[int, ...] = ()
     rejudge: dict[str, Any] | None = None
+    part1_sha256: str | None = None
+    base_review_id: int | None = None
+    after_review_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "action": self.action,
             "outcome": self.outcome,
             "released": self.released,
@@ -193,6 +198,13 @@ class QuoteOutcome:
             "marked_finding_ids": list(self.marked_finding_ids),
             "rejudge": self.rejudge,
         }
+        if self.part1_sha256 is not None:
+            out["part1_sha256"] = self.part1_sha256
+        if self.base_review_id is not None:
+            out["base_review_id"] = self.base_review_id
+        if self.after_review_id is not None:
+            out["after_review_id"] = self.after_review_id
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -253,11 +265,13 @@ def _insert_quote(
     binding: str,
     rule_body_hash: str | None,
     now: float,
+    part1_sha256: str | None = None,
+    after_review_id: int | None = None,
 ) -> int:
     cur = conn.execute(
         "INSERT INTO user_quotes(purpose, plan_repo_root, plan_rel_path, plan_part, finding_id, quote,"
-        " quoted_at, check_result, binding, rule_body_hash, created_at, source)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " quoted_at, check_result, binding, rule_body_hash, created_at, source, part1_sha256, after_review_id)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             purpose,
             root,
@@ -271,6 +285,8 @@ def _insert_quote(
             rule_body_hash,
             now,
             source,
+            part1_sha256,
+            after_review_id,
         ),
     )
     return int(cur.lastrowid)
@@ -514,6 +530,108 @@ def continue_round(
     )
 
 
+def small_edit(
+    db: Any,
+    env: QuoteEnv,
+    *,
+    plan_repo_root: str,
+    plan_rel_path: str,
+    plan_path: Path | str,
+    quote: str,
+    source: str | None = None,
+) -> QuoteOutcome:
+    """plan-review small-edit：凭使用者原话登记第 1 部分小改动免重审，只写 user_quotes。"""
+    action = ACTION_SMALL_EDIT
+    now = time.time() if env.now is None else float(env.now)
+    root, rel = str(plan_repo_root), str(plan_rel_path)
+    path = Path(plan_path)
+
+    # B1: 开关未开（非 triple）
+    with db.readonly() as conn:
+        if not _is_triple(conn):
+            return _refused(action, "这份计划不走新审核（开关关着），小改动登记不适用")
+
+    # B2: 空话或明显 AI 转述句
+    if is_ai_paraphrase(quote):
+        return _refused(action, AI_PARAPHRASE_REASON)
+
+    # B3: 文件可读性、单步文件拒绝与唯一合法的 plan-part1-end 校验
+    try:
+        raw = path.read_bytes()
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return _refused(action, "计划文件读不出来或不是有效的 UTF-8")
+    try:
+        step_hdr = pt.parse_step_detail_header(text)
+    except pt.StepDetailHeaderError as exc:
+        return _refused(action, f"小改动登记只管主计划第 1 部分，不能传单步文件：{exc}")
+    if step_hdr is not None:
+        return _refused(
+            action,
+            f"小改动登记只管主计划第 1 部分，不能传单步细节文件；请改传主计划：{step_hdr.main_plan_rel_path}",
+        )
+    if not pt.has_unique_part1_end(text):
+        problems = set(pt.split_plan(text).problems)
+        if "part1_end_marker_duplicate" in problems:
+            detail = f"计划里出现多行 {pt.PART1_END_MARKER}，无法唯一确定第 1 部分边界"
+        elif "part1_end_marker_before_snapshot" in problems:
+            detail = f"{pt.PART1_END_MARKER} 不能写在原则快照标题之前"
+        else:
+            detail = f"计划缺少独占一行的 {pt.PART1_END_MARKER} 结束标记，无法计算第 1 部分指纹"
+        return _refused(action, detail)
+
+    current_sha = pt.part1_sha256(raw)
+    clean_source = _normalize_source(source)
+
+    # B4 / B5 / B6 / B7: 在单次 BEGIN IMMEDIATE 事务内原子复核并写库
+    with db.immediate() as conn:
+        if not _is_triple(conn):
+            return _refused(action, "这份计划不走新审核（开关关着），小改动登记不适用")
+        base_converged = pr.latest_converged_part1_row(conn, root, rel)
+        if base_converged is None:
+            return _refused(action, "这份计划从未通过过第 1 部分审核，不能跳过首次审核登记小改动")
+        state1 = pr.query_plan_part_state(conn, root, rel, 1, plan_path=path)
+        unverifiable = bool(
+            state1.record
+            and state1.record.get("scheme") == pr.REVIEW_SCHEME_TRIPLE
+            and not state1.record.get("part1_sha256")
+        )
+        if state1.passed and not unverifiable:
+            return _refused(action, "第 1 部分当前已通过且无改动（修改固定格式状态行不算改动），无需登记小改动")
+        max_row = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) AS max_id FROM plan_reviews "
+            "WHERE plan_repo_root=? AND plan_rel_path=? AND plan_part=1",
+            (root, rel),
+        ).fetchone()
+        after_review_id = int(max_row["max_id"]) if max_row is not None else 0
+        quote_id = _insert_quote(
+            conn,
+            purpose=PURPOSE_SMALL_EDIT,
+            root=root,
+            rel=rel,
+            part=1,
+            finding_id=None,
+            quote=quote,
+            source=clean_source,
+            binding=BINDING_TEXT,
+            rule_body_hash=None,
+            now=now,
+            part1_sha256=current_sha,
+            after_review_id=after_review_id,
+        )
+
+    return QuoteOutcome(
+        action=action,
+        outcome=OUTCOME_REGISTERED,
+        reason="已凭使用者原话登记第 1 部分小改动，当前版本免重审（后续若再修改第 1 部分将自动重新拦截）",
+        quote_id=quote_id,
+        check_result=CHECK_PROGRAM_ONLY,
+        part1_sha256=current_sha,
+        base_review_id=int(base_converged["id"]),
+        after_review_id=after_review_id,
+    )
+
+
 def decide(
     db: Any,
     env: QuoteEnv,
@@ -694,13 +812,30 @@ def _part2_state(
         if record is None:
             return pr.PlanPartState(pr.PART_STATE_NOT_REVIEWED, None, "第 2 部分没有审核记录")
         status = str(record.get("status") or "")
+        round_desc = f"两路最近一轮：{record['review_task_id']} 第 {record['review_turn_id']} 轮"
         if pr.is_plan_review_converged(record):
-            state = pr.PART_STATE_PASSED
-        else:
-            state = pr.PART_STATE_NOT_PASSED if status == "not_converged" else status
-        reason = f"两路最近一轮：{record['review_task_id']} 第 {record['review_turn_id']} 轮"
-        if state != pr.PART_STATE_PASSED and record.get("reason"):
-            reason += f"，{record['reason']}"
+            has_body_fp = bool(record.get("completed_body_sha256") or record.get("body_norm_sha256"))
+            if has_body_fp:
+                check = pr.evaluate_part2_review_state(
+                    conn,
+                    plan_repo_root=root,
+                    plan_rel_path=rel,
+                    main_path=pr.main_checkout_plan_path(root, rel),
+                    step_detail=None,
+                )
+                if check.reason_code == "plan_file_missing":
+                    return pr.PlanPartState(
+                        pr.PART_STATE_CHANGED, record, f"{round_desc}，计划文件不存在，没法核对正文指纹"
+                    )
+                if check.reason_code == "body_changed_after_review":
+                    return pr.PlanPartState(
+                        pr.PART_STATE_CHANGED, record, f"{round_desc}，正文在审核之后改过，需重审第 2 部分"
+                    )
+                if check.reason_code == "missing_body_marker":
+                    return pr.PlanPartState("missing_body_marker", record, f"{round_desc}，缺少正文结束标记")
+            return pr.PlanPartState(pr.PART_STATE_PASSED, record, round_desc)
+        state = pr.PART_STATE_NOT_PASSED if status == "not_converged" else status
+        reason = f"{round_desc}，{record['reason']}" if record.get("reason") else round_desc
         return pr.PlanPartState(state, record, reason)
 
     check = pr.evaluate_part2_review_state(
@@ -976,6 +1111,8 @@ def status_overview(
                 part_entry["pre_enable_in_flight"] = True
             if step_meta is not None:
                 part_entry["step_detail"] = step_meta
+            if state.small_edit is not None:
+                part_entry["small_edit"] = state.small_edit
             parts.append(part_entry)
             if pre_enable_part1:
                 lines.append(
@@ -1042,7 +1179,7 @@ def status_overview(
             pre_enable = triple_on and pr.is_pre_enable_in_flight_plan(conn, root, rel)
             for part in (1, 2):
                 state = (
-                    pr.query_plan_part_state(conn, root, rel, 1)
+                    _part1_state_for_status(conn, root, rel, triple_on=triple_on, pre_enable=pre_enable)
                     if part == 1
                     else _part2_state(conn, root, rel)
                 )
@@ -1109,9 +1246,18 @@ def outcome_lines(out: QuoteOutcome) -> list[str]:
         OUTCOME_RELEASED: "放行了",
         OUTCOME_REGISTERED: "登记了",
         OUTCOME_DECIDED: "定了",
-        OUTCOME_REFUSED: {"waive": "没放行", "continue": "没登记", "decide": "没定下来"}.get(out.action, "没成"),
+        OUTCOME_REFUSED: {
+            "waive": "没放行",
+            "continue": "没登记",
+            "decide": "没定下来",
+            ACTION_SMALL_EDIT: "没登记",
+        }.get(out.action, "没成"),
     }[out.outcome]
     lines = [f"plan-review {out.action}：{head}。{out.reason}"]
+    if out.action == ACTION_SMALL_EDIT and out.outcome == OUTCOME_REGISTERED and out.quote_id is not None:
+        lines.append(
+            f"  原话 #{out.quote_id}｜第 1 部分指纹 {(out.part1_sha256 or '')[:12]}｜原过审审核 #{out.base_review_id}"
+        )
     if out.finding_id is not None:
         lines.append(f"  问题 #{out.finding_id}")
     if out.marked_finding_ids:

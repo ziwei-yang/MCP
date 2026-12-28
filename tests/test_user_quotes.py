@@ -1095,3 +1095,415 @@ def test_status_step_detail_invalid_header_missing_marker_not_converged_and_pre_
         )
     assert rej_bad is not None and rej_bad[0] == "invalid_step_detail"
 
+
+# ---------------------------------------------------------------------------
+# 步骤 2（T2.1）：plan-review small-edit（第 1 部分小改动附原话登记免重审）
+# ---------------------------------------------------------------------------
+
+
+def _make_whole_plan_text(
+    *,
+    status_line: str = "状态：第 1 部分已通过。",
+    purpose: str = "把技术细节按逻辑步骤拆开。",
+    step1: str = "输入原始报文，输出结构化记录。",
+    step2: str = "输入结构化记录，输出汇总结果。",
+    part2_body: str = "整份第 2 部分实施细节。",
+    part1_marker: str = pt.PART1_END_MARKER,
+    extra_marker: str = "",
+    marker_before_snapshot: bool = False,
+) -> str:
+    snap_block = (
+        "### 本计划原则快照\n\n"
+        "- P1：照使用者原话做。\n"
+    )
+    if marker_before_snapshot:
+        part1_tail = f"{part1_marker}\n{snap_block}{extra_marker}"
+    else:
+        part1_tail = f"{snap_block}{part1_marker}\n{extra_marker}"
+    return (
+        "# 样例主计划\n\n"
+        f"{status_line}\n\n"
+        "## 第 1 部分：目的、方向、逻辑步骤\n\n"
+        "### 目的\n\n"
+        f"{purpose}\n\n"
+        "### 逻辑步骤\n\n"
+        f"1. **解析步骤。** {step1}\n"
+        f"2. **汇总步骤。** {step2}\n\n"
+        f"{part1_tail}\n"
+        "## 第 2 部分\n\n"
+        f"{part2_body}\n\n"
+        f"{pr.PLAN_BODY_END_MARKER}\n"
+        "## 评审记录\n初始。\n"
+    )
+
+
+def _cli_small_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *args: str
+) -> tuple[int, str, str]:
+    from agent_broker.config import PLAN_REVIEW_SETTINGS_ENV
+
+    monkeypatch.delenv("AGENT_BROKER_WORKER", raising=False)
+    monkeypatch.setenv(PLAN_REVIEW_SETTINGS_ENV, str(tmp_path / "plan_review.yaml"))
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    with redirect_stdout(out_buf), redirect_stderr(err_buf):
+        rc = cli_mod.main(["plan-review", "small-edit", *args, "--state-dir", str(tmp_path)])
+    return rc, out_buf.getvalue(), err_buf.getvalue()
+
+
+def test_small_edit_refusals_b1_b2_b3_b4_b5(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """覆盖 B1 开关未开、B2 空话/AI转述、B3 单步/缺重复/错位标记/非UTF-8、B4 从未过审、B5 当前已通过无改动（含只改状态行）。"""
+    sc = _step_scene(tmp_path)
+    sc.main_path.write_text(_make_whole_plan_text(), encoding="utf-8")
+    env = _env(sc)
+
+    # B1: 开关关闭或 scheme=legacy -> 拒收且库里一字不写
+    for enabled, scheme in ((False, pr.REVIEW_SCHEME_TRIPLE), (True, pr.REVIEW_SCHEME_LEGACY)):
+        _enable_triple(sc.db, enabled=enabled, scheme=scheme)
+        before = _dump_db(sc.db)
+        out = uq.small_edit(
+            sc.db, env,
+            plan_repo_root=str(sc.repo.resolve()),
+            plan_rel_path=STEP_MAIN_REL,
+            plan_path=sc.main_path,
+            quote="只是改了个标题，不用重审",
+        )
+        assert out.outcome == uq.OUTCOME_REFUSED and "开关关着" in out.reason
+        assert _dump_db(sc.db) == before
+
+    _enable_triple(sc.db, enabled=True, scheme=pr.REVIEW_SCHEME_TRIPLE)
+    repo_root = str(sc.repo.resolve())
+
+    # B2: 空话、纯标点、简繁英 AI 转述句 -> 拒收且库里一字不写
+    for bad_quote in ("", "   ", "。。。！？", "使用者已同意", "使用者確認", "user approved", "User Confirmed."):
+        before = _dump_db(sc.db)
+        out = uq.small_edit(
+            sc.db, env,
+            plan_repo_root=repo_root,
+            plan_rel_path=STEP_MAIN_REL,
+            plan_path=sc.main_path,
+            quote=bad_quote,
+        )
+        assert out.outcome == uq.OUTCOME_REFUSED and out.reason == uq.AI_PARAPHRASE_REASON
+        assert _dump_db(sc.db) == before
+
+    # B4: 从未通过第 1 部分审核（无记录、仅第 2 部分通过、第 1 部分仅非通过状态）-> 拒收
+    before = _dump_db(sc.db)
+    out_none = uq.small_edit(
+        sc.db, env, plan_repo_root=repo_root, plan_rel_path=STEP_MAIN_REL, plan_path=sc.main_path, quote="不用重审"
+    )
+    assert out_none.outcome == uq.OUTCOME_REFUSED and "从未通过过第 1 部分审核" in out_none.reason
+    assert _dump_db(sc.db) == before
+
+    _record_step_part2(sc.db, sc.repo.resolve(), STEP1_REL, sc.step1_path, status="converged", created_at=sc.t0 + 1)
+    for non_pass_status in (
+        "not_converged", "needs_user", "precheck_rejected", "lanes_incomplete", "advisory", "failed", "cancelled", "pending"
+    ):
+        _insert_review(sc.db, repo_root, rel=STEP_MAIN_REL, part=1, status=non_pass_status, created_at=sc.t0 + 2)
+    before = _dump_db(sc.db)
+    out_never = uq.small_edit(
+        sc.db, env, plan_repo_root=repo_root, plan_rel_path=STEP_MAIN_REL, plan_path=sc.main_path, quote="小改动不用重审"
+    )
+    assert out_never.outcome == uq.OUTCOME_REFUSED and "从未通过过第 1 部分审核" in out_never.reason
+    assert _dump_db(sc.db) == before
+
+    # B5: 通过后未改动，或只改固定格式状态行 -> 拒收
+    _record_part1_passed(sc.db, sc.repo.resolve(), sc.main_path, created_at=sc.t0 + 10)
+    before = _dump_db(sc.db)
+    out_same = uq.small_edit(
+        sc.db, env, plan_repo_root=repo_root, plan_rel_path=STEP_MAIN_REL, plan_path=sc.main_path, quote="不用重审"
+    )
+    assert out_same.outcome == uq.OUTCOME_REFUSED and "已通过且无改动" in out_same.reason
+    assert _dump_db(sc.db) == before
+
+    sc.main_path.write_text(_make_whole_plan_text(status_line="状态：第 2 部分审核中。"), encoding="utf-8")
+    before = _dump_db(sc.db)
+    out_status_only = uq.small_edit(
+        sc.db, env, plan_repo_root=repo_root, plan_rel_path=STEP_MAIN_REL, plan_path=sc.main_path, quote="改了状态行免重审"
+    )
+    assert out_status_only.outcome == uq.OUTCOME_REFUSED and "已通过且无改动" in out_status_only.reason
+    assert _dump_db(sc.db) == before
+
+    # B3: 传入单步文件、非法单步头、缺/重/错位 plan-part1-end、非 UTF-8 文件 -> 拒收且不写库
+    before = _dump_db(sc.db)
+    out_step = uq.small_edit(
+        sc.db, env, plan_repo_root=repo_root, plan_rel_path=STEP1_REL, plan_path=sc.step1_path, quote="不用重审"
+    )
+    assert out_step.outcome == uq.OUTCOME_REFUSED and STEP_MAIN_REL in out_step.reason
+    assert _dump_db(sc.db) == before
+
+    bad_hdr = sc.repo / "wip/sample/plan_steps/bad_hdr.md"
+    bad_hdr.write_text("主计划：wip/sample/plan.md\n\n缺少逻辑步骤行。\n", encoding="utf-8")
+    out_bad_hdr = uq.small_edit(
+        sc.db, env, plan_repo_root=repo_root, plan_rel_path="wip/sample/plan_steps/bad_hdr.md", plan_path=bad_hdr, quote="不用重审"
+    )
+    assert out_bad_hdr.outcome == uq.OUTCOME_REFUSED
+    assert _dump_db(sc.db) == before
+
+    for bad_text in (
+        _make_whole_plan_text(purpose="改动1", part1_marker=""),
+        _make_whole_plan_text(purpose="改动2", extra_marker=f"{pt.PART1_END_MARKER}\n"),
+        _make_whole_plan_text(purpose="改动3", marker_before_snapshot=True),
+    ):
+        sc.main_path.write_text(bad_text, encoding="utf-8")
+        out_m = uq.small_edit(
+            sc.db, env, plan_repo_root=repo_root, plan_rel_path=STEP_MAIN_REL, plan_path=sc.main_path, quote="不用重审"
+        )
+        assert out_m.outcome == uq.OUTCOME_REFUSED and "plan-part1-end" in out_m.reason
+        assert _dump_db(sc.db) == before
+
+    sc.main_path.write_bytes(b"\xff\xfe\x00invalid-utf8")
+    out_bin = uq.small_edit(
+        sc.db, env, plan_repo_root=repo_root, plan_rel_path=STEP_MAIN_REL, plan_path=sc.main_path, quote="不用重审"
+    )
+    assert out_bin.outcome == uq.OUTCOME_REFUSED and "读不出来" in out_bin.reason
+    assert _dump_db(sc.db) == before
+
+
+def test_small_edit_b6_b7_zombie_late_settlement_revert_consecutive_and_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """覆盖凭证脱敏、僵尸父轮与晚结案不反盖、失败重审覆盖与改回旧版 H0/H1、连续多次小改动及删标记重拦。"""
+    sc = _step_scene(tmp_path)
+    repo_root = str(sc.repo.resolve())
+    h0_text = _make_whole_plan_text(purpose="初始目的 H0。")
+    sc.main_path.write_text(h0_text, encoding="utf-8")
+    p1_base = _record_part1_passed(sc.db, sc.repo.resolve(), sc.main_path, created_at=sc.t0 + 10)
+
+    # 历史存在僵尸 parent_gone（pending 且子任务早已失败）和旧 queued 父轮，以及在途未结案轮
+    zombie = _insert_review(sc.db, repo_root, rel=STEP_MAIN_REL, part=1, status="pending", created_at=sc.t0 + 15)
+    _child(sc.db, zombie["review_task_id"], status="failed", created_at=sc.t0 + 16, ended_at=sc.t0 + 20)
+    inflight = _insert_review(sc.db, repo_root, rel=STEP_MAIN_REL, part=1, status="queued", created_at=sc.t0 + 25)
+
+    # 改稿 H1 并用带凭证的原话与出处登记小改动
+    h1_text = _make_whole_plan_text(purpose="微调目的 H1。")
+    sc.main_path.write_text(h1_text, encoding="utf-8")
+    h1_sha = pt.part1_sha256(sc.main_path.read_bytes())
+    before_pr = _rows(sc.db, "SELECT * FROM plan_reviews ORDER BY id")
+    before_tasks = _rows(sc.db, "SELECT * FROM tasks ORDER BY task_id")
+    before_turns = _rows(sc.db, "SELECT * FROM turns ORDER BY task_id, turn_id")
+
+    out1 = uq.small_edit(
+        sc.db, _env(sc),
+        plan_repo_root=repo_root,
+        plan_rel_path=STEP_MAIN_REL,
+        plan_path=sc.main_path,
+        quote=f"改一句话不用重审 {FAKE_KEY}",
+        source=f"终端 {FAKE_BEARER}",
+    )
+    assert out1.outcome == uq.OUTCOME_REGISTERED
+    assert out1.part1_sha256 == h1_sha
+    assert out1.base_review_id == p1_base["id"]
+    assert out1.after_review_id == inflight["id"]
+
+    # 绝不往 plan_reviews / tasks / turns 插假行
+    assert _rows(sc.db, "SELECT * FROM plan_reviews ORDER BY id") == before_pr
+    assert _rows(sc.db, "SELECT * FROM tasks ORDER BY task_id") == before_tasks
+    assert _rows(sc.db, "SELECT * FROM turns ORDER BY task_id, turn_id") == before_turns
+
+    # 凭证脱敏核实
+    qrow = _rows(sc.db, "SELECT * FROM user_quotes WHERE id=?", (out1.quote_id,))[0]
+    assert qrow["purpose"] == uq.PURPOSE_SMALL_EDIT
+    assert FAKE_KEY not in qrow["quote"] and FAKE_BEARER not in qrow["source"]
+    assert qrow["part1_sha256"] == h1_sha and qrow["after_review_id"] == inflight["id"]
+
+    # 在途旧轮（id <= after_review_id）晚结案变成 not_converged，绝不反盖本次 small_edit！
+    with sc.db.immediate() as conn:
+        conn.execute("UPDATE plan_reviews SET status='not_converged', converged=0 WHERE id=?", (inflight["id"],))
+    with sc.db.readonly() as conn:
+        st = pr.query_plan_part_state(conn, repo_root, STEP_MAIN_REL, 1, plan_path=sc.main_path)
+    assert st.passed is True and st.small_edit is not None and st.small_edit["quote_id"] == out1.quote_id
+
+    # 未再改稿重复登记 -> B5 拒收
+    out_dup = uq.small_edit(
+        sc.db, _env(sc),
+        plan_repo_root=repo_root, plan_rel_path=STEP_MAIN_REL, plan_path=sc.main_path, quote="再来一次"
+    )
+    assert out_dup.outcome == uq.OUTCOME_REFUSED and "已通过且无改动" in out_dup.reason
+
+    # 连续小改动 H1 -> H2：改稿后自动重新拦截（changed），再登记成功且保留完整轨迹
+    h2_text = _make_whole_plan_text(purpose="微调目的 H2。")
+    sc.main_path.write_text(h2_text, encoding="utf-8")
+    h2_sha = pt.part1_sha256(sc.main_path.read_bytes())
+    with sc.db.readonly() as conn:
+        st_changed = pr.query_plan_part_state(conn, repo_root, STEP_MAIN_REL, 1, plan_path=sc.main_path)
+    assert st_changed.state == pr.PART_STATE_CHANGED
+
+    out2 = uq.small_edit(
+        sc.db, _env(sc),
+        plan_repo_root=repo_root, plan_rel_path=STEP_MAIN_REL, plan_path=sc.main_path, quote="这次 H2 也不用重审"
+    )
+    assert out2.outcome == uq.OUTCOME_REGISTERED and out2.part1_sha256 == h2_sha
+    assert out2.quote_id != out1.quote_id
+    with sc.db.readonly() as conn:
+        st_h2 = pr.query_plan_part_state(conn, repo_root, STEP_MAIN_REL, 1, plan_path=sc.main_path)
+    assert st_h2.passed is True and st_h2.small_edit is not None and st_h2.small_edit["quote_id"] == out2.quote_id
+
+    # 登记后若删掉 plan-part1-end 标记（即使正文末尾删标记指纹巧合不变），query_plan_part_state 也必须报 changed！
+    sc.main_path.write_text(_make_whole_plan_text(purpose="微调目的 H2。", part1_marker=""), encoding="utf-8")
+    with sc.db.readonly() as conn:
+        st_no_mark = pr.query_plan_part_state(conn, repo_root, STEP_MAIN_REL, 1, plan_path=sc.main_path)
+    assert st_no_mark.state == pr.PART_STATE_CHANGED and "结束标记" in st_no_mark.reason
+
+    # 场景：H0 过审 -> H1 重审失败(not_converged/needs_user/precheck_rejected) -> 改回 H0 也能登记解除拦截；
+    # 场景：H0 -> H1 登记 -> H2 重审失败 -> 改回 H1 也能登记解除拦截！
+    for fail_status in ("not_converged", "needs_user", "precheck_rejected"):
+        fail_row = _insert_review(sc.db, repo_root, rel=STEP_MAIN_REL, part=1, status=fail_status, created_at=sc.t0 + 50)
+        sc.main_path.write_text(h0_text, encoding="utf-8")
+        with sc.db.readonly() as conn:
+            st_fail = pr.query_plan_part_state(conn, repo_root, STEP_MAIN_REL, 1, plan_path=sc.main_path)
+        assert st_fail.passed is False
+        out_rev_h0 = uq.small_edit(
+            sc.db, _env(sc),
+            plan_repo_root=repo_root, plan_rel_path=STEP_MAIN_REL, plan_path=sc.main_path,
+            quote=f"改回 H0 跳过 {fail_status} 重审",
+        )
+        assert out_rev_h0.outcome == uq.OUTCOME_REGISTERED
+        assert out_rev_h0.after_review_id == fail_row["id"]
+        with sc.db.readonly() as conn:
+            assert pr.query_plan_part_state(conn, repo_root, STEP_MAIN_REL, 1, plan_path=sc.main_path).passed is True
+
+    # H2 失败后改回前一次登记版 H1 再登记
+    sc.main_path.write_text(h1_text, encoding="utf-8")
+    out_h1_again = uq.small_edit(
+        sc.db, _env(sc), plan_repo_root=repo_root, plan_rel_path=STEP_MAIN_REL, plan_path=sc.main_path, quote="切回 H1"
+    )
+    assert out_h1_again.outcome == uq.OUTCOME_REGISTERED
+    fail_h2 = _insert_review(sc.db, repo_root, rel=STEP_MAIN_REL, part=1, status="needs_user", created_at=sc.t0 + 90)
+    with sc.db.readonly() as conn:
+        assert pr.query_plan_part_state(conn, repo_root, STEP_MAIN_REL, 1, plan_path=sc.main_path).passed is False
+    out_rev_h1 = uq.small_edit(
+        sc.db, _env(sc), plan_repo_root=repo_root, plan_rel_path=STEP_MAIN_REL, plan_path=sc.main_path, quote="回退到 H1 免重审"
+    )
+    assert out_rev_h1.outcome == uq.OUTCOME_REGISTERED and out_rev_h1.after_review_id == fail_h2["id"]
+    with sc.db.readonly() as conn:
+        assert pr.query_plan_part_state(conn, repo_root, STEP_MAIN_REL, 1, plan_path=sc.main_path).passed is True
+
+
+def test_small_edit_cli_exit_codes_json_and_status_display(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """校验 CLI 退出码 0/1/2、精确中文参数错误、--json 结构以及 plan-review status 主计划/单步/整份第 2 部分展示。"""
+    sc = _step_scene(tmp_path)
+    repo_root = str(sc.repo.resolve())
+    sc.main_path.write_text(_make_whole_plan_text(purpose="初版目的。"), encoding="utf-8")
+    p1_row = _record_part1_passed(sc.db, sc.repo.resolve(), sc.main_path, created_at=sc.t0 + 10)
+    # 登记小改动前先让整份第 2 部分与单步第 2 部分均收敛
+    p2_whole = _record_step_part2(sc.db, sc.repo.resolve(), STEP_MAIN_REL, sc.main_path, status="converged", created_at=sc.t0 + 20)
+    _record_step_part2(sc.db, sc.repo.resolve(), STEP1_REL, sc.step1_path, status="converged", created_at=sc.t0 + 25)
+    assert p2_whole["id"] > 0
+
+    # 参数错误退出码 2（断言精确中文错误细节，确保旧代码先红）
+    rc_no_quote, _, err_no_quote = _cli_small_edit(sc.tmp, monkeypatch, "--plan", str(sc.main_path))
+    assert rc_no_quote == 2 and "plan-review small-edit 要带 --quote" in err_no_quote
+
+    rc_blank_quote, _, err_blank_quote = _cli_small_edit(sc.tmp, monkeypatch, "--plan", str(sc.main_path), "--quote", "   ")
+    assert rc_blank_quote == 2 and "plan-review small-edit 要带 --quote" in err_blank_quote
+
+    rc_no_plan, _, err_no_plan = _cli_small_edit(sc.tmp, monkeypatch, "--quote", "小改动免重审")
+    assert rc_no_plan == 2 and "plan-review small-edit 要带 --plan" in err_no_plan
+
+    rc_missing_file, _, err_missing_file = _cli_small_edit(
+        sc.tmp, monkeypatch, "--plan", str(sc.repo / "wip/does_not_exist.md"), "--quote", "小改动免重审"
+    )
+    assert rc_missing_file == 2 and "计划路径认不出来" in err_missing_file
+
+    # 业务拒收退出码 1（当前无改动）
+    rc_refuse, out_refuse, _ = _cli_small_edit(
+        sc.tmp, monkeypatch, "--plan", str(sc.main_path), "--quote", "没改也要登记"
+    )
+    assert rc_refuse == 1 and "plan-review small-edit：没登记。" in out_refuse
+
+    # 修改主计划第 1 部分目的后，CLI 登记成功退出码 0（带 --json 与文本模式均验证）
+    sc.main_path.write_text(_make_whole_plan_text(purpose="微调了目的描述。"), encoding="utf-8")
+    rc_ok, out_ok, err_ok = _cli_small_edit(
+        sc.tmp, monkeypatch,
+        "--plan", str(sc.main_path),
+        "--quote", "只改了目的措辞，不用重审第 1 部分",
+        "--source", "主对话",
+        "--json",
+    )
+    assert rc_ok == 0, (out_ok, err_ok)
+    payload = json.loads(out_ok)
+    assert payload["action"] == "small-edit"
+    assert payload["outcome"] == uq.OUTCOME_REGISTERED
+    assert payload["check_result"] == uq.CHECK_PROGRAM_ONLY
+    assert payload["base_review_id"] == p1_row["id"]
+    assert payload["part1_sha256"] == pt.part1_sha256(sc.main_path.read_bytes())
+    assert isinstance(payload["quote_id"], int) and payload["quote_id"] > 0
+
+    # plan-review status 主计划：第 1 部分通过并标明原话 #N；整份第 2 部分因正文含第 1 部分同步显示「内容变过」
+    st_text = _cli_status(sc, monkeypatch, "--plan", str(sc.main_path))
+    assert f"{STEP_MAIN_REL} 第 1 部分：通过（已凭使用者原话登记第 1 部分小改动，免重审（原话 #{payload['quote_id']}））" in st_text
+    assert f"{STEP_MAIN_REL} 第 2 部分：内容变过" in st_text and "正文在审核之后改过，需重审第 2 部分" in st_text
+
+    st_json = json.loads(_cli_status(sc, monkeypatch, "--plan", str(sc.main_path), "--json"))
+    p1_info = next(p for p in st_json["parts"] if p["part"] == 1)
+    p2_info = next(p for p in st_json["parts"] if p["part"] == 2)
+    assert p1_info["state"] == pr.PART_STATE_PASSED
+    assert p1_info["verdict_status"] == "converged"
+    assert p1_info["open_findings"] == []
+    assert p1_info["small_edit"]["quote_id"] == payload["quote_id"]
+    assert p2_info["state"] == pr.PART_STATE_CHANGED
+
+    # 单步文件 status：主计划第 1 部分通过（含小改动说明），未改步骤的第 2 部分仍通过
+    st_step = _cli_status(sc, monkeypatch, "--plan", str(sc.step1_path))
+    assert f"主计划 {STEP_MAIN_REL} 第 1 部分：通过（已凭使用者原话登记第 1 部分小改动，免重审（原话 #{payload['quote_id']}））" in st_step
+    assert f"{STEP1_REL}（步骤 1）第 2 部分：通过" in st_step
+
+    # 二次改第 1 部分后：文本模式 CLI 登记校验 + status 显示「内容变过（计划在登记小改动之后又改过）」
+    sc.main_path.write_text(_make_whole_plan_text(purpose="第二次微调目的。"), encoding="utf-8")
+    st_changed = _cli_status(sc, monkeypatch, "--plan", str(sc.main_path))
+    assert f"{STEP_MAIN_REL} 第 1 部分：内容变过（计划在登记小改动之后又改过）" in st_changed
+    st_changed_json = json.loads(_cli_status(sc, monkeypatch, "--plan", str(sc.main_path), "--json"))
+    p1_chg = next(p for p in st_changed_json["parts"] if p["part"] == 1)
+    assert p1_chg["state"] == pr.PART_STATE_CHANGED and p1_chg["small_edit"]["quote_id"] == payload["quote_id"]
+
+    rc_text_ok, out_text_ok, _ = _cli_small_edit(
+        sc.tmp, monkeypatch, "--plan", str(sc.main_path), "--quote", "第二次改动也免重审"
+    )
+    assert rc_text_ok == 0
+    assert "plan-review small-edit：登记了。" in out_text_ok
+    assert "原话 #" in out_text_ok and "第 1 部分指纹" in out_text_ok and f"原过审审核 #{p1_row['id']}" in out_text_ok
+
+    # 整份计划文件丢失时，plan-review status 对第 2 部分也报内容变过（文件不存在）
+    saved_text = sc.main_path.read_text(encoding="utf-8")
+    sc.main_path.unlink()
+    try:
+        st_missing = _cli_status(sc, monkeypatch, "--plan", STEP_MAIN_REL)
+        assert f"{STEP_MAIN_REL} 第 2 部分：内容变过" in st_missing and "计划文件不存在" in st_missing
+    finally:
+        sc.main_path.write_text(saved_text, encoding="utf-8")
+
+
+def test_regression_worker_env_blocks_small_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T2.6 回归验证：AGENT_BROKER_WORKER=1 子代理环境下调 plan-review small-edit 被既有守卫退码 2 + safety_violation 拦下。"""
+    sc = _step_scene(tmp_path)
+    sc.main_path.write_text(_make_whole_plan_text(purpose="初版。"), encoding="utf-8")
+    _record_part1_passed(sc.db, sc.repo.resolve(), sc.main_path, created_at=sc.t0 + 10)
+    sc.main_path.write_text(_make_whole_plan_text(purpose="微调。"), encoding="utf-8")
+    before = _dump_db(sc.db)
+
+    monkeypatch.setenv("AGENT_BROKER_WORKER", "1")
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    with redirect_stdout(out_buf), redirect_stderr(err_buf):
+        rc = cli_mod.main(
+            [
+                "plan-review",
+                "small-edit",
+                "--plan",
+                str(sc.main_path),
+                "--quote",
+                "子代理不应能登记",
+                "--state-dir",
+                str(sc.tmp),
+            ]
+        )
+    assert rc == 2
+    err_payload = json.loads(err_buf.getvalue())
+    assert err_payload["error_code"] == "safety_violation"
+    assert _dump_db(sc.db) == before
+
+
+

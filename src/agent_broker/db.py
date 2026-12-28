@@ -419,6 +419,8 @@ CREATE TABLE IF NOT EXISTS user_quotes (
     context TEXT,
     check_model TEXT,
     check_result TEXT,
+    part1_sha256 TEXT,
+    after_review_id INTEGER,
     created_at REAL NOT NULL
 );
 
@@ -783,6 +785,8 @@ CREATE TABLE IF NOT EXISTS benchmark_runs (
 CREATE INDEX IF NOT EXISTS idx_benchmark_prompt
     ON benchmark_runs(prompt_sha256, question_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_origin ON tasks(origin) WHERE origin IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_user_quotes_small_edit
+    ON user_quotes(purpose, plan_repo_root, plan_rel_path, plan_part, id DESC);
 """
 
 
@@ -965,6 +969,8 @@ class BrokerDB:
                     ("binding", "TEXT NOT NULL DEFAULT 'text'"),
                     ("rule_body_hash", "TEXT"),
                     ("source", "TEXT"),
+                    ("part1_sha256", "TEXT"),
+                    ("after_review_id", "INTEGER"),
                 ):
                     if uq_col not in uq_cols:
                         conn.execute(f"ALTER TABLE user_quotes ADD COLUMN {uq_col} {uq_type}")
@@ -3303,12 +3309,27 @@ class BrokerDB:
     @staticmethod
     def _last_passed_review_id(conn: sqlite3.Connection, row: Any) -> int:
         """The newest earlier round of this plan part that passed (0 when there is none)."""
+        part = int(row["plan_part"])
+        row_id = int(row["id"])
         found = conn.execute(
             "SELECT MAX(id) AS id FROM plan_reviews WHERE plan_repo_root=? AND plan_rel_path=? "
             "AND plan_part=? AND scheme='triple' AND status='converged' AND id<?",
-            (row["plan_repo_root"], row["plan_rel_path"], int(row["plan_part"]), int(row["id"])),
+            (row["plan_repo_root"], row["plan_rel_path"], part, row_id),
         ).fetchone()
-        return int(found["id"]) if found is not None and found["id"] is not None else 0
+        last_id = int(found["id"]) if found is not None and found["id"] is not None else 0
+        if part == 1:
+            try:
+                se_found = conn.execute(
+                    "SELECT MAX(after_review_id) AS id FROM user_quotes WHERE purpose='small_edit' "
+                    "AND plan_repo_root=? AND plan_rel_path=? AND plan_part=1 "
+                    "AND after_review_id IS NOT NULL AND after_review_id<?",
+                    (row["plan_repo_root"], row["plan_rel_path"], row_id),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                se_found = None
+            if se_found is not None and se_found["id"] is not None:
+                last_id = max(last_id, int(se_found["id"]))
+        return last_id
 
     @staticmethod
     def counted_triple_rounds(conn: sqlite3.Connection, row: Any) -> list[Any]:

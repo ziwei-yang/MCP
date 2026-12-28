@@ -1655,3 +1655,144 @@ def test_t35c_step_detail_hook_and_apply_parity(
     )
     assert res["status"] == "applied"
 
+
+def test_small_edit_hook_and_apply_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """步骤 2（T2.1）：principle_hook（claude/agy）与 worktree_action(apply) 对 small-edit 放行与拦截完全一致。"""
+    from agent_broker import user_quotes as uq
+
+    monkeypatch.setenv("PRINCIPLE_REMINDER_MODE", "enforce")
+    repo = _init_repo(tmp_path / "repo", with_dict=True)
+    plan_repo = _init_repo(tmp_path / "plan_repo", with_dict=False)
+    svc, state_dir = _make_service(tmp_path / "broker", enabled=True)
+    svc.db.set_plan_gate_scheme("triple")
+    cache = str(tmp_path / "cache")
+
+    main_rel = "wip/demo/plan.md"
+    main_plan = plan_repo / main_rel
+    main_plan.parent.mkdir(parents=True, exist_ok=True)
+    main_plan.write_text(_t35c_hook_main_text(), encoding="utf-8")
+
+    step1 = _write_t35c_hook_step(plan_repo, "wip/demo/plan_steps/s1.md", main_rel=main_rel, step_id="1")
+    step2 = _write_t35c_hook_step(plan_repo, "wip/demo/plan_steps/s2.md", main_rel=main_rel, step_id="2")
+
+    _record_review_row(svc, plan_path=main_plan, plan_repo=plan_repo, plan_part=1)
+    _record_review_row(svc, plan_path=step1, plan_repo=plan_repo, plan_part=2)
+    _record_review_row(svc, plan_path=step2, plan_repo=plan_repo, plan_part=2)
+    _record_review_row(svc, plan_path=main_plan, plan_repo=plan_repo, plan_part=2)
+
+    tid, sha, _ = _create_completed_write_task(svc, repo, {"src/app.py": "print('v-se')\n"})
+
+    def _both_reject(expected_code: str, *, plan_path: Path) -> str:
+        n_before = len(_rejections(svc.db, tid))
+        hook_out = handle_hook(
+            "claude-pre-tool",
+            _cl_apply_payload(
+                cwd=repo, task_id=tid, action="apply", expected_patch_sha256=sha, plan_paths=[str(plan_path)]
+            ),
+            cache_dir=cache,
+            state_dir=str(state_dir),
+        )
+        hook_reason = _claude_deny_reason(hook_out)
+        assert hook_reason is not None
+        with pytest.raises(Exception):
+            svc.worktree_action(
+                tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(plan_path)]
+            )
+        rows = _rejections(svc.db, tid)[n_before:]
+        assert len(rows) == 2
+        assert [r["reason_code"] for r in rows] == [expected_code, expected_code]
+        assert rows[0]["reason"] == rows[1]["reason"]
+        assert rows[0]["reason"] in hook_reason
+        return hook_reason
+
+    def _both_allow_hook(plan_path: Path) -> None:
+        assert (
+            handle_hook(
+                "claude-pre-tool",
+                _cl_apply_payload(
+                    cwd=repo, task_id=tid, action="apply", expected_patch_sha256=sha, plan_paths=[str(plan_path)]
+                ),
+                cache_dir=cache,
+                state_dir=str(state_dir),
+            )
+            == ""
+        )
+        assert (
+            handle_hook(
+                "agy-pre-tool",
+                _agy_apply_payload(
+                    cwd=repo, task_id=tid, action="apply", expected_patch_sha256=sha, plan_paths=[str(plan_path)]
+                ),
+                cache_dir=cache,
+                state_dir=str(state_dir),
+            )
+            == AGY_PRE_ALLOW
+        )
+
+    # 1. 改主计划第 1 部分目的：hook 与 apply 同步报 part1_changed_after_review 且透传 small-edit 出路
+    main_plan.write_text(
+        _t35c_hook_main_text().replace("测试单步合入与 hook 一致。", "微调目的测试 small-edit。"),
+        encoding="utf-8",
+    )
+    reason_pre = _both_reject("part1_changed_after_review", plan_path=step1)
+    assert "agent-broker plan-review small-edit" in reason_pre and "若第 1 部分曾通过审核" in reason_pre
+
+    # 2. 登记 small-edit 后：未改步骤 step1/step2 双放行；登记前已审整份计划仍报 body_changed_after_review
+    env = uq.QuoteEnv(now=time.time())
+    reg1 = uq.small_edit(
+        svc.db, env,
+        plan_repo_root=str(plan_repo.resolve()),
+        plan_rel_path=main_rel,
+        plan_path=main_plan,
+        quote="目的微调不用重审第 1 部分",
+    )
+    assert reg1.outcome == uq.OUTCOME_REGISTERED
+    _both_allow_hook(step1)
+    _both_allow_hook(step2)
+    _both_reject("body_changed_after_review", plan_path=main_plan)
+
+    # 3. 登记后新审整份第 2 部分收敛 -> hook 与 apply 双放行
+    _record_review_row(svc, plan_path=main_plan, plan_repo=plan_repo, plan_part=2)
+    _both_allow_hook(main_plan)
+
+    # 4. 改主计划步骤一原文并登记 small-edit -> 步骤二双放行，步骤一双报 part1_step_changed_after_review
+    main_plan.write_text(
+        _t35c_hook_main_text(step1="解析并鉴权输入。输入：请求。输出：鉴权对象。"),
+        encoding="utf-8",
+    )
+    reg2 = uq.small_edit(
+        svc.db, env,
+        plan_repo_root=str(plan_repo.resolve()),
+        plan_rel_path=main_rel,
+        plan_path=main_plan,
+        quote="改步骤一免重审第 1 部分",
+    )
+    assert reg2.outcome == uq.OUTCOME_REGISTERED
+    _both_allow_hook(step2)
+    _both_reject("part1_step_changed_after_review", plan_path=step1)
+
+    # 5. 二次改第 1 部分未登记 -> hook 与 apply 双报 part1_changed_after_review
+    main_plan.write_text(
+        _t35c_hook_main_text(step1="解析并鉴权输入（二次改动）。"),
+        encoding="utf-8",
+    )
+    _both_reject("part1_changed_after_review", plan_path=step2)
+
+    # 6. 再次登记后实际 apply 成功
+    reg3 = uq.small_edit(
+        svc.db, env,
+        plan_repo_root=str(plan_repo.resolve()),
+        plan_rel_path=main_rel,
+        plan_path=main_plan,
+        quote="二次改动也免重审第 1 部分",
+    )
+    assert reg3.outcome == uq.OUTCOME_REGISTERED
+    _both_allow_hook(step2)
+    res = svc.worktree_action(
+        tid, "apply", expected_patch_sha256=sha, require_review_match=False, plan_paths=[str(step2)]
+    )
+    assert res["status"] == "applied"
+
+

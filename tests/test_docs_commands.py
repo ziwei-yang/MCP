@@ -36,6 +36,7 @@ REQUIRED_COMMANDS = {
     ("plan-review", "waive"),
     ("plan-review", "continue"),
     ("plan-review", "decide"),
+    ("plan-review", "small-edit"),
     ("plan-exam", "program"),
     ("plan-exam", "status"),
     ("plan-gate", "status"),
